@@ -21,8 +21,10 @@ type chatCall struct {
 	} `json:"function"`
 }
 type chatMessage struct {
-	Content string     `json:"content"`
-	Calls   []chatCall `json:"tool_calls"`
+	Content      string     `json:"content"`
+	Reasoning    string     `json:"reasoning_content"`
+	ReasoningAlt string     `json:"reasoning"`
+	Calls        []chatCall `json:"tool_calls"`
 }
 type chatPacket struct {
 	Error   *struct{ Message string } `json:"error"`
@@ -38,10 +40,27 @@ type chatPacket struct {
 	}
 }
 
-func (m *model) chat(ctx context.Context, system string, history []agent.Message, specs []agent.Spec, delta func(string)) (agent.Reply, error) {
+// replayable reports whether every assistant tool-call message already carries
+// reasoning. DeepSeek rejects thinking-mode tool histories without it.
+func replayable(history []agent.Message) bool {
+	for _, msg := range history {
+		if msg.Role == "assistant" && len(msg.Calls) > 0 && msg.Reasoning == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *model) chat(ctx context.Context, system string, history []agent.Message, specs []agent.Spec, delta func(agent.Fragment)) (agent.Reply, error) {
 	messages := []map[string]any{{"role": "system", "content": system}}
 	for _, msg := range history {
 		row := map[string]any{"role": msg.Role, "content": msg.Text}
+		if msg.Role == "assistant" && len(msg.Calls) > 0 && msg.Reasoning != "" {
+			// Thinking-mode tool calls require the original reasoning to be
+			// replayed alongside the assistant message. Plain answers skip it
+			// to keep later requests from paying for old reasoning tokens.
+			row["reasoning_content"] = msg.Reasoning
+		}
 		if len(msg.Calls) > 0 {
 			calls := make([]map[string]any, 0, len(msg.Calls))
 			for _, c := range msg.Calls {
@@ -56,9 +75,14 @@ func (m *model) chat(ctx context.Context, system string, history []agent.Message
 	}
 	req := map[string]any{"model": m.p.Model, "messages": messages, "stream": true, "max_tokens": m.p.Output}
 	if m.officialHost() == "api.deepseek.com" {
-		// DeepSeek in thinking mode requires replaying reasoning_content with tools.
-		// Non-thinking mode accepts our provider-neutral message history.
-		req["thinking"] = map[string]string{"type": "disabled"}
+		// DeepSeek thinking is only safe once every past tool-call assistant
+		// message has reasoning that can be replayed. Older histories stay in
+		// non-thinking mode so they remain usable.
+		if replayable(history) {
+			req["thinking"] = map[string]string{"type": "enabled"}
+		} else {
+			req["thinking"] = map[string]string{"type": "disabled"}
+		}
 	}
 	if len(specs) > 0 {
 		tools := make([]map[string]any, 0, len(specs))
@@ -68,12 +92,15 @@ func (m *model) chat(ctx context.Context, system string, history []agent.Message
 		req["tools"] = tools
 	}
 	resp, err := m.request(ctx, http.MethodPost, "/chat/completions", req)
-	var rejected *responseError
-	if errors.As(err, &rejected) && rejected.status == http.StatusBadRequest {
-		detail := strings.ToLower(rejected.detail)
+	var rejected *agent.ModelError
+	if errors.As(err, &rejected) && rejected.Status == http.StatusBadRequest {
+		detail := strings.ToLower(rejected.Detail)
 		if strings.Contains(detail, "max_tokens") && strings.Contains(detail, "max_completion_tokens") {
 			delete(req, "max_tokens")
 			req["max_completion_tokens"] = m.p.Output
+			resp, err = m.request(ctx, http.MethodPost, "/chat/completions", req)
+		} else if _, ok := req["thinking"]; ok && strings.Contains(detail, "thinking") {
+			delete(req, "thinking")
 			resp, err = m.request(ctx, http.MethodPost, "/chat/completions", req)
 		}
 	}
@@ -83,6 +110,7 @@ func (m *model) chat(ctx context.Context, system string, history []agent.Message
 	defer resp.Body.Close()
 	var reply agent.Reply
 	var answer strings.Builder
+	var reasoning strings.Builder
 	calls := map[int]chatCall{}
 	finish := ""
 	consume := func(packet string, full bool) error {
@@ -110,13 +138,26 @@ func (m *model) chat(ctx context.Context, system string, history []agent.Message
 			if full {
 				msg = choice.Message
 			}
+			thinking := msg.Reasoning
+			if thinking == "" {
+				thinking = msg.ReasoningAlt
+			}
+			if thinking != "" {
+				if reasoning.Len()+len(thinking) > 2<<20 {
+					return errors.New("model reasoning exceeds size limit")
+				}
+				reasoning.WriteString(thinking)
+				if delta != nil && !full {
+					delta(agent.Fragment{Reasoning: true, Text: thinking})
+				}
+			}
 			if msg.Content != "" {
 				if answer.Len()+len(msg.Content) > 2<<20 {
 					return errors.New("model response exceeds size limit")
 				}
 				answer.WriteString(msg.Content)
 				if delta != nil && !full {
-					delta(msg.Content)
+					delta(agent.Fragment{Text: msg.Content})
 				}
 			}
 			if choice.Finish != "" {
@@ -159,12 +200,13 @@ func (m *model) chat(ctx context.Context, system string, history []agent.Message
 		}
 	}
 	if finish == "" {
-		return agent.Reply{}, errors.New("provider stream ended without a completion marker")
+		return agent.Reply{}, &agent.ModelError{Kind: agent.ErrUnavailable, Detail: "provider stream ended without a completion marker"}
 	}
 	if finish == "content_filter" {
-		return agent.Reply{}, errors.New("response filtered by provider")
+		return agent.Reply{}, &agent.ModelError{Kind: agent.ErrProtocol, Detail: "response filtered by provider"}
 	}
 	reply.Text = answer.String()
+	reply.Reasoning = reasoning.String()
 	reply.Truncated = finish == "length"
 	indices := make([]int, 0, len(calls))
 	for i := range calls {

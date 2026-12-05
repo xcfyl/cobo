@@ -1,8 +1,10 @@
 import React, {useState} from 'react';
-import {Box, Text, useInput, type Key} from 'ink';
+import {Box, Text, type Key} from 'ink';
 import stringWidth from 'string-width';
 import {clean} from './api.js';
 import {commands} from './commands.js';
+import {useSafeInput} from './mouse.js';
+import {palette} from './theme.js';
 
 export type Field = {label: string; name: string; secret?: boolean};
 type Values = Record<string, string>;
@@ -29,102 +31,212 @@ function edit(value: string, position: number, input: string, key: Key): [string
 function Cursor({value, position, secret, width = 80}: {value: string; position: number; secret?: boolean; width?: number}) {
   const chars = Array.from(value);
   const glyph = (c: string) => secret ? '•' : c === '\n' ? '↵' : c === '\t' ? '⇥' : c;
-  let first = Math.min(position,chars.length);
+  let first = Math.min(position, chars.length);
   let prefixWidth = 0;
   while (first > 0) {
-    const step = stringWidth(glyph(chars[first-1]));
-    if (prefixWidth+step > Math.floor(width/2)) break;
+    const step = stringWidth(glyph(chars[first - 1]));
+    if (prefixWidth + step > Math.floor(width / 2)) break;
     first--;
-    prefixWidth+=step;
+    prefixWidth += step;
   }
-  const before = (first > 0 ? '…' : '') + chars.slice(first,position).map(glyph).join('');
+  const before = (first > 0 ? '…' : '') + chars.slice(first, position).map(glyph).join('');
   const cursor = chars[position] === undefined ? ' ' : glyph(chars[position]);
-  let used = stringWidth(before)+stringWidth(cursor);
+  let used = stringWidth(before) + stringWidth(cursor);
   let after = '';
-  for (let i=position+1; i<chars.length; i++) {
+  for (let i = position + 1; i < chars.length; i++) {
     const ch = glyph(chars[i]);
     const size = stringWidth(ch);
-    if (used+size>width) break;
-    used+=size;
-    after+=ch;
+    if (used + size > width) break;
+    used += size;
+    after += ch;
   }
   return <Text wrap="truncate-end">{before}<Text inverse>{cursor}</Text>{after}</Text>;
 }
 
-export type Draft = {text:string; position:number};
+type VisualRow = {
+  before: string;
+  cursor?: string;
+  after: string;
+  hasCursor: boolean;
+};
+
+const maxComposerLines = 4;
+
+export function layoutComposer(value: string, position: number, innerWidth: number): {rows: VisualRow[]; totalRows: number} {
+  const safeWidth = Math.max(2, innerWidth);
+  const chars = Array.from(value);
+  const clampedPos = Math.max(0, Math.min(chars.length, position));
+
+  type Segment = {start: number; end: number; hasTrailingCursorSlot: boolean};
+  const segments: Segment[] = [];
+  let index = 0;
+  while (index <= chars.length) {
+    const lineStart = index;
+    let widthUsed = 0;
+    let brokenByWidth = false;
+    while (index < chars.length) {
+      const ch = chars[index];
+      if (ch === '\n') {
+        segments.push({start: lineStart, end: index, hasTrailingCursorSlot: true});
+        index++;
+        brokenByWidth = true;
+        break;
+      }
+      const display = ch === '\t' ? '  ' : ch;
+      const w = stringWidth(display);
+      if (widthUsed > 0 && widthUsed + w > safeWidth - 1) {
+        segments.push({start: lineStart, end: index, hasTrailingCursorSlot: false});
+        brokenByWidth = true;
+        break;
+      }
+      widthUsed += w;
+      index++;
+    }
+    if (!brokenByWidth) {
+      segments.push({start: lineStart, end: index, hasTrailingCursorSlot: true});
+      break;
+    }
+  }
+
+  let cursorRow = segments.length - 1;
+  for (let r = 0; r < segments.length; r++) {
+    const seg = segments[r];
+    if (clampedPos >= seg.start && (clampedPos < seg.end || (clampedPos === seg.end && seg.hasTrailingCursorSlot))) {
+      cursorRow = r;
+      break;
+    }
+  }
+
+  const windowStart = Math.max(0, Math.min(cursorRow - maxComposerLines + 1, segments.length - maxComposerLines));
+  const visible = segments.slice(windowStart, windowStart + maxComposerLines);
+
+  const glyph = (c: string) => c === '\t' ? '  ' : c;
+  const rows: VisualRow[] = visible.map((seg, i) => {
+    const rowIdx = windowStart + i;
+    const isCursorRow = rowIdx === cursorRow;
+    if (!isCursorRow) {
+      return {
+        before: chars.slice(seg.start, seg.end).map(glyph).join(''),
+        after: '',
+        hasCursor: false,
+      };
+    }
+    const before = chars.slice(seg.start, clampedPos).map(glyph).join('');
+    const cursor = clampedPos < seg.end ? glyph(chars[clampedPos]) : ' ';
+    const after = clampedPos < seg.end ? chars.slice(clampedPos + 1, seg.end).map(glyph).join('') : '';
+    return {before, cursor, after, hasCursor: true};
+  });
+
+  return {rows, totalRows: segments.length};
+}
+
+export function composerContentRows(text: string, width: number): number {
+  const innerWidth = Math.max(2, width - 6);
+  return Math.min(maxComposerLines, Math.max(1, layoutComposer(text, Array.from(text).length, innerWidth).totalRows));
+}
+
+export function composerBoxRows(text: string, width: number): number {
+  return 2 + composerContentRows(text, width);
+}
+
+export type Draft = {text: string; position: number};
 export const commandMenuLimit = 5;
 
-export function Composer({submit, shortcuts, unsent, draft, change, menu, dismiss, width, focused}: {
+export function Composer({submit, shortcuts, unsent, draft, change, menu, menuIndex, onMenuIndex, dismiss, width, focused}: {
   submit(input: string): Promise<boolean>;
   shortcuts(input: string, key: Key): boolean;
   unsent: string;
   draft: Draft;
   change(draft: Draft): void;
   menu: (typeof commands)[number][];
+  menuIndex: number;
+  onMenuIndex(index: number): void;
   dismiss(): void;
   width: number;
   focused: boolean;
 }) {
   const [waiting, setWaiting] = useState(false);
-  const [selected, setSelected] = useState(0);
-  const {text:value,position} = draft;
-  const index = Math.min(selected,Math.max(0,menu.length-1));
-  const first = Math.max(0,index-commandMenuLimit+1);
+  const {text: value, position} = draft;
+  const index = Math.min(menuIndex, Math.max(0, menu.length - 1));
+  const first = Math.max(0, index - commandMenuLimit + 1);
   function update(text: string, caret: number) {
-    change({text,position:caret});
-    setSelected(0);
+    change({text, position: caret});
+    onMenuIndex(0);
   }
-  useInput((input, key) => {
+  useSafeInput((input, key) => {
     if (!waiting && focused && menu.length > 0) {
-      if (key.escape) {dismiss();return;}
+      if (key.escape) {dismiss(); return;}
       if (key.upArrow || key.downArrow) {
-        setSelected((index+(key.upArrow?-1:1)+menu.length)%menu.length);
+        onMenuIndex((index + (key.upArrow ? -1 : 1) + menu.length) % menu.length);
         return;
       }
       if (key.tab) {
-        const command=menu[index].name;
-        update(command,command.length);
+        const command = menu[index].name;
+        update(command, command.length);
         return;
       }
     }
+    // 翻页键永远先交给外层（输入框不使用 PgUp/PgDn），否则滚动逻辑永远收不到按键。
+    if (key.pageUp || key.pageDown) {shortcuts(input, key); return;}
     if (shortcuts(input, key) || waiting) return;
     if (key.return) {
       if (key.meta) {
         const chars = Array.from(value);
         chars.splice(position, 0, '\n');
-        update(chars.join(''),position+1);
+        update(chars.join(''), position + 1);
         return;
       }
       if (!value.trim()) return;
       setWaiting(true);
       void submit(menu[index]?.name ?? value).then(ok => {
-        if (ok) update('',0);
+        if (ok) update('', 0);
       }).finally(() => setWaiting(false));
       return;
     }
-    if (key.upArrow && !value && unsent) {
-      update(unsent,Array.from(unsent).length);
-      return;
+    // 方向键只在输入框确实用得上时才拦截，其余情况上交给外层（浏览记录 / 取回未发送消息）。
+    if (key.upArrow || key.downArrow || key.tab) {
+      if (key.upArrow && !value && unsent) {
+        update(unsent, Array.from(unsent).length);
+        return;
+      }
+      if (shortcuts(input, key)) return;
+      if (waiting) return;
     }
-    if (key.upArrow || key.downArrow || key.pageUp || key.pageDown || key.tab) return;
     const [next, caret] = edit(value, position, input, key);
-    if (next !== value) update(next.slice(0,100_000),caret);
-    else if (caret !== position) change({text:value,position:caret});
+    if (next !== value) update(next.slice(0, 100_000), caret);
+    else if (caret !== position) change({text: value, position: caret});
   });
+
+  const innerWidth = Math.max(2, width - 6);
+  const {rows} = layoutComposer(value, position, innerWidth);
+  const borderColor = focused ? palette.accent : palette.divider;
+  const promptColor = focused ? palette.accentBright : palette.muted;
+  const placeholder = !value && focused;
+
   return <Box flexDirection="column">
-    {menu.slice(first,first+commandMenuLimit).map((item,i)=>
-      <Text key={item.name} wrap="truncate-end" color={first+i===index?'cyan':'gray'}>
-        {first+i===index?'  ▸ ':'    '}{item.name}  <Text dimColor>{item.description}</Text>
-      </Text>
-    )}
-    <Box height={3} borderStyle="round" borderColor={focused?'cyan':'gray'} paddingX={1}>
-      <Text color={focused?'cyan':'gray'}>› </Text>
-      <Cursor value={value} position={position} width={Math.max(1,width-6)}/>
+    {menu.slice(first, first + commandMenuLimit).map((item, i) => {
+      const active = first + i === index;
+      return <Text key={item.name} wrap="truncate-end" color={active ? palette.accentBright : palette.secondary}>
+        {active ? '  ▸ ' : '    '}{item.name.padEnd(11)}<Text color={palette.muted}>{item.description}</Text>
+      </Text>;
+    })}
+    <Box flexDirection="column" height={2 + rows.length} borderStyle="round" borderColor={borderColor} paddingX={1}>
+      {rows.map((row, idx) => <Box key={idx}>
+        <Text color={promptColor}>{idx === 0 ? '› ' : '  '}</Text>
+        {row.hasCursor
+          ? <Text wrap="truncate-end">
+              {row.before}
+              <Text inverse>{row.cursor}</Text>
+              {row.after}
+              {placeholder && <Text color={palette.muted}>输入任务，或 / 查看命令…</Text>}
+            </Text>
+          : <Text wrap="truncate-end">{row.before || ' '}</Text>}
+      </Box>)}
     </Box>
   </Box>;
 }
 
-export function Form({title, fields, initial, save, close, extra, hint}: {
+export function Form({title, fields, initial, save, close, extra, hint, rows: height}: {
   title: string;
   fields: Field[];
   initial: Values;
@@ -132,6 +244,7 @@ export function Form({title, fields, initial, save, close, extra, hint}: {
   close(): void;
   extra?(key: string, values: Values): Promise<Values | void> | undefined;
   hint?: string;
+  rows?: number;
 }) {
   const [values, setValues] = useState(initial);
   const [selected, setSelected] = useState(0);
@@ -140,7 +253,7 @@ export function Form({title, fields, initial, save, close, extra, hint}: {
   const [error, setError] = useState('');
   const field = fields[selected];
   const value = values[field.name] ?? '';
-  useInput((input, key) => {
+  useSafeInput((input, key) => {
     if (key.escape) {if (!working) close(); return;}
     if (working) return;
     const send = (key.ctrl && input === 's') || (key.return && selected === fields.length - 1);
@@ -172,18 +285,18 @@ export function Form({title, fields, initial, save, close, extra, hint}: {
     setValues({...values, [field.name]: next.slice(0, 4000)});
     setPosition(caret);
   });
-  return <Box flexDirection="column" paddingX={1}>
-    <Text color="cyan" bold>{title}</Text>
-    <Box flexDirection="column" borderStyle="round" borderColor="cyan" paddingX={1}>
+  return <Box flexDirection="column" height={height} paddingX={1}>
+    <Text color={palette.accentBright} bold>{title}</Text>
+    <Box flexDirection="column" borderStyle="round" borderColor={palette.accent} paddingX={1}>
       {fields.map((item, index) => <Box key={item.name}>
-        <Text color={index === selected ? 'cyan' : 'gray'}>{index === selected ? '› ' : '  '}{item.label}  </Text>
+        <Text color={index === selected ? palette.accentBright : palette.secondary}>{index === selected ? '› ' : '  '}{item.label}  </Text>
         {index === selected
           ? <Cursor value={value} position={position} secret={item.secret}/>
-          : <Text>{item.secret ? '•'.repeat(Math.min(15, (values[item.name] ?? '').length)) : clean(values[item.name] ?? '')}</Text>}
+          : <Text color={palette.secondary}>{item.secret ? '•'.repeat(Math.min(15, (values[item.name] ?? '').length)) : clean(values[item.name] ?? '')}</Text>}
       </Box>)}
     </Box>
-    <Text dimColor>{hint || '↑↓ 切换字段 · Ctrl+S 保存 · Esc 返回'}</Text>
-    {working && <Text color="yellow">正在处理…</Text>}
-    {error && <Text color="red">{error}</Text>}
+    <Text color={palette.muted}>{hint || '↑↓ 切换字段 · Ctrl+S 保存 · Esc 返回'}</Text>
+    {working && <Text color={palette.warning}>正在处理…</Text>}
+    {error && <Text color={palette.danger}>{error}</Text>}
   </Box>;
 }

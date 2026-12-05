@@ -1,14 +1,14 @@
-package tools
+package workspace
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -17,45 +17,62 @@ import (
 
 const outputLimitPerStream = 64 << 10
 
-type commandTool struct{ dir string }
-
-func (t commandTool) Spec() agent.Spec {
-	return agent.Spec{
-		Name:        "run_command",
-		Description: "Run a program with explicit arguments in the selected workspace. Use it for project builds and tests.",
-		Schema:      json.RawMessage(`{"type":"object","properties":{"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"timeoutSeconds":{"type":"integer","minimum":1,"maximum":300}},"required":["program","args"],"additionalProperties":false}`),
-	}
+type bounded struct {
+	data      []byte
+	discarded bool
 }
 
-func (t commandTool) Run(ctx context.Context, data json.RawMessage) (string, error) {
-	output, _, err := t.RunStreaming(ctx, data, nil)
-	return output, err
+func (b *bounded) Write(p []byte) (int, error) {
+	n := min(len(p), 48000-len(b.data))
+	b.data = append(b.data, p[:n]...)
+	b.discarded = b.discarded || n < len(p)
+	return len(p), nil
 }
 
-func (t commandTool) RunStreaming(ctx context.Context, data json.RawMessage, sink agent.OutputSink) (string, *agent.Execution, error) {
-	var args struct {
-		Program        string
-		Args           []string
-		TimeoutSeconds int
+func (b *bounded) text() string {
+	text := strings.ToValidUTF8(string(b.data), "")
+	if b.discarded {
+		text += "\n[output truncated]"
 	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&args); err != nil {
-		return "", nil, fmt.Errorf("arguments: %w", err)
+	return text
+}
+
+// Environment returns the curated environment passed to local commands and stdio MCP servers.
+func Environment() []string {
+	allowed := []string{"HOME", "USER", "PATH", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "TERM", "JAVA_HOME", "GOROOT", "GOPATH", "GOCACHE", "GOMODCACHE", "XDG_CACHE_HOME"}
+	env := make([]string, 0, len(allowed))
+	for _, key := range allowed {
+		if value, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+value)
+		}
 	}
-	if args.Program == "" || len(args.Args) > 128 {
-		return "", nil, errors.New("provide a program and a bounded argument list")
+	return append(env, "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat")
+}
+
+func NewCommand(ctx context.Context, dir, program string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, program, args...)
+	cmd.Dir, cmd.Env = dir, Environment()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
 	}
-	timeout := args.TimeoutSeconds
-	if timeout == 0 {
-		timeout = 90
+	cmd.WaitDelay = 2 * time.Second
+	return cmd
+}
+
+func RunCommand(ctx context.Context, dir, program string, args ...string) (string, error) {
+	cmd := NewCommand(ctx, dir, program, args...)
+	var output bounded
+	cmd.Stdout, cmd.Stderr = &output, &output
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		err = ctx.Err()
 	}
-	if timeout < 1 || timeout > 300 {
-		return "", nil, errors.New("timeout must be 1–300 seconds")
-	}
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
-	defer cancel()
-	return streamCommand(ctx, t.dir, args.Program, args.Args, sink)
+	return output.text(), err
 }
 
 type capturedStream struct {
@@ -136,10 +153,10 @@ func (c *commandCapture) flush(sink agent.OutputSink) error {
 	return sink(chunks, truncated)
 }
 
-func streamCommand(ctx context.Context, dir, program string, args []string, sink agent.OutputSink) (string, *agent.Execution, error) {
+func StreamCommand(ctx context.Context, dir, program string, args []string, sink agent.OutputSink) (string, *agent.Execution, error) {
 	execCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := newCommand(execCtx, dir, program, args...)
+	cmd := NewCommand(execCtx, dir, program, args...)
 	capture := &commandCapture{}
 	out := &captureWriter{capture: capture, stream: capturedStream{name: agent.Stdout}}
 	stderr := &captureWriter{capture: capture, stream: capturedStream{name: agent.Stderr}}

@@ -1,4 +1,4 @@
-.PHONY: build test install-agent uninstall-agent install-cli uninstall-cli
+.PHONY: build test demo install-agent uninstall-agent install-cli uninstall-cli
 
 BINDIR ?= $(HOME)/.local/bin
 
@@ -10,6 +10,9 @@ build:
 test:
 	go test ./...
 	npm --prefix ui/tui test
+
+demo: build
+	node scripts/demo.mjs
 
 install-agent: build
 	sh scripts/launch-agent.sh install "$(CURDIR)/build/cobod"

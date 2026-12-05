@@ -3,10 +3,12 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app"
@@ -18,17 +20,18 @@ func (fn transportFunc) RoundTrip(r *http.Request) (*http.Response, error) { ret
 
 func TestPresetToolRounds(t *testing.T) {
 	const chatTool = `{"choices":[{"message":{"tool_calls":[{"id":"call_1","function":{"name":"fixture","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`
+	const chatToolReasoning = `{"choices":[{"message":{"reasoning_content":"inspect the fixture","tool_calls":[{"id":"call_1","function":{"name":"fixture","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`
 	const chatText = `{"choices":[{"message":{"content":"done"},"finish_reason":"stop"}]}`
 	const anthropicTool = `{"type":"message","content":[{"type":"tool_use","id":"toolu_1","name":"fixture","input":{}}],"stop_reason":"tool_use"}`
 	const anthropicText = `{"type":"message","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn"}`
 	for _, tc := range []struct {
 		name, protocol, url, model, route, authHeader, authValue, toolReply, textReply, resultMarker string
-		disableThinking                                                                              bool
+		thinking, reasoning                                                                          string
 	}{
-		{"deepseek", "chat-completions", "https://api.deepseek.com", "deepseek-flash", "/chat/completions", "Authorization", "Bearer fixture-key", chatTool, chatText, "tool_call_id", true},
-		{"minimax-cn", "anthropic", "https://api.minimax.cn/anthropic", "MiniMax-M3", "/anthropic/v1/messages", "x-api-key", "fixture-key", anthropicTool, anthropicText, "tool_use_id", true},
-		{"minimax-global", "anthropic", "https://api.minimax.io/anthropic", "MiniMax-M3", "/anthropic/v1/messages", "x-api-key", "fixture-key", anthropicTool, anthropicText, "tool_use_id", true},
-		{"custom gateway", "chat-completions", "https://gateway.example/v1", "deepseek-flash", "/v1/chat/completions", "Authorization", "Bearer fixture-key", chatTool, chatText, "tool_call_id", false},
+		{"deepseek", "chat-completions", "https://api.deepseek.com", "deepseek-flash", "/chat/completions", "Authorization", "Bearer fixture-key", chatToolReasoning, chatText, "tool_call_id", "enabled", "inspect the fixture"},
+		{"minimax-cn", "anthropic", "https://api.minimax.cn/anthropic", "MiniMax-M3", "/anthropic/v1/messages", "x-api-key", "fixture-key", anthropicTool, anthropicText, "tool_use_id", "disabled", ""},
+		{"minimax-global", "anthropic", "https://api.minimax.io/anthropic", "MiniMax-M3", "/anthropic/v1/messages", "x-api-key", "fixture-key", anthropicTool, anthropicText, "tool_use_id", "disabled", ""},
+		{"custom gateway", "chat-completions", "https://gateway.example/v1", "deepseek-flash", "/v1/chat/completions", "Authorization", "Bearer fixture-key", chatTool, chatText, "tool_call_id", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			count := 0
@@ -48,14 +51,18 @@ func TestPresetToolRounds(t *testing.T) {
 				if request.Model != tc.model {
 					t.Fatalf("wrong model: %s", request.Model)
 				}
-				switch {
-				case tc.disableThinking && (request.Thinking == nil || request.Thinking.Type != "disabled"):
-					t.Fatal("provider tool requests should use non-thinking mode")
-				case !tc.disableThinking && request.Thinking != nil:
-					t.Fatal("provider option leaked into a custom endpoint")
+				if tc.thinking == "" {
+					if request.Thinking != nil {
+						t.Fatal("provider option leaked into a custom endpoint")
+					}
+				} else if request.Thinking == nil || request.Thinking.Type != tc.thinking {
+					t.Fatalf("expected thinking mode %q, got %+v", tc.thinking, request.Thinking)
 				}
 				reply := tc.toolReply
 				if count == 2 {
+					if tc.reasoning != "" && !strings.Contains(string(request.Messages), `"reasoning_content":"`+tc.reasoning+`"`) {
+						t.Fatalf("reasoning was not replayed: %s", request.Messages)
+					}
 					if !strings.Contains(string(request.Messages), tc.resultMarker) || !strings.Contains(string(request.Messages), "fixture-result") {
 						t.Fatalf("tool result did not reach the follow-up: %s", request.Messages)
 					}
@@ -74,11 +81,124 @@ func TestPresetToolRounds(t *testing.T) {
 			if err != nil || len(first.Calls) != 1 {
 				t.Fatalf("first round: %+v, %v", first, err)
 			}
-			input = append(input, agent.Message{Role: "assistant", Calls: first.Calls},
+			if first.Reasoning != tc.reasoning {
+				t.Fatalf("reasoning: %q", first.Reasoning)
+			}
+			input = append(input, agent.Message{Role: "assistant", Reasoning: first.Reasoning, Calls: first.Calls},
 				agent.Message{Role: "tool", CallID: first.Calls[0].ID, Text: "fixture-result"})
 			second, err := model.Generate(context.Background(), "Test the provider", input, tools, nil)
 			if err != nil || second.Text != "done" || count != 2 {
 				t.Fatalf("second round: %+v, %v", second, err)
+			}
+		})
+	}
+}
+
+func TestReasoningStreamAndSignatureReplay(t *testing.T) {
+	chat := transportFunc(func(r *http.Request) (*http.Response, error) {
+		body := strings.Join([]string{
+			`data: {"choices":[{"delta":{"reasoning_content":"思"}}]}`,
+			`data: {"choices":[{"delta":{"reasoning_content":"考"}}]}`,
+			`data: {"choices":[{"delta":{"content":"答案"},"finish_reason":"stop"}]}`,
+			`data: [DONE]`,
+		}, "\n\n")
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	factory := Factory{client: &http.Client{Transport: chat}}
+	model, err := factory.New(app.Profile{Protocol: "chat-completions", URL: "https://gateway.example/v1", Model: "reasoner", Output: 4096}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fragments []agent.Fragment
+	reply, err := model.Generate(context.Background(), "Test", nil, nil, func(f agent.Fragment) { fragments = append(fragments, f) })
+	if err != nil || reply.Reasoning != "思考" || reply.Text != "答案" {
+		t.Fatalf("reply: %+v, %v", reply, err)
+	}
+	want := []agent.Fragment{{Reasoning: true, Text: "思"}, {Reasoning: true, Text: "考"}, {Text: "答案"}}
+	if len(fragments) != len(want) {
+		t.Fatalf("fragments: %+v", fragments)
+	}
+	for i := range want {
+		if fragments[i] != want[i] {
+			t.Fatalf("fragment %d: %+v", i, fragments[i])
+		}
+	}
+
+	round := 0
+	anthropic := transportFunc(func(r *http.Request) (*http.Response, error) {
+		round++
+		if round == 2 {
+			raw, _ := io.ReadAll(r.Body)
+			if !strings.Contains(string(raw), `"type":"thinking"`) || !strings.Contains(string(raw), `"signature":"sig-1"`) ||
+				!strings.Contains(string(raw), `"thinking":"推理"`) {
+				t.Fatalf("thinking block was not replayed: %s", raw)
+			}
+			body := `{"type":"message","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn"}`
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}
+		body := strings.Join([]string{
+			`data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"推理"}}`,
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-1"}}`,
+			`data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`,
+			`data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"答案"}}`,
+			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}`,
+			`data: {"type":"message_stop"}`,
+		}, "\n\n")
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	factory = Factory{client: &http.Client{Transport: anthropic}}
+	model, err = factory.New(app.Profile{Protocol: "anthropic", URL: "https://api.anthropic.com", Model: "claude-test", Output: 4096}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := model.Generate(context.Background(), "Test", nil, nil, nil)
+	if err != nil || first.Reasoning != "推理" || first.ReasoningSignature != "sig-1" || first.Text != "答案" {
+		t.Fatalf("anthropic reply: %+v, %v", first, err)
+	}
+	_, err = model.Generate(context.Background(), "Test", []agent.Message{
+		{Role: "assistant", Text: first.Text, Reasoning: first.Reasoning, ReasoningSignature: first.ReasoningSignature},
+		{Role: "user", Text: "continue"},
+	}, nil, nil)
+	if err != nil || round != 2 {
+		t.Fatalf("anthropic replay: %v, rounds %d", err, round)
+	}
+}
+
+func TestModelErrorClassification(t *testing.T) {
+	cases := []struct {
+		name       string
+		status     int
+		header     http.Header
+		body       string
+		wantKind   agent.ErrorKind
+		retryAfter time.Duration
+	}{
+		{"auth", 401, nil, `{"error":{"message":"invalid key"}}`, agent.ErrAuth, 0},
+		{"not found", 404, nil, `{"error":{"message":"unknown model"}}`, agent.ErrNotFound, 0},
+		{"rate limit", 429, http.Header{"Retry-After": {"3"}}, `{"error":{"message":"too many requests"}}`, agent.ErrRateLimit, 3 * time.Second},
+		{"server error", 503, nil, `{"error":{"message":"overloaded"}}`, agent.ErrUnavailable, 0},
+		{"context overflow", 400, nil, `{"error":{"message":"maximum context length exceeded"}}`, agent.ErrContextOverflow, 0},
+		{"protocol error", 400, nil, `{"error":{"message":"malformed parameter"}}`, agent.ErrProtocol, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := transportFunc(func(r *http.Request) (*http.Response, error) {
+				h := tc.header
+				if h == nil {
+					h = http.Header{}
+				}
+				return &http.Response{StatusCode: tc.status, Header: h, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})
+			factory := Factory{client: &http.Client{Transport: transport}}
+			model, err := factory.New(app.Profile{Protocol: "chat-completions", URL: "https://gateway.example/v1", Model: "m", Output: 1024}, "secret-key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = model.Generate(context.Background(), "sys", []agent.Message{{Role: "user", Text: "hi"}}, nil, nil)
+			var me *agent.ModelError
+			if !errors.As(err, &me) || me.Kind != tc.wantKind || me.Status != tc.status || me.RetryAfter != tc.retryAfter {
+				t.Fatalf("got %#v (%v), want kind=%s status=%d retry=%v", me, err, tc.wantKind, tc.status, tc.retryAfter)
 			}
 		})
 	}

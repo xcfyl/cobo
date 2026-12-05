@@ -1,0 +1,161 @@
+package agent
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strconv"
+)
+
+// Effect declares what a tool may change. Recovery re-runs interrupted
+// ReadOnly calls and marks the others as unknown.
+type Effect int
+
+const (
+	ReadOnly Effect = iota
+	Writes
+	External
+)
+
+type Spec struct {
+	Name        string
+	Description string
+	Schema      json.RawMessage
+	Effect      Effect
+}
+
+// Digest identifies a tool definition for resume verification.
+func (s Spec) Digest() string {
+	h := sha256.New()
+	h.Write([]byte(s.Name))
+	h.Write([]byte{0})
+	h.Write([]byte(s.Description))
+	h.Write([]byte{0})
+	h.Write([]byte(strconv.Itoa(int(s.Effect))))
+	h.Write([]byte{0})
+	h.Write(s.Schema)
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+type OutputStream string
+
+const (
+	Stdout OutputStream = "stdout"
+	Stderr OutputStream = "stderr"
+)
+
+type OutputChunk struct {
+	Stream OutputStream `json:"stream"`
+	Text   string       `json:"text"`
+}
+
+type Execution struct {
+	ExitCode   *int   `json:"exitCode,omitempty"`
+	DurationMs int64  `json:"durationMs"`
+	Outcome    string `json:"outcome"`
+	Truncated  bool   `json:"truncated"`
+	Error      string `json:"error,omitempty"`
+}
+
+type OutputSink func(chunks []OutputChunk, truncated bool) error
+
+type Invocation struct {
+	CallID string
+	Args   json.RawMessage
+	// Output receives incremental output. It is never nil when called by Loop.
+	Output OutputSink
+}
+
+// Status is the terminal state of a tool call. The values double as the
+// persisted call state shown to clients.
+type Status string
+
+const (
+	Completed  Status = "completed"
+	Failed     Status = "failed"
+	Invalid    Status = "invalid"
+	Denied     Status = "denied"
+	Cancelled  Status = "cancelled"
+	NotStarted Status = "not_started"
+	Unknown    Status = "unknown"
+)
+
+type Result struct {
+	Status    Status
+	Text      string
+	Execution *Execution
+}
+
+// Message is the tool result as stored in the session history.
+func (r Result) Message(callID string) Message {
+	return Message{Role: "tool", CallID: callID, Text: r.Text, Failed: r.Status != Completed}
+}
+
+// Tool runs one call. A returned error marks the call failed and is shown to
+// the model together with any Result text; Result.Status may refine it.
+type Tool interface {
+	Spec() Spec
+	Run(context.Context, Invocation) (Result, error)
+}
+
+// Reconciler is implemented by tools that can confirm the outcome of a call
+// whose result was not recorded, for example through an idempotency key.
+type Reconciler interface {
+	Reconcile(context.Context, Call) (Result, bool, error)
+}
+
+// Toolset is the fixed set of tools for one run. The model sees exactly the
+// specs of the tools that can be executed.
+type Toolset struct {
+	specs  []Spec
+	lookup map[string]Tool
+}
+
+func NewToolset(tools []Tool) (*Toolset, error) {
+	set := &Toolset{lookup: make(map[string]Tool, len(tools))}
+	for _, t := range tools {
+		spec := t.Spec()
+		if _, exists := set.lookup[spec.Name]; exists {
+			return nil, fmt.Errorf("duplicate tool %s", spec.Name)
+		}
+		set.lookup[spec.Name] = t
+		set.specs = append(set.specs, spec)
+	}
+	return set, nil
+}
+
+func (s *Toolset) Specs() []Spec { return s.specs }
+func (s *Toolset) Lookup(name string) (Tool, bool) {
+	t, ok := s.lookup[name]
+	return t, ok
+}
+
+// Digests maps each tool name to its Spec digest.
+func (s *Toolset) Digests() map[string]string {
+	out := make(map[string]string, len(s.specs))
+	for _, spec := range s.specs {
+		out[spec.Name] = spec.Digest()
+	}
+	return out
+}
+
+// Fingerprint is a stable hash of the entire toolset.
+func (s *Toolset) Fingerprint() string {
+	names := make([]string, 0, len(s.specs))
+	digests := s.Digests()
+	for name := range digests {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	h := sha256.New()
+	for _, name := range names {
+		h.Write([]byte(name))
+		h.Write([]byte{'='})
+		h.Write([]byte(digests[name]))
+		h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}

@@ -1,0 +1,344 @@
+{
+  "snapshot": {
+    "session": {
+      "id": "sess_1",
+      "title": "demo",
+      "workspace": "/tmp/demo",
+      "profileId": "prof_1",
+      "created": "2026-12-05 12:00:00"
+    },
+    "messages": [],
+    "runs": [],
+    "tools": [],
+    "approvals": [],
+    "compactions": [],
+    "after": 0,
+    "partial": {
+      "revision": 0,
+      "text": ""
+    }
+  },
+  "partials": [
+    {
+      "runId": "run_1",
+      "phase": "requesting",
+      "attempt": 1,
+      "text": "",
+      "revision": 1
+    },
+    {
+      "runId": "run_1",
+      "phase": "retrying",
+      "attempt": 1,
+      "retryAt": "2026-12-05T12:00:05Z",
+      "text": "",
+      "revision": 2
+    },
+    {
+      "runId": "run_1",
+      "phase": "streaming",
+      "text": "I will check the files.",
+      "reasoning": "inspect workspace first",
+      "revision": 3
+    },
+    {
+      "runId": "run_1",
+      "phase": "compacting",
+      "text": "",
+      "revision": 4
+    }
+  ],
+  "events": [
+    {
+      "id": 1,
+      "runId": "run_1",
+      "type": "message.added",
+      "data": {
+        "seq": 1,
+        "role": "user",
+        "text": "fix the bug"
+      }
+    },
+    {
+      "id": 2,
+      "runId": "run_1",
+      "type": "run.queued",
+      "data": {
+        "id": "run_1",
+        "sessionId": "sess_1",
+        "state": "queued",
+        "provider": "gateway",
+        "model": "coder-1",
+        "created": "2026-12-05 12:00:01"
+      }
+    },
+    {
+      "id": 3,
+      "runId": "run_1",
+      "type": "run.started",
+      "data": {
+        "id": "run_1",
+        "sessionId": "sess_1",
+        "state": "running",
+        "provider": "gateway",
+        "model": "coder-1",
+        "created": "2026-12-05 12:00:01",
+        "started": "2026-12-05 12:00:02"
+      }
+    },
+    {
+      "id": 4,
+      "runId": "run_1",
+      "type": "message.added",
+      "data": {
+        "seq": 2,
+        "role": "assistant",
+        "text": "",
+        "reasoning": "inspect workspace first",
+        "calls": [
+          {
+            "id": "call_1",
+            "name": "list_files",
+            "args": {}
+          },
+          {
+            "id": "call_2",
+            "name": "edit_file",
+            "args": {
+              "path": "main.go",
+              "old": "a - b",
+              "new": "a + b"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": 5,
+      "runId": "run_1",
+      "type": "tool.pending",
+      "data": {
+        "id": "call_1",
+        "name": "list_files",
+        "runId": "run_1",
+        "state": "pending"
+      }
+    },
+    {
+      "id": 6,
+      "runId": "run_1",
+      "type": "tool.pending",
+      "data": {
+        "id": "call_2",
+        "name": "edit_file",
+        "runId": "run_1",
+        "state": "pending"
+      }
+    },
+    {
+      "id": 7,
+      "runId": "run_1",
+      "type": "tool.started",
+      "data": {
+        "id": "call_1",
+        "name": "list_files",
+        "runId": "run_1",
+        "state": "running"
+      }
+    },
+    {
+      "id": 8,
+      "runId": "run_1",
+      "type": "message.added",
+      "data": {
+        "seq": 3,
+        "role": "tool",
+        "callId": "call_1",
+        "text": "main.go\n"
+      }
+    },
+    {
+      "id": 9,
+      "runId": "run_1",
+      "type": "tool.finished",
+      "data": {
+        "id": "call_1",
+        "name": "list_files",
+        "runId": "run_1",
+        "state": "completed"
+      }
+    },
+    {
+      "id": 10,
+      "runId": "run_1",
+      "type": "approval.requested",
+      "data": {
+        "id": "appr_1",
+        "runId": "run_1",
+        "callId": "call_2",
+        "tool": "edit_file",
+        "reason": "confirm file write"
+      }
+    },
+    {
+      "id": 11,
+      "runId": "run_1",
+      "type": "run.waiting",
+      "data": {
+        "id": "run_1",
+        "sessionId": "sess_1",
+        "state": "waiting",
+        "provider": "gateway",
+        "model": "coder-1",
+        "created": "2026-12-05 12:00:01",
+        "started": "2026-12-05 12:00:02"
+      }
+    },
+    {
+      "id": 12,
+      "runId": "run_1",
+      "type": "approval.resolved",
+      "data": {
+        "id": "appr_1",
+        "runId": "run_1",
+        "callId": "call_2",
+        "tool": "edit_file",
+        "reason": "confirm file write",
+        "approve": true,
+        "note": "looks good",
+        "answered": "2026-12-05 12:00:05"
+      }
+    },
+    {
+      "id": 13,
+      "runId": "run_1",
+      "type": "run.resumed",
+      "data": {
+        "id": "run_1",
+        "sessionId": "sess_1",
+        "state": "queued",
+        "provider": "gateway",
+        "model": "coder-1",
+        "created": "2026-12-05 12:00:01",
+        "started": "2026-12-05 12:00:02"
+      }
+    },
+    {
+      "id": 14,
+      "runId": "run_1",
+      "type": "input.accepted",
+      "data": {
+        "id": 1,
+        "runId": "run_1",
+        "submissionId": "sub_followup",
+        "text": "also run tests"
+      }
+    },
+    {
+      "id": 15,
+      "runId": "run_1",
+      "type": "tool.started",
+      "data": {
+        "id": "call_2",
+        "name": "edit_file",
+        "runId": "run_1",
+        "state": "running"
+      }
+    },
+    {
+      "id": 16,
+      "runId": "run_1",
+      "type": "tool.output",
+      "data": {
+        "callId": "call_2",
+        "chunks": [
+          {
+            "stream": "stdout",
+            "text": "Updated main.go\n"
+          }
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "id": 17,
+      "runId": "run_1",
+      "type": "message.added",
+      "data": {
+        "seq": 4,
+        "role": "tool",
+        "callId": "call_2",
+        "text": "Updated main.go"
+      }
+    },
+    {
+      "id": 18,
+      "runId": "run_1",
+      "type": "tool.finished",
+      "data": {
+        "id": "call_2",
+        "name": "edit_file",
+        "runId": "run_1",
+        "state": "completed",
+        "preview": [
+          {
+            "stream": "stdout",
+            "text": "Updated main.go\n"
+          }
+        ],
+        "execution": {
+          "exitCode": 0,
+          "durationMs": 12,
+          "outcome": "exited",
+          "truncated": false
+        }
+      }
+    },
+    {
+      "id": 19,
+      "runId": "run_1",
+      "type": "context.compacted",
+      "data": {
+        "through": 4,
+        "reason": "budget",
+        "estimate": 12000,
+        "budget": 10000
+      }
+    },
+    {
+      "id": 20,
+      "runId": "run_1",
+      "type": "message.added",
+      "data": {
+        "seq": 5,
+        "role": "user",
+        "text": "also run tests"
+      }
+    },
+    {
+      "id": 21,
+      "runId": "run_1",
+      "type": "message.added",
+      "data": {
+        "seq": 6,
+        "role": "assistant",
+        "text": "Fixed and verified."
+      }
+    },
+    {
+      "id": 22,
+      "runId": "run_1",
+      "type": "run.completed",
+      "data": {
+        "id": "run_1",
+        "sessionId": "sess_1",
+        "state": "completed",
+        "provider": "gateway",
+        "model": "coder-1",
+        "created": "2026-12-05 12:00:01",
+        "started": "2026-12-05 12:00:02",
+        "finished": "2026-12-05 12:00:10"
+      }
+    }
+  ]
+}

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import stripAnsi from 'strip-ansi';
 import {applyOpenLog, applySessionEvent, hydrateOpenLog} from '../dist/sessionEvents.js';
-import {buildTranscript, commandOutputLines, renderTranscript} from '../dist/transcript.js';
+import {anchorAt, buildTranscript, commandOutputLines, renderTranscript, transcriptTop} from '../dist/transcript.js';
 
 const command = {id:'call',name:'run_command',args:{program:'go',args:['test','./...']}};
 const tool = {id:'call',name:'run_command',runId:'run',state:'running'};
@@ -23,7 +23,11 @@ test('session events update the tool that owns the output and ignore duplicate c
   assert.strictEqual(applySessionEvent(snapshot,event),snapshot);
   const finished={...snapshot.tools[0],state:'failed',execution:{exitCode:7,durationMs:412,outcome:'exited',truncated:true}};
   snapshot=applySessionEvent(snapshot,{id:4,type:'tool.finished',data:finished});
-  const view=renderTranscript(buildTranscript(snapshot.messages,snapshot.tools),120,new Set(),undefined).map(row=>stripAnsi(row.text)).join('\n');
+  const blocks=buildTranscript(snapshot.messages,snapshot.tools);
+  const summary=renderTranscript(blocks,120,new Set(),undefined).map(row=>stripAnsi(row.text)).join('\n');
+  assert.match(summary,/退出码 7/);
+  assert.doesNotMatch(summary,/stderr/);
+  const view=renderTranscript(blocks,120,new Set(['tool:call','call:call']),undefined).map(row=>stripAnsi(row.text)).join('\n');
   assert.match(view,/退出码 7/);
   assert.match(view,/412ms/);
   assert.match(view,/输出已截断/);
@@ -41,8 +45,118 @@ test('opening an active log merges output arriving during fetch with no duplicat
   assert.deepEqual(view,{state:'ready',log:{after:4,chunks:[stdout('first\n'),stderr('second\n')],truncated:false}});
 });
 
+test('the first compaction updates a session whose snapshot has no compaction history', () => {
+  const first = {id: 1, runId: 'run', type: 'context.compacted', data: {through: 10}};
+  const second = {id: 2, runId: 'run', type: 'context.compacted', data: {through: 20}};
+  const expected = [{event: 1, runId: 'run', through: 10}, {event: 2, runId: 'run', through: 20}];
+  for (const before of [initial, {...initial, compactions: null}, {...initial, compactions: []}]) {
+    const live = applySessionEvent(before, first);
+    assert.deepEqual(live.compactions, expected.slice(0, 1));
+    assert.strictEqual(applySessionEvent(live, first), live);
+    assert.deepEqual(applySessionEvent(live, second).compactions, expected);
+  }
+});
+
 test('stream chunk splits preserve command lines and channel labels',()=>{
   assert.deepEqual(commandOutputLines([stdout('st'),stderr('warning\n'),stdout('art\nend')]),[
     stdout('start'),stderr('warning'),stdout('end'),
   ]);
+});
+
+test('twenty calls share one stable group through streaming, failures and reconnect', () => {
+  let snapshot = {...initial, runs: [{id: 'run', state: 'running'}]};
+  let eventId = 0;
+  let seq = 0;
+  const apply = (type, data) => {
+    snapshot = applySessionEvent(snapshot, {id: ++eventId, runId: 'run', type, data});
+  };
+  const message = (role, fields) => apply('message.added', {seq: ++seq, role, text: '', ...fields});
+  const calls = Array.from({length: 20}, (_, i) => ({
+    id: 'fixture-' + (i + 1), name: 'run_command', args: {program: 'echo', args: ['step-' + (i + 1)]},
+  }));
+  const grouped = 'tool:fixture-1';
+  const view = (expanded, logs, source = snapshot) => renderTranscript(
+    buildTranscript(source.messages, source.tools, source.compactions, source.runs),
+    90, new Set(expanded), undefined, logs,
+  );
+  message('user', {text: '验证命令分组'});
+  message('assistant', {text: '先检查当前状态。', calls: calls.slice(0, 10)});
+  const opening = view([grouped]);
+  const headerIndex = opening.findIndex(row => row.block === grouped);
+  const headerAnchor = anchorAt(opening, headerIndex);
+  assert.ok(opening.some(row => row.block === 'call:fixture-10'));
+
+  for (const [index, call] of calls.entries()) {
+    if (index === 10) message('assistant', {reasoning: '继续检查剩下的命令。', calls: calls.slice(10)});
+    const running = {id: call.id, name: call.name, runId: 'run', state: 'running'};
+    apply('tool.started', running);
+    const summary = view([]).filter(row => row.block === grouped);
+    assert.equal(summary.length, 1);
+    assert.match(stripAnsi(summary[0].text), new RegExp('执行中.*step-' + (index + 1) + '\\b'));
+    if (index > 3) assert.match(stripAnsi(summary[0].text), /1 项失败/);
+    const failed = index === 3;
+    const chunk = failed ? stderr('fixture assertion failed\n') : stdout('ok\n');
+    apply('tool.output', {callId: call.id, chunks: [chunk], truncated: false});
+    message('tool', {callId: call.id, text: chunk.text, failed});
+    apply('tool.finished', {
+      ...running, state: failed ? 'failed' : 'completed', preview: [chunk],
+      execution: {exitCode: failed ? 7 : 0, durationMs: 20, outcome: 'exited', truncated: false},
+    });
+  }
+
+  message('assistant', {text: '进入验证阶段。', calls: [{...calls[0], id: 'verification'}]});
+  apply('tool.started', {id: 'verification', name: 'run_command', runId: 'run', state: 'running'});
+  const reopened = view([grouped]);
+  assert.equal(reopened.filter(row => row.parent === grouped && row.block.startsWith('call:')).length, 20);
+  assert.equal(transcriptTop(reopened, 5, headerAnchor), headerIndex);
+  const summary = stripAnsi(reopened.find(row => row.block === grouped).text);
+  assert.match(summary, /1 项失败.*step-20/);
+  assert.doesNotMatch(summary, /退出码 7|step-4\b/);
+  assert.ok(reopened.some(row => row.block === 'tool:verification'));
+  const childAnchor = anchorAt(reopened, reopened.findIndex(row => row.block === 'call:fixture-4'));
+  assert.equal(transcriptTop(view([]), 1, childAnchor), headerIndex);
+
+  const log = {state: 'ready', log: {after: eventId, truncated: false, chunks: [stderr('fixture assertion failed\n')]}};
+  const expanded = [grouped, 'call:fixture-4'];
+  const logs = new Map([['fixture-4', log]]);
+  const live = view(expanded, logs);
+  assert.deepEqual(view(expanded, logs, JSON.parse(JSON.stringify(snapshot))), live);
+  assert.match(stripAnsi(live.find(row => row.block === 'call:fixture-4' && row.line === 0).text), /step-4.*退出码 7/);
+  assert.match(stripAnsi(live.find(row => row.block === 'call:fixture-4' && row.line === 1).text), /stderr fixture assertion failed/);
+});
+
+test('interrupted groups distinguish uncertain execution from calls that never started', () => {
+  const messages = [
+    {seq: 1, role: 'user', text: '检查'},
+    {seq: 2, role: 'assistant', text: '', calls: [command, {...command, id: 'next'}]},
+  ];
+  const blocks = buildTranscript(messages, [{...tool, state: 'unknown'}], [], [{id: 'run', state: 'interrupted'}]);
+  const rows = renderTranscript(blocks, 80, new Set(), undefined);
+  assert.match(stripAnsi(rows.at(-1).text), /1 项结果未知 · 1 项未执行/);
+});
+
+test('approval, pending and denied tool events update snapshot and transcript states', () => {
+  let snapshot = {...initial, runs: [{id: 'run', state: 'running'}]};
+  snapshot = applySessionEvent(snapshot, {id: 1, runId: 'run', type: 'message.added', data: {
+    seq: 1, role: 'assistant', text: '', calls: [
+      {id: 'c1', name: 'edit_file', args: {path: '.git/config', old: 'a', new: 'b'}},
+      {id: 'c2', name: 'list_files', args: {}},
+    ],
+  }});
+  snapshot = applySessionEvent(snapshot, {id: 2, runId: 'run', type: 'tool.pending', data: {id: 'c1', name: 'edit_file', runId: 'run', state: 'pending'}});
+  snapshot = applySessionEvent(snapshot, {id: 3, runId: 'run', type: 'tool.pending', data: {id: 'c2', name: 'list_files', runId: 'run', state: 'pending'}});
+  snapshot = applySessionEvent(snapshot, {id: 4, runId: 'run', type: 'tool.finished', data: {id: 'c1', name: 'edit_file', runId: 'run', state: 'denied'}});
+  snapshot = applySessionEvent(snapshot, {id: 5, runId: 'run', type: 'approval.requested', data: {id: 'a1', runId: 'run', callId: 'c2', tool: 'list_files', reason: 'confirm'}});
+  snapshot = applySessionEvent(snapshot, {id: 6, runId: 'run', type: 'run.waiting', data: {id: 'run', state: 'waiting'}});
+  assert.equal(snapshot.runs[0].state, 'waiting');
+  assert.equal(snapshot.approvals?.length, 1);
+  assert.equal(snapshot.partial.text, undefined);
+  snapshot = applySessionEvent(snapshot, {id: 7, runId: 'run', type: 'approval.resolved', data: {id: 'a1', runId: 'run', callId: 'c2', tool: 'list_files', reason: 'confirm', approve: true}});
+  snapshot = applySessionEvent(snapshot, {id: 8, runId: 'run', type: 'run.resumed', data: {id: 'run', state: 'queued'}});
+  assert.equal(snapshot.runs[0].state, 'queued');
+  assert.equal(snapshot.approvals?.[0].approve, true);
+  const blocks = buildTranscript(snapshot.messages, snapshot.tools, snapshot.compactions ?? [], snapshot.runs);
+  const rows = renderTranscript(blocks, 100, new Set(['tool:c1']), undefined).map(row => stripAnsi(row.text)).join('\n');
+  assert.match(rows, /已拒绝/);
+  assert.match(rows, /列出文件/);
 });

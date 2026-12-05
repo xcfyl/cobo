@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"cobo.local/agent/internal/adapters/localtool"
 	"cobo.local/agent/internal/adapters/provider"
 	"cobo.local/agent/internal/adapters/sqlite"
-	"cobo.local/agent/internal/adapters/tools"
 	"cobo.local/agent/internal/app"
 	"cobo.local/agent/internal/httpapi"
 )
@@ -46,7 +46,7 @@ func TestCommandOutputBeforeExitAndAfterReconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	service := app.New(store, provider.New(), secrets{}, tools.Factory{})
+	service := app.New(store, provider.New(), secrets{}, localtool.Factory{})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); service.Worker(ctx) }()

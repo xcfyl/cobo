@@ -75,9 +75,14 @@ func Open(path string) (*Store, error) {
 			}
 			fallthrough
 		case 1:
-			_, err := tx.Exec(outputMigration)
-			return err
+			if _, err := tx.Exec(outputMigration); err != nil {
+				return err
+			}
+			fallthrough
 		case 2:
+			_, err := tx.Exec(loopMigration)
+			return err
+		case 3:
 			return nil
 		default:
 			return fmt.Errorf("unsupported database version %d", version)
@@ -186,7 +191,7 @@ func (s *Store) Submit(session, submission, input string, p app.Profile) (app.Ru
 			return err
 		}
 		var count int
-		if err := tx.QueryRow("SELECT count(*) FROM runs WHERE session=? AND state IN ('queued','running')", session).Scan(&count); err != nil {
+		if err := tx.QueryRow("SELECT count(*) FROM runs WHERE session=? AND state IN ('queued','running','waiting')", session).Scan(&count); err != nil {
 			return err
 		}
 		if count > 0 {
@@ -214,18 +219,25 @@ func (s *Store) Submit(session, submission, input string, p app.Profile) (app.Ru
 func (s *Store) Claim() (app.Job, error) {
 	var job app.Job
 	err := s.tx(func(tx *sql.Tx) error {
-		var encoded string
-		row := tx.QueryRow("SELECT " + runColumns + ",snapshot,credential FROM runs WHERE state='queued' ORDER BY rowid LIMIT 1")
-		if err := row.Scan(append(runDest(&job.Run), &encoded, &job.Profile.Credential)...); err != nil {
+		var encoded, toolsRaw string
+		row := tx.QueryRow("SELECT " + runColumns + ",snapshot,credential,tools FROM runs WHERE state='queued' ORDER BY rowid LIMIT 1")
+		if err := row.Scan(append(runDest(&job.Run), &encoded, &job.Profile.Credential, &toolsRaw)...); err != nil {
 			return missing(err)
 		}
 		if err := json.Unmarshal([]byte(encoded), &job.Profile); err != nil {
 			return err
 		}
+		if toolsRaw != "" {
+			snap, err := parseToolSnapshot(toolsRaw)
+			if err != nil {
+				return err
+			}
+			job.Tools = snap
+		}
 		if err := tx.QueryRow("SELECT workspace FROM sessions WHERE id=?", job.SessionID).Scan(&job.Workspace); err != nil {
 			return err
 		}
-		if err := tx.QueryRow("UPDATE runs SET state='running',started=CURRENT_TIMESTAMP WHERE id=? RETURNING started", job.ID).Scan(&job.Started); err != nil {
+		if err := tx.QueryRow("UPDATE runs SET state='running',started=CASE WHEN started='' THEN CURRENT_TIMESTAMP ELSE started END WHERE id=? RETURNING started", job.ID).Scan(&job.Started); err != nil {
 			return err
 		}
 		job.State = "running"
@@ -243,42 +255,23 @@ func terminal(tx *sql.Tx, r app.Run, state, detail string) error {
 }
 func (s *Store) Finish(r app.Run, state, detail string) error {
 	return s.tx(func(tx *sql.Tx) error {
+		if state == "completed" {
+			var pending int
+			if err := tx.QueryRow("SELECT count(*) FROM run_inputs WHERE run=? AND seq IS NULL", r.ID).Scan(&pending); err != nil {
+				return err
+			}
+			if pending > 0 {
+				if _, err := tx.Exec("UPDATE runs SET state='queued' WHERE id=? AND state='running'", r.ID); err != nil {
+					return err
+				}
+				r.State = "queued"
+				return event(tx, r, "run.resumed", r)
+			}
+		}
 		if err := markUnknown(tx, r); err != nil {
 			return err
 		}
 		return terminal(tx, r, state, detail)
-	})
-}
-func (s *Store) CancelQueued(id string) (bool, error) {
-	var cancelled bool
-	err := s.tx(func(tx *sql.Tx) error {
-		r, err := readRun(tx.QueryRow("SELECT "+runColumns+" FROM runs WHERE id=?", id))
-		if err != nil {
-			return err
-		}
-		if r.State != "queued" {
-			return nil
-		}
-		cancelled = true
-		return terminal(tx, r, "cancelled", "")
-	})
-	return cancelled, err
-}
-func (s *Store) Recover() error {
-	return s.tx(func(tx *sql.Tx) error {
-		runs, err := list(tx, "SELECT "+runColumns+" FROM runs WHERE state='running'", readRun)
-		if err != nil {
-			return err
-		}
-		for _, r := range runs {
-			if err := markUnknown(tx, r); err != nil {
-				return err
-			}
-			if err := terminal(tx, r, "interrupted", "Backend stopped during the run. Inspect the workspace before repeating a change."); err != nil {
-				return err
-			}
-		}
-		return nil
 	})
 }
 
@@ -289,15 +282,6 @@ func readEntry(row scan) (agent.Entry, error) {
 		return e, err
 	}
 	return e, json.Unmarshal([]byte(body), &e.Message)
-}
-func (s *Store) Context(id string) ([]agent.Entry, agent.Checkpoint, error) {
-	var cp agent.Checkpoint
-	err := s.db.QueryRow("SELECT through_seq,summary,focus FROM checkpoints WHERE session=?", id).Scan(&cp.Through, &cp.Summary, &cp.Focus)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, cp, err
-	}
-	entries, err := list(s.db, "SELECT seq,body FROM messages WHERE session=? AND seq>? ORDER BY seq", readEntry, id, cp.Through)
-	return entries, cp, err
 }
 func (s *Store) Snapshot(id string) (app.Snapshot, error) {
 	var snap app.Snapshot
@@ -316,6 +300,35 @@ func (s *Store) Snapshot(id string) (app.Snapshot, error) {
 			return err
 		}
 		snap.Tools, err = list(tx, "SELECT t.id,t.name,t.run,t.state,t.preview,t.output_truncated,t.execution FROM tool_calls t JOIN runs r ON t.run=r.id WHERE r.session=? ORDER BY t.rowid", readTool, id)
+		if err != nil {
+			return err
+		}
+		snap.Approvals, err = list(tx, "SELECT a.id,a.run,a.call,t.name,a.reason,a.answer,a.note,a.answered FROM approvals a JOIN tool_calls t ON t.id=a.call JOIN runs r ON r.id=a.run WHERE r.session=? ORDER BY a.rowid", readApproval, id)
+		if err != nil {
+			return err
+		}
+		snap.Compactions, err = list(tx, "SELECT id,run,data FROM events WHERE session=? AND type='context.compacted' ORDER BY id",
+			func(row scan) (app.Compaction, error) {
+				var c app.Compaction
+				var raw string
+				if err := row.Scan(&c.Event, &c.RunID, &raw); err != nil {
+					return c, err
+				}
+				var payload struct {
+					Through  int64  `json:"through"`
+					Reason   string `json:"reason"`
+					Estimate int    `json:"estimate"`
+					Budget   int    `json:"budget"`
+				}
+				if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+					return c, err
+				}
+				c.Through = payload.Through
+				if payload.Reason != "" || payload.Estimate != 0 || payload.Budget != 0 {
+					c.Stats = &agent.CompactStats{Reason: payload.Reason, Estimate: payload.Estimate, Budget: payload.Budget}
+				}
+				return c, nil
+			}, id)
 		if err != nil {
 			return err
 		}
@@ -346,60 +359,23 @@ func appendMessage(tx *sql.Tx, r app.Run, m agent.Message) (int64, error) {
 	}
 	return n, event(tx, r, "message.added", agent.Entry{Seq: n, Message: m})
 }
-func (s *Store) Append(r app.Run, m agent.Message) (int64, error) {
-	var n int64
-	err := s.tx(func(tx *sql.Tx) error { var err error; n, err = appendMessage(tx, r, m); return err })
-	return n, err
-}
-func (s *Store) Start(r app.Run, c agent.Call) error {
-	return s.tx(func(tx *sql.Tx) error {
-		_, err := tx.Exec("INSERT INTO tool_calls(id,run,name,state) VALUES(?,?,?,'running')", c.ID, r.ID, c.Name)
-		if err != nil {
-			return err
-		}
-		return event(tx, r, "tool.started", app.ToolRecord{ID: c.ID, Name: c.Name, RunID: r.ID, State: "running"})
-	})
-}
-func (s *Store) Result(r app.Run, c agent.Call, m agent.Message, execution *agent.Execution) (int64, error) {
-	var n int64
-	err := s.tx(func(tx *sql.Tx) error {
-		state := "completed"
-		if m.Failed {
-			state = "failed"
-		}
-		var details any
-		if execution != nil {
-			if execution.Outcome == "cancelled" {
-				state = "cancelled"
-			}
-			data, err := json.Marshal(execution)
-			if err != nil {
-				return err
-			}
-			details = string(data)
-		}
-		record, err := readTool(tx.QueryRow("UPDATE tool_calls SET state=?,execution=? WHERE id=? AND run=? RETURNING "+toolColumns, state, details, c.ID, r.ID))
-		exists := err == nil
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		if n, err = appendMessage(tx, r, m); err != nil {
-			return err
-		}
-		if exists {
-			return event(tx, r, "tool.finished", record)
-		}
-		return nil
-	})
-	return n, err
-}
-func (s *Store) Compact(r app.Run, cp agent.Checkpoint) error {
+func (s *Store) Compact(r app.Run, cp agent.Checkpoint, stats agent.CompactStats) error {
 	return s.tx(func(tx *sql.Tx) error {
 		_, err := tx.Exec("INSERT INTO checkpoints(session,through_seq,summary,focus) VALUES(?,?,?,?) ON CONFLICT(session) DO UPDATE SET through_seq=excluded.through_seq,summary=excluded.summary,focus=excluded.focus", r.SessionID, cp.Through, cp.Summary, cp.Focus)
 		if err != nil {
 			return err
 		}
-		return event(tx, r, "context.compacted", map[string]int64{"through": cp.Through})
+		payload := map[string]any{"through": cp.Through}
+		if stats.Reason != "" {
+			payload["reason"] = stats.Reason
+		}
+		if stats.Estimate > 0 {
+			payload["estimate"] = stats.Estimate
+		}
+		if stats.Budget > 0 {
+			payload["budget"] = stats.Budget
+		}
+		return event(tx, r, "context.compacted", payload)
 	})
 }
 func (s *Store) Events(id string, after int64) ([]app.Event, error) {

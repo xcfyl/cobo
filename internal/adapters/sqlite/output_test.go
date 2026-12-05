@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -46,8 +47,11 @@ func TestMigrateRetainsHistoryAndReopensCommandOutput(t *testing.T) {
 	if _, err := store.Claim(); err != nil {
 		t.Fatal(err)
 	}
-	c := agent.Call{ID: "new-call", Name: "run_command"}
-	if err := store.Start(r, c); err != nil {
+	c := agent.Call{ID: "new-call", Name: "run_command", Args: json.RawMessage(`{"program":"echo","args":["hi"]}`)}
+	if _, err := store.Reply(r, agent.Message{Role: "assistant", Calls: []agent.Call{c}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Begin(r, c); err != nil {
 		t.Fatal(err)
 	}
 	first := strings.Repeat("中", 1600)
@@ -90,7 +94,37 @@ func TestMigrateRetainsHistoryAndReopensCommandOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	events, err := store.Events("s", snapshot.After)
-	if err != nil || len(events) != 2 || events[0].Type != "tool.finished" || events[1].Type != "run.interrupted" {
-		t.Fatalf("interruption replay: %+v (%v)", events, err)
+	if err != nil || len(events) != 1 || events[0].Type != "run.resumed" {
+		t.Fatalf("resume replay: %+v (%v)", events, err)
+	}
+}
+
+func TestSnapshotIncludesCompactionEvents(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "state.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	if err := store.Create(app.Session{ID: "s", Workspace: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := store.Submit("s", "one", "compact", app.Profile{Name: "model"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Claim(); err != nil {
+		t.Fatal(err)
+	}
+	stats := agent.CompactStats{Reason: "budget", Estimate: 9000, Budget: 8000}
+	if err := store.Compact(r, agent.Checkpoint{Through: 0, Summary: "summary"}, stats); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := store.Snapshot("s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Compactions) != 1 || snap.Compactions[0].Event == 0 || snap.Compactions[0].RunID != r.ID ||
+		snap.Compactions[0].Stats == nil || snap.Compactions[0].Stats.Reason != "budget" || snap.Compactions[0].Stats.Estimate != 9000 {
+		t.Fatalf("compaction snapshot: %+v", snap.Compactions)
 	}
 }

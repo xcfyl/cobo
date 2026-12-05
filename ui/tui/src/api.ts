@@ -20,6 +20,12 @@ async function endpoint(): Promise<Endpoint> {
   return entry;
 }
 
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
+
 async function request(path: string, method: string, signal?: AbortSignal, data?: unknown) {
   const {url, token} = await endpoint();
   const response = await fetch(url + '/v1' + path, {
@@ -34,7 +40,7 @@ async function request(path: string, method: string, signal?: AbortSignal, data?
   });
   if (!response.ok) {
     const problem = await response.json().catch(() => null) as {error?: string} | null;
-    throw new Error(problem?.error ?? '后台请求失败（HTTP ' + response.status + '）');
+    throw new ApiError(problem?.error ?? '后台请求失败（HTTP ' + response.status + '）', response.status);
   }
   return response;
 }
@@ -49,9 +55,12 @@ export type Profile = {
 };
 export type Profiles = {profiles: Profile[]; defaultId: string};
 export type Session = {id: string; title: string; workspace: string; profileId: string; created: string};
-export type Run = {id: string; state: string; error?: string; provider: string; model: string};
+export type Run = {id: string; state: string; error?: string; provider: string; model: string; created: string; started?: string; finished?: string};
 export type Call = {id: string; name: string; args: unknown};
-export type Message = {seq: number; role: string; text: string; calls?: Call[]; callId?: string; failed?: boolean};
+export type Message = {
+  seq: number; role: string; text: string; reasoning?: string; reasoningSignature?: string;
+  calls?: Call[]; callId?: string; failed?: boolean;
+};
 export type OutputChunk = {stream: 'stdout' | 'stderr'; text: string};
 export type Execution = {exitCode?: number; durationMs: number; outcome: string; truncated: boolean; error?: string};
 export type ToolOutput = {callId: string; chunks: OutputChunk[] | null; truncated: boolean};
@@ -60,8 +69,24 @@ export type ToolRecord = {
   id: string; name: string; runId: string; state: string;
   preview?: OutputChunk[]; outputTruncated?: boolean; execution?: Execution;
 };
-export type Partial = {revision: number; text?: string; runId?: string};
-export type Snapshot = {session: Session; messages: Message[]; runs: Run[]; tools: ToolRecord[]; after: number; partial: Partial};
+export type Approval = {
+  id: string; runId: string; callId: string; tool: string; reason: string;
+  approve?: boolean; note?: string; answered?: string;
+};
+export type Partial = {
+  revision: number; text?: string; reasoning?: string; runId?: string;
+  phase?: 'requesting' | 'streaming' | 'retrying' | 'compacting';
+  attempt?: number; retryAt?: string;
+};
+export type Compaction = {
+  event: number; runId: string; through: number;
+  stats?: {reason?: string; estimate?: number; budget?: number};
+};
+export type Snapshot = {
+  session: Session; messages: Message[]; runs: Run[]; tools: ToolRecord[];
+  approvals?: Approval[] | null;
+  compactions?: Compaction[] | null; after: number; partial: Partial;
+};
 export type Event = {id: number; runId?: string; type: string; data: unknown};
 export type Probe = {text: boolean; streaming: boolean; tools: boolean; detail?: string};
 export type MCP = {name: string; command: string; args: string[] | null};

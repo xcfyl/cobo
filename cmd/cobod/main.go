@@ -16,9 +16,9 @@ import (
 	"time"
 
 	"cobo.local/agent/internal/adapters/credentials"
+	"cobo.local/agent/internal/adapters/localtool"
 	"cobo.local/agent/internal/adapters/provider"
 	"cobo.local/agent/internal/adapters/sqlite"
-	"cobo.local/agent/internal/adapters/tools"
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app"
 	"cobo.local/agent/internal/httpapi"
@@ -77,7 +77,11 @@ func run() error {
 	if err := storage.Recover(); err != nil {
 		return err
 	}
-	service := app.New(storage, provider.New(), credentials.Keychain{}, tools.Factory{SkillsDir: filepath.Join(dir, "skills")})
+	secrets, err := credentials.Open(filepath.Join(dir, "credentials.json"))
+	if err != nil {
+		return err
+	}
+	service := app.New(storage, provider.New(), secrets, localtool.Factory{SkillsDir: filepath.Join(dir, "skills")})
 	token := agent.ID() + agent.ID()
 	endpoint := filepath.Join(dir, "endpoint.json")
 	if err := publish(dir, endpoint, map[string]string{"url": "http://" + listener.Addr().String(), "token": token}); err != nil {

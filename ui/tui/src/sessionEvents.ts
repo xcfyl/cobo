@@ -1,4 +1,4 @@
-import type {Event, Message, OutputChunk, Run, Snapshot, ToolLog, ToolOutput, ToolRecord} from './api.js';
+import type {Approval, Event, Message, OutputChunk, Run, Snapshot, ToolLog, ToolOutput, ToolRecord} from './api.js';
 
 function upsert<T extends {id:string}>(items:T[], item:T):T[] {
   const index = items.findIndex(candidate=>candidate.id===item.id);
@@ -25,6 +25,17 @@ function preview(chunks: OutputChunk[]): OutputChunk[] {
   return chunks;
 }
 
+export function activeRun(snapshot: Snapshot | undefined): Run | undefined {
+  const last = snapshot?.runs.at(-1);
+  return last && (last.state === 'queued' || last.state === 'running' || last.state === 'waiting') ? last : undefined;
+}
+
+export function pendingApproval(snapshot: Snapshot | undefined): Approval | undefined {
+  const last = snapshot?.runs.at(-1);
+  if (!last || last.state !== 'waiting') return undefined;
+  return snapshot?.approvals?.find(item => item.runId === last.id && item.approve === undefined);
+}
+
 export function applySessionEvent(snapshot: Snapshot, event: Event): Snapshot {
   if (event.id<=snapshot.after) return snapshot;
   const next = {...snapshot,after:event.id};
@@ -37,9 +48,14 @@ export function applySessionEvent(snapshot: Snapshot, event: Event): Snapshot {
       }
       break;
     }
+    case 'tool.pending':
     case 'tool.started':
     case 'tool.finished':
       next.tools=upsert(snapshot.tools,event.data as ToolRecord);
+      break;
+    case 'approval.requested':
+    case 'approval.resolved':
+      next.approvals=upsert(snapshot.approvals??[],event.data as Approval);
       break;
     case 'tool.output': {
       const output=event.data as ToolOutput;
@@ -50,8 +66,18 @@ export function applySessionEvent(snapshot: Snapshot, event: Event): Snapshot {
       } : tool);
       break;
     }
+    case 'context.compacted': {
+      const data = event.data as {through?: number};
+      next.compactions = [
+        ...(snapshot.compactions ?? []),
+        {event: event.id, runId: event.runId ?? '', through: data.through ?? 0},
+      ];
+      break;
+    }
     case 'run.queued':
     case 'run.started':
+    case 'run.waiting':
+    case 'run.resumed':
     case 'run.completed':
     case 'run.failed':
     case 'run.cancelled':

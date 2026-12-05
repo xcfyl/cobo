@@ -6,11 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,14 +34,20 @@ type model struct {
 	key    string
 }
 
-type responseError struct {
-	status   int
-	category string
-	detail   string
-}
-
-func (e *responseError) Error() string {
-	return fmt.Sprintf("%s (HTTP %d): %s", e.category, e.status, e.detail)
+func retryAfter(header string) time.Duration {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(header); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if at, err := http.ParseTime(header); err == nil {
+		if d := time.Until(at); d > 0 {
+			return d
+		}
+	}
+	return 0
 }
 
 func (f *Factory) New(p app.Profile, key string) (agent.Model, error) {
@@ -90,7 +97,15 @@ func (m *model) request(ctx context.Context, method, path string, body any) (*ht
 	}
 	resp, err := m.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("model connection: %w", err)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		kind := agent.ErrUnavailable
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			kind = agent.ErrTimeout
+		}
+		return nil, &agent.ModelError{Kind: kind, Detail: err.Error()}
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return resp, nil
@@ -111,23 +126,32 @@ func (m *model) request(ctx context.Context, method, path string, body any) (*ht
 	if len(detail) > 600 {
 		detail = strings.ToValidUTF8(detail[:600], "") + "…"
 	}
-	category := "provider rejected request"
+	kind := agent.ErrProtocol
 	switch resp.StatusCode {
 	case 401, 403:
-		category = "provider authentication or access denied"
+		kind = agent.ErrAuth
 	case 404:
-		category = "model or endpoint not found"
+		kind = agent.ErrNotFound
+	case 408:
+		kind = agent.ErrTimeout
 	case 429:
-		category = "provider rate limit reached"
+		kind = agent.ErrRateLimit
 	default:
 		if resp.StatusCode >= 500 {
-			category = "provider temporarily unavailable"
+			kind = agent.ErrUnavailable
 		}
 	}
-	if strings.Contains(strings.ToLower(detail), "context") && resp.StatusCode == 400 {
-		category = "provider context limit reached"
+	lower := strings.ToLower(detail)
+	if (resp.StatusCode == 400 || resp.StatusCode == 413) &&
+		(strings.Contains(lower, "context") || strings.Contains(lower, "prompt is too long") || strings.Contains(lower, "token limit")) {
+		kind = agent.ErrContextOverflow
 	}
-	return nil, &responseError{status: resp.StatusCode, category: category, detail: detail}
+	return nil, &agent.ModelError{
+		Kind:       kind,
+		Status:     resp.StatusCode,
+		Detail:     detail,
+		RetryAfter: retryAfter(resp.Header.Get("Retry-After")),
+	}
 }
 
 func (f *Factory) List(ctx context.Context, p app.Profile, key string) ([]string, error) {
@@ -164,7 +188,7 @@ func (f *Factory) List(ctx context.Context, p app.Profile, key string) ([]string
 	sort.Strings(out)
 	return out, nil
 }
-func (m *model) Generate(ctx context.Context, instructions string, history []agent.Message, specs []agent.Spec, delta func(string)) (agent.Reply, error) {
+func (m *model) Generate(ctx context.Context, instructions string, history []agent.Message, specs []agent.Spec, delta func(agent.Fragment)) (agent.Reply, error) {
 	if m.p.Protocol == "anthropic" {
 		return m.anthropic(ctx, instructions, history, specs, delta)
 	}

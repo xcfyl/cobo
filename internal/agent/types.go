@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 )
 
 type Call struct {
@@ -15,11 +14,13 @@ type Call struct {
 }
 
 type Message struct {
-	Role   string `json:"role"`
-	Text   string `json:"text"`
-	Calls  []Call `json:"calls,omitempty"`
-	CallID string `json:"callId,omitempty"`
-	Failed bool   `json:"failed,omitempty"`
+	Role               string `json:"role"`
+	Text               string `json:"text"`
+	Reasoning          string `json:"reasoning,omitempty"`
+	ReasoningSignature string `json:"reasoningSignature,omitempty"`
+	Calls              []Call `json:"calls,omitempty"`
+	CallID             string `json:"callId,omitempty"`
+	Failed             bool   `json:"failed,omitempty"`
 }
 
 type Entry struct {
@@ -27,54 +28,25 @@ type Entry struct {
 	Message
 }
 
-type Spec struct {
-	Name        string
-	Description string
-	Schema      json.RawMessage
+type Reply struct {
+	Text               string
+	Reasoning          string
+	ReasoningSignature string
+	Calls              []Call
+	InputTokens        int
+	OutputTokens       int
+	Truncated          bool
 }
 
-type Reply struct {
-	Text         string
-	Calls        []Call
-	InputTokens  int
-	OutputTokens int
-	Truncated    bool
+// Fragment is one streamed piece of model output. Reasoning fragments carry
+// thinking text; Text fragments carry the user-visible answer.
+type Fragment struct {
+	Reasoning bool
+	Text      string
 }
 
 type Model interface {
-	Generate(context.Context, string, []Message, []Spec, func(string)) (Reply, error)
-}
-
-type Tool interface {
-	Spec() Spec
-	Run(context.Context, json.RawMessage) (string, error)
-}
-
-type OutputStream string
-
-const (
-	Stdout OutputStream = "stdout"
-	Stderr OutputStream = "stderr"
-)
-
-type OutputChunk struct {
-	Stream OutputStream `json:"stream"`
-	Text   string       `json:"text"`
-}
-
-type Execution struct {
-	ExitCode   *int   `json:"exitCode,omitempty"`
-	DurationMs int64  `json:"durationMs"`
-	Outcome    string `json:"outcome"`
-	Truncated  bool   `json:"truncated"`
-	Error      string `json:"error,omitempty"`
-}
-
-type OutputSink func(chunks []OutputChunk, truncated bool) error
-
-type StreamingTool interface {
-	Tool
-	RunStreaming(context.Context, json.RawMessage, OutputSink) (string, *Execution, error)
+	Generate(context.Context, string, []Message, []Spec, func(Fragment)) (Reply, error)
 }
 
 type Checkpoint struct {
@@ -82,25 +54,6 @@ type Checkpoint struct {
 	Summary string
 	Focus   string
 }
-
-type Recorder interface {
-	Message(Message) (int64, error)
-	Start(Call) error
-	Output(Call, []OutputChunk, bool) error
-	Result(Call, Message, *Execution) (int64, error)
-	Compact(Checkpoint) error
-	Delta(string)
-}
-
-type Config struct {
-	Window       int
-	Output       int
-	Rounds       int
-	Instructions string
-}
-
-var ErrBudget = errors.New("model context budget exhausted")
-var ErrRounds = errors.New("tool round limit reached")
 
 func ID() string {
 	var b [16]byte

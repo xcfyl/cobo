@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"cobo.local/agent/internal/adapters/localtool"
 	"cobo.local/agent/internal/adapters/provider"
 	"cobo.local/agent/internal/adapters/sqlite"
-	"cobo.local/agent/internal/adapters/tools"
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app"
 	"cobo.local/agent/internal/httpapi"
@@ -67,10 +67,14 @@ func TestCodingAcrossProviders(t *testing.T) {
 		}
 		switch next := turns.Add(1); next {
 		case 1:
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"inspect status\"}}]}\n\n")
 			streamCall(w, "read_file", `{"path":"status.txt"}`)
 		case 2:
 			if !strings.Contains(string(raw), "broken") {
 				t.Error("file result missing")
+			}
+			if !strings.Contains(string(raw), `"reasoning_content":"inspect status"`) {
+				t.Error("reasoning was not replayed into the tool round")
 			}
 			streamCall(w, "edit_file", `{"path":"status.txt","old":"broken","new":"ready"}`)
 		case 3:
@@ -88,7 +92,7 @@ func TestCodingAcrossProviders(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer storage.Close()
-	service := app.New(storage, provider.New(), secrets{}, tools.Factory{})
+	service := app.New(storage, provider.New(), secrets{}, localtool.Factory{})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); service.Worker(ctx) }()
@@ -137,6 +141,13 @@ func TestCodingAcrossProviders(t *testing.T) {
 	if len(snap.Tools) != 3 || snap.Messages[len(snap.Messages)-1].Text != "The test passed." {
 		t.Fatalf("unexpected coding run: %+v", snap)
 	}
+	sawReasoning := false
+	for _, message := range snap.Messages {
+		sawReasoning = sawReasoning || message.Reasoning == "inspect status"
+	}
+	if !sawReasoning {
+		t.Fatal("reasoning was not stored in the session history")
+	}
 	for _, record := range snap.Tools {
 		if record.State != "completed" {
 			t.Fatalf("tool %s: %s", record.Name, record.State)
@@ -164,7 +175,8 @@ func TestRestartMarksAnUnconfirmedTool(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = store.Close() }()
-	if err := store.Create(app.Session{ID: "session", Workspace: t.TempDir()}); err != nil {
+	missingWorkspace := filepath.Join(t.TempDir(), "removed")
+	if err := store.Create(app.Session{ID: "session", Workspace: missingWorkspace}); err != nil {
 		t.Fatal(err)
 	}
 	r, err := store.Submit("session", "one", "edit a file", app.Profile{Name: "model"})
@@ -175,10 +187,10 @@ func TestRestartMarksAnUnconfirmedTool(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := agent.Call{ID: "pending", Name: "edit_file", Args: json.RawMessage(`{"path":"status.txt"}`)}
-	if _, err := store.Append(r, agent.Message{Role: "assistant", Calls: []agent.Call{c}}); err != nil {
+	if _, err := store.Reply(r, agent.Message{Role: "assistant", Calls: []agent.Call{c}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Start(r, c); err != nil {
+	if err := store.Begin(r, c); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {
@@ -196,7 +208,7 @@ func TestRestartMarksAnUnconfirmedTool(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(snap.Messages) != 2 || len(snap.Tools) != 1 || snap.Tools[0].State != "unknown" || snap.Runs[0].State != "interrupted" {
-		t.Fatalf("incorrect recovery: %+v", snap)
+		t.Fatalf("incorrect recovery when workspace is missing: %+v", snap)
 	}
 }
 

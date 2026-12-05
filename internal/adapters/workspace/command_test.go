@@ -1,8 +1,10 @@
-package tools
+package workspace
 
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -45,7 +47,7 @@ func TestStreamCancellationAndTimeout(t *testing.T) {
 	errs := make(chan error, 1)
 	dir := t.TempDir()
 	go func() {
-		_, info, err := streamCommand(ctx, dir, "sh", []string{"-c", "printf 'working\\n'; sleep 60"}, func(chunks []agent.OutputChunk, _ bool) error {
+		_, info, err := StreamCommand(ctx, dir, "sh", []string{"-c", "printf 'working\\n'; sleep 60"}, func(chunks []agent.OutputChunk, _ bool) error {
 			for _, chunk := range chunks {
 				if strings.Contains(chunk.Text, "working") {
 					gotOutput <- struct{}{}
@@ -72,8 +74,42 @@ func TestStreamCancellationAndTimeout(t *testing.T) {
 	}
 	deadline, stop := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer stop()
-	_, info, err := streamCommand(deadline, t.TempDir(), "sleep", []string{"10"}, nil)
+	_, info, err := StreamCommand(deadline, t.TempDir(), "sleep", []string{"10"}, nil)
 	if !errors.Is(err, context.DeadlineExceeded) || info.Outcome != "timed_out" {
 		t.Fatalf("timeout outcome = %+v, %v", info, err)
+	}
+}
+
+func TestCancellingCommandStopsItsChild(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := RunCommand(ctx, dir, "sh", "-c", "(sleep 2; printf stale > late.txt) & touch started.txt; wait")
+		done <- err
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "started.txt")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("command did not reach its fixture")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("command cancellation: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled command did not return promptly")
+	}
+	time.Sleep(2100 * time.Millisecond)
+	if _, err := os.Stat(filepath.Join(dir, "late.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("child process outlived cancellation: %v", err)
 	}
 }

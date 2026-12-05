@@ -39,6 +39,8 @@ func New(s *app.Service, token string) http.Handler {
 	mux.HandleFunc("POST /v1/runs/{run}/cancel", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, map[string]bool{"ok": true}, s.Cancel(r.PathValue("run")))
 	})
+	mux.HandleFunc("POST /v1/runs/{run}/inputs", api.addInput)
+	mux.HandleFunc("POST /v1/approvals/{id}", api.answerApproval)
 	mux.HandleFunc("GET /v1/providers", func(w http.ResponseWriter, _ *http.Request) {
 		items, id, err := s.Profiles()
 		respond(w, map[string]any{"profiles": items, "defaultId": id}, err)
@@ -52,6 +54,16 @@ func New(s *app.Service, token string) http.Handler {
 		var cfg app.MCPConfig
 		if parse(w, r, &cfg) {
 			respond(w, map[string]bool{"ok": true}, s.SaveMCP(cfg))
+		}
+	})
+	mux.HandleFunc("GET /v1/tools/policy", func(w http.ResponseWriter, _ *http.Request) {
+		policy, err := s.ToolPolicy()
+		respond(w, policy, err)
+	})
+	mux.HandleFunc("PUT /v1/tools/policy", func(w http.ResponseWriter, r *http.Request) {
+		var policy app.ToolPolicy
+		if parse(w, r, &policy) {
+			respond(w, map[string]bool{"ok": true}, s.SaveToolPolicy(policy))
 		}
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -119,6 +131,25 @@ func (a server) submit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := a.s.Submit(r.PathValue("session"), req.SubmissionID, req.Input)
+	respond(w, result, err)
+}
+func (a server) addInput(w http.ResponseWriter, r *http.Request) {
+	var req struct{ SubmissionID, Input string }
+	if !parse(w, r, &req) {
+		return
+	}
+	result, err := a.s.AddInput(r.PathValue("run"), req.SubmissionID, req.Input)
+	respond(w, result, err)
+}
+func (a server) answerApproval(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Approve bool   `json:"approve"`
+		Note    string `json:"note"`
+	}
+	if !parse(w, r, &req) {
+		return
+	}
+	result, err := a.s.AnswerApproval(r.PathValue("id"), req.Approve, req.Note)
 	respond(w, result, err)
 }
 

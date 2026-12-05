@@ -1,0 +1,61 @@
+package agent
+
+// CallStatus is the durable progress of a call that has no result yet.
+type CallStatus int
+
+const (
+	Pending  CallStatus = iota // registered with its reply, not started
+	Running                    // Begin committed, result not committed
+	Awaiting                   // waiting for an approval answer
+	Answered                   // approval answered, not started
+)
+
+type Answer struct {
+	Approve bool
+	Note    string
+}
+
+type CallState struct {
+	Call       Call
+	Status     CallStatus
+	Approval   string  // request ID when Awaiting
+	Answer     *Answer // set when Answered
+	SpecDigest string  // optional expected Spec.Digest from when the run started
+}
+
+// State is everything Loop.Run needs to advance a run, loaded from the
+// durable record. A new run and a resumed run differ only in its contents.
+type State struct {
+	History    []Entry // history after the checkpoint, every past call paired with a result except Open
+	Checkpoint Checkpoint
+	Open       []CallState // calls of the run's latest reply without a result, in order
+	Turns      int         // model replies already committed by this run
+}
+
+type ApprovalRequest struct {
+	Reason string
+}
+
+type CompactStats struct {
+	Reason   string `json:"reason"` // "budget" or "overflow"
+	Estimate int    `json:"estimate"`
+	Budget   int    `json:"budget"`
+}
+
+// Recorder commits the durable boundaries of a run. Each method is one
+// transaction together with its client event. Methods take no context so that
+// results are still written after the run is cancelled; an error stops the run.
+type Recorder interface {
+	// TakeInputs commits follow-up user instructions queued for the run.
+	TakeInputs() ([]Entry, error)
+	// Reply commits an assistant message and registers its calls as pending.
+	Reply(Message) (int64, error)
+	// Begin marks a pending call running. The tool runs only after it commits.
+	Begin(Call) error
+	Output(Call, []OutputChunk, bool) error
+	// Finish commits the result message and the terminal call state.
+	Finish(Call, Result) (int64, error)
+	// Await records an approval request and returns its ID.
+	Await(Call, ApprovalRequest) (string, error)
+	Compact(Checkpoint, CompactStats) error
+}
