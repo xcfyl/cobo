@@ -22,18 +22,28 @@ func TestSkillAndStdioTool(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: verify\ndescription: Check test output.\n---\nRead the fixture."), 0644); err != nil {
 		t.Fatal(err)
 	}
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "AGENTS.md"), []byte("Global Cobo rule."), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("Project coding rule."), 0644); err != nil {
+		t.Fatal(err)
+	}
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg := app.MCPConfig{Name: "fixture", Command: program, Args: []string{"-test.run=^TestMCPFixture$", "--", "mcp-fixture"}}
-	env, err := (Factory{}).Build(context.Background(), dir, cfg, []string{"git_diff"})
+	env, err := (Factory{HomeDir: home}).Build(context.Background(), dir, cfg, []string{"git_diff"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer env.Cleanup()
 	if !strings.Contains(env.Instructions, "Check test output.") || strings.Contains(env.Instructions, "Read the fixture.") {
 		t.Fatalf("wrong progressive index: %s", env.Instructions)
+	}
+	if !strings.Contains(env.Instructions, "Global Cobo rule.") || !strings.Contains(env.Instructions, "Project coding rule.") {
+		t.Fatalf("missing discovered instructions: %s", env.Instructions)
 	}
 	if _, ok := env.Tools.Lookup("git_diff"); ok {
 		t.Fatal("disabled tool git_diff should not be registered")

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app/model"
 	"cobo.local/agent/internal/app/run"
 	"cobo.local/agent/internal/app/session"
@@ -21,4 +22,6 @@ type sessionHistoryStore interface {
 	Snapshot(string) (Snapshot, error)
 	Events(string, int64) ([]Event, error)
 	ToolLog(sessionID, callID string) (ToolLog, error)
+	CompactionState(sessionID string) (Run, agent.Checkpoint, []agent.Entry, error)
+	CompactSession(sessionID string, r Run, cp agent.Checkpoint, stats agent.CompactStats) (Compaction, error)
 }

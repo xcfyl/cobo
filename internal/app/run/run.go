@@ -16,16 +16,26 @@ import (
 
 var ErrConflict = errors.New("a run is already active in this session")
 
+// RunUsage tracks cumulative token consumption for a run together with the
+// most recent turn's context footprint and model context window.
+type RunUsage struct {
+	agent.Usage
+	LastInputTokens     int `json:"lastInputTokens,omitempty"`
+	LastCacheReadTokens int `json:"lastCacheReadTokens,omitempty"`
+	ContextWindow       int `json:"contextWindow,omitempty"`
+}
+
 type Run struct {
-	ID        string `json:"id"`
-	SessionID string `json:"sessionId"`
-	State     string `json:"state"`
-	Error     string `json:"error,omitempty"`
-	Provider  string `json:"provider"`
-	Model     string `json:"model"`
-	Created   string `json:"created"`
-	Started   string `json:"started,omitempty"`
-	Finished  string `json:"finished,omitempty"`
+	ID        string    `json:"id"`
+	SessionID string    `json:"sessionId"`
+	State     string    `json:"state"`
+	Error     string    `json:"error,omitempty"`
+	Provider  string    `json:"provider"`
+	Model     string    `json:"model"`
+	Created   string    `json:"created"`
+	Started   string    `json:"started,omitempty"`
+	Finished  string    `json:"finished,omitempty"`
+	Usage     *RunUsage `json:"usage,omitempty"`
 }
 
 type ToolRecord struct {

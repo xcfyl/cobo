@@ -136,3 +136,61 @@ func TestFollowUpInputAndFinishRace(t *testing.T) {
 		t.Fatalf("expected ErrConflict after finish, got %v", err)
 	}
 }
+
+func TestRunUsageAccumulatesAndEmitsEvents(t *testing.T) {
+	store, _, _ := openTestStore(t)
+	r, err := store.Submit("s1", "sub-usage", "check usage", app.Profile{Name: "anthropic", Model: "claude", Context: 64000, Output: 4096})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Claim(); err != nil {
+		t.Fatal(err)
+	}
+	u1 := &agent.Usage{InputTokens: 1000, OutputTokens: 100, CacheWriteTokens: 800}
+	if _, err := store.Reply(r, agent.Message{Role: "assistant", Text: "step 1", Usage: u1}); err != nil {
+		t.Fatal(err)
+	}
+	u2 := &agent.Usage{InputTokens: 2000, OutputTokens: 150, CacheReadTokens: 1600, ReasoningTokens: 50}
+	if _, err := store.Reply(r, agent.Message{Role: "assistant", Text: "step 2", Usage: u2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Finish(r, "completed", ""); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := store.Snapshot("s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Runs) != 1 || snap.Runs[0].Usage == nil {
+		t.Fatalf("missing run usage in snapshot: %+v", snap.Runs)
+	}
+	got := *snap.Runs[0].Usage
+	want := app.RunUsage{
+		Usage:               agent.Usage{InputTokens: 3000, OutputTokens: 250, CacheReadTokens: 1600, CacheWriteTokens: 800, ReasoningTokens: 50},
+		LastInputTokens:     2000,
+		LastCacheReadTokens: 1600,
+		ContextWindow:       64000,
+	}
+	if got != want {
+		t.Fatalf("run usage = %+v, want %+v", got, want)
+	}
+	events, err := store.Events("s1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	usageEvents := 0
+	var completedRun app.Run
+	for _, ev := range events {
+		if ev.Type == "run.usage" {
+			usageEvents++
+		}
+		if ev.Type == "run.completed" {
+			if err := json.Unmarshal(ev.Data, &completedRun); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if usageEvents != 2 || completedRun.Usage == nil || *completedRun.Usage != want {
+		t.Fatalf("usage events=%d completed=%+v", usageEvents, completedRun.Usage)
+	}
+}

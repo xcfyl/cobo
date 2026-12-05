@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,14 +46,13 @@ func TestLoopNormalAndObserveEvents(t *testing.T) {
 			Fragments: []agent.Fragment{{Reasoning: true, Text: "thinking"}, {Text: "checking"}},
 			Reply: agent.Reply{
 				Text: "checking", Reasoning: "thinking",
-				Calls:        []agent.Call{{Name: "read", Args: json.RawMessage(`{}`)}},
-				InputTokens:  100,
-				OutputTokens: 20,
+				Calls: []agent.Call{{Name: "read", Args: json.RawMessage(`{}`)}},
+				Usage: agent.Usage{InputTokens: 100, OutputTokens: 20, CacheReadTokens: 60},
 			},
 		},
 		{
 			Fragments: []agent.Fragment{{Text: "all good"}},
-			Reply:     agent.Reply{Text: "all good", InputTokens: 150, OutputTokens: 10},
+			Reply:     agent.Reply{Text: "all good", Usage: agent.Usage{InputTokens: 150, OutputTokens: 10, CacheReadTokens: 120}},
 		},
 	}}
 	rec := agenttest.NewRecorder(agent.Message{Role: "user", Text: "check"})
@@ -555,4 +557,195 @@ func TestSpecDigestMismatchMarksPendingCallInvalid(t *testing.T) {
 	if rec.Calls[0].Terminal != agent.Invalid {
 		t.Fatalf("expected Invalid, got %+v", rec.Calls[0])
 	}
+}
+
+func TestParallelReadOnlyBatchingAndOrder(t *testing.T) {
+	t.Run("runs 4 ReadOnly calls concurrently and commits results in original order", func(t *testing.T) {
+		var inFlight, peak atomic.Int32
+		ready := make(chan struct{})
+		var arrived atomic.Int32
+		readTool := &agenttest.Tool{
+			ToolSpec: agent.Spec{Name: "read", Effect: agent.ReadOnly},
+			RunFn: func(_ context.Context, inv agent.Invocation) (agent.Result, error) {
+				var args struct {
+					Idx int `json:"idx"`
+				}
+				_ = json.Unmarshal(inv.Args, &args)
+				cur := inFlight.Add(1)
+				for {
+					prev := peak.Load()
+					if cur <= prev || peak.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				defer inFlight.Add(-1)
+				if arrived.Add(1) == 4 {
+					close(ready)
+				}
+				select {
+				case <-ready:
+				case <-time.After(2 * time.Second):
+					return agent.Result{}, errors.New("timed out waiting for parallel barrier")
+				}
+				// Finish in reverse order (3 fastest, 0 slowest) to verify deterministic Finish order.
+				time.Sleep(time.Duration(3-args.Idx) * 15 * time.Millisecond)
+				return agent.Result{Text: fmt.Sprintf("result-%d", args.Idx)}, nil
+			},
+		}
+		model := &agenttest.Model{Steps: []agenttest.Step{
+			{Reply: agent.Reply{Calls: []agent.Call{
+				{Name: "read", Args: json.RawMessage(`{"idx":0}`)},
+				{Name: "read", Args: json.RawMessage(`{"idx":1}`)},
+				{Name: "read", Args: json.RawMessage(`{"idx":2}`)},
+				{Name: "read", Args: json.RawMessage(`{"idx":3}`)},
+			}}},
+			{Reply: agent.Reply{Text: "done"}},
+		}}
+		rec := agenttest.NewRecorder(agent.Message{Role: "user", Text: "read 4"})
+		loop := &agent.Loop{Model: model, Tools: mustToolset(t, readTool), Recorder: rec, Config: baseConfig()}
+		out, err := loop.Run(context.Background(), rec.State(nil))
+		if err != nil || out.Kind != agent.Finished {
+			t.Fatalf("Run = %+v, %v", out, err)
+		}
+		if peak.Load() != 4 {
+			t.Fatalf("expected 4 concurrent calls, peak=%d", peak.Load())
+		}
+		var toolResults []string
+		for _, e := range rec.Entries {
+			if e.Role == "tool" {
+				toolResults = append(toolResults, e.Text)
+			}
+		}
+		want := []string{"result-0", "result-1", "result-2", "result-3"}
+		if strings.Join(toolResults, ",") != strings.Join(want, ",") {
+			t.Fatalf("tool results order = %v, want %v", toolResults, want)
+		}
+	})
+
+	t.Run("respects MaxParallel and uses Writes as a serial barrier", func(t *testing.T) {
+		var inFlight, peakRead atomic.Int32
+		var mu sync.Mutex
+		var events []string
+		readTool := &agenttest.Tool{
+			ToolSpec: agent.Spec{Name: "read", Effect: agent.ReadOnly},
+			RunFn: func(_ context.Context, inv agent.Invocation) (agent.Result, error) {
+				cur := inFlight.Add(1)
+				for {
+					prev := peakRead.Load()
+					if cur <= prev || peakRead.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(20 * time.Millisecond)
+				inFlight.Add(-1)
+				var args struct{ Tag string }
+				_ = json.Unmarshal(inv.Args, &args)
+				mu.Lock()
+				events = append(events, "read:"+args.Tag)
+				mu.Unlock()
+				return agent.Result{Text: "ok:" + args.Tag}, nil
+			},
+		}
+		writeTool := &agenttest.Tool{
+			ToolSpec: agent.Spec{Name: "edit", Effect: agent.Writes},
+			RunFn: func(_ context.Context, _ agent.Invocation) (agent.Result, error) {
+				if inFlight.Load() != 0 {
+					t.Errorf("write ran while ReadOnly call was in flight")
+				}
+				mu.Lock()
+				events = append(events, "write")
+				mu.Unlock()
+				return agent.Result{Text: "written"}, nil
+			},
+		}
+		model := &agenttest.Model{Steps: []agenttest.Step{
+			{Reply: agent.Reply{Calls: []agent.Call{
+				{Name: "read", Args: json.RawMessage(`{"tag":"a"}`)},
+				{Name: "read", Args: json.RawMessage(`{"tag":"b"}`)},
+				{Name: "read", Args: json.RawMessage(`{"tag":"c"}`)},
+				{Name: "edit", Args: json.RawMessage(`{}`)},
+				{Name: "read", Args: json.RawMessage(`{"tag":"d"}`)},
+				{Name: "read", Args: json.RawMessage(`{"tag":"e"}`)},
+			}}},
+			{Reply: agent.Reply{Text: "all done"}},
+		}}
+		rec := agenttest.NewRecorder(agent.Message{Role: "user", Text: "mixed"})
+		cfg := baseConfig()
+		cfg.MaxParallel = 2
+		loop := &agent.Loop{Model: model, Tools: mustToolset(t, readTool, writeTool), Recorder: rec, Config: cfg}
+		out, err := loop.Run(context.Background(), rec.State(nil))
+		if err != nil || out.Kind != agent.Finished {
+			t.Fatalf("Run = %+v, %v", out, err)
+		}
+		if peakRead.Load() != 2 {
+			t.Fatalf("peak concurrency = %d, want 2", peakRead.Load())
+		}
+		// Verify write happened strictly after a,b,c and before d,e.
+		writeIdx := -1
+		for idx, ev := range events {
+			if ev == "write" {
+				writeIdx = idx
+			}
+		}
+		if writeIdx != 3 {
+			t.Fatalf("write barrier violated: events=%v", events)
+		}
+	})
+
+	t.Run("BeforeToolCall Ask truncates ReadOnly batch without calling Before twice", func(t *testing.T) {
+		var beforeCounts sync.Map
+		readTool := &agenttest.Tool{
+			ToolSpec: agent.Spec{Name: "read", Effect: agent.ReadOnly},
+			RunFn: func(_ context.Context, inv agent.Invocation) (agent.Result, error) {
+				var args struct{ Tag string }
+				_ = json.Unmarshal(inv.Args, &args)
+				return agent.Result{Text: "read:" + args.Tag}, nil
+			},
+		}
+		model := &agenttest.Model{Steps: []agenttest.Step{
+			{Reply: agent.Reply{Calls: []agent.Call{
+				{Name: "read", Args: json.RawMessage(`{"tag":"1"}`)},
+				{Name: "read", Args: json.RawMessage(`{"tag":"2"}`)},
+				{Name: "read", Args: json.RawMessage(`{"tag":"3"}`)},
+			}}},
+			{Reply: agent.Reply{Text: "finished"}},
+		}}
+		rec := agenttest.NewRecorder(agent.Message{Role: "user", Text: "ask mid-batch"})
+		loop := &agent.Loop{
+			Model:    model,
+			Tools:    mustToolset(t, readTool),
+			Recorder: rec,
+			Before: func(_ context.Context, ch agent.Check) (agent.Decision, error) {
+				var args struct{ Tag string }
+				_ = json.Unmarshal(ch.Call.Args, &args)
+				v, _ := beforeCounts.LoadOrStore(args.Tag, new(atomic.Int32))
+				v.(*atomic.Int32).Add(1)
+				if args.Tag == "2" && !ch.Approved {
+					return agent.Decision{Verdict: agent.Ask, Reason: "confirm 2"}, nil
+				}
+				return agent.Decision{Verdict: agent.Allow}, nil
+			},
+			Config: baseConfig(),
+		}
+		out, err := loop.Run(context.Background(), rec.State(nil))
+		if err != nil || out.Kind != agent.Paused {
+			t.Fatalf("first pass = %+v, %v", out, err)
+		}
+		if rec.Calls[0].Terminal != agent.Completed || rec.Calls[1].Status != agent.Awaiting || rec.Calls[2].Status != agent.Pending {
+			t.Fatalf("unexpected states on pause: %+v %+v %+v", rec.Calls[0], rec.Calls[1], rec.Calls[2])
+		}
+		if c2, _ := beforeCounts.Load("2"); c2.(*atomic.Int32).Load() != 1 {
+			t.Fatalf("Before called %d times for call 2 before pause, want 1", c2.(*atomic.Int32).Load())
+		}
+		if err := rec.Answer(out.Approval, agent.Answer{Approve: true}); err != nil {
+			t.Fatal(err)
+		}
+		out2, err := loop.Run(context.Background(), rec.State(nil))
+		if err != nil || out2.Kind != agent.Finished {
+			t.Fatalf("second pass = %+v, %v", out2, err)
+		}
+		if rec.Calls[1].Terminal != agent.Completed || rec.Calls[2].Terminal != agent.Completed {
+			t.Fatalf("remaining calls not completed: %+v %+v", rec.Calls[1], rec.Calls[2])
+		}
+	})
 }

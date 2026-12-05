@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import stripAnsi from 'strip-ansi';
-import {applyOpenLog, applySessionEvent, hydrateOpenLog} from '../dist/sessionEvents.js';
+import {applyOpenLog, applySessionEvent, formatUsageBadge, hydrateOpenLog} from '../dist/sessionEvents.js';
+import {matchCommands} from '../dist/commands.js';
 import {anchorAt, buildTranscript, commandOutputLines, renderTranscript, transcriptTop} from '../dist/transcript.js';
 
 const command = {id:'call',name:'run_command',args:{program:'go',args:['test','./...']}};
@@ -159,4 +160,27 @@ test('approval, pending and denied tool events update snapshot and transcript st
   const rows = renderTranscript(blocks, 100, new Set(['tool:c1']), undefined).map(row => stripAnsi(row.text)).join('\n');
   assert.match(rows, /已拒绝/);
   assert.match(rows, /列出文件/);
+});
+
+test('run.usage events, usage badge formatting, and /compact command matching', () => {
+  assert.ok(matchCommands('/comp').some(item => item.name === '/compact'));
+  let snapshot = {
+    ...initial,
+    messages: [{seq: 1, role: 'user', text: 'hi'}, {seq: 2, role: 'assistant', text: 'ok'}],
+    runs: [{id: 'run', state: 'running', provider: 'p', model: 'm', created: ''}],
+  };
+  snapshot = applySessionEvent(snapshot, {
+    id: 1, runId: 'run', type: 'run.usage',
+    data: {inputTokens: 8000, outputTokens: 200, cacheReadTokens: 6560, lastInputTokens: 6000, lastCacheReadTokens: 4920, contextWindow: 32768},
+  });
+  assert.equal(formatUsageBadge(snapshot), '18% ctx · 82% cache');
+  // Manual compaction at seq 2 marks context as compacted until a newer reply arrives.
+  snapshot = applySessionEvent(snapshot, {
+    id: 2, runId: 'run', type: 'context.compacted',
+    data: {through: 2, reason: 'manual', estimate: 6000, budget: 28000},
+  });
+  assert.equal(formatUsageBadge(snapshot), '已压缩 · 82% cache');
+  const blocks = buildTranscript(snapshot.messages, snapshot.tools, snapshot.compactions, snapshot.runs);
+  const rendered = renderTranscript(blocks, 100, new Set(), undefined).map(row => stripAnsi(row.text)).join('\n');
+  assert.match(rendered, /上下文已压缩（手动）/);
 });

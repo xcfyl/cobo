@@ -7,9 +7,10 @@ import (
 )
 
 var (
-	ErrBudget      = errors.New("model context budget exhausted")
-	ErrTurns       = errors.New("turn limit reached")
-	ErrOutputLimit = errors.New("model hit its output limit")
+	ErrBudget           = errors.New("model context budget exhausted")
+	ErrTurns            = errors.New("turn limit reached")
+	ErrOutputLimit      = errors.New("model hit its output limit")
+	ErrNothingToCompact = errors.New("no new history to compact")
 	// ErrShutdown may be passed as a context cancel cause when the daemon is
 	// stopping. The loop aborts in-flight work without marking pending or
 	// interrupted calls terminal so the next startup can resume cleanly.

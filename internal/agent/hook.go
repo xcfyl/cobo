@@ -28,7 +28,7 @@ type ModelRetry struct {
 }
 
 type ModelFinished struct {
-	InputTokens, OutputTokens int
+	Usage Usage
 }
 
 type Compacting struct {

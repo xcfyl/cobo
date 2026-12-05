@@ -9,7 +9,8 @@ import {anchorAt, blockAtViewportRow, buildTranscript, describeTool, renderLiveR
 
 test('slash matching discovers commands without intercepting paths or ordinary prompts', () => {
   assert.deepEqual(matchCommands('/mo').map(item=>item.name), ['/model']);
-  assert.equal(matchCommands('/').length, 6);
+  assert.deepEqual(matchCommands('/com').map(item=>item.name), ['/compact']);
+  assert.equal(matchCommands('/').length, 7);
   assert.deepEqual(matchCommands('/usr/local/bin'), []);
   assert.deepEqual(matchCommands('查看 /model'), []);
 });

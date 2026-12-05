@@ -26,6 +26,7 @@ func New(s *app.Service, token string) http.Handler {
 		respond(w, snap, err)
 	})
 	mux.HandleFunc("PUT /v1/sessions/{session}/model", api.selectModel)
+	mux.HandleFunc("POST /v1/sessions/{session}/compact", api.compact)
 	mux.HandleFunc("POST /v1/sessions/{session}/runs", api.submit)
 	mux.HandleFunc("GET /v1/sessions/{session}/events", api.events)
 	mux.HandleFunc("GET /v1/sessions/{session}/tools/{call}/output", func(w http.ResponseWriter, r *http.Request) {
@@ -124,6 +125,10 @@ func (a server) selectModel(w http.ResponseWriter, r *http.Request) {
 	if parse(w, r, &req) {
 		respond(w, map[string]bool{"ok": true}, a.s.SelectProfile(r.PathValue("session"), req.ProfileID))
 	}
+}
+func (a server) compact(w http.ResponseWriter, r *http.Request) {
+	result, err := a.s.Compact(r.Context(), r.PathValue("session"))
+	respond(w, result, err)
 }
 func (a server) submit(w http.ResponseWriter, r *http.Request) {
 	var req struct{ SubmissionID, Input string }

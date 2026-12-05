@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"cobo.local/agent/internal/agent"
@@ -82,6 +83,47 @@ func (s *Service) Diff(ctx context.Context, id string) (string, error) {
 		return "", err
 	}
 	return s.tools.Diff(ctx, entry.Workspace)
+}
+
+func (s *Service) Compact(ctx context.Context, sessionID string) (Compaction, error) {
+	entry, err := s.sessions.Get(sessionID)
+	if err != nil {
+		return Compaction{}, err
+	}
+	latestRun, cp, history, err := s.sessionHistory.CompactionState(sessionID)
+	if err != nil {
+		return Compaction{}, err
+	}
+	if len(history) == 0 {
+		return Compaction{}, InputError("nothing new to compact since last compaction")
+	}
+	profileID := entry.ProfileID
+	if profileID == "" {
+		profileID, err = s.models.DefaultID()
+		if err != nil {
+			return Compaction{}, err
+		}
+	}
+	if profileID == "" {
+		return Compaction{}, InputError("configure a model provider first")
+	}
+	p, err := s.models.Profile(profileID)
+	if err != nil {
+		return Compaction{}, err
+	}
+	m, err := s.models.Open(p)
+	if err != nil {
+		return Compaction{}, err
+	}
+	budget := max(2048, p.Context-p.Output)
+	next, stats, err := agent.CompactNow(ctx, m, "", nil, history, cp, budget)
+	if err != nil {
+		if errors.Is(err, agent.ErrNothingToCompact) {
+			return Compaction{}, InputError("nothing new to compact since last compaction")
+		}
+		return Compaction{}, err
+	}
+	return s.sessionHistory.CompactSession(sessionID, latestRun, next, stats)
 }
 
 func (s *Service) Submit(sessionID, submission, input string) (Run, error) {

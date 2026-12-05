@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -33,5 +34,26 @@ func TestCompactKeepsOriginalRequestAcrossCompactions(t *testing.T) {
 	next, checkpoint, _, err := prepare(context.Background(), summaryModel{}, "", nil, entries, checkpoint, 4000, nil)
 	if err != nil || checkpoint.Through != 5 || !strings.Contains(next[0].Text, entries[0].Text) {
 		t.Fatalf("repeat compact failed to preserve user request: %+v %v", checkpoint, err)
+	}
+}
+
+func TestCompactNowForcesCompactionAndPreservesLatestUserRequest(t *testing.T) {
+	entries := []Entry{
+		{1, Message{Role: "user", Text: "Refactor auth handler."}},
+		{2, Message{Role: "assistant", Text: "Refactored auth.go and ran tests."}},
+	}
+	cp, stats, err := CompactNow(context.Background(), summaryModel{}, "", nil, entries, Checkpoint{}, 32000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp.Through != 2 || cp.Summary != "Previous change inspected." || cp.Focus != "Refactor auth handler." {
+		t.Fatalf("unexpected checkpoint: %+v", cp)
+	}
+	if stats.Reason != "manual" || stats.Estimate <= 0 || stats.Budget != 32000 {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+	// Compacting again with no newer messages returns ErrNothingToCompact.
+	if _, _, err := CompactNow(context.Background(), summaryModel{}, "", nil, entries, cp, 32000); !errors.Is(err, ErrNothingToCompact) {
+		t.Fatalf("expected ErrNothingToCompact, got %v", err)
 	}
 }

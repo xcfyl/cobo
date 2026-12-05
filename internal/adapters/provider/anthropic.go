@@ -21,6 +21,12 @@ type content struct {
 	Signature string          `json:"signature"`
 	Input     json.RawMessage `json:"input"`
 }
+type anthropicUsage struct {
+	Input      int `json:"input_tokens"`
+	Output     int `json:"output_tokens"`
+	CacheRead  int `json:"cache_read_input_tokens"`
+	CacheWrite int `json:"cache_creation_input_tokens"`
+}
 type anthropicPacket struct {
 	Type    string
 	Index   int
@@ -34,14 +40,9 @@ type anthropicPacket struct {
 		Input     string `json:"partial_json"`
 		Stop      string `json:"stop_reason"`
 	}
-	Usage struct {
-		Input  int `json:"input_tokens"`
-		Output int `json:"output_tokens"`
-	}
+	Usage   anthropicUsage `json:"usage"`
 	Message struct {
-		Usage struct {
-			Input int `json:"input_tokens"`
-		}
+		Usage anthropicUsage `json:"usage"`
 	}
 }
 
@@ -82,26 +83,61 @@ func (m *model) anthropic(ctx context.Context, system string, history []agent.Me
 			messages = append(messages, row{role, blocks})
 		}
 	}
-	req := map[string]any{"model": m.p.Model, "system": system, "messages": messages, "max_tokens": m.p.Output, "stream": true}
+	ephemeral := map[string]string{"type": "ephemeral"}
+	var cachedBlock map[string]any
+	for i := len(messages) - 1; i >= 0 && cachedBlock == nil; i-- {
+		for j := len(messages[i].Content) - 1; j >= 0; j-- {
+			b := messages[i].Content[j]
+			if t, _ := b["type"].(string); t != "thinking" && t != "redacted_thinking" {
+				b["cache_control"] = ephemeral
+				cachedBlock = b
+				break
+			}
+		}
+	}
+	req := map[string]any{"model": m.p.Model, "messages": messages, "max_tokens": m.p.Output, "stream": true}
+	if system != "" {
+		req["system"] = []map[string]any{{"type": "text", "text": system, "cache_control": ephemeral}}
+	}
 	switch m.officialHost() {
 	case "api.minimax.cn", "api.minimax.io", "api.minimaxi.com":
 		if m.p.Model == "MiniMax-M3" {
 			req["thinking"] = map[string]string{"type": "disabled"}
 		}
 	}
+	var lastTool map[string]any
 	if len(specs) > 0 {
 		var tools []map[string]any
 		for _, s := range specs {
 			tools = append(tools, map[string]any{"name": s.Name, "description": s.Description, "input_schema": s.Schema})
 		}
+		lastTool = tools[len(tools)-1]
+		lastTool["cache_control"] = ephemeral
 		req["tools"] = tools
 	}
 	resp, err := m.request(ctx, http.MethodPost, "/messages", req)
+	var rejected *agent.ModelError
+	if errors.As(err, &rejected) && rejected.Status == http.StatusBadRequest {
+		detail := strings.ToLower(rejected.Detail)
+		if strings.Contains(detail, "cache_control") || (system != "" && strings.Contains(detail, "system")) {
+			if system != "" {
+				req["system"] = system
+			}
+			if lastTool != nil {
+				delete(lastTool, "cache_control")
+			}
+			if cachedBlock != nil {
+				delete(cachedBlock, "cache_control")
+			}
+			resp, err = m.request(ctx, http.MethodPost, "/messages", req)
+		}
+	}
 	if err != nil {
 		return agent.Reply{}, err
 	}
 	defer resp.Body.Close()
 	var reply agent.Reply
+	var rawInput, cacheRead, cacheWrite, outputTokens int
 	var answer strings.Builder
 	var reasoning strings.Builder
 	var signature strings.Builder
@@ -109,6 +145,20 @@ func (m *model) anthropic(ctx context.Context, system string, history []agent.Me
 	finished := false
 	calls := map[int]agent.Call{}
 	fragments := map[int]string{}
+	recordUsage := func(u anthropicUsage) {
+		if u.Input > 0 {
+			rawInput = u.Input
+		}
+		if u.CacheRead > 0 {
+			cacheRead = u.CacheRead
+		}
+		if u.CacheWrite > 0 {
+			cacheWrite = u.CacheWrite
+		}
+		if u.Output > 0 {
+			outputTokens = u.Output
+		}
+	}
 	text := func(s string, live bool) error {
 		if answer.Len()+len(s) > 2<<20 {
 			return errors.New("model response exceeds size limit")
@@ -155,10 +205,10 @@ func (m *model) anthropic(ctx context.Context, system string, history []agent.Me
 					signature.WriteString(b.Signature)
 				}
 			}
-			reply.InputTokens, reply.OutputTokens = p.Usage.Input, p.Usage.Output
+			recordUsage(p.Usage)
 			stop, finished = p.Stop, true
 		case "message_start":
-			reply.InputTokens = p.Message.Usage.Input
+			recordUsage(p.Message.Usage)
 		case "content_block_start":
 			if p.Index < 0 || p.Index > 128 {
 				return errors.New("invalid Messages API block index")
@@ -196,9 +246,7 @@ func (m *model) anthropic(ctx context.Context, system string, history []agent.Me
 			if p.Delta.Stop != "" {
 				stop = p.Delta.Stop
 			}
-			if p.Usage.Output > 0 {
-				reply.OutputTokens = p.Usage.Output
-			}
+			recordUsage(p.Usage)
 		case "message_stop":
 			finished = true
 		}
@@ -224,6 +272,14 @@ func (m *model) anthropic(ctx context.Context, system string, history []agent.Me
 	reply.Text, reply.Truncated = answer.String(), stop == "max_tokens"
 	reply.Reasoning = reasoning.String()
 	reply.ReasoningSignature = signature.String()
+	// Anthropic's input_tokens excludes cached tokens; normalize InputTokens to
+	// total input tokens so callers see the full context footprint uniformly.
+	reply.Usage = agent.Usage{
+		InputTokens:      rawInput + cacheRead + cacheWrite,
+		OutputTokens:     outputTokens,
+		CacheReadTokens:  cacheRead,
+		CacheWriteTokens: cacheWrite,
+	}
 	var indices []int
 	for i := range calls {
 		indices = append(indices, i)

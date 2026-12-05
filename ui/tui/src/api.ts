@@ -55,11 +55,26 @@ export type Profile = {
 };
 export type Profiles = {profiles: Profile[]; defaultId: string};
 export type Session = {id: string; title: string; workspace: string; profileId: string; created: string};
-export type Run = {id: string; state: string; error?: string; provider: string; model: string; created: string; started?: string; finished?: string};
+export type Usage = {
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  reasoningTokens?: number;
+};
+export type RunUsage = Usage & {
+  lastInputTokens?: number;
+  lastCacheReadTokens?: number;
+  contextWindow?: number;
+};
+export type Run = {
+  id: string; state: string; error?: string; provider: string; model: string;
+  created: string; started?: string; finished?: string; usage?: RunUsage;
+};
 export type Call = {id: string; name: string; args: unknown};
 export type Message = {
   seq: number; role: string; text: string; reasoning?: string; reasoningSignature?: string;
-  calls?: Call[]; callId?: string; failed?: boolean;
+  reasoningEncrypted?: string; calls?: Call[]; callId?: string; failed?: boolean; usage?: Usage;
 };
 export type OutputChunk = {stream: 'stdout' | 'stderr'; text: string};
 export type Execution = {exitCode?: number; durationMs: number; outcome: string; truncated: boolean; error?: string};

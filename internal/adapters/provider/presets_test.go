@@ -203,3 +203,111 @@ func TestModelErrorClassification(t *testing.T) {
 		})
 	}
 }
+
+func TestPromptCachingAndNormalizedUsage(t *testing.T) {
+	t.Run("anthropic injects cache breakpoints and normalizes input tokens", func(t *testing.T) {
+		var captured map[string]any
+		transport := transportFunc(func(r *http.Request) (*http.Response, error) {
+			if err := json.NewDecoder(r.Body).Decode(&captured); err != nil {
+				t.Fatal(err)
+			}
+			body := strings.Join([]string{
+				`data: {"type":"message_start","message":{"usage":{"input_tokens":120,"cache_creation_input_tokens":300,"cache_read_input_tokens":1580}}}`,
+				`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+				`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"cached answer"}}`,
+				`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":45}}`,
+				`data: {"type":"message_stop"}`,
+			}, "\n\n")
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		factory := Factory{client: &http.Client{Transport: transport}}
+		m, err := factory.New(app.Profile{Protocol: "anthropic", URL: "https://api.anthropic.com", Model: "claude-test", Output: 1024}, "key")
+		if err != nil {
+			t.Fatal(err)
+		}
+		history := []agent.Message{
+			{Role: "user", Text: "first"},
+			{Role: "assistant", Text: "reply", Reasoning: "thought", ReasoningSignature: "sig-1"},
+			{Role: "user", Text: "follow up"},
+		}
+		specs := []agent.Spec{
+			{Name: "t1", Description: "first", Schema: json.RawMessage(`{"type":"object"}`)},
+			{Name: "t2", Description: "second", Schema: json.RawMessage(`{"type":"object"}`)},
+		}
+		reply, err := m.Generate(context.Background(), "system prompt", history, specs, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := agent.Usage{InputTokens: 2000, OutputTokens: 45, CacheReadTokens: 1580, CacheWriteTokens: 300}
+		if reply.Usage != want {
+			t.Fatalf("anthropic usage = %+v, want %+v", reply.Usage, want)
+		}
+		rawReq, _ := json.Marshal(captured)
+		if strings.Count(string(rawReq), `"cache_control":{"type":"ephemeral"}`) != 3 {
+			t.Fatalf("expected 3 cache_control breakpoints (system, last tool, last message), got %s", rawReq)
+		}
+	})
+
+	t.Run("anthropic retries without cache_control when gateway rejects it", func(t *testing.T) {
+		attempts := 0
+		transport := transportFunc(func(r *http.Request) (*http.Response, error) {
+			attempts++
+			raw, _ := io.ReadAll(r.Body)
+			if attempts == 1 {
+				if !strings.Contains(string(raw), "cache_control") {
+					t.Fatalf("first attempt should include cache_control: %s", raw)
+				}
+				return &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"cache_control is not supported"}}`))}, nil
+			}
+			if strings.Contains(string(raw), "cache_control") {
+				t.Fatalf("retry should strip cache_control: %s", raw)
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"type":"message","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}`))}, nil
+		})
+		factory := Factory{client: &http.Client{Transport: transport}}
+		m, err := factory.New(app.Profile{Protocol: "anthropic", URL: "https://gateway.example", Model: "claude-compat", Output: 1024}, "key")
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply, err := m.Generate(context.Background(), "sys", []agent.Message{{Role: "user", Text: "hi"}}, nil, nil)
+		if err != nil || attempts != 2 || reply.Text != "ok" || reply.Usage.InputTokens != 10 {
+			t.Fatalf("fallback reply=%+v attempts=%d err=%v", reply, attempts, err)
+		}
+	})
+
+	t.Run("chat completions sends include_usage, parses cached/reasoning tokens, and falls back on 400", func(t *testing.T) {
+		attempts := 0
+		transport := transportFunc(func(r *http.Request) (*http.Response, error) {
+			attempts++
+			raw, _ := io.ReadAll(r.Body)
+			if attempts == 1 {
+				if !strings.Contains(string(raw), `"include_usage":true`) {
+					t.Fatalf("expected stream_options.include_usage: %s", raw)
+				}
+				return &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"unknown parameter: stream_options"}}`))}, nil
+			}
+			if strings.Contains(string(raw), "stream_options") {
+				t.Fatalf("retry should omit stream_options: %s", raw)
+			}
+			body := strings.Join([]string{
+				`data: {"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]}`,
+				`data: {"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":200,"prompt_tokens_details":{"cached_tokens":800},"completion_tokens_details":{"reasoning_tokens":120}}}`,
+				`data: [DONE]`,
+			}, "\n\n")
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		factory := Factory{client: &http.Client{Transport: transport}}
+		m, err := factory.New(app.Profile{Protocol: "chat-completions", URL: "https://gateway.example/v1", Model: "gpt", Output: 1024}, "key")
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply, err := m.Generate(context.Background(), "sys", []agent.Message{{Role: "user", Text: "hi"}}, nil, nil)
+		if err != nil || attempts != 2 {
+			t.Fatalf("chat fallback: reply=%+v attempts=%d err=%v", reply, attempts, err)
+		}
+		want := agent.Usage{InputTokens: 1000, OutputTokens: 200, CacheReadTokens: 800, ReasoningTokens: 120}
+		if reply.Usage != want {
+			t.Fatalf("chat usage = %+v, want %+v", reply.Usage, want)
+		}
+	})
+}

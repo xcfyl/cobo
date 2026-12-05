@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"cobo.local/agent/internal/adapters/mcpclient"
@@ -15,9 +16,10 @@ import (
 	"cobo.local/agent/internal/app"
 )
 
-// Factory assembles the per-run runtime environment (workspace tools, skills,
-// and MCP tools) for the application layer.
+// Factory assembles the per-run runtime environment (workspace tools, project
+// instructions, skills, and MCP tools) for the application layer.
 type Factory struct {
+	HomeDir   string
 	SkillsDir string
 }
 
@@ -160,9 +162,16 @@ func (f Factory) Build(ctx context.Context, dir string, cfg app.MCPConfig, disab
 		cleanup()
 		return app.Environment{}, err
 	}
+	parts := []string{"Workspace: " + dir}
+	if projectInstructions := workspace.DiscoverInstructions(dir, f.HomeDir); projectInstructions != "" {
+		parts = append(parts, projectInstructions)
+	}
+	if instructions != "" {
+		parts = append(parts, instructions)
+	}
 	return app.Environment{
 		Tools:        set,
-		Instructions: "Workspace: " + dir + "\n" + instructions,
+		Instructions: strings.Join(parts, "\n\n"),
 		Cleanup:      cleanup,
 	}, nil
 }

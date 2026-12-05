@@ -3,13 +3,13 @@ import {Box, Text, render, useApp, useStdout, type Key} from 'ink';
 import {randomUUID} from 'node:crypto';
 import stringWidth from 'string-width';
 import wrapAnsi from 'wrap-ansi';
-import {ApiError, api, clean, stream, type Approval, type MCP, type Profile, type Profiles, type Probe, type Run, type Session, type Snapshot, type ToolLog, type ToolOutput} from './api.js';
+import {ApiError, api, clean, stream, type Approval, type Compaction, type MCP, type Profile, type Profiles, type Probe, type Run, type Session, type Snapshot, type ToolLog, type ToolOutput} from './api.js';
 import {matchCommands} from './commands.js';
 import {styleDiffLine} from './diff.js';
 import {Composer, Form, commandMenuLimit, composerBoxRows, type Draft, type Field} from './forms.js';
 import {enableMouseTracking, useMouse, useSafeInput} from './mouse.js';
 import {blankProvider, providerPresets} from './providerPresets.js';
-import {activeRun, applyOpenLog, applySessionEvent, hydrateOpenLog, pendingApproval, type OpenLog} from './sessionEvents.js';
+import {activeRun, applyOpenLog, applySessionEvent, formatUsageBadge, hydrateOpenLog, pendingApproval, type OpenLog} from './sessionEvents.js';
 import {palette, spinnerFrame} from './theme.js';
 import {anchorAt, blockAtViewportRow, buildTranscript, renderLiveReply, renderTranscript, transcriptTop, type ReasoningBlock, type ToolBlock, type ToolCall, type TranscriptAnchor} from './transcript.js';
 import {Welcome, welcomeRows} from './welcome.js';
@@ -511,6 +511,25 @@ function App() {
       else setNotice('开始会话后可以查看 Git diff。');
       return true;
     }
+    if (command === '/compact') {
+      if (!sessionId) {
+        setNotice('开始会话后可以压缩上下文。');
+        return true;
+      }
+      if (busy) {
+        setNotice('任务运行中，暂不可手动压缩上下文。');
+        return true;
+      }
+      setNotice('正在压缩上下文…');
+      try {
+        await api<Compaction>('/sessions/' + sessionId + '/compact', 'POST');
+        setNotice('上下文已压缩。');
+        return true;
+      } catch (e) {
+        fail(e);
+        return false;
+      }
+    }
     try {
       if (command === '/setup') {
         await refreshProviders();
@@ -692,7 +711,7 @@ function App() {
       {keyOnly && <Box paddingX={1}><Text color={palette.muted}>{profile.model} · {profile.url}</Text></Box>}
       <Form title={keyOnly ? profile.name : profile.id ? '编辑提供商' : '新增提供商'}
         fields={keyOnly ? providerFields.filter(field => field.name === 'key') : providerFields} initial={initial}
-        hint={keyOnly ? 'Enter 保存 · Ctrl+T 测试 · Esc 返回' : '协议填 chat-completions 或 anthropic · Key 留空沿用，填 - 清除 · Ctrl+L 查模型 · Ctrl+N 选模型 · Ctrl+T 测试 · Ctrl+S 保存'}
+        hint={keyOnly ? 'Enter 保存 · Ctrl+T 测试 · Esc 返回' : '协议填 chat-completions、responses 或 anthropic · Key 留空沿用，填 - 清除 · Ctrl+L 查模型 · Ctrl+N 选模型 · Ctrl+T 测试 · Ctrl+S 保存'}
         close={() => {if (profileMode === 'edit') returnToModels(); else go('presets');}}
         save={async v => {
           const saved = await api<Profile>('/providers', 'PUT', payload(v));
@@ -750,8 +769,15 @@ function App() {
   const phaseText = last?.state === 'running' && snapshot?.partial.phase
     ? `${phases[snapshot.partial.phase] ?? states[last.state]}${snapshot.partial.phase === 'retrying' && snapshot.partial.attempt ? ' #' + snapshot.partial.attempt : ''}`
     : last ? (states[last.state] ?? last.state) : '';
+  const activeProfile = useMemo(() => {
+    if (!providers) return undefined;
+    const preferred = snapshot?.session.profileId || draftProfileId || providers.defaultId;
+    return providers.profiles.find(item => item.id === preferred) ??
+      providers.profiles.find(item => item.id === providers.defaultId);
+  }, [providers, snapshot?.session.profileId, draftProfileId]);
+  const usageBadge = useMemo(() => formatUsageBadge(snapshot, activeProfile?.context ?? 0), [snapshot, activeProfile?.context]);
   const statusSummary = last
-    ? `${statusGlyph} ${phaseText} · ${clean(last.model)}${spent ? ' · ' + spent : ''}${last.error ? ' · ' + clean(last.error) : ''}`
+    ? `${statusGlyph} ${phaseText} · ${clean(last.model)}${usageBadge ? ' · ' + usageBadge : ''}${spent ? ' · ' + spent : ''}${last.error ? ' · ' + clean(last.error) : ''}`
     : (welcomeProfile ? `${clean(welcomeProfile.model)}` : '');
   const scrollBadge = anchor && transcript.length > transcriptHeight
     ? ` ↑ ${Math.round(((top + transcriptHeight) / Math.max(1, transcript.length)) * 100)}% · End 回到最新 `

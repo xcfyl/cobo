@@ -103,7 +103,7 @@ func (s *Service) SetDefault(id string) error {
 
 func normalize(p Profile, needModel bool) (Profile, error) {
 	p.Name, p.Model, p.URL = strings.TrimSpace(p.Name), strings.TrimSpace(p.Model), strings.TrimRight(strings.TrimSpace(p.URL), "/")
-	if p.Protocol != "chat-completions" && p.Protocol != "anthropic" {
+	if p.Protocol != "chat-completions" && p.Protocol != "responses" && p.Protocol != "anthropic" {
 		return p, InputError("select a supported model protocol")
 	}
 	base, err := url.Parse(p.URL)

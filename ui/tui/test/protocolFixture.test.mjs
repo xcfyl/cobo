@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import test from 'node:test';
 import stripAnsi from 'strip-ansi';
-import {activeRun, applySessionEvent, pendingApproval} from '../dist/sessionEvents.js';
+import {activeRun, applySessionEvent, formatUsageBadge, pendingApproval} from '../dist/sessionEvents.js';
 import {buildTranscript, renderTranscript} from '../dist/transcript.js';
 
 test('shared Go/TS protocol fixture replays full run lifecycle consistently', async () => {
@@ -17,8 +17,13 @@ test('shared Go/TS protocol fixture replays full run lifecycle consistently', as
 
   let snapshot = {...fixture.snapshot, partial: fixture.partials[2]};
   let sawWaitingApproval = false;
+  let sawUsageEvent = false;
   for (const event of fixture.events) {
     snapshot = applySessionEvent(snapshot, event);
+    if (event.type === 'run.usage') {
+      assert.ok(snapshot.runs[0]?.usage?.inputTokens > 0);
+      sawUsageEvent = true;
+    }
     if (event.type === 'run.waiting') {
       const waiting = pendingApproval(snapshot);
       assert.ok(waiting);
@@ -33,9 +38,13 @@ test('shared Go/TS protocol fixture replays full run lifecycle consistently', as
     }
   }
   assert.ok(sawWaitingApproval);
-  assert.equal(snapshot.after, 22);
+  assert.ok(sawUsageEvent);
+  assert.equal(snapshot.after, 24);
   assert.equal(activeRun(snapshot), undefined);
   assert.equal(snapshot.runs[0].state, 'completed');
+  assert.equal(snapshot.runs[0].usage?.inputTokens, 10000);
+  assert.equal(snapshot.runs[0].usage?.cacheReadTokens, 4920);
+  assert.equal(formatUsageBadge(snapshot), '18% ctx · 82% cache');
   assert.equal(snapshot.tools.length, 2);
   assert.equal(snapshot.tools[0].state, 'completed');
   assert.equal(snapshot.tools[1].state, 'completed');
@@ -43,6 +52,7 @@ test('shared Go/TS protocol fixture replays full run lifecycle consistently', as
   assert.equal(snapshot.approvals?.[0].approve, true);
   assert.equal(snapshot.compactions?.length, 1);
   assert.equal(snapshot.compactions?.[0].through, 4);
+  assert.equal(snapshot.compactions?.[0].stats?.reason, 'budget');
 
   const blocks = buildTranscript(snapshot.messages, snapshot.tools, snapshot.compactions ?? [], snapshot.runs);
   const rendered = renderTranscript(blocks, 100, new Set(['tool:call_1']), undefined).map(row => stripAnsi(row.text)).join('\n');

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -22,6 +23,7 @@ type Config struct {
 	Output        int // tokens reserved for the reply
 	MaxTurns      int // model replies per run, counted across resumes
 	MaxCalls      int // calls accepted in one reply
+	MaxParallel   int // max concurrent ReadOnly tool calls per batch
 	ResultBytes   int // tool result size shown to the model
 	ModelAttempts int // requests per turn, including the first
 	RetryBase     time.Duration
@@ -33,6 +35,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.MaxCalls <= 0 {
 		c.MaxCalls = 16
+	}
+	if c.MaxParallel <= 0 {
+		c.MaxParallel = 4
 	}
 	if c.ResultBytes <= 0 {
 		c.ResultBytes = 24000
@@ -106,10 +111,22 @@ func (l *Loop) Run(ctx context.Context, s State) (Outcome, error) {
 		if err != nil {
 			return Outcome{}, err
 		}
+		var usage *Usage
+		if !reply.Usage.Empty() {
+			u := reply.Usage
+			usage = &u
+		}
 		if reply.Truncated {
 			// Calls in a truncated reply may carry incomplete arguments.
 			if strings.TrimSpace(reply.Text) != "" {
-				if _, err := r.reply(Message{Role: "assistant", Text: reply.Text, Reasoning: reply.Reasoning, ReasoningSignature: reply.ReasoningSignature}); err != nil {
+				if _, err := r.reply(Message{
+					Role:               "assistant",
+					Text:               reply.Text,
+					Reasoning:          reply.Reasoning,
+					ReasoningSignature: reply.ReasoningSignature,
+					ReasoningEncrypted: reply.ReasoningEncrypted,
+					Usage:              usage,
+				}); err != nil {
 					return Outcome{}, err
 				}
 			}
@@ -128,7 +145,15 @@ func (l *Loop) Run(ctx context.Context, s State) (Outcome, error) {
 		if len(reply.Calls) == 0 && strings.TrimSpace(reply.Text) == "" {
 			return Outcome{}, errors.New("empty model response")
 		}
-		if _, err := r.reply(Message{Role: "assistant", Text: reply.Text, Reasoning: reply.Reasoning, ReasoningSignature: reply.ReasoningSignature, Calls: reply.Calls}); err != nil {
+		if _, err := r.reply(Message{
+			Role:               "assistant",
+			Text:               reply.Text,
+			Reasoning:          reply.Reasoning,
+			ReasoningSignature: reply.ReasoningSignature,
+			ReasoningEncrypted: reply.ReasoningEncrypted,
+			Calls:              reply.Calls,
+			Usage:              usage,
+		}); err != nil {
 			return Outcome{}, err
 		}
 		if len(reply.Calls) == 0 {
@@ -219,10 +244,10 @@ func (r *runner) generate(ctx context.Context) (Reply, error) {
 			}
 		})
 		if err == nil {
-			if reply.InputTokens > 0 && request > 0 {
-				r.ratio = min(2, max(0.5, float64(reply.InputTokens)/float64(request)))
+			if reply.Usage.InputTokens > 0 && request > 0 {
+				r.ratio = min(2, max(0.5, float64(reply.Usage.InputTokens)/float64(request)))
 			}
-			r.observe(ModelFinished{InputTokens: reply.InputTokens, OutputTokens: reply.OutputTokens})
+			r.observe(ModelFinished{Usage: reply.Usage})
 			return reply, nil
 		}
 		if err := ctxErr(ctx); err != nil {
@@ -254,12 +279,170 @@ func (r *runner) generate(ctx context.Context) (Reply, error) {
 	}
 }
 
-// calls processes calls in order and returns an approval ID when one must wait.
+type readyCall struct {
+	cs       CallState
+	tool     Tool
+	approved bool
+}
+
+func (r *runner) parallelCandidate(ctx context.Context, cs CallState) (readyCall, bool) {
+	if ctx.Err() != nil {
+		return readyCall{}, false
+	}
+	approved := false
+	switch cs.Status {
+	case Pending:
+	case Answered:
+		if cs.Answer == nil || !cs.Answer.Approve {
+			return readyCall{}, false
+		}
+		approved = true
+	default:
+		return readyCall{}, false
+	}
+	tool, ok := r.Tools.Lookup(cs.Call.Name)
+	if !ok || tool.Spec().Effect != ReadOnly {
+		return readyCall{}, false
+	}
+	if cs.SpecDigest != "" && tool.Spec().Digest() != cs.SpecDigest {
+		return readyCall{}, false
+	}
+	if len(cs.Call.Args) == 0 || cs.Call.Args[0] != '{' {
+		return readyCall{}, false
+	}
+	return readyCall{cs: cs, tool: tool, approved: approved}, true
+}
+
+// calls processes calls in order, running consecutive ReadOnly calls in
+// bounded parallel batches while preserving deterministic history order.
+// Returns an approval ID when a call must wait for user confirmation.
 func (r *runner) calls(ctx context.Context, open []CallState) (string, error) {
-	for _, cs := range open {
-		approval, err := r.call(ctx, cs)
-		if err != nil || approval != "" {
-			return approval, err
+	for i := 0; i < len(open); {
+		if r.cfg.MaxParallel <= 1 {
+			approval, err := r.call(ctx, open[i])
+			if err != nil || approval != "" {
+				return approval, err
+			}
+			i++
+			continue
+		}
+		var candidates []readyCall
+		for j := i; j < len(open) && len(candidates) < r.cfg.MaxParallel; j++ {
+			cand, ok := r.parallelCandidate(ctx, open[j])
+			if !ok {
+				break
+			}
+			candidates = append(candidates, cand)
+		}
+		if len(candidates) < 2 {
+			approval, err := r.call(ctx, open[i])
+			if err != nil || approval != "" {
+				return approval, err
+			}
+			i++
+			continue
+		}
+		type stoppedCall struct {
+			cand     readyCall
+			decision Decision
+			err      error
+		}
+		var batch []readyCall
+		var stopped *stoppedCall
+		for _, cand := range candidates {
+			decision := Decision{Verdict: Allow}
+			var err error
+			if r.Before != nil {
+				decision, err = r.Before(ctx, Check{Call: cand.cs.Call, Spec: cand.tool.Spec(), Approved: cand.approved})
+			}
+			if err != nil || decision.Verdict == Deny || (decision.Verdict == Ask && !cand.approved) {
+				stopped = &stoppedCall{cand: cand, decision: decision, err: err}
+				break
+			}
+			batch = append(batch, cand)
+		}
+		if len(batch) > 0 {
+			if err := r.runBatch(ctx, batch); err != nil {
+				return "", err
+			}
+			i += len(batch)
+		}
+		if stopped != nil {
+			approval, err := r.settleBefore(ctx, stopped.cand.cs.Call, stopped.cand.approved, stopped.decision, stopped.err)
+			if err != nil || approval != "" {
+				return approval, err
+			}
+			i++
+		}
+	}
+	return "", nil
+}
+
+func (r *runner) runBatch(ctx context.Context, batch []readyCall) error {
+	for _, item := range batch {
+		if err := r.Recorder.Begin(item.cs.Call); err != nil {
+			return err
+		}
+	}
+	results := make([]Result, len(batch))
+	errs := make([]error, len(batch))
+	var wg sync.WaitGroup
+	for idx, item := range batch {
+		wg.Add(1)
+		go func(idx int, item readyCall) {
+			defer wg.Done()
+			results[idx], errs[idx] = r.execute(ctx, item.tool, item.cs.Call)
+		}(idx, item)
+	}
+	wg.Wait()
+	var batchErr error
+	for _, err := range errs {
+		if err != nil {
+			if errors.Is(err, ErrShutdown) {
+				return ErrShutdown
+			}
+			if batchErr == nil {
+				batchErr = err
+			}
+		}
+	}
+	if batchErr != nil {
+		return batchErr
+	}
+	for idx, item := range batch {
+		if err := r.finish(item.cs.Call, results[idx]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *runner) settleBefore(ctx context.Context, c Call, approved bool, decision Decision, beforeErr error) (string, error) {
+	if beforeErr != nil {
+		if ctx.Err() != nil {
+			if isShutdown(ctx) {
+				return "", ErrShutdown
+			}
+			return "", r.finish(c, Result{Status: NotStarted, Text: "Tool did not start because the run was cancelled."})
+		}
+		return "", beforeErr
+	}
+	if ctx.Err() != nil {
+		if isShutdown(ctx) {
+			return "", ErrShutdown
+		}
+		return "", r.finish(c, Result{Status: NotStarted, Text: "Tool did not start because the run was cancelled."})
+	}
+	switch decision.Verdict {
+	case Deny:
+		text := "Call denied by policy."
+		if decision.Reason != "" {
+			text += " " + decision.Reason
+		}
+		return "", r.finish(c, Result{Status: Denied, Text: text})
+	case Ask:
+		if !approved {
+			return r.Recorder.Await(c, ApprovalRequest{Reason: decision.Reason})
 		}
 	}
 	return "", nil

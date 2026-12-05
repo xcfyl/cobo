@@ -55,6 +55,10 @@ ALTER TABLE tool_calls ADD COLUMN execution TEXT;
 CREATE INDEX tool_output_events ON events(session,json_extract(data,'$.callId'),id) WHERE type='tool.output';
 PRAGMA user_version=2;`
 
+const usageMigration = `
+ALTER TABLE runs ADD COLUMN usage TEXT NOT NULL DEFAULT '';
+PRAGMA user_version=4;`
+
 func Open(path string) (*Store, error) {
 	uri := (&url.URL{Scheme: "file", Path: path, RawQuery: "_foreign_keys=on&_journal_mode=WAL&_busy_timeout=5000&_synchronous=FULL"}).String()
 	db, err := sql.Open("sqlite3", uri)
@@ -80,9 +84,14 @@ func Open(path string) (*Store, error) {
 			}
 			fallthrough
 		case 2:
-			_, err := tx.Exec(loopMigration)
-			return err
+			if _, err := tx.Exec(loopMigration); err != nil {
+				return err
+			}
+			fallthrough
 		case 3:
+			_, err := tx.Exec(usageMigration)
+			return err
+		case 4:
 			return nil
 		default:
 			return fmt.Errorf("unsupported database version %d", version)
@@ -166,15 +175,26 @@ func (s *Store) SelectProfile(id, profile string) error {
 	return err
 }
 
-const runColumns = "id,session,state,error,provider,model,created,started,finished"
+const runColumns = "id,session,state,error,provider,model,created,started,finished,usage"
 
-func runDest(x *app.Run) []any {
-	return []any{&x.ID, &x.SessionID, &x.State, &x.Error, &x.Provider, &x.Model, &x.Created, &x.Started, &x.Finished}
+func scanRun(row scan, extra ...any) (app.Run, error) {
+	var r app.Run
+	var usageRaw string
+	dest := append([]any{&r.ID, &r.SessionID, &r.State, &r.Error, &r.Provider, &r.Model, &r.Created, &r.Started, &r.Finished, &usageRaw}, extra...)
+	if err := row.Scan(dest...); err != nil {
+		return r, missing(err)
+	}
+	if usageRaw != "" {
+		var u app.RunUsage
+		if err := json.Unmarshal([]byte(usageRaw), &u); err != nil {
+			return r, err
+		}
+		r.Usage = &u
+	}
+	return r, nil
 }
 func readRun(row scan) (app.Run, error) {
-	var r app.Run
-	err := row.Scan(runDest(&r)...)
-	return r, missing(err)
+	return scanRun(row)
 }
 func (s *Store) Run(id string) (app.Run, error) {
 	return readRun(s.db.QueryRow("SELECT "+runColumns+" FROM runs WHERE id=?", id))
@@ -220,10 +240,11 @@ func (s *Store) Claim() (app.Job, error) {
 	var job app.Job
 	err := s.tx(func(tx *sql.Tx) error {
 		var encoded, toolsRaw string
-		row := tx.QueryRow("SELECT " + runColumns + ",snapshot,credential,tools FROM runs WHERE state='queued' ORDER BY rowid LIMIT 1")
-		if err := row.Scan(append(runDest(&job.Run), &encoded, &job.Profile.Credential, &toolsRaw)...); err != nil {
-			return missing(err)
+		r, err := scanRun(tx.QueryRow("SELECT "+runColumns+",snapshot,credential,tools FROM runs WHERE state='queued' ORDER BY rowid LIMIT 1"), &encoded, &job.Profile.Credential, &toolsRaw)
+		if err != nil {
+			return err
 		}
+		job.Run = r
 		if err := json.Unmarshal([]byte(encoded), &job.Profile); err != nil {
 			return err
 		}
@@ -247,11 +268,11 @@ func (s *Store) Claim() (app.Job, error) {
 }
 
 func terminal(tx *sql.Tx, r app.Run, state, detail string) error {
-	if err := tx.QueryRow("UPDATE runs SET state=?,error=?,finished=CURRENT_TIMESTAMP WHERE id=? RETURNING finished", state, detail, r.ID).Scan(&r.Finished); err != nil {
+	updated, err := readRun(tx.QueryRow("UPDATE runs SET state=?,error=?,finished=CURRENT_TIMESTAMP WHERE id=? RETURNING "+runColumns, state, detail, r.ID))
+	if err != nil {
 		return err
 	}
-	r.State, r.Error = state, detail
-	return event(tx, r, "run."+state, r)
+	return event(tx, updated, "run."+state, updated)
 }
 func (s *Store) Finish(r app.Run, state, detail string) error {
 	return s.tx(func(tx *sql.Tx) error {
@@ -261,11 +282,11 @@ func (s *Store) Finish(r app.Run, state, detail string) error {
 				return err
 			}
 			if pending > 0 {
-				if _, err := tx.Exec("UPDATE runs SET state='queued' WHERE id=? AND state='running'", r.ID); err != nil {
+				updated, err := readRun(tx.QueryRow("UPDATE runs SET state='queued' WHERE id=? AND state='running' RETURNING "+runColumns, r.ID))
+				if err != nil {
 					return err
 				}
-				r.State = "queued"
-				return event(tx, r, "run.resumed", r)
+				return event(tx, updated, "run.resumed", updated)
 			}
 		}
 		if err := markUnknown(tx, r); err != nil {

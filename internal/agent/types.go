@@ -13,14 +13,41 @@ type Call struct {
 	Args json.RawMessage `json:"args"`
 }
 
+// Usage records normalized token accounting for a single model reply or
+// cumulative totals across turns. InputTokens is always total input tokens
+// (including cached tokens); OutputTokens is total output tokens (including
+// reasoning tokens).
+type Usage struct {
+	InputTokens      int `json:"inputTokens,omitempty"`
+	OutputTokens     int `json:"outputTokens,omitempty"`
+	CacheReadTokens  int `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens int `json:"cacheWriteTokens,omitempty"`
+	ReasoningTokens  int `json:"reasoningTokens,omitempty"`
+}
+
+func (u *Usage) Add(other Usage) {
+	u.InputTokens += other.InputTokens
+	u.OutputTokens += other.OutputTokens
+	u.CacheReadTokens += other.CacheReadTokens
+	u.CacheWriteTokens += other.CacheWriteTokens
+	u.ReasoningTokens += other.ReasoningTokens
+}
+
+func (u Usage) Empty() bool {
+	return u.InputTokens == 0 && u.OutputTokens == 0 &&
+		u.CacheReadTokens == 0 && u.CacheWriteTokens == 0 && u.ReasoningTokens == 0
+}
+
 type Message struct {
 	Role               string `json:"role"`
 	Text               string `json:"text"`
 	Reasoning          string `json:"reasoning,omitempty"`
 	ReasoningSignature string `json:"reasoningSignature,omitempty"`
+	ReasoningEncrypted string `json:"reasoningEncrypted,omitempty"`
 	Calls              []Call `json:"calls,omitempty"`
 	CallID             string `json:"callId,omitempty"`
 	Failed             bool   `json:"failed,omitempty"`
+	Usage              *Usage `json:"usage,omitempty"`
 }
 
 type Entry struct {
@@ -32,9 +59,9 @@ type Reply struct {
 	Text               string
 	Reasoning          string
 	ReasoningSignature string
+	ReasoningEncrypted string
 	Calls              []Call
-	InputTokens        int
-	OutputTokens       int
+	Usage              Usage
 	Truncated          bool
 }
 

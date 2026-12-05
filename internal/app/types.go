@@ -19,6 +19,7 @@ type (
 	Session = session.Session
 
 	Run          = run.Run
+	RunUsage     = run.RunUsage
 	ToolRecord   = run.ToolRecord
 	ToolOutput   = run.ToolOutput
 	ToolLog      = run.ToolLog

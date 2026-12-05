@@ -110,11 +110,28 @@
               "new": "a + b"
             }
           }
-        ]
+        ],
+        "usage": {
+          "inputTokens": 4000,
+          "outputTokens": 120,
+          "cacheWriteTokens": 3200
+        }
       }
     },
     {
       "id": 5,
+      "runId": "run_1",
+      "type": "run.usage",
+      "data": {
+        "inputTokens": 4000,
+        "outputTokens": 120,
+        "cacheWriteTokens": 3200,
+        "lastInputTokens": 4000,
+        "contextWindow": 32768
+      }
+    },
+    {
+      "id": 6,
       "runId": "run_1",
       "type": "tool.pending",
       "data": {
@@ -125,7 +142,7 @@
       }
     },
     {
-      "id": 6,
+      "id": 7,
       "runId": "run_1",
       "type": "tool.pending",
       "data": {
@@ -136,7 +153,7 @@
       }
     },
     {
-      "id": 7,
+      "id": 8,
       "runId": "run_1",
       "type": "tool.started",
       "data": {
@@ -147,7 +164,7 @@
       }
     },
     {
-      "id": 8,
+      "id": 9,
       "runId": "run_1",
       "type": "message.added",
       "data": {
@@ -158,7 +175,7 @@
       }
     },
     {
-      "id": 9,
+      "id": 10,
       "runId": "run_1",
       "type": "tool.finished",
       "data": {
@@ -169,7 +186,7 @@
       }
     },
     {
-      "id": 10,
+      "id": 11,
       "runId": "run_1",
       "type": "approval.requested",
       "data": {
@@ -181,7 +198,7 @@
       }
     },
     {
-      "id": 11,
+      "id": 12,
       "runId": "run_1",
       "type": "run.waiting",
       "data": {
@@ -191,11 +208,18 @@
         "provider": "gateway",
         "model": "coder-1",
         "created": "2026-12-05 12:00:01",
-        "started": "2026-12-05 12:00:02"
+        "started": "2026-12-05 12:00:02",
+        "usage": {
+          "inputTokens": 4000,
+          "outputTokens": 120,
+          "cacheWriteTokens": 3200,
+          "lastInputTokens": 4000,
+          "contextWindow": 32768
+        }
       }
     },
     {
-      "id": 12,
+      "id": 13,
       "runId": "run_1",
       "type": "approval.resolved",
       "data": {
@@ -210,7 +234,7 @@
       }
     },
     {
-      "id": 13,
+      "id": 14,
       "runId": "run_1",
       "type": "run.resumed",
       "data": {
@@ -220,11 +244,18 @@
         "provider": "gateway",
         "model": "coder-1",
         "created": "2026-12-05 12:00:01",
-        "started": "2026-12-05 12:00:02"
+        "started": "2026-12-05 12:00:02",
+        "usage": {
+          "inputTokens": 4000,
+          "outputTokens": 120,
+          "cacheWriteTokens": 3200,
+          "lastInputTokens": 4000,
+          "contextWindow": 32768
+        }
       }
     },
     {
-      "id": 14,
+      "id": 15,
       "runId": "run_1",
       "type": "input.accepted",
       "data": {
@@ -235,7 +266,7 @@
       }
     },
     {
-      "id": 15,
+      "id": 16,
       "runId": "run_1",
       "type": "tool.started",
       "data": {
@@ -246,7 +277,7 @@
       }
     },
     {
-      "id": 16,
+      "id": 17,
       "runId": "run_1",
       "type": "tool.output",
       "data": {
@@ -261,7 +292,7 @@
       }
     },
     {
-      "id": 17,
+      "id": 18,
       "runId": "run_1",
       "type": "message.added",
       "data": {
@@ -272,7 +303,7 @@
       }
     },
     {
-      "id": 18,
+      "id": 19,
       "runId": "run_1",
       "type": "tool.finished",
       "data": {
@@ -295,7 +326,7 @@
       }
     },
     {
-      "id": 19,
+      "id": 20,
       "runId": "run_1",
       "type": "context.compacted",
       "data": {
@@ -306,7 +337,7 @@
       }
     },
     {
-      "id": 20,
+      "id": 21,
       "runId": "run_1",
       "type": "message.added",
       "data": {
@@ -316,17 +347,38 @@
       }
     },
     {
-      "id": 21,
+      "id": 22,
       "runId": "run_1",
       "type": "message.added",
       "data": {
         "seq": 6,
         "role": "assistant",
-        "text": "Fixed and verified."
+        "text": "Fixed and verified.",
+        "usage": {
+          "inputTokens": 6000,
+          "outputTokens": 80,
+          "cacheReadTokens": 4920,
+          "reasoningTokens": 30
+        }
       }
     },
     {
-      "id": 22,
+      "id": 23,
+      "runId": "run_1",
+      "type": "run.usage",
+      "data": {
+        "inputTokens": 10000,
+        "outputTokens": 200,
+        "cacheReadTokens": 4920,
+        "cacheWriteTokens": 3200,
+        "reasoningTokens": 30,
+        "lastInputTokens": 6000,
+        "lastCacheReadTokens": 4920,
+        "contextWindow": 32768
+      }
+    },
+    {
+      "id": 24,
       "runId": "run_1",
       "type": "run.completed",
       "data": {
@@ -337,7 +389,17 @@
         "model": "coder-1",
         "created": "2026-12-05 12:00:01",
         "started": "2026-12-05 12:00:02",
-        "finished": "2026-12-05 12:00:10"
+        "finished": "2026-12-05 12:00:10",
+        "usage": {
+          "inputTokens": 10000,
+          "outputTokens": 200,
+          "cacheReadTokens": 4920,
+          "cacheWriteTokens": 3200,
+          "reasoningTokens": 30,
+          "lastInputTokens": 6000,
+          "lastCacheReadTokens": 4920,
+          "contextWindow": 32768
+        }
       }
     }
   ]

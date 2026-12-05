@@ -55,6 +55,12 @@ func TestSharedProtocolFixtures(t *testing.T) {
 		case "run.queued", "run.started", "run.waiting", "run.resumed", "run.completed", "run.failed", "run.cancelled", "run.interrupted":
 			var r app.Run
 			decodeStrict(t, ev.Data, &r)
+		case "run.usage":
+			var usage app.RunUsage
+			decodeStrict(t, ev.Data, &usage)
+			if usage.InputTokens <= 0 || usage.ContextWindow <= 0 {
+				t.Fatalf("incomplete usage payload: %+v", usage)
+			}
 		case "tool.pending", "tool.started", "tool.finished":
 			var rec app.ToolRecord
 			decodeStrict(t, ev.Data, &rec)
@@ -83,7 +89,7 @@ func TestSharedProtocolFixtures(t *testing.T) {
 		}
 	}
 	for _, required := range []string{
-		"message.added", "run.queued", "run.started", "tool.pending", "tool.started",
+		"message.added", "run.queued", "run.started", "run.usage", "tool.pending", "tool.started",
 		"tool.output", "tool.finished", "approval.requested", "run.waiting",
 		"approval.resolved", "run.resumed", "input.accepted", "context.compacted", "run.completed",
 	} {

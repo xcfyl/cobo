@@ -51,7 +51,7 @@ func retryAfter(header string) time.Duration {
 }
 
 func (f *Factory) New(p app.Profile, key string) (agent.Model, error) {
-	if p.Protocol != "chat-completions" && p.Protocol != "anthropic" {
+	if p.Protocol != "chat-completions" && p.Protocol != "responses" && p.Protocol != "anthropic" {
 		return nil, errors.New("unsupported model protocol")
 	}
 	return &model{f.client, p, key}, nil
@@ -189,10 +189,14 @@ func (f *Factory) List(ctx context.Context, p app.Profile, key string) ([]string
 	return out, nil
 }
 func (m *model) Generate(ctx context.Context, instructions string, history []agent.Message, specs []agent.Spec, delta func(agent.Fragment)) (agent.Reply, error) {
-	if m.p.Protocol == "anthropic" {
+	switch m.p.Protocol {
+	case "anthropic":
 		return m.anthropic(ctx, instructions, history, specs, delta)
+	case "responses":
+		return m.responses(ctx, instructions, history, specs, delta)
+	default:
+		return m.chat(ctx, instructions, history, specs, delta)
 	}
-	return m.chat(ctx, instructions, history, specs, delta)
 }
 
 func stream(r io.Reader, receive func(string) error) error {

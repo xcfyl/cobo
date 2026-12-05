@@ -81,7 +81,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	service := app.New(storage, provider.New(), secrets, localtool.Factory{SkillsDir: filepath.Join(dir, "skills")})
+	service := app.New(storage, provider.New(), secrets, localtool.Factory{HomeDir: dir, SkillsDir: filepath.Join(dir, "skills")})
 	token := agent.ID() + agent.ID()
 	endpoint := filepath.Join(dir, "endpoint.json")
 	if err := publish(dir, endpoint, map[string]string{"url": "http://" + listener.Addr().String(), "token": token}); err != nil {

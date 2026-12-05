@@ -35,8 +35,15 @@ type chatPacket struct {
 		Finish  string `json:"finish_reason"`
 	}
 	Usage struct {
-		Prompt     int `json:"prompt_tokens"`
-		Completion int `json:"completion_tokens"`
+		Prompt         int `json:"prompt_tokens"`
+		Completion     int `json:"completion_tokens"`
+		PromptCacheHit int `json:"prompt_cache_hit_tokens"`
+		PromptDetails  *struct {
+			CachedTokens int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
+		CompletionDetails *struct {
+			ReasoningTokens int `json:"reasoning_tokens"`
+		} `json:"completion_tokens_details"`
 	}
 }
 
@@ -73,7 +80,13 @@ func (m *model) chat(ctx context.Context, system string, history []agent.Message
 		}
 		messages = append(messages, row)
 	}
-	req := map[string]any{"model": m.p.Model, "messages": messages, "stream": true, "max_tokens": m.p.Output}
+	req := map[string]any{
+		"model":          m.p.Model,
+		"messages":       messages,
+		"stream":         true,
+		"stream_options": map[string]any{"include_usage": true},
+		"max_tokens":     m.p.Output,
+	}
 	if m.officialHost() == "api.deepseek.com" {
 		// DeepSeek thinking is only safe once every past tool-call assistant
 		// message has reasoning that can be replayed. Older histories stay in
@@ -92,17 +105,28 @@ func (m *model) chat(ctx context.Context, system string, history []agent.Message
 		req["tools"] = tools
 	}
 	resp, err := m.request(ctx, http.MethodPost, "/chat/completions", req)
-	var rejected *agent.ModelError
-	if errors.As(err, &rejected) && rejected.Status == http.StatusBadRequest {
+	for range 3 {
+		var rejected *agent.ModelError
+		if !errors.As(err, &rejected) || rejected.Status != http.StatusBadRequest {
+			break
+		}
 		detail := strings.ToLower(rejected.Detail)
-		if strings.Contains(detail, "max_tokens") && strings.Contains(detail, "max_completion_tokens") {
+		changed := false
+		if _, has := req["stream_options"]; has && (strings.Contains(detail, "stream_options") || strings.Contains(detail, "include_usage")) {
+			delete(req, "stream_options")
+			changed = true
+		} else if _, has := req["max_tokens"]; has && strings.Contains(detail, "max_tokens") && strings.Contains(detail, "max_completion_tokens") {
 			delete(req, "max_tokens")
 			req["max_completion_tokens"] = m.p.Output
-			resp, err = m.request(ctx, http.MethodPost, "/chat/completions", req)
-		} else if _, ok := req["thinking"]; ok && strings.Contains(detail, "thinking") {
+			changed = true
+		} else if _, has := req["thinking"]; has && strings.Contains(detail, "thinking") {
 			delete(req, "thinking")
-			resp, err = m.request(ctx, http.MethodPost, "/chat/completions", req)
+			changed = true
 		}
+		if !changed {
+			break
+		}
+		resp, err = m.request(ctx, http.MethodPost, "/chat/completions", req)
 	}
 	if err != nil {
 		return agent.Reply{}, err
@@ -125,10 +149,18 @@ func (m *model) chat(ctx context.Context, system string, history []agent.Message
 			return errors.New("provider returned an error during generation")
 		}
 		if chunk.Usage.Prompt > 0 {
-			reply.InputTokens = chunk.Usage.Prompt
+			reply.Usage.InputTokens = chunk.Usage.Prompt
 		}
 		if chunk.Usage.Completion > 0 {
-			reply.OutputTokens = chunk.Usage.Completion
+			reply.Usage.OutputTokens = chunk.Usage.Completion
+		}
+		if chunk.Usage.PromptDetails != nil && chunk.Usage.PromptDetails.CachedTokens > 0 {
+			reply.Usage.CacheReadTokens = chunk.Usage.PromptDetails.CachedTokens
+		} else if chunk.Usage.PromptCacheHit > 0 {
+			reply.Usage.CacheReadTokens = chunk.Usage.PromptCacheHit
+		}
+		if chunk.Usage.CompletionDetails != nil && chunk.Usage.CompletionDetails.ReasoningTokens > 0 {
+			reply.Usage.ReasoningTokens = chunk.Usage.CompletionDetails.ReasoningTokens
 		}
 		for _, choice := range chunk.Choices {
 			if choice.Index != 0 {

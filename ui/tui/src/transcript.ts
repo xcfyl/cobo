@@ -58,7 +58,9 @@ export function buildTranscript(
     while (next < pending.length && pending[next].through < seq) {
       blocks.push({
         kind: 'system', id: 'system:' + pending[next].event, seq: pending[next].through,
-        text: '上下文已压缩 · 早前消息已生成摘要',
+        text: pending[next].stats?.reason === 'manual'
+          ? '上下文已压缩（手动） · 早前消息已生成摘要'
+          : '上下文已压缩 · 早前消息已生成摘要',
       });
       next++;
     }

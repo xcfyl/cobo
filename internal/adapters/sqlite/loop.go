@@ -143,6 +143,39 @@ func (s *Store) Reply(r app.Run, m agent.Message) (int64, error) {
 		if err != nil {
 			return err
 		}
+		if m.Usage != nil && !m.Usage.Empty() {
+			var rawUsage, snapRaw string
+			if err := tx.QueryRow("SELECT usage,snapshot FROM runs WHERE id=?", r.ID).Scan(&rawUsage, &snapRaw); err != nil {
+				return err
+			}
+			var u app.RunUsage
+			if rawUsage != "" {
+				if err := json.Unmarshal([]byte(rawUsage), &u); err != nil {
+					return err
+				}
+			}
+			if u.ContextWindow == 0 && snapRaw != "" {
+				var p app.Profile
+				if json.Unmarshal([]byte(snapRaw), &p) == nil {
+					u.ContextWindow = p.Context
+				}
+			}
+			u.Add(*m.Usage)
+			if m.Usage.InputTokens > 0 {
+				u.LastInputTokens = m.Usage.InputTokens
+				u.LastCacheReadTokens = m.Usage.CacheReadTokens
+			}
+			encoded, err := json.Marshal(u)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec("UPDATE runs SET usage=? WHERE id=?", string(encoded), r.ID); err != nil {
+				return err
+			}
+			if err := event(tx, r, "run.usage", u); err != nil {
+				return err
+			}
+		}
 		for pos, c := range m.Calls {
 			args := string(c.Args)
 			if args == "" {
@@ -245,19 +278,14 @@ func (s *Store) Await(r app.Run, c agent.Call, req agent.ApprovalRequest) (strin
 
 func (s *Store) Pause(r app.Run, _ string) error {
 	return s.tx(func(tx *sql.Tx) error {
-		res, err := tx.Exec("UPDATE runs SET state='waiting' WHERE id=? AND state='running'", r.ID)
+		updated, err := readRun(tx.QueryRow("UPDATE runs SET state='waiting' WHERE id=? AND state='running' RETURNING "+runColumns, r.ID))
 		if err != nil {
+			if errors.Is(err, app.ErrNotFound) {
+				return app.ErrConflict
+			}
 			return err
 		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return app.ErrConflict
-		}
-		r.State = "waiting"
-		return event(tx, r, "run.waiting", r)
+		return event(tx, updated, "run.waiting", updated)
 	})
 }
 
@@ -427,10 +455,11 @@ func (s *Store) Recover() error {
 			workspace string
 		}
 		items, err := list(tx,
-			"SELECT r.id,r.session,r.state,r.error,r.provider,r.model,r.created,r.started,r.finished,r.snapshot,s.workspace FROM runs r JOIN sessions s ON s.id=r.session WHERE r.state='running' ORDER BY r.rowid",
+			"SELECT r.id,r.session,r.state,r.error,r.provider,r.model,r.created,r.started,r.finished,r.usage,r.snapshot,s.workspace FROM runs r JOIN sessions s ON s.id=r.session WHERE r.state='running' ORDER BY r.rowid",
 			func(row scan) (runningRow, error) {
 				var item runningRow
-				err := row.Scan(append(runDest(&item.run), &item.snapshot, &item.workspace)...)
+				var err error
+				item.run, err = scanRun(row, &item.snapshot, &item.workspace)
 				return item, err
 			})
 		if err != nil {
@@ -466,4 +495,96 @@ func (s *Store) Recover() error {
 		}
 		return nil
 	})
+}
+
+func (s *Store) CompactionState(sessionID string) (app.Run, agent.Checkpoint, []agent.Entry, error) {
+	var latest app.Run
+	var cp agent.Checkpoint
+	var history []agent.Entry
+	err := s.tx(func(tx *sql.Tx) error {
+		if _, err := readSession(tx.QueryRow("SELECT "+sessionColumns+" FROM sessions WHERE id=?", sessionID)); err != nil {
+			return err
+		}
+		var active int
+		if err := tx.QueryRow("SELECT count(*) FROM runs WHERE session=? AND state IN ('queued','running','waiting')", sessionID).Scan(&active); err != nil {
+			return err
+		}
+		if active > 0 {
+			return app.ErrConflict
+		}
+		var err error
+		latest, err = readRun(tx.QueryRow("SELECT "+runColumns+" FROM runs WHERE session=? ORDER BY rowid DESC LIMIT 1", sessionID))
+		if err != nil {
+			if errors.Is(err, app.ErrNotFound) {
+				return app.InputError("no conversation history to compact")
+			}
+			return err
+		}
+		err = tx.QueryRow("SELECT through_seq,summary,focus FROM checkpoints WHERE session=?", sessionID).
+			Scan(&cp.Through, &cp.Summary, &cp.Focus)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		history, err = list(tx, "SELECT seq,body FROM messages WHERE session=? AND seq>? ORDER BY seq", readEntry, sessionID, cp.Through)
+		return err
+	})
+	return latest, cp, history, err
+}
+
+func (s *Store) CompactSession(sessionID string, r app.Run, cp agent.Checkpoint, stats agent.CompactStats) (app.Compaction, error) {
+	var out app.Compaction
+	err := s.tx(func(tx *sql.Tx) error {
+		var active int
+		if err := tx.QueryRow("SELECT count(*) FROM runs WHERE session=? AND state IN ('queued','running','waiting')", sessionID).Scan(&active); err != nil {
+			return err
+		}
+		if active > 0 {
+			return app.ErrConflict
+		}
+		var currentThrough int64
+		err := tx.QueryRow("SELECT through_seq FROM checkpoints WHERE session=?", sessionID).Scan(&currentThrough)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if currentThrough >= cp.Through {
+			return app.ErrConflict
+		}
+		if _, err := tx.Exec(
+			"INSERT INTO checkpoints(session,through_seq,summary,focus) VALUES(?,?,?,?) ON CONFLICT(session) DO UPDATE SET through_seq=excluded.through_seq,summary=excluded.summary,focus=excluded.focus",
+			sessionID, cp.Through, cp.Summary, cp.Focus,
+		); err != nil {
+			return err
+		}
+		payload := map[string]any{"through": cp.Through}
+		if stats.Reason != "" {
+			payload["reason"] = stats.Reason
+		}
+		if stats.Estimate > 0 {
+			payload["estimate"] = stats.Estimate
+		}
+		if stats.Budget > 0 {
+			payload["budget"] = stats.Budget
+		}
+		data, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		res, err := tx.Exec("INSERT INTO events(session,run,type,data) VALUES(?,?,?,?)", sessionID, r.ID, "context.compacted", string(data))
+		if err != nil {
+			return err
+		}
+		eventID, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		st := stats
+		out = app.Compaction{
+			Event:   eventID,
+			RunID:   r.ID,
+			Through: cp.Through,
+			Stats:   &st,
+		}
+		return nil
+	})
+	return out, err
 }

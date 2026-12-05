@@ -1,4 +1,4 @@
-import type {Approval, Event, Message, OutputChunk, Run, Snapshot, ToolLog, ToolOutput, ToolRecord} from './api.js';
+import type {Approval, Event, Message, OutputChunk, Run, RunUsage, Snapshot, ToolLog, ToolOutput, ToolRecord} from './api.js';
 
 function upsert<T extends {id:string}>(items:T[], item:T):T[] {
   const index = items.findIndex(candidate=>candidate.id===item.id);
@@ -36,6 +36,52 @@ export function pendingApproval(snapshot: Snapshot | undefined): Approval | unde
   return snapshot?.approvals?.find(item => item.runId === last.id && item.approve === undefined);
 }
 
+function formatCompactTokens(tokens: number): string {
+  if (tokens >= 1_000_000) return (tokens / 1_000_000).toFixed(1).replace(/\.0$/, '') + 'M';
+  if (tokens >= 1_000) return (tokens / 1_000).toFixed(1).replace(/\.0$/, '') + 'k';
+  return String(tokens);
+}
+
+export function formatUsageBadge(snapshot: Snapshot | undefined, fallbackContextWindow = 0): string {
+  if (!snapshot) return '';
+  let usage: RunUsage | undefined;
+  for (let i = snapshot.runs.length - 1; i >= 0; i--) {
+    if (snapshot.runs[i].usage) {
+      usage = snapshot.runs[i].usage;
+      break;
+    }
+  }
+  if (!usage) return '';
+  let lastAssistantSeq = 0;
+  for (let i = snapshot.messages.length - 1; i >= 0; i--) {
+    if (snapshot.messages[i].role === 'assistant') {
+      lastAssistantSeq = snapshot.messages[i].seq;
+      break;
+    }
+  }
+  let latestCompactionThrough = 0;
+  for (const item of snapshot.compactions ?? []) {
+    if (item.through > latestCompactionThrough) latestCompactionThrough = item.through;
+  }
+  const compactedLatest = latestCompactionThrough > 0 && lastAssistantSeq > 0 && latestCompactionThrough >= lastAssistantSeq;
+  const parts: string[] = [];
+  const lastIn = usage.lastInputTokens ?? 0;
+  const ctxWindow = usage.contextWindow || fallbackContextWindow;
+  if (compactedLatest) {
+    parts.push('已压缩');
+  } else if (lastIn > 0 && ctxWindow > 0) {
+    parts.push(Math.min(100, Math.round((lastIn / ctxWindow) * 100)) + '% ctx');
+  } else if (lastIn > 0) {
+    parts.push(formatCompactTokens(lastIn) + ' ctx');
+  }
+  if (lastIn > 0 && (usage.lastCacheReadTokens ?? 0) > 0) {
+    parts.push(Math.min(100, Math.round(((usage.lastCacheReadTokens ?? 0) / lastIn) * 100)) + '% cache');
+  } else if ((usage.inputTokens ?? 0) > 0 && (usage.cacheReadTokens ?? 0) > 0) {
+    parts.push(Math.min(100, Math.round(((usage.cacheReadTokens ?? 0) / (usage.inputTokens ?? 1)) * 100)) + '% cache');
+  }
+  return parts.join(' · ');
+}
+
 export function applySessionEvent(snapshot: Snapshot, event: Event): Snapshot {
   if (event.id<=snapshot.after) return snapshot;
   const next = {...snapshot,after:event.id};
@@ -67,11 +113,19 @@ export function applySessionEvent(snapshot: Snapshot, event: Event): Snapshot {
       break;
     }
     case 'context.compacted': {
-      const data = event.data as {through?: number};
+      const data = event.data as {through?: number; reason?: string; estimate?: number; budget?: number};
+      const stats = (data.reason || data.estimate || data.budget)
+        ? {reason: data.reason, estimate: data.estimate, budget: data.budget}
+        : undefined;
       next.compactions = [
         ...(snapshot.compactions ?? []),
-        {event: event.id, runId: event.runId ?? '', through: data.through ?? 0},
+        {event: event.id, runId: event.runId ?? '', through: data.through ?? 0, ...(stats ? {stats} : {})},
       ];
+      break;
+    }
+    case 'run.usage': {
+      const usage = event.data as RunUsage;
+      next.runs = snapshot.runs.map(run => run.id === event.runId ? {...run, usage} : run);
       break;
     }
     case 'run.queued':
