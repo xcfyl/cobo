@@ -77,11 +77,31 @@ func (m *model) responses(ctx context.Context, system string, history []agent.Me
 	for _, msg := range history {
 		switch msg.Role {
 		case "user":
-			input = append(input, map[string]any{
-				"type":    "message",
-				"role":    "user",
-				"content": msg.Text,
-			})
+			if len(msg.Attachments) > 0 {
+				parts := make([]map[string]any, 0, len(msg.Attachments)+1)
+				if msg.Text != "" {
+					parts = append(parts, map[string]any{"type": "input_text", "text": msg.Text})
+				}
+				for _, att := range msg.Attachments {
+					if att.Kind == "image" && att.MimeType != "" && att.Data != "" {
+						parts = append(parts, map[string]any{
+							"type":      "input_image",
+							"image_url": "data:" + att.MimeType + ";base64," + att.Data,
+						})
+					}
+				}
+				input = append(input, map[string]any{
+					"type":    "message",
+					"role":    "user",
+					"content": parts,
+				})
+			} else {
+				input = append(input, map[string]any{
+					"type":    "message",
+					"role":    "user",
+					"content": msg.Text,
+				})
+			}
 		case "assistant":
 			if msg.ReasoningEncrypted != "" {
 				summary := []map[string]any{}

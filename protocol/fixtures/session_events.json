@@ -58,7 +58,14 @@
       "data": {
         "seq": 1,
         "role": "user",
-        "text": "fix the bug"
+        "text": "fix the bug @main.go",
+        "attachments": [
+          {
+            "kind": "image",
+            "path": "screen.png",
+            "mimeType": "image/png"
+          }
+        ]
       }
     },
     {

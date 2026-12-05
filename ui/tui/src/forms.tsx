@@ -142,7 +142,7 @@ export function composerBoxRows(text: string, width: number): number {
 export type Draft = {text: string; position: number};
 export const commandMenuLimit = 5;
 
-export function Composer({submit, shortcuts, unsent, draft, change, menu, menuIndex, onMenuIndex, dismiss, width, focused}: {
+export function Composer({submit, shortcuts, unsent, draft, change, menu, menuIndex, onMenuIndex, dismiss, fileMenu = [], fileMenuIndex = 0, onFileMenuIndex, onPickFile, dismissFileMenu, width, focused}: {
   submit(input: string): Promise<boolean>;
   shortcuts(input: string, key: Key): boolean;
   unsent: string;
@@ -152,6 +152,11 @@ export function Composer({submit, shortcuts, unsent, draft, change, menu, menuIn
   menuIndex: number;
   onMenuIndex(index: number): void;
   dismiss(): void;
+  fileMenu?: string[];
+  fileMenuIndex?: number;
+  onFileMenuIndex?(index: number): void;
+  onPickFile?(path: string): void;
+  dismissFileMenu?(): void;
   width: number;
   focused: boolean;
 }) {
@@ -159,9 +164,12 @@ export function Composer({submit, shortcuts, unsent, draft, change, menu, menuIn
   const {text: value, position} = draft;
   const index = Math.min(menuIndex, Math.max(0, menu.length - 1));
   const first = Math.max(0, index - commandMenuLimit + 1);
+  const fileIndex = Math.min(fileMenuIndex, Math.max(0, fileMenu.length - 1));
+  const fileFirst = Math.max(0, fileIndex - commandMenuLimit + 1);
   function update(text: string, caret: number) {
     change({text, position: caret});
     onMenuIndex(0);
+    onFileMenuIndex?.(0);
   }
   useSafeInput((input, key) => {
     if (!waiting && focused && menu.length > 0) {
@@ -173,6 +181,17 @@ export function Composer({submit, shortcuts, unsent, draft, change, menu, menuIn
       if (key.tab) {
         const command = menu[index].name;
         update(command, command.length);
+        return;
+      }
+    }
+    if (!waiting && focused && menu.length === 0 && fileMenu.length > 0) {
+      if (key.escape) {dismissFileMenu?.(); return;}
+      if (key.upArrow || key.downArrow) {
+        onFileMenuIndex?.((fileIndex + (key.upArrow ? -1 : 1) + fileMenu.length) % fileMenu.length);
+        return;
+      }
+      if (key.tab || (key.return && !key.meta)) {
+        onPickFile?.(fileMenu[fileIndex]);
         return;
       }
     }
@@ -220,6 +239,12 @@ export function Composer({submit, shortcuts, unsent, draft, change, menu, menuIn
         {active ? '  ▸ ' : '    '}{item.name.padEnd(11)}<Text color={palette.muted}>{item.description}</Text>
       </Text>;
     })}
+    {menu.length === 0 && fileMenu.slice(fileFirst, fileFirst + commandMenuLimit).map((file, i) => {
+      const active = fileFirst + i === fileIndex;
+      return <Text key={file} wrap="truncate-end" color={active ? palette.accentBright : palette.secondary}>
+        {active ? '  ▸ ' : '    '}@{clean(file)}
+      </Text>;
+    })}
     <Box flexDirection="column" height={2 + rows.length} borderStyle="round" borderColor={borderColor} paddingX={1}>
       {rows.map((row, idx) => <Box key={idx}>
         <Text color={promptColor}>{idx === 0 ? '› ' : '  '}</Text>
@@ -228,7 +253,7 @@ export function Composer({submit, shortcuts, unsent, draft, change, menu, menuIn
               {row.before}
               <Text inverse>{row.cursor}</Text>
               {row.after}
-              {placeholder && <Text color={palette.muted}>输入任务，或 / 查看命令…</Text>}
+              {placeholder && <Text color={palette.muted}>输入任务，@ 引用文件或图片，/ 查看命令…</Text>}
             </Text>
           : <Text wrap="truncate-end">{row.before || ' '}</Text>}
       </Box>)}

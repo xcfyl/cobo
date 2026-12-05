@@ -40,7 +40,7 @@ func TestMigrateRetainsHistoryAndReopensCommandOutput(t *testing.T) {
 		len(oldSnap.Tools) != 1 || oldSnap.Tools[0].Execution != nil {
 		t.Fatalf("migrated snapshot: %+v (%v)", oldSnap, err)
 	}
-	r, err := store.Submit("s", "b", "new", app.Profile{})
+	r, err := store.Submit("s", "b", "new", nil, app.Profile{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestSnapshotIncludesCompactionEvents(t *testing.T) {
 	if err := store.Create(app.Session{ID: "s", Workspace: t.TempDir()}); err != nil {
 		t.Fatal(err)
 	}
-	r, err := store.Submit("s", "one", "compact", app.Profile{Name: "model"})
+	r, err := store.Submit("s", "one", "compact", nil, app.Profile{Name: "model"})
 	if err != nil {
 		t.Fatal(err)
 	}

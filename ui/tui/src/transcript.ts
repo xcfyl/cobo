@@ -74,7 +74,11 @@ export function buildTranscript(
     flush(message.seq);
     if (message.role === 'user') turn++;
     if (message.role !== 'user' && message.role !== 'assistant') continue;
-    if (message.text.trim()) blocks.push({kind: message.role, id: 'message:' + message.seq, text: message.text, seq: message.seq});
+    const attachmentLabels = (message.attachments ?? [])
+      .map(att => `[图片: ${clean(att.path || att.mimeType)}]`)
+      .join(' ');
+    const displayText = [message.text.trim(), attachmentLabels].filter(Boolean).join('\n');
+    if (displayText) blocks.push({kind: message.role, id: 'message:' + message.seq, text: displayText, seq: message.seq});
     if (message.role === 'assistant' && message.reasoning?.trim()) {
       (group?.entries ?? reasoning).push({kind: 'reasoning', id: 'reasoning:' + message.seq, text: message.reasoning, seq: message.seq});
     }
@@ -145,6 +149,28 @@ export function describeTool(call: Call): string {
         (typeof args.path === 'string' && args.path !== '.' ? ' · ' + clean(args.path) : '');
     case 'edit_file':
       return (args.create ? '新建 ' : '修改 ') + clean(String(args.path ?? '文件'));
+    case 'apply_patch': {
+      const files = Array.isArray(args.files)
+        ? args.files
+            .map(item => (item && typeof item === 'object' && typeof (item as Record<string, unknown>).path === 'string')
+              ? clean((item as Record<string, unknown>).path as string) : '')
+            .filter(Boolean)
+        : [];
+      const preview = files.slice(0, 3).join(', ') + (files.length > 3 ? '…' : '');
+      return `批量补丁 ${files.length} 个文件${preview ? ' · ' + preview : ''}`;
+    }
+    case 'start_terminal':
+      if (typeof args.program === 'string') return '启动终端 ' + [
+        quote(args.program),
+        ...(Array.isArray(args.args) ? args.args.filter((arg): arg is string => typeof arg === 'string').map(quote) : []),
+      ].join(' ');
+      return '启动终端';
+    case 'read_terminal':
+      return '读取终端输出' + (typeof args.id === 'string' ? ' · ' + clean(args.id) : '');
+    case 'write_terminal':
+      return '向终端写入' + (typeof args.id === 'string' ? ' · ' + clean(args.id) : '');
+    case 'close_terminal':
+      return '关闭终端' + (typeof args.id === 'string' ? ' · ' + clean(args.id) : '');
     case 'git_diff':
       return '查看 Git diff';
     case 'read_skill':

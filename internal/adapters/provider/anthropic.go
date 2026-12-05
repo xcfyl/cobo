@@ -62,6 +62,18 @@ func (m *model) anthropic(ctx context.Context, system string, history []agent.Me
 			if msg.Reasoning != "" && msg.ReasoningSignature != "" {
 				blocks = append(blocks, map[string]any{"type": "thinking", "thinking": msg.Reasoning, "signature": msg.ReasoningSignature})
 			}
+			for _, att := range msg.Attachments {
+				if att.Kind == "image" && att.MimeType != "" && att.Data != "" {
+					blocks = append(blocks, map[string]any{
+						"type": "image",
+						"source": map[string]any{
+							"type":       "base64",
+							"media_type": att.MimeType,
+							"data":       att.Data,
+						},
+					})
+				}
+			}
 			if msg.Text != "" {
 				blocks = append(blocks, map[string]any{"type": "text", "text": msg.Text})
 			}

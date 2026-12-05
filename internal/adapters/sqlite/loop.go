@@ -80,7 +80,7 @@ func (s *Store) SaveTools(runID string, snapshot app.ToolSnapshot) error {
 	return err
 }
 
-func (s *Store) AddInput(runID, submission, text string) (app.RunInput, error) {
+func (s *Store) AddInput(runID, submission, text string, attachments []agent.Attachment) (app.RunInput, error) {
 	var out app.RunInput
 	err := s.tx(func(tx *sql.Tx) error {
 		r, err := readRun(tx.QueryRow("SELECT "+runColumns+" FROM runs WHERE id=?", runID))
@@ -88,9 +88,13 @@ func (s *Store) AddInput(runID, submission, text string) (app.RunInput, error) {
 			return err
 		}
 		var existing app.RunInput
-		err = tx.QueryRow("SELECT id,text,coalesce(seq,0) FROM run_inputs WHERE run=? AND submission=?", runID, submission).
-			Scan(&existing.ID, &existing.Text, &existing.Seq)
+		var attRaw string
+		err = tx.QueryRow("SELECT id,text,attachments,coalesce(seq,0) FROM run_inputs WHERE run=? AND submission=?", runID, submission).
+			Scan(&existing.ID, &existing.Text, &attRaw, &existing.Seq)
 		if err == nil {
+			if attRaw != "" {
+				_ = json.Unmarshal([]byte(attRaw), &existing.Attachments)
+			}
 			existing.RunID, existing.Submission = runID, submission
 			out = existing
 			return nil
@@ -101,7 +105,15 @@ func (s *Store) AddInput(runID, submission, text string) (app.RunInput, error) {
 		if r.State != "queued" && r.State != "running" && r.State != "waiting" {
 			return app.ErrConflict
 		}
-		res, err := tx.Exec("INSERT INTO run_inputs(run,submission,text) VALUES(?,?,?)", runID, submission, text)
+		encodedAtt := ""
+		if len(attachments) > 0 {
+			raw, err := json.Marshal(attachments)
+			if err != nil {
+				return err
+			}
+			encodedAtt = string(raw)
+		}
+		res, err := tx.Exec("INSERT INTO run_inputs(run,submission,text,attachments) VALUES(?,?,?,?)", runID, submission, text, encodedAtt)
 		if err != nil {
 			return err
 		}
@@ -109,7 +121,7 @@ func (s *Store) AddInput(runID, submission, text string) (app.RunInput, error) {
 		if err != nil {
 			return err
 		}
-		out = app.RunInput{ID: id, RunID: runID, Submission: submission, Text: text}
+		out = app.RunInput{ID: id, RunID: runID, Submission: submission, Text: text, Attachments: attachments}
 		return event(tx, r, "input.accepted", out)
 	})
 	return out, err
@@ -119,12 +131,13 @@ func (s *Store) TakeInputs(r app.Run) ([]agent.Entry, error) {
 	var entries []agent.Entry
 	err := s.tx(func(tx *sql.Tx) error {
 		type pending struct {
-			id   int64
-			text string
+			id          int64
+			text        string
+			attachments string
 		}
-		items, err := list(tx, "SELECT id,text FROM run_inputs WHERE run=? AND seq IS NULL ORDER BY id", func(row scan) (pending, error) {
+		items, err := list(tx, "SELECT id,text,attachments FROM run_inputs WHERE run=? AND seq IS NULL ORDER BY id", func(row scan) (pending, error) {
 			var p pending
-			return p, row.Scan(&p.id, &p.text)
+			return p, row.Scan(&p.id, &p.text, &p.attachments)
 		}, r.ID)
 		if err != nil || len(items) == 0 {
 			return err
@@ -132,6 +145,11 @@ func (s *Store) TakeInputs(r app.Run) ([]agent.Entry, error) {
 		entries = make([]agent.Entry, 0, len(items))
 		for _, item := range items {
 			msg := agent.Message{Role: "user", Text: item.text}
+			if item.attachments != "" {
+				if err := json.Unmarshal([]byte(item.attachments), &msg.Attachments); err != nil {
+					return err
+				}
+			}
 			seq, err := appendMessage(tx, r, msg)
 			if err != nil {
 				return err

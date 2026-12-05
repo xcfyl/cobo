@@ -27,7 +27,7 @@ func openTestStore(t *testing.T) (*Store, string, string) {
 
 func TestApprovalIdempotencyAndCancelWaiting(t *testing.T) {
 	store, _, _ := openTestStore(t)
-	r, err := store.Submit("s1", "sub-1", "do work", app.Profile{Name: "m"})
+	r, err := store.Submit("s1", "sub-1", "do work", nil, app.Profile{Name: "m"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +47,7 @@ func TestApprovalIdempotencyAndCancelWaiting(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A waiting run still blocks concurrent runs in the same session.
-	if _, err := store.Submit("s1", "sub-2", "another", app.Profile{Name: "m"}); !errors.Is(err, app.ErrConflict) {
+	if _, err := store.Submit("s1", "sub-2", "another", nil, app.Profile{Name: "m"}); !errors.Is(err, app.ErrConflict) {
 		t.Fatalf("expected ErrConflict while waiting, got %v", err)
 	}
 
@@ -93,19 +93,19 @@ func TestApprovalIdempotencyAndCancelWaiting(t *testing.T) {
 
 func TestFollowUpInputAndFinishRace(t *testing.T) {
 	store, _, _ := openTestStore(t)
-	r, err := store.Submit("s1", "sub-1", "initial", app.Profile{Name: "m"})
+	r, err := store.Submit("s1", "sub-1", "initial", nil, app.Profile{Name: "m"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.Claim(); err != nil {
 		t.Fatal(err)
 	}
-	in1, err := store.AddInput(r.ID, "in-1", "also check edge cases")
+	in1, err := store.AddInput(r.ID, "in-1", "also check edge cases", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Duplicate submissionId returns the same input idempotently.
-	inDup, err := store.AddInput(r.ID, "in-1", "different text")
+	inDup, err := store.AddInput(r.ID, "in-1", "different text", nil)
 	if err != nil || inDup.ID != in1.ID || inDup.Text != "also check edge cases" {
 		t.Fatalf("idempotent AddInput = %+v, %v", inDup, err)
 	}
@@ -132,14 +132,14 @@ func TestFollowUpInputAndFinishRace(t *testing.T) {
 		t.Fatalf("expected completed run, got %+v (%v)", done, err)
 	}
 	// Adding follow-up input to a finished run must return ErrConflict.
-	if _, err := store.AddInput(r.ID, "in-2", "too late"); !errors.Is(err, app.ErrConflict) {
+	if _, err := store.AddInput(r.ID, "in-2", "too late", nil); !errors.Is(err, app.ErrConflict) {
 		t.Fatalf("expected ErrConflict after finish, got %v", err)
 	}
 }
 
 func TestRunUsageAccumulatesAndEmitsEvents(t *testing.T) {
 	store, _, _ := openTestStore(t)
-	r, err := store.Submit("s1", "sub-usage", "check usage", app.Profile{Name: "anthropic", Model: "claude", Context: 64000, Output: 4096})
+	r, err := store.Submit("s1", "sub-usage", "check usage", nil, app.Profile{Name: "anthropic", Model: "claude", Context: 64000, Output: 4096})
 	if err != nil {
 		t.Fatal(err)
 	}

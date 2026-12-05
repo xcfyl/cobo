@@ -3,24 +3,32 @@ package workspace
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"cobo.local/agent/internal/agent"
 )
 
+type fileStamp struct {
+	hash [32]byte
+	size int64
+}
+
 // Workspace scopes file and command operations to one directory opened via os.Root.
 type Workspace struct {
-	root *os.Root
-	dir  string
+	root       *os.Root
+	dir        string
+	stampMu    sync.Mutex
+	readStamps map[string]fileStamp
 }
 
 func Open(dir string) (*Workspace, error) {
@@ -28,7 +36,35 @@ func Open(dir string) (*Workspace, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Workspace{root: root, dir: dir}, nil
+	return &Workspace{root: root, dir: dir, readStamps: make(map[string]fileStamp)}, nil
+}
+
+func (w *Workspace) recordStamp(clean string, data []byte) {
+	w.stampMu.Lock()
+	defer w.stampMu.Unlock()
+	if w.readStamps == nil {
+		w.readStamps = make(map[string]fileStamp)
+	}
+	w.readStamps[clean] = fileStamp{hash: sha256.Sum256(data), size: int64(len(data))}
+}
+
+func (w *Workspace) clearStamp(clean string) {
+	w.stampMu.Lock()
+	defer w.stampMu.Unlock()
+	delete(w.readStamps, clean)
+}
+
+func (w *Workspace) checkStale(clean string, current []byte) error {
+	w.stampMu.Lock()
+	stamp, ok := w.readStamps[clean]
+	w.stampMu.Unlock()
+	if !ok {
+		return nil
+	}
+	if sha256.Sum256(current) != stamp.hash || int64(len(current)) != stamp.size {
+		return fmt.Errorf("stale read: %s was modified externally since it was last read; call read_file to inspect the latest contents before editing", clean)
+	}
+	return nil
 }
 
 func (w *Workspace) Close() error   { return w.root.Close() }
@@ -75,13 +111,18 @@ func (w *Workspace) Read(name string, maxBytes int64) ([]byte, error) {
 }
 
 func (w *Workspace) ReadLines(name string, start, end int) (string, error) {
-	data, err := w.Read(name, 1<<20)
+	clean, err := CleanPath(name)
+	if err != nil {
+		return "", err
+	}
+	data, err := w.Read(clean, 1<<20)
 	if err != nil {
 		return "", err
 	}
 	if bytes.Contains(data, []byte{0}) {
 		return "", errors.New("file is not text")
 	}
+	w.recordStamp(clean, data)
 	lines := strings.Split(string(data), "\n")
 	start = max(1, start)
 	if end == 0 {
@@ -144,71 +185,7 @@ func (w *Workspace) ListFiles(ctx context.Context, dir string) (string, error) {
 }
 
 func (w *Workspace) Search(ctx context.Context, dir, pattern string) (string, error) {
-	if dir == "" {
-		dir = "."
-	}
-	clean, err := CleanPath(dir)
-	if err != nil {
-		return "", err
-	}
-	if pattern == "" {
-		return "", errors.New("provide a search pattern")
-	}
-	compiled, err := regexp.Compile(pattern)
-	if err != nil {
-		return "", err
-	}
-	var out strings.Builder
-	count, visited := 0, 0
-	err = fs.WalkDir(w.root.FS(), filepath.ToSlash(clean), func(name string, e fs.DirEntry, err error) error {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if err != nil {
-			if name == clean {
-				return err
-			}
-			return nil
-		}
-		visited++
-		if visited > 10000 || count >= 100 || out.Len() > 20000 {
-			return fs.SkipAll
-		}
-		if e.IsDir() {
-			switch e.Name() {
-			case ".git", "node_modules", ".venv", "vendor", "dist", "target":
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if !e.Type().IsRegular() {
-			return nil
-		}
-		data, err := w.Read(name, 512<<10)
-		if err != nil || bytes.Contains(data, []byte{0}) {
-			return nil
-		}
-		for i, line := range strings.Split(string(data), "\n") {
-			if compiled.MatchString(line) {
-				if len(line) > 500 {
-					line = strings.ToValidUTF8(line[:500], "") + "…"
-				}
-				fmt.Fprintf(&out, "%s:%d: %s\n", name, i+1, line)
-				count++
-				if count >= 100 || out.Len() > 20000 {
-					return fs.SkipAll
-				}
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return "", err
-	}
-	if out.Len() == 0 {
-		return "No matching lines.", nil
-	}
-	return out.String(), nil
+	return w.SearchWithOptions(ctx, SearchOptions{Path: dir, Pattern: pattern})
 }
 
 func (w *Workspace) Edit(ctx context.Context, name, old, replacement string, create bool) (string, error) {
@@ -238,6 +215,9 @@ func (w *Workspace) Edit(ctx context.Context, name, old, replacement string, cre
 		perm = info.Mode().Perm()
 		before, err = w.Read(name, 1<<20)
 		if err != nil {
+			return "", err
+		}
+		if err := w.checkStale(name, before); err != nil {
 			return "", err
 		}
 		if bytes.Count(before, []byte(old)) != 1 {
@@ -280,6 +260,7 @@ func (w *Workspace) Edit(ctx context.Context, name, old, replacement string, cre
 			return "", err
 		}
 	}
+	w.recordStamp(name, []byte(replacement))
 	return "Updated " + name, nil
 }
 

@@ -311,3 +311,67 @@ func TestPromptCachingAndNormalizedUsage(t *testing.T) {
 		}
 	})
 }
+
+func TestMultimodalImageEncodingAcrossThreeProtocols(t *testing.T) {
+	att := agent.Attachment{Kind: "image", Path: "screen.png", MimeType: "image/png", Data: "iVBORw0KGgo="}
+	history := []agent.Message{{Role: "user", Text: "diagnose this UI", Attachments: []agent.Attachment{att}}}
+
+	cases := []struct {
+		name     string
+		protocol string
+		url      string
+		want     []string
+		reply    string
+	}{
+		{
+			name:     "anthropic",
+			protocol: "anthropic",
+			url:      "https://api.anthropic.com",
+			want:     []string{`"type":"image"`, `"media_type":"image/png"`, `"data":"iVBORw0KGgo="`},
+			reply:    `{"type":"message","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}`,
+		},
+		{
+			name:     "chat-completions",
+			protocol: "chat-completions",
+			url:      "https://api.openai.com/v1",
+			want:     []string{`"type":"image_url"`, `"url":"data:image/png;base64,iVBORw0KGgo="`},
+			reply:    `{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}`,
+		},
+		{
+			name:     "responses",
+			protocol: "responses",
+			url:      "https://api.openai.com/v1",
+			want:     []string{`"type":"input_image"`, `"image_url":"data:image/png;base64,iVBORw0KGgo="`},
+			reply:    `{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotBody string
+			transport := transportFunc(func(r *http.Request) (*http.Response, error) {
+				raw, _ := io.ReadAll(r.Body)
+				gotBody = string(raw)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(tc.reply)),
+				}, nil
+			})
+			factory := Factory{client: &http.Client{Transport: transport}}
+			m, err := factory.New(app.Profile{Protocol: tc.protocol, URL: tc.url, Model: "vision-1", Output: 1024}, "key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			reply, err := m.Generate(context.Background(), "sys", history, nil, nil)
+			if err != nil || reply.Text != "ok" {
+				t.Fatalf("reply=%+v err=%v", reply, err)
+			}
+			for _, needle := range tc.want {
+				if !strings.Contains(gotBody, needle) {
+					t.Fatalf("%s request missing %s:\n%s", tc.name, needle, gotBody)
+				}
+			}
+		})
+	}
+}

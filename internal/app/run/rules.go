@@ -61,7 +61,7 @@ var shellLikePrograms = map[string]bool{
 // "run_command:git status"). Shell wrappers fall back to "run_command" so they
 // never silently generalize to arbitrary scripts.
 func SuggestedRule(tool string, args json.RawMessage) string {
-	if tool != "run_command" {
+	if tool != "run_command" && tool != "start_terminal" {
 		return tool
 	}
 	var parsed struct {
@@ -81,50 +81,52 @@ func SuggestedRule(tool string, args json.RawMessage) string {
 	if len(parsed.Args) > 0 {
 		sub := strings.TrimSpace(parsed.Args[0])
 		if sub != "" && !strings.HasPrefix(sub, "-") && !strings.ContainsAny(sub, " \t\n\r/") {
-			return "run_command:" + prog + " " + sub
+			return tool + ":" + prog + " " + sub
 		}
 	}
-	return "run_command:" + prog
+	return tool + ":" + prog
 }
 
 // MatchesRule reports whether rule matches the tool call in ch.
 // Supported forms:
-//   - tool name (e.g. "edit_file", "run_command")
+//   - tool name (e.g. "edit_file", "run_command", "start_terminal")
 //   - effect class ("writes", "external")
-//   - command prefix ("run_command:<program>" or "run_command:<program> <arg1> ...")
+//   - command prefix ("run_command:<program> ..." or "start_terminal:<program> ...")
 func MatchesRule(rule string, ch agent.Check) bool {
 	rule = strings.TrimSpace(rule)
 	if rule == "" {
 		return false
 	}
-	if prefix, ok := strings.CutPrefix(rule, "run_command:"); ok {
-		if ch.Call.Name != "run_command" {
-			return false
-		}
-		tokens := strings.Fields(prefix)
-		if len(tokens) == 0 {
-			return false
-		}
-		var parsed struct {
-			Program string   `json:"program"`
-			Args    []string `json:"args"`
-		}
-		if err := json.Unmarshal(ch.Call.Args, &parsed); err != nil {
-			return false
-		}
-		prog := strings.TrimSpace(parsed.Program)
-		if prog != tokens[0] && filepath.Base(prog) != tokens[0] {
-			return false
-		}
-		if len(parsed.Args) < len(tokens)-1 {
-			return false
-		}
-		for i, want := range tokens[1:] {
-			if parsed.Args[i] != want {
+	for _, cmdTool := range []string{"run_command", "start_terminal"} {
+		if prefix, ok := strings.CutPrefix(rule, cmdTool+":"); ok {
+			if ch.Call.Name != cmdTool {
 				return false
 			}
+			tokens := strings.Fields(prefix)
+			if len(tokens) == 0 {
+				return false
+			}
+			var parsed struct {
+				Program string   `json:"program"`
+				Args    []string `json:"args"`
+			}
+			if err := json.Unmarshal(ch.Call.Args, &parsed); err != nil {
+				return false
+			}
+			prog := strings.TrimSpace(parsed.Program)
+			if prog != tokens[0] && filepath.Base(prog) != tokens[0] {
+				return false
+			}
+			if len(parsed.Args) < len(tokens)-1 {
+				return false
+			}
+			for i, want := range tokens[1:] {
+				if parsed.Args[i] != want {
+					return false
+				}
+			}
+			return true
 		}
-		return true
 	}
 	switch strings.ToLower(rule) {
 	case "writes":

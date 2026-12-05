@@ -12,7 +12,8 @@ test('slash matching discovers commands without intercepting paths or ordinary p
   assert.deepEqual(matchCommands('/com').map(item=>item.name), ['/compact']);
   assert.deepEqual(matchCommands('/un').map(item=>item.name), ['/undo']);
   assert.deepEqual(matchCommands('/po').map(item=>item.name), ['/policy']);
-  assert.equal(matchCommands('/').length, 10);
+  assert.deepEqual(matchCommands('/at').map(item=>item.name), ['/attach']);
+  assert.equal(matchCommands('/').length, 11);
   assert.deepEqual(matchCommands('/usr/local/bin'), []);
   assert.deepEqual(matchCommands('查看 /model'), []);
 });

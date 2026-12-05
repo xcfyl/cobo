@@ -179,7 +179,7 @@ func TestRestartMarksAnUnconfirmedTool(t *testing.T) {
 	if err := store.Create(app.Session{ID: "session", Workspace: missingWorkspace}); err != nil {
 		t.Fatal(err)
 	}
-	r, err := store.Submit("session", "one", "edit a file", app.Profile{Name: "model"})
+	r, err := store.Submit("session", "one", "edit a file", nil, app.Profile{Name: "model"})
 	if err != nil {
 		t.Fatal(err)
 	}

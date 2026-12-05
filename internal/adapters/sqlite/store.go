@@ -80,6 +80,11 @@ CREATE TABLE undo_checkpoints (
 CREATE INDEX undo_session_active ON undo_checkpoints(session, id) WHERE undone = 0;
 PRAGMA user_version=5;`
 
+const m3Migration = `
+ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE run_inputs ADD COLUMN attachments TEXT NOT NULL DEFAULT '';
+PRAGMA user_version=6;`
+
 func Open(path string) (*Store, error) {
 	uri := (&url.URL{Scheme: "file", Path: path, RawQuery: "_foreign_keys=on&_journal_mode=WAL&_busy_timeout=5000&_synchronous=FULL"}).String()
 	db, err := sql.Open("sqlite3", uri)
@@ -115,9 +120,14 @@ func Open(path string) (*Store, error) {
 			}
 			fallthrough
 		case 4:
-			_, err := tx.Exec(safetyMigration)
-			return err
+			if _, err := tx.Exec(safetyMigration); err != nil {
+				return err
+			}
+			fallthrough
 		case 5:
+			_, err := tx.Exec(m3Migration)
+			return err
+		case 6:
 			return nil
 		default:
 			return fmt.Errorf("unsupported database version %d", version)
@@ -172,24 +182,51 @@ func list[T any](q querier, query string, f func(scan) (T, error), args ...any) 
 	return out, rows.Err()
 }
 
-const sessionColumns = "id,title,workspace,profile,mode,created"
+const sessionColumns = "id,title,workspace,profile,mode,archived,created"
 
 func readSession(row scan) (app.Session, error) {
 	var x app.Session
-	err := row.Scan(&x.ID, &x.Title, &x.Workspace, &x.ProfileID, &x.Mode, &x.Created)
-	if err == nil && x.Mode == "" {
-		x.Mode = "workspace-write"
+	var archived int
+	err := row.Scan(&x.ID, &x.Title, &x.Workspace, &x.ProfileID, &x.Mode, &archived, &x.Created)
+	if err == nil {
+		if x.Mode == "" {
+			x.Mode = "workspace-write"
+		}
+		x.Archived = archived != 0
 	}
 	return x, missing(err)
 }
-func (s *Store) Sessions() ([]app.Session, error) {
-	return list(s.db, "SELECT "+sessionColumns+" FROM sessions ORDER BY rowid DESC", readSession)
+func (s *Store) Sessions(filter app.SessionListFilter) ([]app.Session, error) {
+	var where []string
+	var args []any
+	switch filter.Archived {
+	case "", "false":
+		where = append(where, "archived=0")
+	case "true":
+		where = append(where, "archived=1")
+	case "all":
+	}
+	if filter.Query != "" {
+		like := "%" + strings.ToLower(filter.Query) + "%"
+		where = append(where, "(lower(title) LIKE ? OR lower(workspace) LIKE ?)")
+		args = append(args, like, like)
+	}
+	query := "SELECT " + sessionColumns + " FROM sessions"
+	if len(where) > 0 {
+		query += " WHERE " + strings.Join(where, " AND ")
+	}
+	query += " ORDER BY rowid DESC"
+	return list(s.db, query, readSession, args...)
 }
 func (s *Store) Create(x app.Session) error {
 	if x.Mode == "" {
 		x.Mode = "workspace-write"
 	}
-	_, err := s.db.Exec("INSERT INTO sessions(id,title,workspace,profile,mode) VALUES(?,?,?,?,?)", x.ID, x.Title, x.Workspace, x.ProfileID, x.Mode)
+	archived := 0
+	if x.Archived {
+		archived = 1
+	}
+	_, err := s.db.Exec("INSERT INTO sessions(id,title,workspace,profile,mode,archived) VALUES(?,?,?,?,?,?)", x.ID, x.Title, x.Workspace, x.ProfileID, x.Mode, archived)
 	return err
 }
 func (s *Store) Session(id string) (app.Session, error) {
@@ -217,6 +254,24 @@ func (s *Store) SelectMode(id, mode string) error {
 	}
 	return err
 }
+func (s *Store) UpdateSession(id string, title *string, archived *bool) (app.Session, error) {
+	var sets []string
+	var args []any
+	if title != nil {
+		sets = append(sets, "title=?")
+		args = append(args, *title)
+	}
+	if archived != nil {
+		val := 0
+		if *archived {
+			val = 1
+		}
+		sets = append(sets, "archived=?")
+		args = append(args, val)
+	}
+	args = append(args, id)
+	return readSession(s.db.QueryRow("UPDATE sessions SET "+strings.Join(sets, ",")+" WHERE id=? RETURNING "+sessionColumns, args...))
+}
 
 const runColumns = "id,session,state,error,provider,model,created,started,finished,usage"
 
@@ -242,7 +297,7 @@ func readRun(row scan) (app.Run, error) {
 func (s *Store) Run(id string) (app.Run, error) {
 	return readRun(s.db.QueryRow("SELECT "+runColumns+" FROM runs WHERE id=?", id))
 }
-func (s *Store) Submit(session, submission, input string, p app.Profile) (app.Run, error) {
+func (s *Store) Submit(session, submission, input string, attachments []agent.Attachment, p app.Profile) (app.Run, error) {
 	var r app.Run
 	err := s.tx(func(tx *sql.Tx) error {
 		var err error
@@ -272,7 +327,7 @@ func (s *Store) Submit(session, submission, input string, p app.Profile) (app.Ru
 		if err := tx.QueryRow("SELECT created FROM runs WHERE id=?", r.ID).Scan(&r.Created); err != nil {
 			return err
 		}
-		if _, err = appendMessage(tx, r, agent.Message{Role: "user", Text: input}); err != nil {
+		if _, err = appendMessage(tx, r, agent.Message{Role: "user", Text: input, Attachments: attachments}); err != nil {
 			return err
 		}
 		return event(tx, r, "run.queued", r)

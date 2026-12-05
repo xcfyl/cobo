@@ -15,10 +15,21 @@ func limit(text string, n int) string {
 }
 
 func size(messages []Message) int {
-	data, _ := json.Marshal(messages)
+	// Estimate image attachments at ~1200 tokens each rather than counting raw
+	// base64 payload bytes as text tokens.
+	imageTokens := 0
+	stripped := make([]Message, len(messages))
+	for i, m := range messages {
+		stripped[i] = m
+		if len(m.Attachments) > 0 {
+			imageTokens += len(m.Attachments) * 1200
+			stripped[i].Attachments = nil
+		}
+	}
+	data, _ := json.Marshal(stripped)
 	// Conservative for common source and multilingual text. Loop calibrates the
 	// budget with the token usage reported by the provider.
-	return len(data)/2 + len(messages)*8
+	return len(data)/2 + len(messages)*8 + imageTokens
 }
 
 func headSize(system string, specs []Spec) int {
@@ -86,6 +97,13 @@ func CompactNow(ctx context.Context, model Model, system string, specs []Spec, h
 			latestUser = i
 		}
 		fmt.Fprintf(&condensed, "%s: %s\n", e.Role, limit(e.Text, 2500))
+		for _, att := range e.Attachments {
+			label := att.Path
+			if label == "" {
+				label = att.MimeType
+			}
+			fmt.Fprintf(&condensed, "[attached %s: %s]\n", att.Kind, label)
+		}
 		for _, call := range e.Calls {
 			fmt.Fprintf(&condensed, "tool %s: %s\n", call.Name, limit(string(call.Args), 400))
 		}
@@ -167,6 +185,13 @@ func prepare(ctx context.Context, model Model, system string, specs []Spec, hist
 			continue
 		}
 		fmt.Fprintf(&condensed, "%s: %s\n", e.Role, limit(e.Text, 2500))
+		for _, att := range e.Attachments {
+			label := att.Path
+			if label == "" {
+				label = att.MimeType
+			}
+			fmt.Fprintf(&condensed, "[attached %s: %s]\n", att.Kind, label)
+		}
 		for _, call := range e.Calls {
 			fmt.Fprintf(&condensed, "tool %s: %s\n", call.Name, limit(string(call.Args), 400))
 		}

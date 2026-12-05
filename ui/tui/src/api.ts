@@ -57,7 +57,10 @@ export type Profiles = {profiles: Profile[]; defaultId: string};
 export type SessionMode = 'read-only' | 'workspace-write' | 'full-access';
 export type Session = {
   id: string; title: string; workspace: string; profileId: string;
-  mode?: SessionMode; created: string;
+  mode?: SessionMode; archived?: boolean; created: string;
+};
+export type Attachment = {
+  kind: string; path?: string; mimeType: string; data?: string;
 };
 export type Usage = {
   inputTokens?: number;
@@ -79,6 +82,7 @@ export type Call = {id: string; name: string; args: unknown};
 export type Message = {
   seq: number; role: string; text: string; reasoning?: string; reasoningSignature?: string;
   reasoningEncrypted?: string; calls?: Call[]; callId?: string; failed?: boolean; usage?: Usage;
+  attachments?: Attachment[];
 };
 export type OutputChunk = {stream: 'stdout' | 'stderr'; text: string};
 export type Execution = {

@@ -145,7 +145,7 @@ func TestRestartRecoveryAcrossThreeBoundaries(t *testing.T) {
 		if err := store.Create(app.Session{ID: "s1", Workspace: ws}); err != nil {
 			t.Fatal(err)
 		}
-		r, err := store.Submit("s1", "sub-1", "update note", app.Profile{
+		r, err := store.Submit("s1", "sub-1", "update note", nil, app.Profile{
 			Name: "p", Protocol: "chat-completions", URL: cloud.URL, Model: "m", Context: 16384, Output: 1024,
 		})
 		if err != nil {
@@ -203,7 +203,7 @@ func TestRestartRecoveryAcrossThreeBoundaries(t *testing.T) {
 		if err := store.Create(app.Session{ID: "s1", Workspace: ws}); err != nil {
 			t.Fatal(err)
 		}
-		r, err := store.Submit("s1", "sub-1", "multi", app.Profile{
+		r, err := store.Submit("s1", "sub-1", "multi", nil, app.Profile{
 			Name: "p", Protocol: "chat-completions", URL: cloud.URL, Model: "m", Context: 16384, Output: 1024,
 		})
 		if err != nil {

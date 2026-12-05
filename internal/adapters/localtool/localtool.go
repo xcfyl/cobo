@@ -96,15 +96,23 @@ func (t commandTool) Run(ctx context.Context, inv agent.Invocation) (agent.Resul
 }
 
 // Core returns the built-in local workspace tools.
-func Core(w *workspace.Workspace, cmdOpts workspace.CommandOptions) []agent.Tool {
-	return []agent.Tool{
+func Core(w *workspace.Workspace, cmdOpts workspace.CommandOptions, terms *workspace.TerminalManager) []agent.Tool {
+	tools := []agent.Tool{
 		define("list_files", agent.ReadOnly, "List files and directories relative to the workspace.", `{"path":{"type":"string","description":"Directory relative to workspace, defaults to ."}}`, `[]`,
 			func(ctx context.Context, a struct{ Path string }) (string, error) {
 				return w.ListFiles(ctx, a.Path)
 			}),
-		define("search", agent.ReadOnly, "Search text in the current workspace with a Go regular expression.", `{"pattern":{"type":"string"},"path":{"type":"string","description":"Directory relative to workspace, defaults to ."}}`, `["pattern"]`,
-			func(ctx context.Context, a struct{ Pattern, Path string }) (string, error) {
-				return w.Search(ctx, a.Path, a.Pattern)
+		define("search", agent.ReadOnly, "Search text in the current workspace with a regular expression, respecting .gitignore and optional glob/context filters.", `{"pattern":{"type":"string"},"path":{"type":"string","description":"Directory relative to workspace, defaults to ."},"glob":{"type":"string","description":"Optional file glob filter such as *.go or **/*.ts"},"context":{"type":"integer","minimum":0,"maximum":5,"description":"Optional surrounding context lines"}}`, `["pattern"]`,
+			func(ctx context.Context, a struct {
+				Pattern, Path, Glob string
+				Context             int
+			}) (string, error) {
+				return w.SearchWithOptions(ctx, workspace.SearchOptions{
+					Path:    a.Path,
+					Pattern: a.Pattern,
+					Glob:    a.Glob,
+					Context: a.Context,
+				})
 			}),
 		define("read_file", agent.ReadOnly, "Read lines of a text file relative to the workspace.", `{"path":{"type":"string"},"start":{"type":"integer","minimum":1},"end":{"type":"integer","minimum":1}}`, `["path"]`,
 			func(_ context.Context, a struct {
@@ -120,10 +128,66 @@ func Core(w *workspace.Workspace, cmdOpts workspace.CommandOptions) []agent.Tool
 			}) (string, error) {
 				return w.Edit(ctx, a.Path, a.Old, a.New, a.Create)
 			}),
+		define("apply_patch", agent.Writes, "Apply multiple exact hunk replacements, file creations, or deletions across one or more workspace files in a single call.", `{"files":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"path":{"type":"string"},"create":{"type":"boolean"},"delete":{"type":"boolean"},"content":{"type":"string"},"hunks":{"type":"array","items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"],"additionalProperties":false}}},"required":["path"],"additionalProperties":false}}}`, `["files"]`,
+			func(ctx context.Context, a struct {
+				Files []workspace.FilePatch `json:"files"`
+			}) (string, error) {
+				return w.ApplyPatch(ctx, a.Files)
+			}),
 		commandTool{dir: w.Dir(), opts: cmdOpts},
 		define("git_diff", agent.ReadOnly, "Show changes and untracked file names in the selected workspace.", `{}`, `[]`,
 			func(ctx context.Context, _ struct{}) (string, error) { return workspace.Diff(ctx, w.Dir()) }),
 	}
+	if terms != nil {
+		marshalSnap := func(s workspace.TerminalSnapshot) (string, error) {
+			raw, err := json.Marshal(s)
+			return string(raw), err
+		}
+		tools = append(tools,
+			define("start_terminal", agent.External, "Start a persistent interactive PTY/background command session (for dev servers or interactive CLIs). All sessions are cleaned up automatically when the run finishes.", `{"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"cols":{"type":"integer","minimum":20,"maximum":400},"rows":{"type":"integer","minimum":5,"maximum":200}}`, `["program"]`,
+				func(ctx context.Context, a struct {
+					Program    string
+					Args       []string
+					Cols, Rows int
+				}) (string, error) {
+					snap, err := terms.Start(ctx, a.Program, a.Args, a.Cols, a.Rows)
+					if err != nil {
+						return "", err
+					}
+					return marshalSnap(snap)
+				}),
+			define("read_terminal", agent.ReadOnly, "Read incremental output and status from a running or exited terminal session.", `{"id":{"type":"string"},"waitMs":{"type":"integer","minimum":0,"maximum":5000}}`, `["id"]`,
+				func(ctx context.Context, a struct {
+					ID     string
+					WaitMs int
+				}) (string, error) {
+					snap, err := terms.Read(ctx, a.ID, a.WaitMs)
+					if err != nil {
+						return "", err
+					}
+					return marshalSnap(snap)
+				}),
+			define("write_terminal", agent.External, "Write input bytes (including newlines or control characters) to a running terminal session.", `{"id":{"type":"string"},"input":{"type":"string"}}`, `["id","input"]`,
+				func(ctx context.Context, a struct {
+					ID, Input string
+				}) (string, error) {
+					snap, err := terms.Write(ctx, a.ID, a.Input)
+					if err != nil {
+						return "", err
+					}
+					return marshalSnap(snap)
+				}),
+			define("close_terminal", agent.External, "Terminate and clean up a persistent terminal session and its child process group.", `{"id":{"type":"string"}}`, `["id"]`,
+				func(_ context.Context, a struct{ ID string }) (string, error) {
+					snap, err := terms.Close(a.ID)
+					if err != nil {
+						return "", err
+					}
+					return marshalSnap(snap)
+				}),
+		)
+	}
+	return tools
 }
 
 func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (app.Environment, error) {
@@ -135,10 +199,12 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 	if mode == "" {
 		mode = workspace.ModeWorkspaceWrite
 	}
-	all := Core(ws, workspace.CommandOptions{
+	cmdOpts := workspace.CommandOptions{
 		Sandbox:      mode,
 		AllowNetwork: opts.AllowNetwork,
-	})
+	}
+	terms := workspace.NewTerminalManager(dir, cmdOpts)
+	all := Core(ws, cmdOpts, terms)
 	instructions, skillTool, closeSkills := skill.Load(ws.Root(), f.SkillsDir)
 	if skillTool != nil {
 		all = append(all, skillTool)
@@ -147,6 +213,7 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 		Name: opts.MCP.Name, Command: opts.MCP.Command, Args: opts.MCP.Args,
 	})
 	cleanup := func() {
+		terms.CloseAll()
 		if closeMCP != nil {
 			closeMCP()
 		}
@@ -191,6 +258,10 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 
 func (f Factory) Diff(ctx context.Context, dir string) (string, error) {
 	return workspace.Diff(ctx, dir)
+}
+
+func (f Factory) ListFiles(ctx context.Context, dir, query string, limit int) ([]string, error) {
+	return workspace.ListWorkspaceFiles(ctx, dir, query, limit)
 }
 
 func (f Factory) CaptureSnapshot(dir, prevManifest string, blobs app.BlobStore) (string, error) {

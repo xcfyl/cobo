@@ -16,7 +16,8 @@ type (
 	ModelFactory = model.Factory
 	Credentials  = model.Credentials
 
-	Session = session.Session
+	Session           = session.Session
+	SessionListFilter = session.ListFilter
 
 	Run            = run.Run
 	RunUsage       = run.RunUsage

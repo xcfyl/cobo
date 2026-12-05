@@ -38,16 +38,24 @@ func (u Usage) Empty() bool {
 		u.CacheReadTokens == 0 && u.CacheWriteTokens == 0 && u.ReasoningTokens == 0
 }
 
+type Attachment struct {
+	Kind     string `json:"kind"`
+	Path     string `json:"path,omitempty"`
+	MimeType string `json:"mimeType"`
+	Data     string `json:"data,omitempty"`
+}
+
 type Message struct {
-	Role               string `json:"role"`
-	Text               string `json:"text"`
-	Reasoning          string `json:"reasoning,omitempty"`
-	ReasoningSignature string `json:"reasoningSignature,omitempty"`
-	ReasoningEncrypted string `json:"reasoningEncrypted,omitempty"`
-	Calls              []Call `json:"calls,omitempty"`
-	CallID             string `json:"callId,omitempty"`
-	Failed             bool   `json:"failed,omitempty"`
-	Usage              *Usage `json:"usage,omitempty"`
+	Role               string       `json:"role"`
+	Text               string       `json:"text"`
+	Reasoning          string       `json:"reasoning,omitempty"`
+	ReasoningSignature string       `json:"reasoningSignature,omitempty"`
+	ReasoningEncrypted string       `json:"reasoningEncrypted,omitempty"`
+	Calls              []Call       `json:"calls,omitempty"`
+	CallID             string       `json:"callId,omitempty"`
+	Failed             bool         `json:"failed,omitempty"`
+	Usage              *Usage       `json:"usage,omitempty"`
+	Attachments        []Attachment `json:"attachments,omitempty"`
 }
 
 type Entry struct {

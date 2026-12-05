@@ -4,6 +4,7 @@ import {randomUUID} from 'node:crypto';
 import stringWidth from 'string-width';
 import wrapAnsi from 'wrap-ansi';
 import {ApiError, api, clean, stream, type Approval, type ApprovalScope, type Compaction, type MCP, type Profile, type Profiles, type Probe, type Run, type Session, type SessionMode, type Snapshot, type ToolLog, type ToolOutput, type ToolPolicy, type UndoResult} from './api.js';
+import {activeAtQuery, applyAtCompletion, extractImageAttachments, fuzzyMatchFiles} from './atFiles.js';
 import {matchCommands} from './commands.js';
 import {styleDiffLine} from './diff.js';
 import {Composer, Form, commandMenuLimit, composerBoxRows, type Draft, type Field} from './forms.js';
@@ -15,7 +16,7 @@ import {anchorAt, blockAtViewportRow, buildTranscript, renderLiveReply, renderTr
 import {Welcome, welcomeRows} from './welcome.js';
 import {shortenPath} from './welcomeInfo.js';
 
-type Screen = 'home' | 'create' | 'task' | 'providers' | 'presets' | 'profile' | 'choose' | 'mcp' | 'policy' | 'mode' | 'diff';
+type Screen = 'home' | 'create' | 'rename' | 'task' | 'providers' | 'presets' | 'profile' | 'choose' | 'mcp' | 'policy' | 'mode' | 'diff';
 type ModelScreen = 'providers' | 'choose';
 type ProfileMode = 'edit' | 'preset' | 'custom';
 const states: Record<string, string> = {
@@ -85,6 +86,14 @@ function App() {
   const width = Math.max(8, size.columns - 2);
   const [draft, setDraft] = useState<Draft>({text: '', position: 0});
   const [dismissedMenu, setDismissedMenu] = useState<string>();
+  const [dismissedFileToken, setDismissedFileToken] = useState<string>();
+  const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
+  const [fileMenuIndex, setFileMenuIndex] = useState(0);
+  const [pendingImages, setPendingImages] = useState<string[]>([]);
+  const [sessionQuery, setSessionQuery] = useState('');
+  const [sessionSearching, setSessionSearching] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
+  const [renamingSession, setRenamingSession] = useState<Session>();
   const [anchor, setAnchor] = useState<TranscriptAnchor>();
   const [focus, setFocus] = useState<string>();
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
@@ -102,9 +111,20 @@ function App() {
   function fail(error: unknown) {
     setNotice(clean(error instanceof Error ? error.message : String(error)));
   }
-  async function openHome() {
+  async function loadSessions(query = sessionQuery, archived = showArchived) {
+    const params = new URLSearchParams();
+    if (query.trim()) params.set('q', query.trim());
+    params.set('archived', archived ? 'true' : 'false');
+    try {
+      const list = await api<Session[]>('/sessions?' + params.toString());
+      setSessions(list);
+      setSelected(prev => Math.min(prev, Math.max(0, list.length - 1)));
+    } catch (e) {fail(e);}
+  }
+  async function openHome(query = sessionQuery, archived = showArchived) {
+    setSessionSearching(false);
     go('home');
-    try {setSessions(await api<Session[]>('/sessions'));} catch (e) {fail(e);}
+    await loadSessions(query, archived);
   }
   async function refreshProviders() {
     const list = await api<Profiles>('/providers');
@@ -126,6 +146,7 @@ function App() {
     if (id !== sessionId) {
       setSnapshot(undefined); setSessionId(id); setUnsent('');
       setDraft({text: '', position: 0}); setDismissedMenu(undefined);
+      setDismissedFileToken(undefined); setPendingImages([]);
       setAnchor(undefined); setFocus(undefined); setExpanded(new Set());
       setOpenLogs(new Map());
     }
@@ -304,12 +325,32 @@ function App() {
     }
   }, [sessionId, snapshot?.session.id, toolBlocks, expanded, openLogs]);
 
+  useEffect(() => {
+    if (!sessionId) {
+      setWorkspaceFiles([]);
+      return;
+    }
+    const stop = new AbortController();
+    void api<string[]>('/sessions/' + sessionId + '/files?limit=200', 'GET', undefined, stop.signal)
+      .then(list => { if (!stop.signal.aborted) setWorkspaceFiles(list); })
+      .catch(() => {});
+    return () => stop.abort();
+  }, [sessionId]);
+
   const history = useMemo(() => renderTranscript(blocks, width, expanded, focus, openLogs, tick), [blocks, width, expanded, focus, openLogs, tick]);
   const visibleDetails = useMemo(() => [...new Set(history.filter(row => row.interactive).map(row => row.block))], [history]);
   const focused = focus && visibleDetails.includes(focus) ? focus : undefined;
   const menu = !focused && draft.text !== dismissedMenu ? matchCommands(draft.text) : [];
   const activeMenuIndex = Math.min(menuIndex, Math.max(0, menu.length - 1));
   const menuFirst = Math.max(0, activeMenuIndex - commandMenuLimit + 1);
+  const atMatch = useMemo(() => !focused && menu.length === 0 ? activeAtQuery(draft.text, draft.position) : undefined, [focused, menu.length, draft.text, draft.position]);
+  const atTokenKey = atMatch ? `${atMatch.start}:${atMatch.query}` : undefined;
+  const fileMenu = useMemo(() => {
+    if (!atMatch || atTokenKey === dismissedFileToken || workspaceFiles.length === 0) return [];
+    return fuzzyMatchFiles(workspaceFiles, atMatch.query, commandMenuLimit);
+  }, [atMatch, atTokenKey, dismissedFileToken, workspaceFiles]);
+  const activeFileIndex = Math.min(fileMenuIndex, Math.max(0, fileMenu.length - 1));
+  const fileMenuFirst = Math.max(0, activeFileIndex - commandMenuLimit + 1);
   const live = useMemo(() => (snapshot?.partial.text || snapshot?.partial.reasoning)
     ? renderLiveReply(snapshot.partial.runId ?? '', snapshot.partial.text ?? '', snapshot.partial.reasoning ?? '', width, tick) : [], [snapshot?.partial, width, tick]);
   const transcript = useMemo(() => [...history, ...live], [history, live]);
@@ -330,12 +371,13 @@ function App() {
   const approval = useMemo(() => pendingApproval(snapshot), [snapshot]);
   const approvalPreview = useMemo(() => approval ? formatApprovalPreview(approval, width) : [], [approval, width]);
   const approvalRows = approval ? 2 + approvalPreview.length : 0;
-  const menuRows = Math.min(menu.length, commandMenuLimit);
+  const menuRows = menu.length > 0 ? Math.min(menu.length, commandMenuLimit) : Math.min(fileMenu.length, commandMenuLimit);
+  const attachRows = pendingImages.length > 0 ? 1 : 0;
   const composerRows = composerBoxRows(draft.text, width);
-  const bottomChromeRows = approvalRows + (notice ? 1 : 0) + (unsent ? 1 : 0) + menuRows + composerRows + 1;
+  const bottomChromeRows = approvalRows + (notice ? 1 : 0) + (unsent ? 1 : 0) + attachRows + menuRows + composerRows + 1;
   const transcriptHeight = Math.max(0, size.rows - topChromeRows - bottomChromeRows);
   const transcriptStartRow = 1 + topChromeRows;
-  const menuStartRow = transcriptStartRow + transcriptHeight + approvalRows + (notice ? 1 : 0) + (unsent ? 1 : 0);
+  const menuStartRow = transcriptStartRow + transcriptHeight + approvalRows + (notice ? 1 : 0) + (unsent ? 1 : 0) + attachRows;
   const composerStartRow = menuStartRow + menuRows;
 
   const pageStep = Math.max(1, transcriptHeight - 2);
@@ -411,12 +453,58 @@ function App() {
       if (key.downArrow) {setSelected(v => Math.min(Math.max(0, listLength - 1), v + 1)); return;}
     }
     if (screen === 'home') {
+      if (sessionSearching) {
+        if (key.escape) {
+          setSessionSearching(false);
+          setSessionQuery('');
+          void loadSessions('', showArchived);
+          return;
+        }
+        if (key.return) {
+          setSessionSearching(false);
+          return;
+        }
+        if (key.backspace || key.delete) {
+          const nextQ = Array.from(sessionQuery).slice(0, -1).join('');
+          setSessionQuery(nextQ);
+          void loadSessions(nextQ, showArchived);
+          return;
+        }
+        if (!key.ctrl && !key.meta && input) {
+          const nextQ = (sessionQuery + clean(input)).slice(0, 100);
+          setSessionQuery(nextQ);
+          void loadSessions(nextQ, showArchived);
+        }
+        return;
+      }
       if (input === 'q') {exit(); return;}
       if (key.escape) {go('task'); return;}
+      if (input === '/') {setSessionSearching(true); return;}
       if (input === 'n') {go('create'); return;}
       if (input === 'p') {void openProviders(); return;}
-      if (input === 'r') {void openHome(); return;}
+      if (input === 'r') {void loadSessions(sessionQuery, showArchived); return;}
       if (input === 'm') {void openMcp('home'); return;}
+      if (input === 'v') {
+        const nextArch = !showArchived;
+        setShowArchived(nextArch);
+        void loadSessions(sessionQuery, nextArch);
+        return;
+      }
+      if (input === 'e' && sessions[selected]) {
+        setRenamingSession(sessions[selected]);
+        go('rename');
+        return;
+      }
+      if (input === 'a' && sessions[selected]) {
+        const target = sessions[selected];
+        void api<Session>('/sessions/' + target.id, 'PATCH', {archived: !target.archived})
+          .then(() => {
+            setNotice(target.archived ? '已取消归档会话。' : '已归档会话。');
+            return loadSessions(sessionQuery, showArchived);
+          })
+          .catch(fail);
+        return;
+      }
       if (key.return && sessions[selected]) openSession(sessions[selected].id);
       return;
     }
@@ -484,14 +572,22 @@ function App() {
           return;
         }
         if (menuRows > 0 && click.row >= menuStartRow && click.row < menuStartRow + menuRows) {
-          const item = menu[menuFirst + (click.row - menuStartRow)];
-          if (item) {
-            void sendTask(item.name).then(ok => {
-              if (ok) {
-                setDraft({text: '', position: 0});
-                setMenuIndex(0);
-              }
-            });
+          if (menu.length > 0) {
+            const item = menu[menuFirst + (click.row - menuStartRow)];
+            if (item) {
+              void sendTask(item.name).then(ok => {
+                if (ok) {
+                  setDraft({text: '', position: 0});
+                  setMenuIndex(0);
+                }
+              });
+            }
+          } else if (atMatch && fileMenu.length > 0) {
+            const picked = fileMenu[fileMenuFirst + (click.row - menuStartRow)];
+            if (picked) {
+              setDraft(applyAtCompletion(draft, atMatch, picked));
+              setFileMenuIndex(0);
+            }
           }
           return;
         }
@@ -580,6 +676,22 @@ function App() {
         return false;
       }
     }
+    if (command === '/attach' || command.startsWith('/attach ')) {
+      const target = command.slice('/attach'.length).trim();
+      if (!target) {
+        setNotice('用法：/attach <图片路径>（也可直接在消息中写 @图片路径）');
+        return false;
+      }
+      if (pendingImages.length >= 4) {
+        setNotice('每条消息最多附带 4 张图片。');
+        return false;
+      }
+      if (!pendingImages.includes(target)) {
+        setPendingImages(current => [...current, target]);
+      }
+      setNotice('已附带图片：' + clean(target) + '（发送消息时一并提交，Ctrl+K 可清空）');
+      return true;
+    }
     if (command === '/diff') {
       if (sessionId) await openDiff();
       else setNotice('开始会话后可以查看 Git diff。');
@@ -636,19 +748,21 @@ function App() {
         id = created.id;
         setSessionId(id);
       }
+      const imagePaths = [...new Set([...pendingImages, ...extractImageAttachments(input)])].slice(0, 4);
+      const attachments = imagePaths.map(path => ({path}));
       const running = activeRun(snapshot?.session.id === id ? snapshot : undefined);
       if (running) {
         try {
-          await api('/runs/' + running.id + '/inputs', 'POST', {input, submissionId: randomUUID()});
-          setAnchor(undefined); setNotice('已提交补充指令，将在下一轮生效。'); setUnsent('');
+          await api('/runs/' + running.id + '/inputs', 'POST', {input, submissionId: randomUUID(), ...(attachments.length ? {attachments} : {})});
+          setAnchor(undefined); setNotice('已提交补充指令，将在下一轮生效。'); setUnsent(''); setPendingImages([]);
           return true;
         } catch (error) {
           if (!(error instanceof ApiError) || error.status !== 409) throw error;
           // The run finished concurrently; fall back to submitting a new run.
         }
       }
-      await api('/sessions/' + id + '/runs', 'POST', {input, submissionId: randomUUID()});
-      setAnchor(undefined); setNotice(''); setUnsent('');
+      await api('/sessions/' + id + '/runs', 'POST', {input, submissionId: randomUUID(), ...(attachments.length ? {attachments} : {})});
+      setAnchor(undefined); setNotice(''); setUnsent(''); setPendingImages([]);
       return true;
     } catch (e) {fail(e); return false;}
   }
@@ -686,6 +800,9 @@ function App() {
     if (key.ctrl && input === 'l') {openTools(); return true;}
     if (key.ctrl && input === 'r') {openThinking(); return true;}
     if (key.ctrl && input === 'o') {void openProviders('choose'); return true;}
+    if (key.ctrl && input === 'k' && pendingImages.length > 0) {
+      setPendingImages([]); setNotice('已清空待发送图片附件。'); return true;
+    }
     if (key.ctrl && input === 'y' && approval) {
       void resolveApproval(approval, 'allow_once'); return true;
     }
@@ -723,21 +840,43 @@ function App() {
     const first = Math.max(0, selected - rows + 1);
     return <Box flexDirection="column" height={size.rows} paddingX={1}>
       {banner}
-      <Box height={1}><Text bold color={palette.accentBright}>会话</Text></Box>
+      <Box height={1} justifyContent="space-between">
+        <Text bold color={palette.accentBright}>
+          {showArchived ? '已归档会话' : '会话'}
+          {sessionSearching ? ` · 搜索：${clean(sessionQuery)}▏` : sessionQuery ? ` · 过滤：${clean(sessionQuery)}` : ''}
+        </Text>
+        <Text color={palette.muted}>{sessions.length} 项</Text>
+      </Box>
       {rule}
       <Box flexDirection="column" flexGrow={1}>
-        {sessions.length === 0 && <Text color={palette.muted}>还没有会话。按 Esc 返回聊天，或按 n 选择其他工作区。</Text>}
+        {sessions.length === 0 && <Text color={palette.muted}>
+          {sessionQuery ? '没有匹配的会话。按 / 修改搜索或 Esc 清除。' : showArchived ? '没有已归档的会话。按 v 返回活跃会话。' : '还没有会话。按 Esc 返回聊天，或按 n 选择其他工作区。'}
+        </Text>}
         {sessions.slice(first, first + rows).map((s, i) => {
           const active = i + first === selected;
           return <Text key={s.id} wrap="truncate-end" color={active ? palette.accentBright : undefined}>
-            {active ? '› ' : '  '}{clean(s.title)}  <Text color={palette.muted}>{shortenPath(s.workspace)}</Text>
+            {active ? '› ' : '  '}{clean(s.title)}
+            {s.archived ? <Text color={palette.warning}> [已归档]</Text> : ''}
+            <Text color={palette.muted}>  {shortenPath(s.workspace)}</Text>
           </Text>;
         })}
       </Box>
       {warning && <Box paddingX={1}>{warning}</Box>}
-      <HintBar items={[['↑↓/滚轮', '选择'], ['Enter/点击', '打开'], ['n', '新建'], ['p', '模型'], ['m', 'MCP'], ['r', '刷新'], ['Esc', '聊天'], ['q', '退出']]}/>
+      <HintBar items={sessionSearching
+        ? [['输入', '筛选'], ['Enter', '确认'], ['Esc', '清除搜索']]
+        : [['↑↓', '选择'], ['Enter', '打开'], ['/', '搜索'], ['e', '重命名'], ['a', showArchived ? '取消归档' : '归档'], ['v', showArchived ? '活跃' : '已归档'], ['n', '新建'], ['p', '模型'], ['m', 'MCP'], ['Esc', '聊天'], ['q', '退出']]}/>
     </Box>;
   }
+  if (screen === 'rename' && renamingSession) return <Form title="重命名会话" rows={size.rows}
+    fields={[{name: 'title', label: '新标题'}]}
+    initial={{title: renamingSession.title}} close={() => void openHome()}
+    save={async values => {
+      const updated = await api<Session>('/sessions/' + renamingSession.id, 'PATCH', {title: values.title});
+      if (snapshot?.session.id === updated.id) {
+        setSnapshot(current => current && ({...current, session: updated}));
+      }
+      await openHome();
+    }}/>;
   if (screen === 'create') return <Form title="新建会话" rows={size.rows}
     fields={[{name: 'workspace', label: '工作区路径'}, {name: 'title', label: '标题（可选）'}]}
     initial={{workspace: process.cwd()}} close={() => void openHome()}
@@ -929,7 +1068,9 @@ function App() {
 
   const footerItems: Array<[string, string]> = menu.length > 0
     ? [['↑↓', '选择'], ['Tab', '补全'], ['Enter/点击', '执行'], ['Esc', '收起']]
-    : focused
+    : fileMenu.length > 0
+      ? [['↑↓', '选文件'], ['Tab/Enter', '插入 @file'], ['Esc', '收起']]
+      : focused
       ? [['↑↓', '切换记录'], ['Enter/点击', '展开收起'], ['Esc', '回到输入'], ['PgUp/Dn', '翻页']]
       : [
           ...(approval ? [['Ctrl+Y', '本次'], ['Ctrl+S', '本会话'], ['Ctrl+A', '永久'], ['Ctrl+N', '拒绝']] as Array<[string, string]> : []),
@@ -985,10 +1126,30 @@ function App() {
     </Box>}
     {notice && <Box height={1}><Text color={palette.warning} wrap="truncate-end">{notice}</Text></Box>}
     {unsent && <Box height={1}><Text color={palette.muted} wrap="truncate-end">↑ 取回未发送的消息</Text></Box>}
+    {pendingImages.length > 0 && <Box height={1}>
+      <Text color={palette.accentBright} wrap="truncate-end">
+        附件：{pendingImages.map(clean).join(' · ')} <Text color={palette.muted}>（Ctrl+K 清空）</Text>
+      </Text>
+    </Box>}
     <Composer submit={sendTask} shortcuts={taskKeys} unsent={unsent} draft={draft}
-      change={value => {setDraft(value); if (value.text !== draft.text) setDismissedMenu(undefined);}}
+      change={value => {
+        setDraft(value);
+        if (value.text !== draft.text) {
+          setDismissedMenu(undefined);
+          setDismissedFileToken(undefined);
+        }
+      }}
       menu={menu} menuIndex={menuIndex} onMenuIndex={setMenuIndex}
-      dismiss={() => setDismissedMenu(draft.text)} width={width} focused={!focused}/>
+      dismiss={() => setDismissedMenu(draft.text)}
+      fileMenu={fileMenu} fileMenuIndex={fileMenuIndex} onFileMenuIndex={setFileMenuIndex}
+      onPickFile={picked => {
+        if (atMatch) {
+          setDraft(applyAtCompletion(draft, atMatch, picked));
+          setFileMenuIndex(0);
+        }
+      }}
+      dismissFileMenu={() => setDismissedFileToken(atTokenKey)}
+      width={width} focused={!focused}/>
     <HintBar items={footerItems}/>
   </Box>;
 }

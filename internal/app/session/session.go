@@ -25,15 +25,22 @@ type Session struct {
 	Workspace string `json:"workspace"`
 	ProfileID string `json:"profileId"`
 	Mode      string `json:"mode"`
+	Archived  bool   `json:"archived,omitempty"`
 	Created   string `json:"created"`
 }
 
+type ListFilter struct {
+	Query    string
+	Archived string // "", "false", "true", "all"
+}
+
 type Store interface {
-	Sessions() ([]Session, error)
+	Sessions(ListFilter) ([]Session, error)
 	Create(Session) error
 	Session(string) (Session, error)
 	SelectProfile(string, string) error
 	SelectMode(string, string) error
+	UpdateSession(id string, title *string, archived *bool) (Session, error)
 }
 
 type ProfileResolver interface {
@@ -50,8 +57,28 @@ func New(sessions Store, profiles ProfileResolver) *Service {
 	return &Service{sessions: sessions, profiles: profiles}
 }
 
-func (s *Service) List() ([]Session, error) {
-	return s.sessions.Sessions()
+func (s *Service) List(filter ListFilter) ([]Session, error) {
+	filter.Query = strings.TrimSpace(filter.Query)
+	filter.Archived = strings.ToLower(strings.TrimSpace(filter.Archived))
+	if filter.Archived != "" && filter.Archived != "false" && filter.Archived != "true" && filter.Archived != "all" {
+		return nil, model.InputError("archived filter must be false, true, or all")
+	}
+	return s.sessions.Sessions(filter)
+}
+
+func (s *Service) Update(id string, title *string, archived *bool) (Session, error) {
+	var cleanTitle *string
+	if title != nil {
+		trimmed := strings.TrimSpace(*title)
+		if trimmed == "" || len(trimmed) > 200 {
+			return Session{}, model.InputError("provide a session title between 1 and 200 characters")
+		}
+		cleanTitle = &trimmed
+	}
+	if cleanTitle == nil && archived == nil {
+		return Session{}, model.InputError("provide a title or archived state to update")
+	}
+	return s.sessions.UpdateSession(id, cleanTitle, archived)
 }
 
 func (s *Service) Get(id string) (Session, error) {

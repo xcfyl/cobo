@@ -62,6 +62,23 @@ func (m *model) chat(ctx context.Context, system string, history []agent.Message
 	messages := []map[string]any{{"role": "system", "content": system}}
 	for _, msg := range history {
 		row := map[string]any{"role": msg.Role, "content": msg.Text}
+		if msg.Role == "user" && len(msg.Attachments) > 0 {
+			parts := make([]map[string]any, 0, len(msg.Attachments)+1)
+			if msg.Text != "" {
+				parts = append(parts, map[string]any{"type": "text", "text": msg.Text})
+			}
+			for _, att := range msg.Attachments {
+				if att.Kind == "image" && att.MimeType != "" && att.Data != "" {
+					parts = append(parts, map[string]any{
+						"type":      "image_url",
+						"image_url": map[string]any{"url": "data:" + att.MimeType + ";base64," + att.Data},
+					})
+				}
+			}
+			if len(parts) > 0 {
+				row["content"] = parts
+			}
+		}
 		if msg.Role == "assistant" && len(msg.Calls) > 0 && msg.Reasoning != "" {
 			// Thinking-mode tool calls require the original reasoning to be
 			// replayed alongside the assistant message. Plain answers skip it

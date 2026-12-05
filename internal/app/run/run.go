@@ -92,11 +92,12 @@ type UndoResult struct {
 }
 
 type Input struct {
-	ID         int64  `json:"id"`
-	RunID      string `json:"runId"`
-	Submission string `json:"submissionId"`
-	Text       string `json:"text"`
-	Seq        int64  `json:"seq,omitempty"`
+	ID          int64              `json:"id"`
+	RunID       string             `json:"runId"`
+	Submission  string             `json:"submissionId"`
+	Text        string             `json:"text"`
+	Attachments []agent.Attachment `json:"attachments,omitempty"`
+	Seq         int64              `json:"seq,omitempty"`
 }
 
 type Partial struct {
@@ -156,6 +157,7 @@ type Environment struct {
 type ToolFactory interface {
 	Build(ctx context.Context, workspace string, opts BuildOptions) (Environment, error)
 	Diff(ctx context.Context, workspace string) (string, error)
+	ListFiles(ctx context.Context, workspace, query string, limit int) ([]string, error)
 	CaptureSnapshot(workspace, prevManifest string, blobs BlobStore) (string, error)
 	RestoreSnapshot(workspace, manifest string, blobs BlobStore) (restored []string, removed []string, err error)
 }
@@ -170,8 +172,8 @@ type Job struct {
 
 type Store interface {
 	BlobStore
-	Submit(session, submission string, input string, profile model.Profile) (Run, error)
-	AddInput(runID, submission, text string) (Input, error)
+	Submit(session, submission string, input string, attachments []agent.Attachment, profile model.Profile) (Run, error)
+	AddInput(runID, submission, text string, attachments []agent.Attachment) (Input, error)
 	Run(string) (Run, error)
 	Claim() (Job, error)
 	SaveTools(runID string, snapshot ToolSnapshot) error
@@ -309,24 +311,28 @@ func (s *Service) addSessionAllow(sessionID, rule string) {
 	s.sessionAllow[sessionID] = append(s.sessionAllow[sessionID], rule)
 }
 
-func (s *Service) Submit(sessionID, submission, input string, p model.Profile) (Run, error) {
+func (s *Service) Submit(sessionID, submission, input string, attachments []agent.Attachment, p model.Profile) (Run, error) {
 	input = strings.TrimSpace(input)
-	if input == "" || len(input) > 100000 || submission == "" || len(submission) > 128 {
+	if (input == "" && len(attachments) == 0) || len(input) > 100000 || submission == "" || len(submission) > 128 {
 		return Run{}, model.InputError("provide a non-empty task and submission ID")
 	}
-	r, err := s.runs.Submit(sessionID, submission, input, p)
+	r, err := s.runs.Submit(sessionID, submission, input, attachments, p)
 	if err == nil {
 		s.wakeWorker()
 	}
 	return r, err
 }
 
-func (s *Service) AddInput(runID, submission, input string) (Input, error) {
+func (s *Service) AddInput(runID, submission, input string, attachments []agent.Attachment) (Input, error) {
 	input = strings.TrimSpace(input)
-	if input == "" || len(input) > 100000 || submission == "" || len(submission) > 128 {
+	if (input == "" && len(attachments) == 0) || len(input) > 100000 || submission == "" || len(submission) > 128 {
 		return Input{}, model.InputError("provide a non-empty follow-up instruction and submission ID")
 	}
-	return s.runs.AddInput(runID, submission, input)
+	return s.runs.AddInput(runID, submission, input, attachments)
+}
+
+func (s *Service) Run(id string) (Run, error) {
+	return s.runs.Run(id)
 }
 
 func (s *Service) AnswerApproval(id string, ans ApprovalAnswer) (Approval, error) {
@@ -653,12 +659,32 @@ func (j *journal) observe(ev agent.Event) {
 	}
 }
 
+func containsGitSegment(path string) bool {
+	if path == "" {
+		return false
+	}
+	for _, part := range strings.Split(filepath.ToSlash(filepath.Clean(path)), "/") {
+		if part == ".git" {
+			return true
+		}
+	}
+	return false
+}
+
 func defaultBeforeToolCall(_ context.Context, ch agent.Check) (agent.Decision, error) {
-	if ch.Call.Name == "edit_file" {
+	switch ch.Call.Name {
+	case "edit_file":
 		var args struct{ Path string }
-		if err := json.Unmarshal(ch.Call.Args, &args); err == nil && args.Path != "" {
-			for _, part := range strings.Split(filepath.ToSlash(filepath.Clean(args.Path)), "/") {
-				if part == ".git" {
+		if err := json.Unmarshal(ch.Call.Args, &args); err == nil && containsGitSegment(args.Path) {
+			return agent.Decision{Verdict: agent.Deny, Reason: "Editing Git metadata (.git) is not permitted."}, nil
+		}
+	case "apply_patch":
+		var args struct {
+			Files []struct{ Path string } `json:"files"`
+		}
+		if err := json.Unmarshal(ch.Call.Args, &args); err == nil {
+			for _, f := range args.Files {
+				if containsGitSegment(f.Path) {
 					return agent.Decision{Verdict: agent.Deny, Reason: "Editing Git metadata (.git) is not permitted."}, nil
 				}
 			}

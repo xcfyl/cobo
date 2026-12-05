@@ -110,10 +110,30 @@ export function formatApprovalPreview(approval: Approval, width: number): string
     ? approval.args as Record<string, unknown>
     : undefined;
   if (!args) return [];
-  if (approval.tool === 'run_command' && typeof args.program === 'string') {
+  if ((approval.tool === 'run_command' || approval.tool === 'start_terminal') && typeof args.program === 'string') {
     const argv = Array.isArray(args.args) ? args.args.filter((v): v is string => typeof v === 'string') : [];
     const cmd = [args.program, ...argv].map(quoteToken).join(' ');
     return [truncateWidth(paint.muted('$ ') + paint.secondary(cmd), Math.max(10, width))];
+  }
+  if (approval.tool === 'apply_patch' && Array.isArray(args.files)) {
+    const lines: string[] = [];
+    for (const raw of args.files.slice(0, 4)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const item = raw as Record<string, unknown>;
+      const path = typeof item.path === 'string' ? clean(item.path) : '?';
+      if (item.create === true) {
+        lines.push(truncateWidth(paint.diffAdd(`+ 新建 ${path}`), Math.max(10, width)));
+      } else if (item.delete === true) {
+        lines.push(truncateWidth(paint.diffDel(`- 删除 ${path}`), Math.max(10, width)));
+      } else {
+        const count = Array.isArray(item.hunks) ? item.hunks.length : 0;
+        lines.push(truncateWidth(paint.secondary(`~ 修改 ${path} `) + paint.muted(`(${count} 处变更)`), Math.max(10, width)));
+      }
+    }
+    if (args.files.length > 4) {
+      lines.push(paint.muted(`… 另有 ${args.files.length - 4} 个文件`));
+    }
+    return lines;
   }
   if (approval.tool === 'edit_file' && typeof args.path === 'string') {
     const oldText = typeof args.old === 'string' ? args.old : '';

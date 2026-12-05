@@ -20,12 +20,21 @@ func New(s *app.Service, token string) http.Handler {
 	api := server{s}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, _ *http.Request) { send(w, http.StatusOK, map[string]bool{"ready": true}) })
-	mux.HandleFunc("GET /v1/sessions", func(w http.ResponseWriter, _ *http.Request) { items, err := s.Sessions(); respond(w, items, err) })
+	mux.HandleFunc("GET /v1/sessions", func(w http.ResponseWriter, r *http.Request) {
+		items, err := s.Sessions(app.SessionListFilter{
+			Query:    r.URL.Query().Get("q"),
+			Archived: r.URL.Query().Get("archived"),
+		})
+		respond(w, items, err)
+	})
 	mux.HandleFunc("POST /v1/sessions", api.create)
 	mux.HandleFunc("GET /v1/sessions/{session}", func(w http.ResponseWriter, r *http.Request) {
 		snap, err := s.Snapshot(r.PathValue("session"))
 		respond(w, snap, err)
 	})
+	mux.HandleFunc("PATCH /v1/sessions/{session}", api.updateSession)
+	mux.HandleFunc("PUT /v1/sessions/{session}", api.updateSession)
+	mux.HandleFunc("GET /v1/sessions/{session}/files", api.sessionFiles)
 	mux.HandleFunc("PUT /v1/sessions/{session}/model", api.selectModel)
 	mux.HandleFunc("PUT /v1/sessions/{session}/mode", api.selectMode)
 	mux.HandleFunc("POST /v1/sessions/{session}/compact", api.compact)
@@ -105,8 +114,8 @@ func respond(w http.ResponseWriter, value any, err error) {
 	}
 	send(w, code, map[string]string{"error": err.Error()})
 }
-func parse(w http.ResponseWriter, r *http.Request, v any) bool {
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 512<<10))
+func parseWithLimit(w http.ResponseWriter, r *http.Request, v any, limit int64) bool {
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	d.DisallowUnknownFields()
 	if err := d.Decode(v); err != nil {
 		respond(w, nil, app.InputError("invalid request: "+err.Error()))
@@ -119,6 +128,9 @@ func parse(w http.ResponseWriter, r *http.Request, v any) bool {
 	}
 	return true
 }
+func parse(w http.ResponseWriter, r *http.Request, v any) bool {
+	return parseWithLimit(w, r, v, 512<<10)
+}
 func (a server) create(w http.ResponseWriter, r *http.Request) {
 	var req struct{ Workspace, Title, ProfileID, Mode string }
 	if !parse(w, r, &req) {
@@ -126,6 +138,27 @@ func (a server) create(w http.ResponseWriter, r *http.Request) {
 	}
 	result, err := a.s.NewSession(req.Workspace, req.Title, req.ProfileID, req.Mode)
 	respond(w, result, err)
+}
+func (a server) updateSession(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Title    *string `json:"title"`
+		Archived *bool   `json:"archived"`
+	}
+	if !parse(w, r, &req) {
+		return
+	}
+	result, err := a.s.UpdateSession(r.PathValue("session"), req.Title, req.Archived)
+	respond(w, result, err)
+}
+func (a server) sessionFiles(w http.ResponseWriter, r *http.Request) {
+	limit := 50
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	files, err := a.s.SessionFiles(r.Context(), r.PathValue("session"), r.URL.Query().Get("q"), limit)
+	respond(w, files, err)
 }
 func (a server) selectModel(w http.ResponseWriter, r *http.Request) {
 	var req struct{ ProfileID string }
@@ -172,19 +205,27 @@ func (a server) undo(w http.ResponseWriter, r *http.Request) {
 	respond(w, result, err)
 }
 func (a server) submit(w http.ResponseWriter, r *http.Request) {
-	var req struct{ SubmissionID, Input string }
-	if !parse(w, r, &req) {
+	var req struct {
+		SubmissionID string                `json:"submissionId"`
+		Input        string                `json:"input"`
+		Attachments  []app.AttachmentInput `json:"attachments"`
+	}
+	if !parseWithLimit(w, r, &req, 32<<20) {
 		return
 	}
-	result, err := a.s.Submit(r.PathValue("session"), req.SubmissionID, req.Input)
+	result, err := a.s.Submit(r.PathValue("session"), req.SubmissionID, req.Input, req.Attachments)
 	respond(w, result, err)
 }
 func (a server) addInput(w http.ResponseWriter, r *http.Request) {
-	var req struct{ SubmissionID, Input string }
-	if !parse(w, r, &req) {
+	var req struct {
+		SubmissionID string                `json:"submissionId"`
+		Input        string                `json:"input"`
+		Attachments  []app.AttachmentInput `json:"attachments"`
+	}
+	if !parseWithLimit(w, r, &req, 32<<20) {
 		return
 	}
-	result, err := a.s.AddInput(r.PathValue("run"), req.SubmissionID, req.Input)
+	result, err := a.s.AddInput(r.PathValue("run"), req.SubmissionID, req.Input, req.Attachments)
 	respond(w, result, err)
 }
 func (a server) answerApproval(w http.ResponseWriter, r *http.Request) {

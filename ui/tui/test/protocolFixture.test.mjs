@@ -65,6 +65,7 @@ test('shared Go/TS protocol fixture replays full run lifecycle consistently', as
 
   const blocks = buildTranscript(snapshot.messages, snapshot.tools, snapshot.compactions ?? [], snapshot.runs, snapshot.undone ?? []);
   const rendered = renderTranscript(blocks, 100, new Set(['tool:call_1']), undefined).map(row => stripAnsi(row.text)).join('\n');
+  assert.match(rendered, /\[图片: screen\.png\]/);
   assert.match(rendered, /列出文件/);
   assert.match(rendered, /修改 main\.go/);
   assert.match(rendered, /上下文已压缩/);

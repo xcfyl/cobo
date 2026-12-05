@@ -53,9 +53,14 @@ func New(store Store, models ModelFactory, credentials Credentials, tools ToolFa
 	return s
 }
 
-func (s *Service) Sessions() ([]Session, error) { return s.sessions.List() }
+func (s *Service) Sessions(filter SessionListFilter) ([]Session, error) {
+	return s.sessions.List(filter)
+}
 func (s *Service) NewSession(dir, title, profile, mode string) (Session, error) {
 	return s.sessions.Create(dir, title, profile, mode)
+}
+func (s *Service) UpdateSession(id string, title *string, archived *bool) (Session, error) {
+	return s.sessions.Update(id, title, archived)
 }
 func (s *Service) SelectProfile(sessionID, profileID string) error {
 	return s.sessions.SelectProfile(sessionID, profileID)
@@ -64,6 +69,13 @@ func (s *Service) SelectMode(sessionID, mode string) error {
 	return s.sessions.SelectMode(sessionID, mode)
 }
 func (s *Service) CheckSession(id string) error { return s.sessions.Check(id) }
+func (s *Service) SessionFiles(ctx context.Context, sessionID, query string, limit int) ([]string, error) {
+	entry, err := s.sessions.Get(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	return s.tools.ListFiles(ctx, entry.Workspace, query, limit)
+}
 
 func (s *Service) Snapshot(id string) (Snapshot, error) {
 	var snap Snapshot
@@ -138,8 +150,12 @@ func (s *Service) Compact(ctx context.Context, sessionID string) (Compaction, er
 	return s.sessionHistory.CompactSession(sessionID, latestRun, next, stats)
 }
 
-func (s *Service) Submit(sessionID, submission, input string) (Run, error) {
+func (s *Service) Submit(sessionID, submission, input string, attachments []AttachmentInput) (Run, error) {
 	entry, err := s.sessions.Get(sessionID)
+	if err != nil {
+		return Run{}, err
+	}
+	resolved, err := resolveAttachments(entry.Workspace, attachments)
 	if err != nil {
 		return Run{}, err
 	}
@@ -157,11 +173,26 @@ func (s *Service) Submit(sessionID, submission, input string) (Run, error) {
 	if err != nil {
 		return Run{}, err
 	}
-	return s.runs.Submit(sessionID, submission, input, p)
+	return s.runs.Submit(sessionID, submission, input, resolved, p)
 }
 
-func (s *Service) AddInput(runID, submission, input string) (RunInput, error) {
-	return s.runs.AddInput(runID, submission, input)
+func (s *Service) AddInput(runID, submission, input string, attachments []AttachmentInput) (RunInput, error) {
+	var resolved []agent.Attachment
+	if len(attachments) > 0 {
+		r, err := s.runs.Run(runID)
+		if err != nil {
+			return RunInput{}, err
+		}
+		entry, err := s.sessions.Get(r.SessionID)
+		if err != nil {
+			return RunInput{}, err
+		}
+		resolved, err = resolveAttachments(entry.Workspace, attachments)
+		if err != nil {
+			return RunInput{}, err
+		}
+	}
+	return s.runs.AddInput(runID, submission, input, resolved)
 }
 
 func (s *Service) AnswerApproval(id string, ans ApprovalAnswer) (Approval, error) {
