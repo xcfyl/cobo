@@ -90,6 +90,12 @@ func TestSharedProtocolFixtures(t *testing.T) {
 			if undone.CheckpointID <= 0 || undone.RunID == "" || undone.Scope == "" {
 				t.Fatalf("incomplete undo payload: %+v", undone)
 			}
+		case "subagent.updated":
+			var sub app.SubagentEvent
+			decodeStrict(t, ev.Data, &sub)
+			if sub.ID == "" || sub.CallID == "" || sub.Role == "" || sub.Phase == "" {
+				t.Fatalf("incomplete subagent payload: %+v", sub)
+			}
 		default:
 			t.Fatalf("unhandled fixture event type %q", ev.Type)
 		}
@@ -98,7 +104,7 @@ func TestSharedProtocolFixtures(t *testing.T) {
 		"message.added", "run.queued", "run.started", "run.usage", "tool.pending", "tool.started",
 		"tool.output", "tool.finished", "approval.requested", "run.waiting",
 		"approval.resolved", "run.resumed", "input.accepted", "context.compacted", "run.completed",
-		"workspace.undone",
+		"workspace.undone", "subagent.updated",
 	} {
 		if !seenTypes[required] {
 			t.Fatalf("shared protocol fixture missing required event type %q", required)

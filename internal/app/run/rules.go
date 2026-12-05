@@ -3,11 +3,28 @@ package run
 import (
 	"encoding/json"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app/model"
 )
+
+var (
+	mcpQualifiedRe = regexp.MustCompile(`^mcp_([^_]+)_(.+)_[0-9a-f]{8}$`)
+	extQualifiedRe = regexp.MustCompile(`^ext_([^_]+)_(.+)$`)
+	ruleSanitizeRe = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
+)
+
+func sanitizeRuleSegment(s string) string {
+	s = ruleSanitizeRe.ReplaceAllString(strings.TrimSpace(s), "-")
+	s = strings.ReplaceAll(s, "_", "-")
+	return strings.Trim(s, "-")
+}
+
+func sanitizeRuleTool(s string) string {
+	return strings.Trim(ruleSanitizeRe.ReplaceAllString(strings.TrimSpace(s), "_"), "_")
+}
 
 const (
 	ScopeAllowOnce    = "allow_once"
@@ -61,6 +78,12 @@ var shellLikePrograms = map[string]bool{
 // "run_command:git status"). Shell wrappers fall back to "run_command" so they
 // never silently generalize to arbitrary scripts.
 func SuggestedRule(tool string, args json.RawMessage) string {
+	if m := mcpQualifiedRe.FindStringSubmatch(tool); len(m) == 3 {
+		return "mcp:" + m[1] + ":" + m[2]
+	}
+	if m := extQualifiedRe.FindStringSubmatch(tool); len(m) == 3 {
+		return "ext:" + m[1] + ":" + m[2]
+	}
 	if tool != "run_command" && tool != "start_terminal" {
 		return tool
 	}
@@ -92,10 +115,40 @@ func SuggestedRule(tool string, args json.RawMessage) string {
 //   - tool name (e.g. "edit_file", "run_command", "start_terminal")
 //   - effect class ("writes", "external")
 //   - command prefix ("run_command:<program> ..." or "start_terminal:<program> ...")
+//   - MCP server or tool ("mcp:<server>" or "mcp:<server>:<tool>")
+//   - Extension or tool ("ext:<extension>" or "ext:<extension>:<tool>")
 func MatchesRule(rule string, ch agent.Check) bool {
 	rule = strings.TrimSpace(rule)
 	if rule == "" {
 		return false
+	}
+	if rest, ok := strings.CutPrefix(rule, "mcp:"); ok {
+		m := mcpQualifiedRe.FindStringSubmatch(ch.Call.Name)
+		if len(m) != 3 {
+			return false
+		}
+		server, toolName, hasTool := strings.Cut(rest, ":")
+		if sanitizeRuleSegment(server) != m[1] {
+			return false
+		}
+		if !hasTool || strings.TrimSpace(toolName) == "" || toolName == "*" {
+			return true
+		}
+		return sanitizeRuleTool(toolName) == m[2]
+	}
+	if rest, ok := strings.CutPrefix(rule, "ext:"); ok {
+		m := extQualifiedRe.FindStringSubmatch(ch.Call.Name)
+		if len(m) != 3 {
+			return false
+		}
+		extName, toolName, hasTool := strings.Cut(rest, ":")
+		if sanitizeRuleSegment(extName) != m[1] {
+			return false
+		}
+		if !hasTool || strings.TrimSpace(toolName) == "" || toolName == "*" {
+			return true
+		}
+		return sanitizeRuleTool(toolName) == m[2]
 	}
 	for _, cmdTool := range []string{"run_command", "start_terminal"} {
 		if prefix, ok := strings.CutPrefix(rule, cmdTool+":"); ok {

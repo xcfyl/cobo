@@ -20,13 +20,22 @@ func ValidMode(mode string) bool {
 }
 
 type Session struct {
-	ID        string `json:"id"`
-	Title     string `json:"title"`
-	Workspace string `json:"workspace"`
-	ProfileID string `json:"profileId"`
-	Mode      string `json:"mode"`
-	Archived  bool   `json:"archived,omitempty"`
-	Created   string `json:"created"`
+	ID             string `json:"id"`
+	Title          string `json:"title"`
+	Workspace      string `json:"workspace"`
+	ProfileID      string `json:"profileId"`
+	Mode           string `json:"mode"`
+	Archived       bool   `json:"archived,omitempty"`
+	ParentID       string `json:"parentId,omitempty"`
+	ForkSeq        int64  `json:"forkSeq,omitempty"`
+	WorktreeRepo   string `json:"worktreeRepo,omitempty"`
+	WorktreeBranch string `json:"worktreeBranch,omitempty"`
+	Created        string `json:"created"`
+}
+
+type CreateMeta struct {
+	WorktreeRepo   string
+	WorktreeBranch string
 }
 
 type ListFilter struct {
@@ -90,45 +99,65 @@ func (s *Service) Check(id string) error {
 	return err
 }
 
-func (s *Service) Create(dir, title, profile, mode string) (Session, error) {
+func (s *Service) ValidateCreate(dir, title, profile, mode string) (root, cleanTitle, cleanProfile, cleanMode string, err error) {
 	if strings.TrimSpace(dir) == "" {
-		return Session{}, model.InputError("enter the workspace directory")
+		return "", "", "", "", model.InputError("enter the workspace directory")
 	}
 	mode = strings.TrimSpace(mode)
 	if mode == "" {
 		mode = ModeWorkspaceWrite
 	}
 	if !ValidMode(mode) {
-		return Session{}, model.InputError("select a supported execution mode (read-only, workspace-write, full-access)")
+		return "", "", "", "", model.InputError("select a supported execution mode (read-only, workspace-write, full-access)")
 	}
-	root, err := filepath.Abs(dir)
+	root, err = filepath.Abs(dir)
 	if err != nil {
-		return Session{}, model.InputError("invalid workspace directory")
+		return "", "", "", "", model.InputError("invalid workspace directory")
 	}
 	root, err = filepath.EvalSymlinks(root)
 	if err != nil {
-		return Session{}, model.InputError("workspace directory does not exist")
+		return "", "", "", "", model.InputError("workspace directory does not exist")
 	}
 	info, err := os.Stat(root)
 	if err != nil || !info.IsDir() {
-		return Session{}, model.InputError("workspace must be a directory")
+		return "", "", "", "", model.InputError("workspace must be a directory")
 	}
 	if profile == "" {
 		profile, err = s.profiles.DefaultID()
 		if err != nil {
-			return Session{}, err
+			return "", "", "", "", err
 		}
 	}
 	if profile != "" {
 		if _, err := s.profiles.Profile(profile); err != nil {
-			return Session{}, err
+			return "", "", "", "", err
 		}
 	}
 	title = strings.TrimSpace(title)
 	if title == "" {
 		title = filepath.Base(root)
 	}
-	entry := Session{ID: agent.ID(), Title: title, Workspace: root, ProfileID: profile, Mode: mode}
+	return root, title, profile, mode, nil
+}
+
+func (s *Service) Create(dir, title, profile, mode string) (Session, error) {
+	return s.CreateWithMeta(dir, title, profile, mode, CreateMeta{})
+}
+
+func (s *Service) CreateWithMeta(dir, title, profile, mode string, meta CreateMeta) (Session, error) {
+	root, cleanTitle, cleanProfile, cleanMode, err := s.ValidateCreate(dir, title, profile, mode)
+	if err != nil {
+		return Session{}, err
+	}
+	entry := Session{
+		ID:             agent.ID(),
+		Title:          cleanTitle,
+		Workspace:      root,
+		ProfileID:      cleanProfile,
+		Mode:           cleanMode,
+		WorktreeRepo:   meta.WorktreeRepo,
+		WorktreeBranch: meta.WorktreeBranch,
+	}
 	if err := s.sessions.Create(entry); err != nil {
 		return Session{}, err
 	}

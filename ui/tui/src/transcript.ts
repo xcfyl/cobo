@@ -119,6 +119,8 @@ function callArgs(call: Call): Record<string, unknown> {
 function formatMcpName(name: string): string {
   const match = /^mcp_([^_]+)_(.+)_[0-9a-f]{8}$/.exec(name);
   if (match) return `MCP ${match[1]} / ${match[2]}`;
+  const extMatch = /^ext_([^_]+)_(.+)$/.exec(name);
+  if (extMatch) return `扩展 ${extMatch[1]} / ${extMatch[2]}`;
   return clean(name);
 }
 
@@ -171,6 +173,11 @@ export function describeTool(call: Call): string {
       return '向终端写入' + (typeof args.id === 'string' ? ' · ' + clean(args.id) : '');
     case 'close_terminal':
       return '关闭终端' + (typeof args.id === 'string' ? ' · ' + clean(args.id) : '');
+    case 'run_subagent': {
+      const role = typeof args.role === 'string' ? clean(args.role) : 'task';
+      const task = typeof args.task === 'string' ? clean(args.task).replace(/\s+/g, ' ').trim() : '';
+      return `委派子 Agent [${role}]` + (task ? ' · ' + (task.length > 60 ? task.slice(0, 60) + '…' : task) : '');
+    }
     case 'git_diff':
       return '查看 Git diff';
     case 'read_skill':

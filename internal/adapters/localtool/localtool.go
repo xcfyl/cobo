@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"cobo.local/agent/internal/adapters/extension"
 	"cobo.local/agent/internal/adapters/mcpclient"
 	"cobo.local/agent/internal/adapters/skill"
 	"cobo.local/agent/internal/adapters/workspace"
@@ -190,6 +192,123 @@ func Core(w *workspace.Workspace, cmdOpts workspace.CommandOptions, terms *works
 	return tools
 }
 
+func toClientServers(list []app.MCPServer) []mcpclient.Server {
+	out := make([]mcpclient.Server, 0, len(list))
+	for _, s := range list {
+		var oauth *mcpclient.OAuthConfig
+		if s.OAuth != nil {
+			oauth = &mcpclient.OAuthConfig{
+				TokenURL:     s.OAuth.TokenURL,
+				ClientID:     s.OAuth.ClientID,
+				ClientSecret: s.OAuth.ClientSecret,
+				RefreshToken: s.OAuth.RefreshToken,
+				Scopes:       s.OAuth.Scopes,
+				AccessToken:  s.OAuth.AccessToken,
+				ExpiresAt:    s.OAuth.ExpiresAt,
+			}
+		}
+		out = append(out, mcpclient.Server{
+			Name:      s.Name,
+			Transport: s.Transport,
+			Enabled:   s.Enabled,
+			Command:   s.Command,
+			Args:      s.Args,
+			Env:       s.Env,
+			URL:       s.URL,
+			Headers:   s.Headers,
+			OAuth:     oauth,
+			Source:    s.Source,
+		})
+	}
+	return out
+}
+
+func fromClientServers(list []mcpclient.Server) []app.MCPServer {
+	out := make([]app.MCPServer, 0, len(list))
+	for _, s := range list {
+		var oauth *app.MCPOAuth
+		if s.OAuth != nil {
+			oauth = &app.MCPOAuth{
+				TokenURL:     s.OAuth.TokenURL,
+				ClientID:     s.OAuth.ClientID,
+				ClientSecret: s.OAuth.ClientSecret,
+				RefreshToken: s.OAuth.RefreshToken,
+				Scopes:       s.OAuth.Scopes,
+				AccessToken:  s.OAuth.AccessToken,
+				ExpiresAt:    s.OAuth.ExpiresAt,
+			}
+		}
+		out = append(out, app.MCPServer{
+			Name:      s.Name,
+			Transport: s.EffectiveTransport(),
+			Enabled:   s.Enabled,
+			Command:   s.Command,
+			Args:      s.Args,
+			Env:       s.Env,
+			URL:       s.URL,
+			Headers:   s.Headers,
+			OAuth:     oauth,
+			Source:    s.Source,
+		})
+	}
+	return out
+}
+
+type extHooksAdapter struct{ hooks *extension.Hooks }
+
+func effectName(e agent.Effect) string {
+	switch e {
+	case agent.ReadOnly:
+		return "read_only"
+	case agent.Writes:
+		return "writes"
+	default:
+		return "external"
+	}
+}
+
+func (a extHooksAdapter) BeforeToolCall(ctx context.Context, sessionID, runID string, ch agent.Check) (agent.Decision, error) {
+	return a.hooks.BeforeToolCall(ctx, extension.BeforeToolCallEvent{
+		SessionID: sessionID,
+		RunID:     runID,
+		Tool:      ch.Call.Name,
+		Effect:    effectName(ch.Spec.Effect),
+		Args:      ch.Call.Args,
+	})
+}
+
+func (a extHooksAdapter) AfterToolCall(ctx context.Context, sessionID, runID string, c agent.Call, res agent.Result) {
+	a.hooks.AfterToolCall(ctx, extension.AfterToolCallEvent{
+		SessionID: sessionID,
+		RunID:     runID,
+		Tool:      c.Name,
+		CallID:    c.ID,
+		Status:    string(res.Status),
+		Args:      c.Args,
+		Text:      res.Text,
+	})
+}
+
+func (a extHooksAdapter) OnCompaction(ctx context.Context, sessionID, runID string, cp agent.Checkpoint, stats agent.CompactStats) {
+	a.hooks.OnCompaction(ctx, extension.CompactionEvent{
+		SessionID: sessionID,
+		RunID:     runID,
+		Through:   cp.Through,
+		Reason:    stats.Reason,
+		Estimate:  stats.Estimate,
+		Budget:    stats.Budget,
+	})
+}
+
+func (a extHooksAdapter) OnRunFinish(ctx context.Context, sessionID, runID, state, detail string) {
+	a.hooks.OnRunFinish(ctx, extension.RunFinishEvent{
+		SessionID: sessionID,
+		RunID:     runID,
+		State:     state,
+		Error:     detail,
+	})
+}
+
 func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (app.Environment, error) {
 	ws, err := workspace.Open(dir)
 	if err != nil {
@@ -209,9 +328,15 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 	if skillTool != nil {
 		all = append(all, skillTool)
 	}
-	external, closeMCP, err := mcpclient.Connect(ctx, dir, workspace.Environment(), mcpclient.Server{
-		Name: opts.MCP.Name, Command: opts.MCP.Command, Args: opts.MCP.Args,
-	})
+	projMCP, err := mcpclient.LoadProjectConfig(dir)
+	if err != nil {
+		terms.CloseAll()
+		closeSkills()
+		_ = ws.Close()
+		return app.Environment{}, err
+	}
+	mergedMCP := mcpclient.Merge(toClientServers(app.EffectiveMCPServers(opts.MCP, opts.MCPServers)), projMCP)
+	external, closeMCP, err := mcpclient.ConnectAll(ctx, dir, workspace.Environment(), mergedMCP)
 	cleanup := func() {
 		terms.CloseAll()
 		if closeMCP != nil {
@@ -224,13 +349,31 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 		cleanup()
 		return app.Environment{}, err
 	}
-	blocked := make(map[string]bool, len(opts.Disabled))
-	for _, name := range opts.Disabled {
-		blocked[name] = true
+	extBundle, err := extension.Load(dir, f.HomeDir, workspace.Environment())
+	if err != nil {
+		cleanup()
+		return app.Environment{}, err
 	}
+	var hooks app.LifecycleHooks
+	if extBundle != nil && extBundle.Hooks.HasAny() {
+		hooks = extHooksAdapter{hooks: extBundle.Hooks}
+	}
+	candidates := make([]agent.Tool, 0, len(all)+len(external)+len(extBundle.Tools))
+	candidates = append(candidates, all...)
+	candidates = append(candidates, external...)
+	candidates = append(candidates, extBundle.Tools...)
 	var enabled []agent.Tool
-	for _, t := range append(all, external...) {
-		if !blocked[t.Spec().Name] {
+	for _, t := range candidates {
+		spec := t.Spec()
+		disabled := false
+		ch := agent.Check{Call: agent.Call{Name: spec.Name}, Spec: spec}
+		for _, rule := range opts.Disabled {
+			if rule == spec.Name || app.MatchesRule(rule, ch) {
+				disabled = true
+				break
+			}
+		}
+		if !disabled {
 			enabled = append(enabled, t)
 		}
 	}
@@ -252,6 +395,7 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 	return app.Environment{
 		Tools:        set,
 		Instructions: strings.Join(parts, "\n\n"),
+		Hooks:        hooks,
 		Cleanup:      cleanup,
 	}, nil
 }
@@ -270,4 +414,76 @@ func (f Factory) CaptureSnapshot(dir, prevManifest string, blobs app.BlobStore) 
 
 func (f Factory) RestoreSnapshot(dir, manifest string, blobs app.BlobStore) ([]string, []string, error) {
 	return workspace.RestoreSnapshot(dir, manifest, blobs)
+}
+
+func (f Factory) CreateWorktree(ctx context.Context, repoDir, label string) (worktreePath, repoRoot, branch string, err error) {
+	baseDir := ""
+	if f.HomeDir != "" {
+		baseDir = filepath.Join(f.HomeDir, "worktrees")
+	}
+	return workspace.CreateWorktree(ctx, repoDir, baseDir, label)
+}
+
+func (f Factory) MergeWorktree(ctx context.Context, repoRoot, worktreePath, branch string) (string, error) {
+	return workspace.MergeWorktree(ctx, repoRoot, worktreePath, branch)
+}
+
+func (f Factory) RemoveWorktree(ctx context.Context, repoRoot, worktreePath, branch string) error {
+	return workspace.RemoveWorktree(ctx, repoRoot, worktreePath, branch)
+}
+
+func (f Factory) ListMCPServers(dir string, global []app.MCPServer) ([]app.MCPServer, error) {
+	proj, err := mcpclient.LoadProjectConfig(dir)
+	if err != nil {
+		return nil, err
+	}
+	return fromClientServers(mcpclient.Merge(toClientServers(global), proj)), nil
+}
+
+func (f Factory) MCPHealth(ctx context.Context, dir string, global []app.MCPServer) ([]app.MCPServerStatus, error) {
+	proj, err := mcpclient.LoadProjectConfig(dir)
+	if err != nil {
+		return nil, err
+	}
+	merged := mcpclient.Merge(toClientServers(global), proj)
+	raw := mcpclient.HealthCheck(ctx, dir, workspace.Environment(), merged)
+	out := make([]app.MCPServerStatus, len(raw))
+	for i, s := range raw {
+		out[i] = app.MCPServerStatus{
+			Name:      s.Name,
+			Transport: s.Transport,
+			Source:    s.Source,
+			Enabled:   s.Enabled,
+			Healthy:   s.Healthy,
+			Tools:     s.Tools,
+			Error:     s.Error,
+			LatencyMs: s.LatencyMs,
+		}
+	}
+	return out, nil
+}
+
+func (f Factory) ListExtensions(dir string) ([]app.ExtensionInfo, error) {
+	bundle, err := extension.Load(dir, f.HomeDir, workspace.Environment())
+	if err != nil {
+		return nil, err
+	}
+	out := make([]app.ExtensionInfo, 0, len(bundle.Info))
+	for _, info := range bundle.Info {
+		cmds := make([]app.ExtensionCommand, len(info.Commands))
+		for i, c := range info.Commands {
+			cmds[i] = app.ExtensionCommand{Name: c.Name, Description: c.Description, Prompt: c.Prompt}
+		}
+		out = append(out, app.ExtensionInfo{
+			Name:        info.Name,
+			Version:     info.Version,
+			Description: info.Description,
+			Source:      info.Source,
+			Enabled:     info.Enabled,
+			Tools:       info.Tools,
+			Commands:    cmds,
+			Hooks:       info.Hooks,
+		})
+	}
+	return out, nil
 }

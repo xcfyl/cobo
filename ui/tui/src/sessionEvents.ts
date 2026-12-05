@@ -1,4 +1,4 @@
-import {clean, type Approval, type Event, type Message, type OutputChunk, type Run, type RunUsage, type SessionMode, type Snapshot, type ToolLog, type ToolOutput, type ToolRecord, type UndoResult} from './api.js';
+import {clean, type Approval, type Event, type Message, type OutputChunk, type Run, type RunUsage, type SessionMode, type Snapshot, type SubagentEvent, type ToolLog, type ToolOutput, type ToolRecord, type UndoResult} from './api.js';
 import {computeEditDiff, formatDiffRows} from './diff.js';
 import {paint, truncateWidth} from './theme.js';
 
@@ -36,6 +36,15 @@ export function pendingApproval(snapshot: Snapshot | undefined): Approval | unde
   const last = snapshot?.runs.at(-1);
   if (!last || last.state !== 'waiting') return undefined;
   return snapshot?.approvals?.find(item => item.runId === last.id && item.approve === undefined);
+}
+
+export function activeSubagent(snapshot: Snapshot | undefined): SubagentEvent | undefined {
+  const list = snapshot?.subagents ?? [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    const item = list[i];
+    if (item.phase === 'started' || item.phase === 'running') return item;
+  }
+  return undefined;
 }
 
 function formatCompactTokens(tokens: number): string {
@@ -135,6 +144,11 @@ export function formatApprovalPreview(approval: Approval, width: number): string
     }
     return lines;
   }
+  if (approval.tool === 'run_subagent') {
+    const role = typeof args.role === 'string' ? clean(args.role) : 'task';
+    const task = typeof args.task === 'string' ? clean(args.task) : '';
+    return [truncateWidth(paint.secondary(`委派子 Agent [${role}]`) + (task ? paint.muted(' · ' + task) : ''), Math.max(10, width))];
+  }
   if (approval.tool === 'edit_file' && typeof args.path === 'string') {
     const oldText = typeof args.old === 'string' ? args.old : '';
     const newText = typeof args.new === 'string' ? args.new : '';
@@ -196,7 +210,7 @@ export function applySessionEvent(snapshot: Snapshot, event: Event): Snapshot {
     case 'context.compacted': {
       const data = event.data as {through?: number; reason?: string; estimate?: number; budget?: number};
       const stats = (data.reason || data.estimate || data.budget)
-        ? {reason: data.reason, estimate: data.estimate, budget: data.budget}
+        ? {reason: data.reason ?? '', estimate: data.estimate ?? 0, budget: data.budget ?? 0}
         : undefined;
       next.compactions = [
         ...(snapshot.compactions ?? []),
@@ -216,6 +230,10 @@ export function applySessionEvent(snapshot: Snapshot, event: Event): Snapshot {
         ...(snapshot.undone ?? []),
         {event: event.id, runId: event.runId ?? result.runId, result},
       ];
+      break;
+    }
+    case 'subagent.updated': {
+      next.subagents = upsert(snapshot.subagents ?? [], event.data as SubagentEvent);
       break;
     }
     case 'run.queued':

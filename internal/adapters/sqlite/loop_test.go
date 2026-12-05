@@ -31,7 +31,7 @@ func TestApprovalIdempotencyAndCancelWaiting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Claim(); err != nil {
+	if _, err := store.Claim(nil); err != nil {
 		t.Fatal(err)
 	}
 	c1 := agent.Call{ID: "c1", Name: "edit_file", Args: json.RawMessage(`{"path":"a.txt"}`)}
@@ -97,15 +97,15 @@ func TestFollowUpInputAndFinishRace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Claim(); err != nil {
+	if _, err := store.Claim(nil); err != nil {
 		t.Fatal(err)
 	}
-	in1, err := store.AddInput(r.ID, "in-1", "also check edge cases", nil)
+	in1, err := store.AddInput(r.ID, "in-1", "also check edge cases", "followup", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Duplicate submissionId returns the same input idempotently.
-	inDup, err := store.AddInput(r.ID, "in-1", "different text", nil)
+	inDup, err := store.AddInput(r.ID, "in-1", "different text", "steering", nil)
 	if err != nil || inDup.ID != in1.ID || inDup.Text != "also check edge cases" {
 		t.Fatalf("idempotent AddInput = %+v, %v", inDup, err)
 	}
@@ -117,7 +117,7 @@ func TestFollowUpInputAndFinishRace(t *testing.T) {
 	if err != nil || updated.State != "queued" {
 		t.Fatalf("expected requeued run, got %+v (%v)", updated, err)
 	}
-	if _, err := store.Claim(); err != nil {
+	if _, err := store.Claim(nil); err != nil {
 		t.Fatal(err)
 	}
 	taken, err := store.TakeInputs(r)
@@ -132,7 +132,7 @@ func TestFollowUpInputAndFinishRace(t *testing.T) {
 		t.Fatalf("expected completed run, got %+v (%v)", done, err)
 	}
 	// Adding follow-up input to a finished run must return ErrConflict.
-	if _, err := store.AddInput(r.ID, "in-2", "too late", nil); !errors.Is(err, app.ErrConflict) {
+	if _, err := store.AddInput(r.ID, "in-2", "too late", "followup", nil); !errors.Is(err, app.ErrConflict) {
 		t.Fatalf("expected ErrConflict after finish, got %v", err)
 	}
 }
@@ -143,7 +143,7 @@ func TestRunUsageAccumulatesAndEmitsEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Claim(); err != nil {
+	if _, err := store.Claim(nil); err != nil {
 		t.Fatal(err)
 	}
 	u1 := &agent.Usage{InputTokens: 1000, OutputTokens: 100, CacheWriteTokens: 800}

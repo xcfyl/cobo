@@ -1,0 +1,110 @@
+package extension
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"cobo.local/agent/internal/agent"
+)
+
+func TestExtensionDiscoveryToolExecutionAndLifecycleHooks(t *testing.T) {
+	ws := t.TempDir()
+	extDir := filepath.Join(ws, ".cobo", "extensions", "demo")
+	if err := os.MkdirAll(extDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{
+  "name": "demo-ext",
+  "version": "1.0.0",
+  "description": "Demo test extension",
+  "tools": [
+    {
+      "name": "greet",
+      "description": "Return a greeting",
+      "effect": "read_only",
+      "schema": {"type":"object","properties":{"who":{"type":"string"}},"required":["who"],"additionalProperties":false},
+      "command": "node",
+      "args": ["greet.mjs"]
+    }
+  ],
+  "commands": [
+    {"name": "/greet", "description": "Greet user", "prompt": "Call ext_demo-ext_greet for {{args}}"}
+  ],
+  "hooks": {
+    "beforeToolCall": {"command": "node", "args": ["hook.mjs"]},
+    "afterToolCall":  {"command": "node", "args": ["hook.mjs"]},
+    "onCompaction":   {"command": "node", "args": ["hook.mjs"]},
+    "onRunFinish":    {"command": "node", "args": ["hook.mjs"]}
+  }
+}`
+	greetJS := `
+import fs from 'node:fs';
+const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+console.log(JSON.stringify({text: 'hello ' + input.args.who + ' in ' + input.workspace}));
+`
+	hookJS := `
+import fs from 'node:fs';
+import path from 'node:path';
+const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+const logPath = path.join(input.workspace, 'hook-log.jsonl');
+fs.appendFileSync(logPath, JSON.stringify({event: input.event, tool: input.tool, state: input.state, through: input.through}) + '\n');
+if (input.event === 'before_tool_call' && input.tool === 'edit_file' && String(input.args?.path || '').includes('.env')) {
+  console.log(JSON.stringify({verdict: 'deny', reason: 'blocked .env edit'}));
+}
+`
+	if err := os.WriteFile(filepath.Join(extDir, "extension.json"), []byte(manifest), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extDir, "greet.mjs"), []byte(greetJS), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extDir, "hook.mjs"), []byte(hookJS), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	bundle, err := Load(ws, t.TempDir(), os.Environ())
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(bundle.Info) != 1 || bundle.Info[0].Name != "demo-ext" || len(bundle.Info[0].Commands) != 1 || len(bundle.Tools) != 1 {
+		t.Fatalf("unexpected bundle info: %+v", bundle.Info)
+	}
+	if bundle.Tools[0].Spec().Name != "ext_demo-ext_greet" || bundle.Tools[0].Spec().Effect != agent.ReadOnly {
+		t.Fatalf("unexpected tool spec: %+v", bundle.Tools[0].Spec())
+	}
+
+	res, err := bundle.Tools[0].Run(context.Background(), agent.Invocation{
+		CallID: "c1",
+		Args:   json.RawMessage(`{"who":"Cobo"}`),
+	})
+	if err != nil || !strings.Contains(res.Text, "hello Cobo in "+ws) {
+		t.Fatalf("tool run = %+v (%v)", res, err)
+	}
+
+	// Test beforeToolCall deny verdict + lifecycle hooks.
+	dec, err := bundle.Hooks.BeforeToolCall(context.Background(), BeforeToolCallEvent{
+		SessionID: "s1", RunID: "r1", Tool: "edit_file", Effect: "writes",
+		Args: json.RawMessage(`{"path":".env"}`),
+	})
+	if err != nil || dec.Verdict != agent.Deny || !strings.Contains(dec.Reason, ".env") {
+		t.Fatalf("expected deny for .env, got %+v (%v)", dec, err)
+	}
+	bundle.Hooks.AfterToolCall(context.Background(), AfterToolCallEvent{SessionID: "s1", RunID: "r1", Tool: "ext_demo-ext_greet", CallID: "c1", Status: "completed"})
+	bundle.Hooks.OnCompaction(context.Background(), CompactionEvent{SessionID: "s1", RunID: "r1", Through: 12, Reason: "manual"})
+	bundle.Hooks.OnRunFinish(context.Background(), RunFinishEvent{SessionID: "s1", RunID: "r1", State: "completed"})
+
+	logged, err := os.ReadFile(filepath.Join(ws, "hook-log.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	logText := string(logged)
+	for _, want := range []string{"before_tool_call", "after_tool_call", "on_compaction", "on_run_finish"} {
+		if !strings.Contains(logText, want) {
+			t.Fatalf("hook log missing %q:\n%s", want, logText)
+		}
+	}
+}

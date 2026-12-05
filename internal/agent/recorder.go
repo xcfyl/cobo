@@ -59,3 +59,11 @@ type Recorder interface {
 	Await(Call, ApprovalRequest) (string, error)
 	Compact(Checkpoint, CompactStats) error
 }
+
+// SteeringChecker is an optional extension implemented by Recorders that
+// distinguish immediate steering inputs from queued follow-up inputs. When
+// HasSteering returns true between tool calls, Loop skips remaining unstarted
+// calls in the current reply so the steering input enters the next model turn.
+type SteeringChecker interface {
+	HasSteering() (bool, error)
+}

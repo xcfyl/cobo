@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import stripAnsi from 'strip-ansi';
-import {applyOpenLog, applySessionEvent, formatApprovalPreview, formatUndoSummary, formatUsageBadge, hydrateOpenLog, modeLabel, nextMode} from '../dist/sessionEvents.js';
+import {activeSubagent, applyOpenLog, applySessionEvent, formatApprovalPreview, formatUndoSummary, formatUsageBadge, hydrateOpenLog, modeLabel, nextMode} from '../dist/sessionEvents.js';
 import {matchCommands} from '../dist/commands.js';
 import {anchorAt, buildTranscript, commandOutputLines, renderTranscript, transcriptTop} from '../dist/transcript.js';
 
@@ -208,4 +208,25 @@ test('approval preview, mode cycling, sandbox denial label, and undo event updat
   assert.equal(snapshot.undo?.length, 1);
   assert.equal(snapshot.undo?.[0].id, 1);
   assert.match(formatUndoSummary(snapshot.undone[0].result), /恢复 1 个文件，移除 1 个文件/);
+});
+
+test('subagent.updated events track live subagent progress and completion', () => {
+  let snapshot = {...initial};
+  snapshot = applySessionEvent(snapshot, {
+    id: 1, runId: 'run', type: 'subagent.updated',
+    data: {id: 'sub_1', callId: 'c1', runId: 'run', role: 'explore', model: 'mini', phase: 'started', detail: 'Find auth routes'},
+  });
+  assert.equal(activeSubagent(snapshot)?.id, 'sub_1');
+  snapshot = applySessionEvent(snapshot, {
+    id: 2, runId: 'run', type: 'subagent.updated',
+    data: {id: 'sub_1', callId: 'c1', runId: 'run', role: 'explore', model: 'mini', phase: 'running', turn: 2, detail: 'Turn 2'},
+  });
+  assert.equal(activeSubagent(snapshot)?.turn, 2);
+  snapshot = applySessionEvent(snapshot, {
+    id: 3, runId: 'run', type: 'subagent.updated',
+    data: {id: 'sub_1', callId: 'c1', runId: 'run', role: 'explore', model: 'mini', phase: 'completed', turn: 2, summary: 'Found 3 routes'},
+  });
+  assert.equal(activeSubagent(snapshot), undefined);
+  assert.equal(snapshot.subagents?.length, 1);
+  assert.equal(snapshot.subagents?.[0].summary, 'Found 3 routes');
 });

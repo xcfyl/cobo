@@ -3,20 +3,20 @@ import {Box, Text, render, useApp, useStdout, type Key} from 'ink';
 import {randomUUID} from 'node:crypto';
 import stringWidth from 'string-width';
 import wrapAnsi from 'wrap-ansi';
-import {ApiError, api, clean, stream, type Approval, type ApprovalScope, type Compaction, type MCP, type Profile, type Profiles, type Probe, type Run, type Session, type SessionMode, type Snapshot, type ToolLog, type ToolOutput, type ToolPolicy, type UndoResult} from './api.js';
+import {ApiError, api, clean, stream, type Approval, type ApprovalScope, type Compaction, type ExtensionCommand, type ExtensionInfo, type MCP, type MCPServerStatus, type Profile, type Profiles, type Probe, type Run, type Session, type SessionMode, type Snapshot, type ToolLog, type ToolOutput, type ToolPolicy, type UndoResult} from './api.js';
 import {activeAtQuery, applyAtCompletion, extractImageAttachments, fuzzyMatchFiles} from './atFiles.js';
-import {matchCommands} from './commands.js';
+import {expandExtensionCommand, matchCommands} from './commands.js';
 import {styleDiffLine} from './diff.js';
 import {Composer, Form, commandMenuLimit, composerBoxRows, type Draft, type Field} from './forms.js';
 import {enableMouseTracking, useMouse, useSafeInput} from './mouse.js';
 import {blankProvider, providerPresets} from './providerPresets.js';
-import {activeRun, applyOpenLog, applySessionEvent, executionModes, formatApprovalPreview, formatUndoSummary, formatUsageBadge, hydrateOpenLog, modeLabel, nextMode, pendingApproval, type OpenLog} from './sessionEvents.js';
+import {activeRun, activeSubagent, applyOpenLog, applySessionEvent, executionModes, formatApprovalPreview, formatUndoSummary, formatUsageBadge, hydrateOpenLog, modeLabel, nextMode, pendingApproval, type OpenLog} from './sessionEvents.js';
 import {palette, spinnerFrame} from './theme.js';
 import {anchorAt, blockAtViewportRow, buildTranscript, renderLiveReply, renderTranscript, transcriptTop, type ReasoningBlock, type ToolBlock, type ToolCall, type TranscriptAnchor} from './transcript.js';
 import {Welcome, welcomeRows} from './welcome.js';
 import {shortenPath} from './welcomeInfo.js';
 
-type Screen = 'home' | 'create' | 'rename' | 'task' | 'providers' | 'presets' | 'profile' | 'choose' | 'mcp' | 'policy' | 'mode' | 'diff';
+type Screen = 'home' | 'create' | 'rename' | 'task' | 'providers' | 'presets' | 'profile' | 'choose' | 'mcp' | 'mcpList' | 'extensions' | 'policy' | 'mode' | 'diff';
 type ModelScreen = 'providers' | 'choose';
 type ProfileMode = 'edit' | 'preset' | 'custom';
 const states: Record<string, string> = {
@@ -75,7 +75,9 @@ function App() {
   const [profileMode, setProfileMode] = useState<ProfileMode>('edit');
   const [profileReturn, setProfileReturn] = useState<ModelScreen | 'task'>('providers');
   const [mcp, setMcp] = useState<MCP>({name: '', command: '', args: []});
+  const [mcpStatuses, setMcpStatuses] = useState<MCPServerStatus[]>([]);
   const [mcpReturn, setMcpReturn] = useState<'home' | 'task'>('home');
+  const [extensions, setExtensions] = useState<ExtensionInfo[]>([]);
   const [policy, setPolicy] = useState<ToolPolicy>({});
   const [detail, setDetail] = useState('');
   const [notice, setNotice] = useState('');
@@ -229,11 +231,30 @@ function App() {
     try {setDetail((await api<{diff: string}>('/sessions/' + sessionId + '/diff')).diff); go('diff');}
     catch (e) {fail(e);}
   }
+  async function loadMcpHealth() {
+    const query = sessionId ? '?session=' + encodeURIComponent(sessionId) : '?workspace=' + encodeURIComponent(process.cwd());
+    const list = await api<MCPServerStatus[]>('/mcp/health' + query);
+    setMcpStatuses(list);
+    return list;
+  }
   async function openMcp(from: 'home' | 'task') {
     try {
-      setMcp(await api<MCP>('/mcp'));
       setMcpReturn(from);
+      const list = await loadMcpHealth();
+      if (list.length > 0) {
+        go('mcpList');
+        return true;
+      }
+      setMcp(await api<MCP>('/mcp'));
       go('mcp');
+      return true;
+    } catch (e) {fail(e); return false;}
+  }
+  async function openExtensions() {
+    try {
+      const query = sessionId ? '?session=' + encodeURIComponent(sessionId) : '?workspace=' + encodeURIComponent(process.cwd());
+      setExtensions(await api<ExtensionInfo[]>('/extensions' + query));
+      go('extensions');
       return true;
     } catch (e) {fail(e); return false;}
   }
@@ -270,8 +291,10 @@ function App() {
   const profileOptions = providers?.profiles ?? [];
   const listLength = screen === 'presets' ? providerPresets.length + 1
     : screen === 'mode' ? executionModes.length
+    : screen === 'mcpList' ? mcpStatuses.length
+    : screen === 'extensions' ? extensions.length
     : modelScreen ? profileOptions.length + 1 : sessions.length;
-  const isList = screen === 'home' || screen === 'presets' || screen === 'mode' || modelScreen;
+  const isList = screen === 'home' || screen === 'presets' || screen === 'mode' || screen === 'mcpList' || screen === 'extensions' || modelScreen;
   const blocks = useMemo(() => buildTranscript(
     snapshot?.messages ?? [], snapshot?.tools ?? [], snapshot?.compactions ?? [], snapshot?.runs ?? [], snapshot?.undone ?? [],
   ), [snapshot?.messages, snapshot?.tools, snapshot?.compactions, snapshot?.runs, snapshot?.undone]);
@@ -337,10 +360,22 @@ function App() {
     return () => stop.abort();
   }, [sessionId]);
 
+  useEffect(() => {
+    const stop = new AbortController();
+    const query = sessionId ? '?session=' + encodeURIComponent(sessionId) : '?workspace=' + encodeURIComponent(process.cwd());
+    void api<ExtensionInfo[]>('/extensions' + query, 'GET', undefined, stop.signal)
+      .then(list => { if (!stop.signal.aborted) setExtensions(list); })
+      .catch(() => {});
+    return () => stop.abort();
+  }, [sessionId]);
+
+  const extensionCommands = useMemo<ExtensionCommand[]>(() =>
+    extensions.filter(e => e.enabled).flatMap(e => e.commands ?? []), [extensions]);
+
   const history = useMemo(() => renderTranscript(blocks, width, expanded, focus, openLogs, tick), [blocks, width, expanded, focus, openLogs, tick]);
   const visibleDetails = useMemo(() => [...new Set(history.filter(row => row.interactive).map(row => row.block))], [history]);
   const focused = focus && visibleDetails.includes(focus) ? focus : undefined;
-  const menu = !focused && draft.text !== dismissedMenu ? matchCommands(draft.text) : [];
+  const menu = !focused && draft.text !== dismissedMenu ? matchCommands(draft.text, extensionCommands) : [];
   const activeMenuIndex = Math.min(menuIndex, Math.max(0, menu.length - 1));
   const menuFirst = Math.max(0, activeMenuIndex - commandMenuLimit + 1);
   const atMatch = useMemo(() => !focused && menu.length === 0 ? activeAtQuery(draft.text, draft.position) : undefined, [focused, menu.length, draft.text, draft.position]);
@@ -371,13 +406,15 @@ function App() {
   const approval = useMemo(() => pendingApproval(snapshot), [snapshot]);
   const approvalPreview = useMemo(() => approval ? formatApprovalPreview(approval, width) : [], [approval, width]);
   const approvalRows = approval ? 2 + approvalPreview.length : 0;
+  const runningSubagent = useMemo(() => activeSubagent(snapshot), [snapshot]);
+  const subagentRows = runningSubagent ? 1 : 0;
   const menuRows = menu.length > 0 ? Math.min(menu.length, commandMenuLimit) : Math.min(fileMenu.length, commandMenuLimit);
   const attachRows = pendingImages.length > 0 ? 1 : 0;
   const composerRows = composerBoxRows(draft.text, width);
-  const bottomChromeRows = approvalRows + (notice ? 1 : 0) + (unsent ? 1 : 0) + attachRows + menuRows + composerRows + 1;
+  const bottomChromeRows = approvalRows + subagentRows + (notice ? 1 : 0) + (unsent ? 1 : 0) + attachRows + menuRows + composerRows + 1;
   const transcriptHeight = Math.max(0, size.rows - topChromeRows - bottomChromeRows);
   const transcriptStartRow = 1 + topChromeRows;
-  const menuStartRow = transcriptStartRow + transcriptHeight + approvalRows + (notice ? 1 : 0) + (unsent ? 1 : 0) + attachRows;
+  const menuStartRow = transcriptStartRow + transcriptHeight + approvalRows + subagentRows + (notice ? 1 : 0) + (unsent ? 1 : 0) + attachRows;
   const composerStartRow = menuStartRow + menuRows;
 
   const pageStep = Math.max(1, transcriptHeight - 2);
@@ -546,6 +583,26 @@ function App() {
       }
       return;
     }
+    if (screen === 'mcpList') {
+      if (key.escape) {closeMcp(); return;}
+      if (input === 'r') {void loadMcpHealth().catch(fail); return;}
+      if (input === 'e') {
+        void api<MCP>('/mcp').then(cfg => {setMcp(cfg); go('mcp');}).catch(fail);
+        return;
+      }
+      const target = mcpStatuses[selected];
+      if (key.return && target && target.source === 'global') {
+        void api('/mcp/servers/' + encodeURIComponent(target.name) + '/toggle', 'POST', {enabled: !target.enabled})
+          .then(() => loadMcpHealth())
+          .then(() => setNotice(`已${target.enabled ? '禁用' : '启用'} MCP 服务 ${clean(target.name)}`))
+          .catch(fail);
+      }
+      return;
+    }
+    if (screen === 'extensions') {
+      if (key.escape) go('task');
+      return;
+    }
     if (screen === 'diff') {
       if (key.escape) go('task');
       else if (key.pageUp || key.upArrow) setOffset(v => Math.max(0, v - (key.upArrow ? 1 : rows)));
@@ -638,6 +695,7 @@ function App() {
     if (command === '/logs') {openTools(); return true;}
     if (command === '/sessions') {await openHome(); return true;}
     if (command === '/mcp') return openMcp('task');
+    if (command === '/extensions') return openExtensions();
     if (command === '/policy') return openPolicy();
     if (command === '/mode' || command.startsWith('/mode ')) {
       const arg = command.slice('/mode'.length).trim();
@@ -692,6 +750,88 @@ function App() {
       setNotice('已附带图片：' + clean(target) + '（发送消息时一并提交，Ctrl+K 可清空）');
       return true;
     }
+    if (command === '/fork' || command.startsWith('/fork ')) {
+      if (!sessionId) {
+        setNotice('开始会话后可以分叉新会话。');
+        return true;
+      }
+      const arg = command.slice('/fork'.length).trim();
+      let throughSeq = 0;
+      if (arg) {
+        const parsed = Number.parseInt(arg, 10);
+        if (!Number.isFinite(parsed) || parsed <= 0 || String(parsed) !== arg) {
+          setNotice('用法：/fork 或 /fork <消息序号 seq>');
+          return false;
+        }
+        throughSeq = parsed;
+      }
+      try {
+        const forked = await api<Session>('/sessions/' + sessionId + '/fork', 'POST', throughSeq ? {throughSeq} : {});
+        openSession(forked.id);
+        setNotice('已分叉新会话：' + clean(forked.title) + (forked.forkSeq ? `（从 #${forked.forkSeq}）` : ''));
+        return true;
+      } catch (e) {
+        fail(e);
+        return false;
+      }
+    }
+    if (command === '/steer' || command.startsWith('/steer ')) {
+      const steerText = command.slice('/steer'.length).trim();
+      if (!steerText) {
+        setNotice('用法：/steer <立即转向的新指令>（运行中也可直接按 Ctrl+G 转向）');
+        return false;
+      }
+      const running = activeRun(snapshot?.session.id === sessionId ? snapshot : undefined);
+      if (!running) {
+        setNotice('当前没有运行中的任务，直接发送消息即可。');
+        return false;
+      }
+      try {
+        const imagePaths = [...new Set([...pendingImages, ...extractImageAttachments(steerText)])].slice(0, 4);
+        const attachments = imagePaths.map(path => ({path}));
+        await api('/runs/' + running.id + '/inputs', 'POST', {
+          input: steerText,
+          kind: 'steering',
+          submissionId: randomUUID(),
+          ...(attachments.length ? {attachments} : {}),
+        });
+        setAnchor(undefined);
+        setNotice('已发送转向指令（steering），将跳过本轮剩余未开始工具调用并立即生效。');
+        setUnsent('');
+        setPendingImages([]);
+        return true;
+      } catch (e) {
+        fail(e);
+        return false;
+      }
+    }
+    if (command === '/worktree' || command.startsWith('/worktree ')) {
+      if (!sessionId || !snapshot?.session.worktreeBranch) {
+        setNotice('当前会话未启用 Git Worktree（可按 Esc -> n 新建会话并开启 Worktree）。');
+        return true;
+      }
+      const arg = command.slice('/worktree'.length).trim().toLowerCase();
+      if (arg === 'merge') {
+        if (busy) {setNotice('任务运行中，暂不可合并 Worktree。'); return true;}
+        setNotice('正在合并 Worktree 到主仓库…');
+        try {
+          const res = await api<{summary: string}>('/sessions/' + sessionId + '/worktree/merge', 'POST');
+          setNotice('Worktree 已合并：' + clean(res.summary));
+          return true;
+        } catch (e) {fail(e); return false;}
+      }
+      if (arg === 'cleanup' || arg === 'remove' || arg === 'delete') {
+        if (busy) {setNotice('任务运行中，暂不可清理 Worktree。'); return true;}
+        try {
+          await api<Session>('/sessions/' + sessionId + '/worktree', 'DELETE');
+          await openHome();
+          setNotice('Worktree 已清理并归档原会话。');
+          return true;
+        } catch (e) {fail(e); return false;}
+      }
+      setNotice(`Worktree 分支：${clean(snapshot.session.worktreeBranch)} · 用法：/worktree merge 或 /worktree cleanup`);
+      return true;
+    }
     if (command === '/diff') {
       if (sessionId) await openDiff();
       else setNotice('开始会话后可以查看 Git diff。');
@@ -722,7 +862,10 @@ function App() {
         addProvider('task');
         return true;
       }
-      if (matchCommands(command).length > 0) {
+      const expandedExtPrompt = expandExtensionCommand(command, extensionCommands);
+      if (expandedExtPrompt !== undefined) {
+        input = expandedExtPrompt;
+      } else if (matchCommands(command, extensionCommands).length > 0) {
         setNotice('命令还没输完。可用 Tab 补全。');
         return false;
       }
@@ -818,6 +961,13 @@ function App() {
     if (key.ctrl && input === 'x' && last && busy) {
       void api('/runs/' + last.id + '/cancel', 'POST').catch(fail); return true;
     }
+    if (key.ctrl && input === 'g' && busy && draft.text.trim()) {
+      const text = draft.text.trim();
+      void sendTask('/steer ' + text).then(ok => {
+        if (ok) setDraft({text: '', position: 0});
+      });
+      return true;
+    }
     if (!focused) return false;
     if (key.upArrow || key.downArrow) {
       const index = visibleDetails.indexOf(focused);
@@ -856,6 +1006,8 @@ function App() {
           const active = i + first === selected;
           return <Text key={s.id} wrap="truncate-end" color={active ? palette.accentBright : undefined}>
             {active ? '› ' : '  '}{clean(s.title)}
+            {s.worktreeBranch ? <Text color={palette.accent}> [wt:{clean(s.worktreeBranch)}]</Text> : ''}
+            {s.parentId ? <Text color={palette.muted}> [fork]</Text> : ''}
             {s.archived ? <Text color={palette.warning}> [已归档]</Text> : ''}
             <Text color={palette.muted}>  {shortenPath(s.workspace)}</Text>
           </Text>;
@@ -878,9 +1030,22 @@ function App() {
       await openHome();
     }}/>;
   if (screen === 'create') return <Form title="新建会话" rows={size.rows}
-    fields={[{name: 'workspace', label: '工作区路径'}, {name: 'title', label: '标题（可选）'}]}
-    initial={{workspace: process.cwd()}} close={() => void openHome()}
-    save={async values => {const s = await api<Session>('/sessions', 'POST', values); openSession(s.id);}}/>;
+    fields={[
+      {name: 'workspace', label: '工作区路径'},
+      {name: 'title', label: '标题（可选）'},
+      {name: 'worktree', label: '创建独立 Git Worktree（true / false）'},
+    ]}
+    initial={{workspace: process.cwd(), title: '', worktree: 'false'}} close={() => void openHome()}
+    save={async values => {
+      const wt = (values.worktree ?? '').trim().toLowerCase();
+      if (wt !== '' && wt !== 'true' && wt !== 'false') throw new Error('Git Worktree 请填 true 或 false。');
+      const s = await api<Session>('/sessions', 'POST', {
+        workspace: values.workspace,
+        title: values.title,
+        worktree: wt === 'true',
+      });
+      openSession(s.id);
+    }}/>;
   if (screen === 'providers' || screen === 'choose') {
     const first = Math.max(0, selected - rows + 1);
     const adding = selected === profileOptions.length;
@@ -968,6 +1133,58 @@ function App() {
           }
         }}/>
       {warning && <Box paddingX={1}>{warning}</Box>}
+    </Box>;
+  }
+  if (screen === 'mcpList') {
+    const first = Math.max(0, selected - rows + 1);
+    return <Box flexDirection="column" height={size.rows} paddingX={1}>
+      {banner}
+      <Box height={1} justifyContent="space-between">
+        <Text bold color={palette.accentBright}>/mcp · 多 MCP 服务与健康状态</Text>
+        <Text color={palette.muted}>{mcpStatuses.length} 个服务</Text>
+      </Box>
+      {rule}
+      <Box flexDirection="column" flexGrow={1}>
+        {mcpStatuses.slice(first, first + rows).map((srv, i) => {
+          const active = first + i === selected;
+          const badge = !srv.enabled ? '已禁用' : srv.healthy ? `正常 (${srv.tools?.length ?? 0} 工具 · ${srv.latencyMs ?? 0}ms)` : `异常 · ${clean(srv.error ?? '')}`;
+          return <Text key={srv.name} wrap="truncate-end" color={active ? palette.accentBright : undefined}>
+            {active ? '› ' : '  '}{clean(srv.name)} <Text color={palette.muted}>[{srv.transport}/{srv.source ?? 'global'}]</Text>{' '}
+            <Text color={!srv.enabled ? palette.muted : srv.healthy ? palette.success : palette.danger}>{badge}</Text>
+          </Text>;
+        })}
+      </Box>
+      {warning && <Box paddingX={1}>{warning}</Box>}
+      <HintBar items={[['↑↓', '选择'], ['Enter', '启停(全局)'], ['r', '刷新健康'], ['e', '编辑 stdio'], ['Esc', '返回']]}/>
+    </Box>;
+  }
+  if (screen === 'extensions') {
+    const first = Math.max(0, selected - rows + 1);
+    return <Box flexDirection="column" height={size.rows} paddingX={1}>
+      {banner}
+      <Box height={1} justifyContent="space-between">
+        <Text bold color={palette.accentBright}>/extensions · 已加载扩展</Text>
+        <Text color={palette.muted}>{extensions.length} 个扩展</Text>
+      </Box>
+      {rule}
+      <Box flexDirection="column" flexGrow={1}>
+        {extensions.length === 0 && <Text color={palette.muted}>未发现扩展。可在 .cobo/extensions/&lt;name&gt;/extension.json 中添加本地扩展。</Text>}
+        {extensions.slice(first, first + rows).map((ext, i) => {
+          const active = first + i === selected;
+          const summary = [
+            ext.tools?.length ? `${ext.tools.length} 工具` : '',
+            ext.commands?.length ? ext.commands.map(c => c.name).join(' ') : '',
+            ext.hooks?.length ? `hooks:${ext.hooks.join(',')}` : '',
+          ].filter(Boolean).join(' · ');
+          return <Text key={ext.name} wrap="truncate-end" color={active ? palette.accentBright : undefined}>
+            {active ? '› ' : '  '}{clean(ext.name)} <Text color={palette.muted}>[{ext.source}]</Text>
+            {!ext.enabled ? <Text color={palette.warning}> [已禁用]</Text> : ''}
+            {summary ? <Text color={palette.secondary}>  {clean(summary)}</Text> : ''}
+          </Text>;
+        })}
+      </Box>
+      {warning && <Box paddingX={1}>{warning}</Box>}
+      <HintBar items={[['↑↓', '浏览'], ['Esc', '返回']]}/>
     </Box>;
   }
   if (screen === 'mcp') return <Form title="MCP · 本地 stdio 服务" rows={size.rows}
@@ -1075,6 +1292,7 @@ function App() {
       : [
           ...(approval ? [['Ctrl+Y', '本次'], ['Ctrl+S', '本会话'], ['Ctrl+A', '永久'], ['Ctrl+N', '拒绝']] as Array<[string, string]> : []),
           ['Enter', busy ? '补充指令' : '发送'],
+          ...(busy ? [['Ctrl+G', '立即转向'] as [string, string]] : []),
           ['Shift+Tab', '切模式'],
           ['/', '命令'],
           ['点击', '展开/收起'],
@@ -1094,6 +1312,8 @@ function App() {
             <Text wrap="truncate-end">
               <Text bold color={palette.brand}>Cobo</Text>
               <Text color={modeColor}> [{modeLabel(activeMode)}]</Text>
+              {snapshot?.session.worktreeBranch && <Text color={palette.accent}> [wt:{clean(snapshot.session.worktreeBranch)}]</Text>}
+              {snapshot?.session.parentId && <Text color={palette.muted}> [fork]</Text>}
               <Text color={palette.secondary}> · {activeTitle}</Text>
               <Text color={palette.muted}>  {activeWorkspace}</Text>
             </Text>
@@ -1122,6 +1342,13 @@ function App() {
       {approvalPreview.map((line, i) => <Text key={i} wrap="truncate-end">{line || ' '}</Text>)}
       <Text color={palette.muted} wrap="truncate-end">
         Ctrl+Y 仅本次 · Ctrl+S 本会话允许{approval.suggestedRule ? ' (' + clean(approval.suggestedRule) + ')' : ''} · Ctrl+A 永久允许 · Ctrl+N 拒绝
+      </Text>
+    </Box>}
+    {runningSubagent && <Box height={1}>
+      <Text color={palette.accentBright} wrap="truncate-end">
+        {spinnerFrame(tick)} 子 Agent [{clean(runningSubagent.role)}] · {clean(runningSubagent.model)}
+        {runningSubagent.turn ? ` · Turn ${runningSubagent.turn}` : ''}
+        {runningSubagent.detail ? ' · ' + clean(runningSubagent.detail) : ''}
       </Text>
     </Box>}
     {notice && <Box height={1}><Text color={palette.warning} wrap="truncate-end">{notice}</Text></Box>}

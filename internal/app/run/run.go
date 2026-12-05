@@ -91,11 +91,17 @@ type UndoResult struct {
 	Removed      []string `json:"removed"`
 }
 
+const (
+	InputKindFollowup = "followup"
+	InputKindSteering = "steering"
+)
+
 type Input struct {
 	ID          int64              `json:"id"`
 	RunID       string             `json:"runId"`
 	Submission  string             `json:"submissionId"`
 	Text        string             `json:"text"`
+	Kind        string             `json:"kind,omitempty"`
 	Attachments []agent.Attachment `json:"attachments,omitempty"`
 	Seq         int64              `json:"seq,omitempty"`
 }
@@ -116,6 +122,82 @@ type MCPConfig struct {
 	Args    []string `json:"args"`
 }
 
+type MCPOAuth struct {
+	TokenURL     string   `json:"tokenUrl"`
+	ClientID     string   `json:"clientId"`
+	ClientSecret string   `json:"clientSecret,omitempty"`
+	RefreshToken string   `json:"refreshToken,omitempty"`
+	Scopes       []string `json:"scopes,omitempty"`
+	AccessToken  string   `json:"accessToken,omitempty"`
+	ExpiresAt    string   `json:"expiresAt,omitempty"`
+}
+
+type MCPServer struct {
+	Name      string            `json:"name"`
+	Transport string            `json:"transport,omitempty"`
+	Enabled   *bool             `json:"enabled,omitempty"`
+	Command   string            `json:"command,omitempty"`
+	Args      []string          `json:"args,omitempty"`
+	Env       map[string]string `json:"env,omitempty"`
+	URL       string            `json:"url,omitempty"`
+	Headers   map[string]string `json:"headers,omitempty"`
+	OAuth     *MCPOAuth         `json:"oauth,omitempty"`
+	Source    string            `json:"source,omitempty"`
+}
+
+type MCPServerStatus struct {
+	Name      string   `json:"name"`
+	Transport string   `json:"transport"`
+	Source    string   `json:"source,omitempty"`
+	Enabled   bool     `json:"enabled"`
+	Healthy   bool     `json:"healthy"`
+	Tools     []string `json:"tools,omitempty"`
+	Error     string   `json:"error,omitempty"`
+	LatencyMs int64    `json:"latencyMs,omitempty"`
+}
+
+type ExtensionCommand struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Prompt      string `json:"prompt"`
+}
+
+type ExtensionInfo struct {
+	Name        string             `json:"name"`
+	Version     string             `json:"version,omitempty"`
+	Description string             `json:"description,omitempty"`
+	Source      string             `json:"source"`
+	Enabled     bool               `json:"enabled"`
+	Tools       []string           `json:"tools,omitempty"`
+	Commands    []ExtensionCommand `json:"commands,omitempty"`
+	Hooks       []string           `json:"hooks,omitempty"`
+}
+
+// LifecycleHooks are optional per-run hooks contributed by loaded extensions.
+type LifecycleHooks interface {
+	BeforeToolCall(ctx context.Context, sessionID, runID string, ch agent.Check) (agent.Decision, error)
+	AfterToolCall(ctx context.Context, sessionID, runID string, c agent.Call, res agent.Result)
+	OnCompaction(ctx context.Context, sessionID, runID string, cp agent.Checkpoint, stats agent.CompactStats)
+	OnRunFinish(ctx context.Context, sessionID, runID, state, detail string)
+}
+
+func EffectiveMCPServers(legacy MCPConfig, list []MCPServer) []MCPServer {
+	if len(list) > 0 {
+		out := make([]MCPServer, len(list))
+		copy(out, list)
+		return out
+	}
+	if strings.TrimSpace(legacy.Command) != "" {
+		return []MCPServer{{
+			Name:      legacy.Name,
+			Transport: "stdio",
+			Command:   legacy.Command,
+			Args:      legacy.Args,
+		}}
+	}
+	return nil
+}
+
 // ToolPolicy controls which tools are hidden from the model, which require
 // user approval before running, permanent allow rules, and optional sandbox
 // network access.
@@ -129,14 +211,16 @@ type ToolPolicy struct {
 // ToolSnapshot captures the exact tool definitions, MCP config, policy, and
 // execution mode bound to a run on its first execution so resumes preserve them.
 type ToolSnapshot struct {
-	Digests map[string]string `json:"digests"`
-	MCP     MCPConfig         `json:"mcp,omitempty"`
-	Policy  ToolPolicy        `json:"policy,omitempty"`
-	Mode    string            `json:"mode,omitempty"`
+	Digests    map[string]string `json:"digests"`
+	MCP        MCPConfig         `json:"mcp,omitempty"`
+	MCPServers []MCPServer       `json:"mcpServers,omitempty"`
+	Policy     ToolPolicy        `json:"policy,omitempty"`
+	Mode       string            `json:"mode,omitempty"`
 }
 
 type BuildOptions struct {
 	MCP          MCPConfig
+	MCPServers   []MCPServer
 	Disabled     []string
 	Mode         string
 	AllowNetwork bool
@@ -151,6 +235,7 @@ type BlobStore interface {
 type Environment struct {
 	Tools        *agent.Toolset
 	Instructions string
+	Hooks        LifecycleHooks
 	Cleanup      func()
 }
 
@@ -160,6 +245,12 @@ type ToolFactory interface {
 	ListFiles(ctx context.Context, workspace, query string, limit int) ([]string, error)
 	CaptureSnapshot(workspace, prevManifest string, blobs BlobStore) (string, error)
 	RestoreSnapshot(workspace, manifest string, blobs BlobStore) (restored []string, removed []string, err error)
+	CreateWorktree(ctx context.Context, repoDir, label string) (worktreePath, repoRoot, branch string, err error)
+	MergeWorktree(ctx context.Context, repoRoot, worktreePath, branch string) (string, error)
+	RemoveWorktree(ctx context.Context, repoRoot, worktreePath, branch string) error
+	MCPHealth(ctx context.Context, workspace string, global []MCPServer) ([]MCPServerStatus, error)
+	ListMCPServers(workspace string, global []MCPServer) ([]MCPServer, error)
+	ListExtensions(workspace string) ([]ExtensionInfo, error)
 }
 
 type Job struct {
@@ -173,9 +264,9 @@ type Job struct {
 type Store interface {
 	BlobStore
 	Submit(session, submission string, input string, attachments []agent.Attachment, profile model.Profile) (Run, error)
-	AddInput(runID, submission, text string, attachments []agent.Attachment) (Input, error)
+	AddInput(runID, submission, text, kind string, attachments []agent.Attachment) (Input, error)
 	Run(string) (Run, error)
-	Claim() (Job, error)
+	Claim(excludeWorkspaces []string) (Job, error)
 	SaveTools(runID string, snapshot ToolSnapshot) error
 	Pause(Run, string) error
 	AnswerApproval(id string, ans ApprovalAnswer) (approval Approval, sessionID string, changed bool, err error)
@@ -189,20 +280,29 @@ type Store interface {
 
 type JournalStore interface {
 	TakeInputs(Run) ([]agent.Entry, error)
+	HasSteering(Run) (bool, error)
 	Reply(Run, agent.Message) (int64, error)
 	Begin(Run, agent.Call) error
 	Output(Run, ToolOutput) error
 	FinishCall(Run, agent.Call, agent.Result) (int64, error)
 	Await(Run, agent.Call, agent.ApprovalRequest) (string, error)
 	Compact(Run, agent.Checkpoint, agent.CompactStats) error
+	SubagentEvent(Run, SubagentEvent) error
 }
 
 type ModelOpener interface {
 	Open(model.Profile) (agent.Model, error)
+	ResolveProfile(string) (model.Profile, error)
 }
 
-type OptionsProvider func() (MCPConfig, ToolPolicy, error)
+type OptionsProvider func() ([]MCPServer, ToolPolicy, error)
 type AllowPersister func(rule string) error
+
+type activeRun struct {
+	sessionID string
+	workspace string
+	cancel    context.CancelCauseFunc
+}
 
 type Service struct {
 	runs         Store
@@ -213,28 +313,45 @@ type Service struct {
 	persistAllow AllowPersister
 	wake         chan struct{}
 
-	gate         sync.Mutex
-	active       string
-	cancel       context.CancelCauseFunc
-	before       agent.BeforeToolCall
-	sessionAllow map[string][]string
+	gate           sync.Mutex
+	maxWorkers     int
+	active         map[string]activeRun
+	busyWorkspaces map[string]string
+	before         agent.BeforeToolCall
+	sessionAllow   map[string][]string
 
-	progress       sync.RWMutex
-	partial        Partial
-	partialSession string
+	progress sync.RWMutex
+	partials map[string]Partial
 }
 
 func New(runs Store, records JournalStore, models ModelOpener, tools ToolFactory, options OptionsProvider, persistAllow AllowPersister) *Service {
 	return &Service{
-		runs:         runs,
-		records:      records,
-		models:       models,
-		tools:        tools,
-		options:      options,
-		persistAllow: persistAllow,
-		wake:         make(chan struct{}, 1),
-		sessionAllow: make(map[string][]string),
+		runs:           runs,
+		records:        records,
+		models:         models,
+		tools:          tools,
+		options:        options,
+		persistAllow:   persistAllow,
+		wake:           make(chan struct{}, 1),
+		maxWorkers:     4,
+		active:         make(map[string]activeRun),
+		busyWorkspaces: make(map[string]string),
+		sessionAllow:   make(map[string][]string),
+		partials:       make(map[string]Partial),
 	}
+}
+
+func (s *Service) SetMaxWorkers(n int) {
+	if n < 1 {
+		n = 1
+	}
+	if n > 32 {
+		n = 32
+	}
+	s.gate.Lock()
+	s.maxWorkers = n
+	s.gate.Unlock()
+	s.wakeWorker()
 }
 
 func (s *Service) wakeWorker() {
@@ -250,7 +367,7 @@ func (s *Service) SetBeforeToolCall(hook agent.BeforeToolCall) {
 	s.before = hook
 }
 
-func (s *Service) beforeHook(sessionID, mode string, policy ToolPolicy) agent.BeforeToolCall {
+func (s *Service) beforeHook(sessionID, runID, mode string, policy ToolPolicy, hooks LifecycleHooks) agent.BeforeToolCall {
 	s.gate.Lock()
 	custom := s.before
 	s.gate.Unlock()
@@ -265,8 +382,24 @@ func (s *Service) beforeHook(sessionID, mode string, policy ToolPolicy) agent.Be
 				Reason:  "Session is in read-only (Plan) mode. Switch to workspace-write or full-access with /mode before editing files.",
 			}, nil
 		}
+		var extAsk *agent.Decision
+		if hooks != nil {
+			extDec, extErr := hooks.BeforeToolCall(ctx, sessionID, runID, ch)
+			if extErr != nil {
+				return agent.Decision{}, extErr
+			}
+			switch extDec.Verdict {
+			case agent.Deny:
+				return extDec, nil
+			case agent.Ask:
+				extAsk = &extDec
+			}
+		}
 		if s.isAllowed(sessionID, policy, ch) {
 			return agent.Decision{Verdict: agent.Allow}, nil
+		}
+		if extAsk != nil {
+			return *extAsk, nil
 		}
 		if matchesAny(policy.RequireApproval, ch) {
 			return agent.Decision{Verdict: agent.Ask, Reason: "Approval required by tool policy."}, nil
@@ -323,12 +456,19 @@ func (s *Service) Submit(sessionID, submission, input string, attachments []agen
 	return r, err
 }
 
-func (s *Service) AddInput(runID, submission, input string, attachments []agent.Attachment) (Input, error) {
+func (s *Service) AddInput(runID, submission, input, kind string, attachments []agent.Attachment) (Input, error) {
 	input = strings.TrimSpace(input)
 	if (input == "" && len(attachments) == 0) || len(input) > 100000 || submission == "" || len(submission) > 128 {
 		return Input{}, model.InputError("provide a non-empty follow-up instruction and submission ID")
 	}
-	return s.runs.AddInput(runID, submission, input, attachments)
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	if kind == "" {
+		kind = InputKindFollowup
+	}
+	if kind != InputKindFollowup && kind != InputKindSteering {
+		return Input{}, model.InputError("select a supported input kind (followup or steering)")
+	}
+	return s.runs.AddInput(runID, submission, input, kind, attachments)
 }
 
 func (s *Service) Run(id string) (Run, error) {
@@ -363,8 +503,8 @@ func (s *Service) AnswerApproval(id string, ans ApprovalAnswer) (Approval, error
 func (s *Service) Cancel(id string) error {
 	s.gate.Lock()
 	defer s.gate.Unlock()
-	if s.active == id {
-		s.cancel(context.Canceled)
+	if act, ok := s.active[id]; ok {
+		act.cancel(context.Canceled)
 		return nil
 	}
 	_, err := s.runs.CancelQueuedOrWaiting(id)
@@ -374,18 +514,29 @@ func (s *Service) Cancel(id string) error {
 func (s *Service) Partial(sessionID string) Partial {
 	s.progress.RLock()
 	defer s.progress.RUnlock()
-	if s.partialSession != sessionID {
-		return Partial{Revision: s.partial.Revision}
-	}
-	return s.partial
+	return s.partials[sessionID]
 }
 
-// WithProgressRLock runs fn under the progress read lock, passing the active
-// partial session ID and snapshot so session snapshots stay aligned with live progress.
-func (s *Service) WithProgressRLock(fn func(sessionID string, partial Partial)) {
+// WithSessionProgressRLock runs fn under the progress read lock with the
+// session's live Partial so snapshots stay aligned with concurrent streaming.
+func (s *Service) WithSessionProgressRLock(sessionID string, fn func(partial Partial)) {
 	s.progress.RLock()
 	defer s.progress.RUnlock()
-	fn(s.partialSession, s.partial)
+	fn(s.partials[sessionID])
+}
+
+func canonicalWorkspace(dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
+	return filepath.Clean(dir)
 }
 
 type interruptError struct{ err error }
@@ -396,56 +547,66 @@ func (e interruptError) Unwrap() error { return e.err }
 func (s *Service) Worker(ctx context.Context) {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
 	for ctx.Err() == nil {
-		s.gate.Lock()
-		job, err := s.runs.Claim()
-		var runCtx context.Context
-		var stopBridge func() bool
-		if err == nil {
-			runCtx, s.cancel = context.WithCancelCause(context.Background())
-			cancel := s.cancel
-			stopBridge = context.AfterFunc(ctx, func() { cancel(agent.ErrShutdown) })
-			s.active = job.ID
-		}
-		s.gate.Unlock()
-		if err == nil {
-			outcome, runErr := s.execute(runCtx, job)
-			stopBridge()
+		for ctx.Err() == nil {
 			s.gate.Lock()
-			wasCancelled := runCtx.Err() != nil
-			s.cancel(nil)
-			s.active = ""
+			if len(s.active) >= s.maxWorkers {
+				s.gate.Unlock()
+				break
+			}
+			exclude := make([]string, 0, len(s.busyWorkspaces))
+			for ws := range s.busyWorkspaces {
+				exclude = append(exclude, ws)
+			}
+			job, err := s.runs.Claim(exclude)
+			if err != nil {
+				s.gate.Unlock()
+				if !errors.Is(err, model.ErrNotFound) {
+					slog.Error("claim run", "error", err)
+				}
+				break
+			}
+			runCtx, cancel := context.WithCancelCause(context.Background())
+			stopBridge := context.AfterFunc(ctx, func() { cancel(agent.ErrShutdown) })
+			wsKey := canonicalWorkspace(job.Workspace)
+			s.active[job.ID] = activeRun{
+				sessionID: job.SessionID,
+				workspace: wsKey,
+				cancel:    cancel,
+			}
+			if wsKey != "" {
+				s.busyWorkspaces[wsKey] = job.ID
+			}
 			s.gate.Unlock()
 
-			s.progress.Lock()
-			s.partial = Partial{Revision: s.partial.Revision + 1}
-			switch {
-			case ctx.Err() != nil || errors.Is(runErr, agent.ErrShutdown):
-				// Daemon is shutting down; leave run state intact so Recover resumes it on restart.
-			case runErr == nil && outcome.Kind == agent.Paused:
-				if err := s.runs.Pause(job.Run, outcome.Approval); err != nil {
-					slog.Error("pause run", "run", job.ID, "error", err)
+			wg.Add(1)
+			go func(job Job, runCtx context.Context, cancel context.CancelCauseFunc, stopBridge func() bool, wsKey string) {
+				defer wg.Done()
+				defer s.wakeWorker()
+				outcome, hooks, runErr := s.execute(runCtx, job)
+				stopBridge()
+
+				s.gate.Lock()
+				wasCancelled := runCtx.Err() != nil
+				cancel(nil)
+				delete(s.active, job.ID)
+				s.gate.Unlock()
+
+				finalState, finalDetail := s.finalizeRun(ctx, job, outcome, runErr, wasCancelled)
+
+				s.gate.Lock()
+				if wsKey != "" && s.busyWorkspaces[wsKey] == job.ID {
+					delete(s.busyWorkspaces, wsKey)
 				}
-			default:
-				state, detail := "completed", ""
-				var interrupt interruptError
-				switch {
-				case wasCancelled:
-					state = "cancelled"
-				case errors.As(runErr, &interrupt):
-					state, detail = "interrupted", interrupt.Error()
-				case runErr != nil:
-					state, detail = "failed", runErr.Error()
+				s.gate.Unlock()
+
+				if hooks != nil && finalState != "" {
+					hooks.OnRunFinish(context.Background(), job.SessionID, job.ID, finalState, finalDetail)
 				}
-				if err := s.runs.Finish(job.Run, state, detail); err != nil {
-					slog.Error("finalize run", "run", job.ID, "error", err)
-				}
-			}
-			s.progress.Unlock()
-			continue
-		}
-		if !errors.Is(err, model.ErrNotFound) {
-			slog.Error("claim run", "error", err)
+			}(job, runCtx, cancel, stopBridge, wsKey)
 		}
 		select {
 		case <-ctx.Done():
@@ -456,61 +617,121 @@ func (s *Service) Worker(ctx context.Context) {
 	}
 }
 
-func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, error) {
+func (s *Service) finalizeRun(ctx context.Context, job Job, outcome agent.Outcome, runErr error, wasCancelled bool) (string, string) {
+	s.progress.Lock()
+	defer s.progress.Unlock()
+	cur := s.partials[job.SessionID]
+	s.partials[job.SessionID] = Partial{Revision: cur.Revision + 1}
+	switch {
+	case ctx.Err() != nil || errors.Is(runErr, agent.ErrShutdown):
+		// Daemon is shutting down; leave run state intact so Recover resumes it on restart.
+		return "", ""
+	case runErr == nil && outcome.Kind == agent.Paused:
+		if err := s.runs.Pause(job.Run, outcome.Approval); err != nil {
+			slog.Error("pause run", "run", job.ID, "error", err)
+		}
+		return "", ""
+	default:
+		state, detail := "completed", ""
+		var interrupt interruptError
+		switch {
+		case wasCancelled:
+			state = "cancelled"
+		case errors.As(runErr, &interrupt):
+			state, detail = "interrupted", interrupt.Error()
+		case runErr != nil:
+			state, detail = "failed", runErr.Error()
+		}
+		if err := s.runs.Finish(job.Run, state, detail); err != nil {
+			slog.Error("finalize run", "run", job.ID, "error", err)
+			return "", ""
+		}
+		return state, detail
+	}
+}
+
+func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleHooks, error) {
 	resumed := j.Tools != nil && len(j.Tools.Digests) > 0
 	m, err := s.models.Open(j.Profile)
 	if err != nil {
 		if resumed {
-			return agent.Outcome{}, interruptError{err}
+			return agent.Outcome{}, nil, interruptError{err}
 		}
-		return agent.Outcome{}, err
+		return agent.Outcome{}, nil, err
 	}
-	var mcp MCPConfig
+	var mcpServers []MCPServer
 	var policy ToolPolicy
 	mode := j.Mode
 	if mode == "" {
 		mode = "workspace-write"
 	}
 	if resumed {
-		mcp = j.Tools.MCP
+		mcpServers = EffectiveMCPServers(j.Tools.MCP, j.Tools.MCPServers)
 		policy = j.Tools.Policy
 		if j.Tools.Mode != "" {
 			mode = j.Tools.Mode
 		}
 	} else if s.options != nil {
-		mcp, policy, err = s.options()
+		mcpServers, policy, err = s.options()
 		if err != nil {
-			return agent.Outcome{}, err
+			return agent.Outcome{}, nil, err
 		}
 	}
 	env, err := s.tools.Build(ctx, j.Workspace, BuildOptions{
-		MCP:          mcp,
+		MCPServers:   mcpServers,
 		Disabled:     policy.Disabled,
 		Mode:         mode,
 		AllowNetwork: policy.AllowNetwork,
 	})
 	if err != nil {
 		if resumed {
-			return agent.Outcome{}, interruptError{err}
+			return agent.Outcome{}, nil, interruptError{err}
 		}
-		return agent.Outcome{}, err
+		return agent.Outcome{}, nil, err
 	}
 	if env.Cleanup != nil {
 		defer env.Cleanup()
 	}
+	subDisabled := false
+	for _, name := range policy.Disabled {
+		if name == "run_subagent" {
+			subDisabled = true
+			break
+		}
+	}
+	if !subDisabled {
+		allTools := make([]agent.Tool, 0, len(env.Tools.Specs())+1)
+		for _, spec := range env.Tools.Specs() {
+			if t, ok := env.Tools.Lookup(spec.Name); ok {
+				allTools = append(allTools, t)
+			}
+		}
+		allTools = append(allTools, subagentTool{
+			s:          s,
+			job:        j,
+			mode:       mode,
+			mcpServers: mcpServers,
+			policy:     policy,
+		})
+		merged, err := agent.NewToolset(allTools)
+		if err != nil {
+			return agent.Outcome{}, env.Hooks, err
+		}
+		env.Tools = merged
+	}
 	if !resumed {
 		if err := s.runs.SaveTools(j.ID, ToolSnapshot{
-			Digests: env.Tools.Digests(),
-			MCP:     mcp,
-			Policy:  policy,
-			Mode:    mode,
+			Digests:    env.Tools.Digests(),
+			MCPServers: mcpServers,
+			Policy:     policy,
+			Mode:       mode,
 		}); err != nil {
-			return agent.Outcome{}, err
+			return agent.Outcome{}, env.Hooks, err
 		}
 	}
 	state, err := s.runs.LoadState(j.ID, j.SessionID)
 	if err != nil {
-		return agent.Outcome{}, err
+		return agent.Outcome{}, env.Hooks, err
 	}
 	state.History = completeHistory(state.History, state.Open)
 	var lastSeq int64
@@ -526,6 +747,7 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, error) {
 		workspace: j.Workspace,
 		mode:      mode,
 		tools:     env.Tools,
+		hooks:     env.Hooks,
 		turn:      state.Turns,
 		lastSeq:   lastSeq,
 	}
@@ -534,14 +756,15 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, error) {
 		Tools:    env.Tools,
 		Recorder: rec,
 		Observe:  rec.observe,
-		Before:   s.beforeHook(j.SessionID, mode, policy),
+		Before:   s.beforeHook(j.SessionID, j.ID, mode, policy, env.Hooks),
 		Config: agent.Config{
 			Instructions: env.Instructions,
 			Window:       j.Profile.Context,
 			Output:       j.Profile.Output,
 		},
 	}
-	return loop.Run(ctx, state)
+	outcome, runErr := loop.Run(ctx, state)
+	return outcome, env.Hooks, runErr
 }
 
 type journal struct {
@@ -550,6 +773,7 @@ type journal struct {
 	workspace   string
 	mode        string
 	tools       *agent.Toolset
+	hooks       LifecycleHooks
 	turn        int
 	lastSeq     int64
 	snapshotted int64
@@ -559,12 +783,17 @@ func (j *journal) TakeInputs() ([]agent.Entry, error) {
 	return j.s.records.TakeInputs(j.r)
 }
 
+func (j *journal) HasSteering() (bool, error) {
+	return j.s.records.HasSteering(j.r)
+}
+
 func (j *journal) Reply(m agent.Message) (int64, error) {
 	j.s.progress.Lock()
 	defer j.s.progress.Unlock()
 	n, err := j.s.records.Reply(j.r, m)
 	if err == nil {
-		j.s.partial = Partial{Revision: j.s.partial.Revision + 1}
+		cur := j.s.partials[j.r.SessionID]
+		j.s.partials[j.r.SessionID] = Partial{Revision: cur.Revision + 1}
 		j.turn++
 		j.lastSeq = n
 	}
@@ -596,7 +825,11 @@ func (j *journal) Output(c agent.Call, chunks []agent.OutputChunk, truncated boo
 }
 
 func (j *journal) Finish(c agent.Call, res agent.Result) (int64, error) {
-	return j.s.records.FinishCall(j.r, c, res)
+	seq, err := j.s.records.FinishCall(j.r, c, res)
+	if err == nil && j.hooks != nil {
+		j.hooks.AfterToolCall(context.Background(), j.r.SessionID, j.r.ID, c, res)
+	}
+	return seq, err
 }
 
 func (j *journal) Await(c agent.Call, req agent.ApprovalRequest) (string, error) {
@@ -604,17 +837,20 @@ func (j *journal) Await(c agent.Call, req agent.ApprovalRequest) (string, error)
 }
 
 func (j *journal) Compact(cp agent.Checkpoint, stats agent.CompactStats) error {
-	return j.s.records.Compact(j.r, cp, stats)
+	err := j.s.records.Compact(j.r, cp, stats)
+	if err == nil && j.hooks != nil {
+		j.hooks.OnCompaction(context.Background(), j.r.SessionID, j.r.ID, cp, stats)
+	}
+	return err
 }
 
 func (j *journal) observe(ev agent.Event) {
 	j.s.progress.Lock()
 	defer j.s.progress.Unlock()
-	p := &j.s.partial
+	p := j.s.partials[j.r.SessionID]
 	switch e := ev.(type) {
 	case agent.ModelRequest:
-		j.s.partialSession = j.r.SessionID
-		*p = Partial{
+		p = Partial{
 			RunID:    j.r.ID,
 			Phase:    "requesting",
 			Attempt:  e.Attempt,
@@ -635,14 +871,12 @@ func (j *journal) observe(ev agent.Event) {
 			}
 			p.Text += e.Text
 		}
-		j.s.partialSession = j.r.SessionID
 		p.RunID = j.r.ID
 		p.Phase = "streaming"
 		p.RetryAt = ""
 		p.Revision++
 	case agent.ModelRetry:
-		j.s.partialSession = j.r.SessionID
-		*p = Partial{
+		p = Partial{
 			RunID:    j.r.ID,
 			Phase:    "retrying",
 			Attempt:  e.Attempt,
@@ -650,13 +884,15 @@ func (j *journal) observe(ev agent.Event) {
 			Revision: p.Revision + 1,
 		}
 	case agent.Compacting:
-		j.s.partialSession = j.r.SessionID
-		*p = Partial{
+		p = Partial{
 			RunID:    j.r.ID,
 			Phase:    "compacting",
 			Revision: p.Revision + 1,
 		}
+	default:
+		return
 	}
+	j.s.partials[j.r.SessionID] = p
 }
 
 func containsGitSegment(path string) bool {

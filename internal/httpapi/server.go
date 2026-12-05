@@ -37,6 +37,10 @@ func New(s *app.Service, token string) http.Handler {
 	mux.HandleFunc("GET /v1/sessions/{session}/files", api.sessionFiles)
 	mux.HandleFunc("PUT /v1/sessions/{session}/model", api.selectModel)
 	mux.HandleFunc("PUT /v1/sessions/{session}/mode", api.selectMode)
+	mux.HandleFunc("POST /v1/sessions/{session}/fork", api.fork)
+	mux.HandleFunc("POST /v1/sessions/{session}/worktree/merge", api.mergeWorktree)
+	mux.HandleFunc("POST /v1/sessions/{session}/worktree/cleanup", api.cleanupWorktree)
+	mux.HandleFunc("DELETE /v1/sessions/{session}/worktree", api.cleanupWorktree)
 	mux.HandleFunc("POST /v1/sessions/{session}/compact", api.compact)
 	mux.HandleFunc("GET /v1/sessions/{session}/undo", func(w http.ResponseWriter, r *http.Request) {
 		items, err := s.UndoCheckpoints(r.PathValue("session"))
@@ -72,6 +76,35 @@ func New(s *app.Service, token string) http.Handler {
 		if parse(w, r, &cfg) {
 			respond(w, map[string]bool{"ok": true}, s.SaveMCP(cfg))
 		}
+	})
+	mux.HandleFunc("GET /v1/mcp/servers", func(w http.ResponseWriter, r *http.Request) {
+		items, err := s.EffectiveMCP(r.URL.Query().Get("workspace"), r.URL.Query().Get("session"))
+		respond(w, items, err)
+	})
+	mux.HandleFunc("PUT /v1/mcp/servers", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Servers []app.MCPServer `json:"servers"`
+		}
+		if parse(w, r, &req) {
+			respond(w, map[string]bool{"ok": true}, s.SaveMCPServers(req.Servers))
+		}
+	})
+	mux.HandleFunc("POST /v1/mcp/servers/{name}/toggle", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Enabled bool `json:"enabled"`
+		}
+		if parse(w, r, &req) {
+			srv, err := s.ToggleMCPServer(r.PathValue("name"), req.Enabled)
+			respond(w, srv, err)
+		}
+	})
+	mux.HandleFunc("GET /v1/mcp/health", func(w http.ResponseWriter, r *http.Request) {
+		statuses, err := s.MCPHealth(r.Context(), r.URL.Query().Get("workspace"), r.URL.Query().Get("session"))
+		respond(w, statuses, err)
+	})
+	mux.HandleFunc("GET /v1/extensions", func(w http.ResponseWriter, r *http.Request) {
+		items, err := s.Extensions(r.URL.Query().Get("workspace"), r.URL.Query().Get("session"))
+		respond(w, items, err)
 	})
 	mux.HandleFunc("GET /v1/tools/policy", func(w http.ResponseWriter, _ *http.Request) {
 		policy, err := s.ToolPolicy()
@@ -132,11 +165,17 @@ func parse(w http.ResponseWriter, r *http.Request, v any) bool {
 	return parseWithLimit(w, r, v, 512<<10)
 }
 func (a server) create(w http.ResponseWriter, r *http.Request) {
-	var req struct{ Workspace, Title, ProfileID, Mode string }
+	var req struct {
+		Workspace string `json:"workspace"`
+		Title     string `json:"title"`
+		ProfileID string `json:"profileId"`
+		Mode      string `json:"mode"`
+		Worktree  bool   `json:"worktree"`
+	}
 	if !parse(w, r, &req) {
 		return
 	}
-	result, err := a.s.NewSession(req.Workspace, req.Title, req.ProfileID, req.Mode)
+	result, err := a.s.NewSession(r.Context(), req.Workspace, req.Title, req.ProfileID, req.Mode, req.Worktree)
 	respond(w, result, err)
 }
 func (a server) updateSession(w http.ResponseWriter, r *http.Request) {
@@ -175,6 +214,42 @@ func (a server) selectMode(w http.ResponseWriter, r *http.Request) {
 func (a server) compact(w http.ResponseWriter, r *http.Request) {
 	result, err := a.s.Compact(r.Context(), r.PathValue("session"))
 	respond(w, result, err)
+}
+func (a server) fork(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ThroughSeq int64  `json:"throughSeq"`
+		Title      string `json:"title"`
+	}
+	if r.Body != nil {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+		if err != nil {
+			respond(w, nil, app.InputError("invalid request: "+err.Error()))
+			return
+		}
+		if len(bytes.TrimSpace(raw)) > 0 {
+			d := json.NewDecoder(bytes.NewReader(raw))
+			d.DisallowUnknownFields()
+			if err := d.Decode(&req); err != nil {
+				respond(w, nil, app.InputError("invalid request: "+err.Error()))
+				return
+			}
+			var extra any
+			if err := d.Decode(&extra); err != io.EOF {
+				respond(w, nil, app.InputError("expected one JSON object"))
+				return
+			}
+		}
+	}
+	result, err := a.s.ForkSession(r.PathValue("session"), req.ThroughSeq, req.Title)
+	respond(w, result, err)
+}
+func (a server) mergeWorktree(w http.ResponseWriter, r *http.Request) {
+	summary, err := a.s.MergeWorktree(r.Context(), r.PathValue("session"))
+	respond(w, map[string]string{"summary": summary}, err)
+}
+func (a server) cleanupWorktree(w http.ResponseWriter, r *http.Request) {
+	sess, err := a.s.CleanupWorktree(r.Context(), r.PathValue("session"))
+	respond(w, sess, err)
 }
 func (a server) undo(w http.ResponseWriter, r *http.Request) {
 	var req struct {
@@ -220,12 +295,13 @@ func (a server) addInput(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		SubmissionID string                `json:"submissionId"`
 		Input        string                `json:"input"`
+		Kind         string                `json:"kind"`
 		Attachments  []app.AttachmentInput `json:"attachments"`
 	}
 	if !parseWithLimit(w, r, &req, 32<<20) {
 		return
 	}
-	result, err := a.s.AddInput(r.PathValue("run"), req.SubmissionID, req.Input, req.Attachments)
+	result, err := a.s.AddInput(r.PathValue("run"), req.SubmissionID, req.Input, req.Kind, req.Attachments)
 	respond(w, result, err)
 }
 func (a server) answerApproval(w http.ResponseWriter, r *http.Request) {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"strings"
 
 	"cobo.local/agent/internal/agent"
@@ -85,6 +86,14 @@ ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE run_inputs ADD COLUMN attachments TEXT NOT NULL DEFAULT '';
 PRAGMA user_version=6;`
 
+const m4Migration = `
+ALTER TABLE sessions ADD COLUMN parent_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE sessions ADD COLUMN fork_seq INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sessions ADD COLUMN worktree_repo TEXT NOT NULL DEFAULT '';
+ALTER TABLE sessions ADD COLUMN worktree_branch TEXT NOT NULL DEFAULT '';
+ALTER TABLE run_inputs ADD COLUMN kind TEXT NOT NULL DEFAULT 'followup';
+PRAGMA user_version=7;`
+
 func Open(path string) (*Store, error) {
 	uri := (&url.URL{Scheme: "file", Path: path, RawQuery: "_foreign_keys=on&_journal_mode=WAL&_busy_timeout=5000&_synchronous=FULL"}).String()
 	db, err := sql.Open("sqlite3", uri)
@@ -125,9 +134,14 @@ func Open(path string) (*Store, error) {
 			}
 			fallthrough
 		case 5:
-			_, err := tx.Exec(m3Migration)
-			return err
+			if _, err := tx.Exec(m3Migration); err != nil {
+				return err
+			}
+			fallthrough
 		case 6:
+			_, err := tx.Exec(m4Migration)
+			return err
+		case 7:
 			return nil
 		default:
 			return fmt.Errorf("unsupported database version %d", version)
@@ -182,12 +196,12 @@ func list[T any](q querier, query string, f func(scan) (T, error), args ...any) 
 	return out, rows.Err()
 }
 
-const sessionColumns = "id,title,workspace,profile,mode,archived,created"
+const sessionColumns = "id,title,workspace,profile,mode,archived,parent_id,fork_seq,worktree_repo,worktree_branch,created"
 
 func readSession(row scan) (app.Session, error) {
 	var x app.Session
 	var archived int
-	err := row.Scan(&x.ID, &x.Title, &x.Workspace, &x.ProfileID, &x.Mode, &archived, &x.Created)
+	err := row.Scan(&x.ID, &x.Title, &x.Workspace, &x.ProfileID, &x.Mode, &archived, &x.ParentID, &x.ForkSeq, &x.WorktreeRepo, &x.WorktreeBranch, &x.Created)
 	if err == nil {
 		if x.Mode == "" {
 			x.Mode = "workspace-write"
@@ -226,7 +240,10 @@ func (s *Store) Create(x app.Session) error {
 	if x.Archived {
 		archived = 1
 	}
-	_, err := s.db.Exec("INSERT INTO sessions(id,title,workspace,profile,mode,archived) VALUES(?,?,?,?,?,?)", x.ID, x.Title, x.Workspace, x.ProfileID, x.Mode, archived)
+	_, err := s.db.Exec(
+		"INSERT INTO sessions(id,title,workspace,profile,mode,archived,parent_id,fork_seq,worktree_repo,worktree_branch) VALUES(?,?,?,?,?,?,?,?,?,?)",
+		x.ID, x.Title, x.Workspace, x.ProfileID, x.Mode, archived, x.ParentID, x.ForkSeq, x.WorktreeRepo, x.WorktreeBranch,
+	)
 	return err
 }
 func (s *Store) Session(id string) (app.Session, error) {
@@ -334,28 +351,94 @@ func (s *Store) Submit(session, submission, input string, attachments []agent.At
 	})
 	return r, err
 }
-func (s *Store) Claim() (app.Job, error) {
+func canonicalPath(dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
+	return filepath.Clean(dir)
+}
+
+func (s *Store) Claim(excludeWorkspaces []string) (app.Job, error) {
 	var job app.Job
 	err := s.tx(func(tx *sql.Tx) error {
-		var encoded, toolsRaw string
-		r, err := scanRun(tx.QueryRow("SELECT "+runColumns+",snapshot,credential,tools FROM runs WHERE state='queued' ORDER BY rowid LIMIT 1"), &encoded, &job.Profile.Credential, &toolsRaw)
+		busy := make(map[string]bool, len(excludeWorkspaces)*2)
+		for _, ws := range excludeWorkspaces {
+			if ws == "" {
+				continue
+			}
+			busy[ws] = true
+			if c := canonicalPath(ws); c != "" {
+				busy[c] = true
+			}
+		}
+		runningWS, err := list(tx, "SELECT DISTINCT s.workspace FROM runs r JOIN sessions s ON s.id=r.session WHERE r.state='running'", func(row scan) (string, error) {
+			var ws string
+			return ws, row.Scan(&ws)
+		})
 		if err != nil {
 			return err
 		}
-		job.Run = r
-		if err := json.Unmarshal([]byte(encoded), &job.Profile); err != nil {
+		for _, ws := range runningWS {
+			if ws == "" {
+				continue
+			}
+			busy[ws] = true
+			if c := canonicalPath(ws); c != "" {
+				busy[c] = true
+			}
+		}
+		type candidate struct {
+			run        app.Run
+			encoded    string
+			credential string
+			toolsRaw   string
+			workspace  string
+			mode       string
+		}
+		candidates, err := list(tx,
+			"SELECT r.id,r.session,r.state,r.error,r.provider,r.model,r.created,r.started,r.finished,r.usage,r.snapshot,r.credential,r.tools,s.workspace,s.mode FROM runs r JOIN sessions s ON s.id=r.session WHERE r.state='queued' ORDER BY r.rowid",
+			func(row scan) (candidate, error) {
+				var c candidate
+				var err error
+				c.run, err = scanRun(row, &c.encoded, &c.credential, &c.toolsRaw, &c.workspace, &c.mode)
+				return c, err
+			})
+		if err != nil {
 			return err
 		}
-		if toolsRaw != "" {
-			snap, err := parseToolSnapshot(toolsRaw)
+		var picked *candidate
+		for i := range candidates {
+			ws := candidates[i].workspace
+			if busy[ws] || (ws != "" && busy[canonicalPath(ws)]) {
+				continue
+			}
+			picked = &candidates[i]
+			break
+		}
+		if picked == nil {
+			return app.ErrNotFound
+		}
+		job.Run = picked.run
+		job.Profile.Credential = picked.credential
+		if err := json.Unmarshal([]byte(picked.encoded), &job.Profile); err != nil {
+			return err
+		}
+		if picked.toolsRaw != "" {
+			snap, err := parseToolSnapshot(picked.toolsRaw)
 			if err != nil {
 				return err
 			}
 			job.Tools = snap
 		}
-		if err := tx.QueryRow("SELECT workspace,mode FROM sessions WHERE id=?", job.SessionID).Scan(&job.Workspace, &job.Mode); err != nil {
-			return err
-		}
+		job.Workspace = picked.workspace
+		job.Mode = picked.mode
 		if err := tx.QueryRow("UPDATE runs SET state='running',started=CASE WHEN started='' THEN CURRENT_TIMESTAMP ELSE started END WHERE id=? RETURNING started", job.ID).Scan(&job.Started); err != nil {
 			return err
 		}
@@ -454,6 +537,29 @@ func (s *Store) Snapshot(id string) (app.Snapshot, error) {
 			}, id)
 		if err != nil {
 			return err
+		}
+		subEvents, err := list(tx, "SELECT data FROM events WHERE session=? AND type='subagent.updated' ORDER BY id",
+			func(row scan) (app.SubagentEvent, error) {
+				var ev app.SubagentEvent
+				var raw string
+				if err := row.Scan(&raw); err != nil {
+					return ev, err
+				}
+				return ev, json.Unmarshal([]byte(raw), &ev)
+			}, id)
+		if err != nil {
+			return err
+		}
+		if len(subEvents) > 0 {
+			idx := make(map[string]int, len(subEvents))
+			for _, ev := range subEvents {
+				if pos, ok := idx[ev.ID]; ok {
+					snap.Subagents[pos] = ev
+				} else {
+					idx[ev.ID] = len(snap.Subagents)
+					snap.Subagents = append(snap.Subagents, ev)
+				}
+			}
 		}
 		return tx.QueryRow("SELECT coalesce(max(id),0) FROM events WHERE session=?", id).Scan(&snap.After)
 	})

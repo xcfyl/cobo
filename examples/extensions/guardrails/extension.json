@@ -1,0 +1,15 @@
+{
+  "name": "guardrails",
+  "version": "1.0.0",
+  "description": "Lifecycle guardrails blocking secret file edits and auditing tool invocations",
+  "hooks": {
+    "beforeToolCall": {
+      "command": "node",
+      "args": ["before_tool.mjs"]
+    },
+    "afterToolCall": {
+      "command": "node",
+      "args": ["after_tool.mjs"]
+    }
+  }
+}

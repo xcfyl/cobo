@@ -94,6 +94,7 @@ type Recorder struct {
 	Calls       []*CallRecord
 	Compactions []CompactionRecord
 	Pending     []string // queued follow-up user inputs
+	Steering    []string // immediate steering user inputs
 
 	// CrashOn, when > 0, returns ErrCrash on that 1-based write operation
 	// (TakeInputs with data, Reply, Begin, Output, Finish, Await, Compact).
@@ -118,6 +119,18 @@ func (r *Recorder) QueueInput(text string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.Pending = append(r.Pending, text)
+}
+
+func (r *Recorder) QueueSteering(text string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.Steering = append(r.Steering, text)
+}
+
+func (r *Recorder) HasSteering() (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.Steering) > 0, nil
 }
 
 func (r *Recorder) Answer(approvalID string, answer agent.Answer) error {
@@ -148,19 +161,22 @@ func (r *Recorder) write() error {
 func (r *Recorder) TakeInputs() ([]agent.Entry, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.Pending) == 0 {
+	total := len(r.Steering) + len(r.Pending)
+	if total == 0 {
 		return nil, nil
 	}
 	if err := r.write(); err != nil {
 		return nil, err
 	}
-	out := make([]agent.Entry, 0, len(r.Pending))
-	for _, text := range r.Pending {
+	combined := append(append([]string(nil), r.Steering...), r.Pending...)
+	out := make([]agent.Entry, 0, len(combined))
+	for _, text := range combined {
 		r.seq++
 		e := agent.Entry{Seq: r.seq, Message: agent.Message{Role: "user", Text: text}}
 		r.Entries = append(r.Entries, e)
 		out = append(out, e)
 	}
+	r.Steering = nil
 	r.Pending = nil
 	return out, nil
 }

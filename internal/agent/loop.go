@@ -313,11 +313,33 @@ func (r *runner) parallelCandidate(ctx context.Context, cs CallState) (readyCall
 	return readyCall{cs: cs, tool: tool, approved: approved}, true
 }
 
+func (r *runner) hasSteering() (bool, error) {
+	if checker, ok := r.Recorder.(SteeringChecker); ok {
+		return checker.HasSteering()
+	}
+	return false, nil
+}
+
 // calls processes calls in order, running consecutive ReadOnly calls in
 // bounded parallel batches while preserving deterministic history order.
 // Returns an approval ID when a call must wait for user confirmation.
 func (r *runner) calls(ctx context.Context, open []CallState) (string, error) {
 	for i := 0; i < len(open); {
+		if ctx.Err() == nil && (open[i].Status == Pending || open[i].Status == Answered) {
+			if steering, err := r.hasSteering(); err != nil {
+				return "", err
+			} else if steering {
+				for j := i; j < len(open); j++ {
+					if err := r.finish(open[j].Call, Result{
+						Status: NotStarted,
+						Text:   "Tool skipped because the user sent a steering instruction.",
+					}); err != nil {
+						return "", err
+					}
+				}
+				return "", nil
+			}
+		}
 		if r.cfg.MaxParallel <= 1 {
 			approval, err := r.call(ctx, open[i])
 			if err != nil || approval != "" {

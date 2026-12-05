@@ -44,7 +44,7 @@ test('shared Go/TS protocol fixture replays full run lifecycle consistently', as
   }
   assert.ok(sawWaitingApproval);
   assert.ok(sawUsageEvent);
-  assert.equal(snapshot.after, 25);
+  assert.equal(snapshot.after, 27);
   assert.equal(activeRun(snapshot), undefined);
   assert.equal(snapshot.runs[0].state, 'completed');
   assert.equal(snapshot.runs[0].usage?.inputTokens, 10000);
@@ -62,6 +62,11 @@ test('shared Go/TS protocol fixture replays full run lifecycle consistently', as
   assert.equal(snapshot.compactions?.[0].stats?.reason, 'budget');
   assert.equal(snapshot.undone?.length, 1);
   assert.deepEqual(snapshot.undone?.[0].result.restored, ['main.go']);
+  assert.equal(snapshot.subagents?.length, 1);
+  assert.equal(snapshot.subagents?.[0].phase, 'completed');
+  assert.equal(snapshot.subagents?.[0].role, 'explore');
+  assert.equal(snapshot.subagents?.[0].usage?.inputTokens, 1200);
+  assert.match(snapshot.subagents?.[0].summary ?? '', /middleware\.go/);
 
   const blocks = buildTranscript(snapshot.messages, snapshot.tools, snapshot.compactions ?? [], snapshot.runs, snapshot.undone ?? []);
   const rendered = renderTranscript(blocks, 100, new Set(['tool:call_1']), undefined).map(row => stripAnsi(row.text)).join('\n');

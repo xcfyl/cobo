@@ -44,7 +44,7 @@ func TestMigrateRetainsHistoryAndReopensCommandOutput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Claim(); err != nil {
+	if _, err := store.Claim(nil); err != nil {
 		t.Fatal(err)
 	}
 	c := agent.Call{ID: "new-call", Name: "run_command", Args: json.RawMessage(`{"program":"echo","args":["hi"]}`)}
@@ -112,7 +112,7 @@ func TestSnapshotIncludesCompactionEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Claim(); err != nil {
+	if _, err := store.Claim(nil); err != nil {
 		t.Fatal(err)
 	}
 	stats := agent.CompactStats{Reason: "budget", Estimate: 9000, Budget: 8000}

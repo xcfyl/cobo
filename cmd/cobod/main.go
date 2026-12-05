@@ -40,6 +40,7 @@ func run() error {
 		data = filepath.Join(home, "Library", "Application Support", "Cobo")
 	}
 	path := flag.String("data", data, "Cobo runtime and database directory")
+	workers := flag.Int("workers", 4, "Maximum concurrent runs across distinct workspaces")
 	flag.Parse()
 	dir, err := filepath.Abs(*path)
 	if err != nil {
@@ -82,6 +83,9 @@ func run() error {
 		return err
 	}
 	service := app.New(storage, provider.New(), secrets, localtool.Factory{HomeDir: dir, SkillsDir: filepath.Join(dir, "skills")})
+	if *workers > 0 {
+		service.SetMaxWorkers(*workers)
+	}
 	token := agent.ID() + agent.ID()
 	endpoint := filepath.Join(dir, "endpoint.json")
 	if err := publish(dir, endpoint, map[string]string{"url": "http://" + listener.Addr().String(), "token": token}); err != nil {

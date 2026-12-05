@@ -183,7 +183,7 @@ func TestRestartMarksAnUnconfirmedTool(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Claim(); err != nil {
+	if _, err := store.Claim(nil); err != nil {
 		t.Fatal(err)
 	}
 	c := agent.Call{ID: "pending", Name: "edit_file", Args: json.RawMessage(`{"path":"status.txt"}`)}

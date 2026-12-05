@@ -749,3 +749,46 @@ func TestParallelReadOnlyBatchingAndOrder(t *testing.T) {
 		}
 	})
 }
+
+func TestSteeringSkipsRemainingCallsAndReachesNextTurn(t *testing.T) {
+	rec := agenttest.NewRecorder(agent.Message{Role: "user", Text: "do two writes"})
+	var t2Ran bool
+	t1 := &agenttest.Tool{
+		ToolSpec: agent.Spec{Name: "w1", Effect: agent.Writes},
+		RunFn: func(context.Context, agent.Invocation) (agent.Result, error) {
+			rec.QueueSteering("change direction immediately")
+			return agent.Result{Text: "w1-done"}, nil
+		},
+	}
+	t2 := &agenttest.Tool{
+		ToolSpec: agent.Spec{Name: "w2", Effect: agent.Writes},
+		RunFn: func(context.Context, agent.Invocation) (agent.Result, error) {
+			t2Ran = true
+			return agent.Result{Text: "w2-done"}, nil
+		},
+	}
+	model := &agenttest.Model{Steps: []agenttest.Step{
+		{Reply: agent.Reply{Calls: []agent.Call{
+			{Name: "w1", Args: json.RawMessage(`{}`)},
+			{Name: "w2", Args: json.RawMessage(`{}`)},
+		}}},
+		{Fn: func(_ context.Context, req agenttest.Request, _ func(agent.Fragment)) (agent.Reply, error) {
+			last := req.Messages[len(req.Messages)-1]
+			if last.Role != "user" || last.Text != "change direction immediately" {
+				t.Errorf("steering message missing at tail of next turn: %+v", req.Messages)
+			}
+			return agent.Reply{Text: "steered cleanly"}, nil
+		}},
+	}}
+	loop := &agent.Loop{Model: model, Tools: mustToolset(t, t1, t2), Recorder: rec, Config: baseConfig()}
+	out, err := loop.Run(context.Background(), rec.State(nil))
+	if err != nil || out.Kind != agent.Finished {
+		t.Fatalf("Run = %+v, %v", out, err)
+	}
+	if t2Ran {
+		t.Fatal("w2 should have been skipped after steering instruction")
+	}
+	if rec.Calls[0].Terminal != agent.Completed || rec.Calls[1].Terminal != agent.NotStarted {
+		t.Fatalf("unexpected call states: %+v %+v", rec.Calls[0], rec.Calls[1])
+	}
+}

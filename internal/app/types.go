@@ -29,20 +29,29 @@ type (
 	UndoCheckpoint = run.UndoCheckpoint
 	UndoResult     = run.UndoResult
 	RunInput       = run.Input
-	Partial        = run.Partial
-	MCPConfig      = run.MCPConfig
-	ToolPolicy     = run.ToolPolicy
-	ToolSnapshot   = run.ToolSnapshot
-	BuildOptions   = run.BuildOptions
-	BlobStore      = run.BlobStore
-	Environment    = run.Environment
-	ToolFactory    = run.ToolFactory
-	Job            = run.Job
+	SubagentEvent  = run.SubagentEvent
+	Partial          = run.Partial
+	MCPConfig        = run.MCPConfig
+	MCPOAuth         = run.MCPOAuth
+	MCPServer        = run.MCPServer
+	MCPServerStatus  = run.MCPServerStatus
+	ExtensionCommand = run.ExtensionCommand
+	ExtensionInfo    = run.ExtensionInfo
+	LifecycleHooks   = run.LifecycleHooks
+	ToolPolicy       = run.ToolPolicy
+	ToolSnapshot     = run.ToolSnapshot
+	BuildOptions     = run.BuildOptions
+	BlobStore        = run.BlobStore
+	Environment      = run.Environment
+	ToolFactory      = run.ToolFactory
+	Job              = run.Job
 )
 
 var (
-	ErrNotFound = model.ErrNotFound
-	ErrConflict = run.ErrConflict
+	ErrNotFound         = model.ErrNotFound
+	ErrConflict         = run.ErrConflict
+	MatchesRule         = run.MatchesRule
+	EffectiveMCPServers = run.EffectiveMCPServers
 )
 
 type Event struct {
@@ -67,6 +76,7 @@ type Snapshot struct {
 	Approvals   []Approval       `json:"approvals,omitempty"`
 	Compactions []Compaction     `json:"compactions"`
 	Undo        []UndoCheckpoint `json:"undo,omitempty"`
+	Subagents   []SubagentEvent  `json:"subagents,omitempty"`
 	After       int64            `json:"after"`
 	Partial     Partial          `json:"partial"`
 }

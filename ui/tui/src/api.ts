@@ -49,90 +49,64 @@ export async function api<T>(path: string, method = 'GET', data?: unknown, signa
   return response.json() as Promise<T>;
 }
 
-export type Profile = {
-  id: string; name: string; protocol: string; url: string; model: string;
-  context: number; output: number; hasKey: boolean;
-};
+export type {
+  Approval,
+  ApprovalAnswer,
+  ApprovalScope,
+  Attachment,
+  Call,
+  CompactStats,
+  Compaction,
+  Event,
+  Execution,
+  ExtensionCommand,
+  ExtensionInfo,
+  MCPConfig,
+  MCPOAuth,
+  MCPServer,
+  MCPServerStatus,
+  Message,
+  OutputChunk,
+  Probe,
+  Profile,
+  Run,
+  RunInput,
+  RunUsage,
+  Session,
+  SessionMode,
+  SubagentEvent,
+  ToolLog,
+  ToolOutput,
+  ToolPolicy,
+  ToolRecord,
+  UndoCheckpoint,
+  UndoResult,
+  Usage,
+} from './protocol.generated.js';
+import type {
+  Approval,
+  Compaction,
+  Event,
+  MCPConfig,
+  Partial as WirePartial,
+  Profile,
+  Snapshot as WireSnapshot,
+  SubagentEvent,
+  UndoCheckpoint,
+  UndoResult,
+} from './protocol.generated.js';
+
 export type Profiles = {profiles: Profile[]; defaultId: string};
-export type SessionMode = 'read-only' | 'workspace-write' | 'full-access';
-export type Session = {
-  id: string; title: string; workspace: string; profileId: string;
-  mode?: SessionMode; archived?: boolean; created: string;
-};
-export type Attachment = {
-  kind: string; path?: string; mimeType: string; data?: string;
-};
-export type Usage = {
-  inputTokens?: number;
-  outputTokens?: number;
-  cacheReadTokens?: number;
-  cacheWriteTokens?: number;
-  reasoningTokens?: number;
-};
-export type RunUsage = Usage & {
-  lastInputTokens?: number;
-  lastCacheReadTokens?: number;
-  contextWindow?: number;
-};
-export type Run = {
-  id: string; state: string; error?: string; provider: string; model: string;
-  created: string; started?: string; finished?: string; usage?: RunUsage;
-};
-export type Call = {id: string; name: string; args: unknown};
-export type Message = {
-  seq: number; role: string; text: string; reasoning?: string; reasoningSignature?: string;
-  reasoningEncrypted?: string; calls?: Call[]; callId?: string; failed?: boolean; usage?: Usage;
-  attachments?: Attachment[];
-};
-export type OutputChunk = {stream: 'stdout' | 'stderr'; text: string};
-export type Execution = {
-  exitCode?: number; durationMs: number; outcome: string; truncated: boolean;
-  error?: string; sandbox?: string; sandboxDenied?: boolean;
-};
-export type ToolOutput = {callId: string; chunks: OutputChunk[] | null; truncated: boolean};
-export type ToolLog = {chunks: OutputChunk[]; after: number; truncated: boolean};
-export type ToolRecord = {
-  id: string; name: string; runId: string; state: string;
-  preview?: OutputChunk[]; outputTruncated?: boolean; execution?: Execution;
-};
-export type ApprovalScope = 'allow_once' | 'allow_session' | 'allow_always' | 'deny';
-export type Approval = {
-  id: string; runId: string; callId: string; tool: string; args?: unknown;
-  reason: string; suggestedRule?: string; approve?: boolean;
-  scope?: ApprovalScope; rule?: string; note?: string; answered?: string;
-};
-export type UndoCheckpoint = {
-  id: number; runId: string; turn: number; seq: number; created: string;
-};
-export type UndoResult = {
-  checkpointId: number; runId: string; scope: string; restored: string[]; removed: string[];
-};
 export type UndoEvent = {event: number; runId: string; result: UndoResult};
-export type Partial = {
-  revision: number; text?: string; reasoning?: string; runId?: string;
-  phase?: 'requesting' | 'streaming' | 'retrying' | 'compacting';
-  attempt?: number; retryAt?: string;
-};
-export type Compaction = {
-  event: number; runId: string; through: number;
-  stats?: {reason?: string; estimate?: number; budget?: number};
-};
-export type Snapshot = {
-  session: Session; messages: Message[]; runs: Run[]; tools: ToolRecord[];
+export type Partial = Omit<WirePartial, 'text'> & {text?: string};
+export type MCP = Omit<MCPConfig, 'args'> & {args: string[] | null};
+export type Snapshot = Omit<WireSnapshot, 'approvals' | 'compactions' | 'undo' | 'subagents' | 'partial'> & {
   approvals?: Approval[] | null;
   compactions?: Compaction[] | null;
   undo?: UndoCheckpoint[] | null;
   undone?: UndoEvent[] | null;
-  after: number; partial: Partial;
-};
-export type Event = {id: number; runId?: string; type: string; data: unknown};
-export type Probe = {text: boolean; streaming: boolean; tools: boolean; detail?: string};
-export type MCP = {name: string; command: string; args: string[] | null};
-export type ToolPolicy = {
-  disabled?: string[];
-  requireApproval?: string[];
-  allow?: string[];
-  allowNetwork?: boolean;
+  subagents?: SubagentEvent[] | null;
+  partial: Partial;
 };
 
 export async function stream(

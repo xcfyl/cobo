@@ -27,4 +27,6 @@ type sessionHistoryStore interface {
 	UndoCheckpoints(sessionID string) ([]UndoCheckpoint, error)
 	ResolveUndo(sessionID, scope, runID string) (checkpointID int64, targetRunID, manifest string, err error)
 	CompleteUndo(sessionID, targetRunID string, checkpointID int64, scope string, restored, removed []string) (UndoResult, error)
+	HasActiveRun(sessionID string) (bool, error)
+	ForkSession(sourceSessionID string, throughSeq int64, title string) (Session, error)
 }

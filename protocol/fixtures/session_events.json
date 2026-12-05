@@ -284,7 +284,8 @@
         "id": 1,
         "runId": "run_1",
         "submissionId": "sub_followup",
-        "text": "also run tests"
+        "text": "also run tests",
+        "kind": "steering"
       }
     },
     {
@@ -437,6 +438,39 @@
           "main.go"
         ],
         "removed": []
+      }
+    },
+    {
+      "id": 26,
+      "runId": "run_1",
+      "type": "subagent.updated",
+      "data": {
+        "id": "sub_1",
+        "callId": "call_sub_1",
+        "runId": "run_1",
+        "role": "explore",
+        "model": "coder-mini",
+        "phase": "started",
+        "detail": "Inspect auth middleware"
+      }
+    },
+    {
+      "id": 27,
+      "runId": "run_1",
+      "type": "subagent.updated",
+      "data": {
+        "id": "sub_1",
+        "callId": "call_sub_1",
+        "runId": "run_1",
+        "role": "explore",
+        "model": "coder-mini",
+        "phase": "completed",
+        "turn": 2,
+        "summary": "Auth lives in middleware.go:12-45.",
+        "usage": {
+          "inputTokens": 1200,
+          "outputTokens": 90
+        }
       }
     }
   ]

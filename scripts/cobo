@@ -14,8 +14,19 @@ while [ -L "$entry" ]; do
   esac
 done
 project="$(CDPATH= cd "$(dirname "$entry")/.." && pwd -P)"
-tui="$project/ui/tui/dist/index.js"
 
+case "${1:-}" in
+  exec|run|mcp|extensions|-h|--help|help)
+    cli="$project/build/cobo"
+    if [ ! -x "$cli" ]; then
+      printf 'Cobo CLI 尚未构建。请先运行 make -C "%s" build。\n' "$project" >&2
+      exit 1
+    fi
+    exec "$cli" "$@"
+    ;;
+esac
+
+tui="$project/ui/tui/dist/index.js"
 if [ ! -f "$tui" ]; then
   printf 'Cobo TUI 尚未构建。请先运行 make -C "%s" build。\n' "$project" >&2
   exit 1

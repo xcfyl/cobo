@@ -44,4 +44,32 @@ func TestSuggestedRuleAndMatchesRule(t *testing.T) {
 	if !MatchesRule("external", checkGitStatus) {
 		t.Fatal("expected external effect rule to match")
 	}
+
+	mcpCheck := agent.Check{
+		Call: agent.Call{Name: "mcp_github_create_issue_12ab34cd"},
+		Spec: agent.Spec{Name: "mcp_github_create_issue_12ab34cd", Effect: agent.External},
+	}
+	if got := SuggestedRule(mcpCheck.Call.Name, nil); got != "mcp:github:create_issue" {
+		t.Fatalf("SuggestedRule(mcp) = %q", got)
+	}
+	if !MatchesRule("mcp:github", mcpCheck) || !MatchesRule("mcp:github:create_issue", mcpCheck) {
+		t.Fatal("expected mcp:github and mcp:github:create_issue to match")
+	}
+	if MatchesRule("mcp:github:list_issues", mcpCheck) || MatchesRule("mcp:linear", mcpCheck) {
+		t.Fatal("mcp rule matched wrong server/tool")
+	}
+
+	extCheck := agent.Check{
+		Call: agent.Call{Name: "ext_local-notes_search_notes"},
+		Spec: agent.Spec{Name: "ext_local-notes_search_notes", Effect: agent.ReadOnly},
+	}
+	if got := SuggestedRule(extCheck.Call.Name, nil); got != "ext:local-notes:search_notes" {
+		t.Fatalf("SuggestedRule(ext) = %q", got)
+	}
+	if !MatchesRule("ext:local-notes", extCheck) || !MatchesRule("ext:local-notes:search_notes", extCheck) {
+		t.Fatal("expected ext:local-notes rules to match")
+	}
+	if MatchesRule("ext:local-notes:append_note", extCheck) {
+		t.Fatal("ext rule matched wrong tool")
+	}
 }

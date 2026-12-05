@@ -151,7 +151,7 @@ func TestRestartRecoveryAcrossThreeBoundaries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := store.Claim(); err != nil {
+		if _, err := store.Claim(nil); err != nil {
 			t.Fatal(err)
 		}
 		c := agent.Call{ID: "call_1", Name: "edit_file", Args: json.RawMessage(`{"path":"note.txt","old":"before","new":"after"}`)}
@@ -209,7 +209,7 @@ func TestRestartRecoveryAcrossThreeBoundaries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := store.Claim(); err != nil {
+		if _, err := store.Claim(nil); err != nil {
 			t.Fatal(err)
 		}
 		cDone := agent.Call{ID: "c_done", Name: "edit_file", Args: json.RawMessage(`{"path":"a.txt","old":"v1","new":"v2"}`)}

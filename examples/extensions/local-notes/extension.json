@@ -1,0 +1,45 @@
+{
+  "name": "local-notes",
+  "version": "1.0.0",
+  "description": "Search and append local Markdown notes inside the workspace (.cobo/notes.md or notes/)",
+  "tools": [
+    {
+      "name": "search_notes",
+      "description": "Search local Markdown notes by case-insensitive keyword.",
+      "effect": "read_only",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string", "description": "Keyword or phrase to search" }
+        },
+        "required": ["query"],
+        "additionalProperties": false
+      },
+      "command": "node",
+      "args": ["notes.mjs"]
+    },
+    {
+      "name": "append_note",
+      "description": "Append a timestamped Markdown note to .cobo/notes.md.",
+      "effect": "writes",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "title": { "type": "string" },
+          "body": { "type": "string" }
+        },
+        "required": ["title", "body"],
+        "additionalProperties": false
+      },
+      "command": "node",
+      "args": ["notes.mjs"]
+    }
+  ],
+  "commands": [
+    {
+      "name": "/notes",
+      "description": "检索本地笔记（/notes 关键词）",
+      "prompt": "Use ext_local-notes_search_notes to search local notes for: {{args}}. Summarize the matching entries clearly."
+    }
+  ]
+}

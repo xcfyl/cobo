@@ -1,0 +1,451 @@
+package protocolgen
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"sort"
+	"strings"
+
+	"cobo.local/agent/internal/agent"
+	"cobo.local/agent/internal/app"
+)
+
+type schemaEntry struct {
+	Name string
+	Type reflect.Type
+}
+
+// Canonical protocol types reflected directly from internal/app and internal/agent
+// so Go remains the single source of truth for protocol/openapi.json and TS types.
+var canonicalSchemas = []schemaEntry{
+	{"Profile", reflect.TypeOf(app.Profile{})},
+	{"Probe", reflect.TypeOf(app.Probe{})},
+	{"Session", reflect.TypeOf(app.Session{})},
+	{"Attachment", reflect.TypeOf(agent.Attachment{})},
+	{"Usage", reflect.TypeOf(agent.Usage{})},
+	{"RunUsage", reflect.TypeOf(app.RunUsage{})},
+	{"Run", reflect.TypeOf(app.Run{})},
+	{"Call", reflect.TypeOf(agent.Call{})},
+	{"Message", reflect.TypeOf(agent.Entry{})},
+	{"OutputChunk", reflect.TypeOf(agent.OutputChunk{})},
+	{"Execution", reflect.TypeOf(agent.Execution{})},
+	{"ToolOutput", reflect.TypeOf(app.ToolOutput{})},
+	{"ToolLog", reflect.TypeOf(app.ToolLog{})},
+	{"ToolRecord", reflect.TypeOf(app.ToolRecord{})},
+	{"Approval", reflect.TypeOf(app.Approval{})},
+	{"ApprovalAnswer", reflect.TypeOf(app.ApprovalAnswer{})},
+	{"UndoCheckpoint", reflect.TypeOf(app.UndoCheckpoint{})},
+	{"UndoResult", reflect.TypeOf(app.UndoResult{})},
+	{"RunInput", reflect.TypeOf(app.RunInput{})},
+	{"SubagentEvent", reflect.TypeOf(app.SubagentEvent{})},
+	{"Partial", reflect.TypeOf(app.Partial{})},
+	{"CompactStats", reflect.TypeOf(agent.CompactStats{})},
+	{"Compaction", reflect.TypeOf(app.Compaction{})},
+	{"Snapshot", reflect.TypeOf(app.Snapshot{})},
+	{"Event", reflect.TypeOf(app.Event{})},
+	{"MCPConfig", reflect.TypeOf(app.MCPConfig{})},
+	{"MCPOAuth", reflect.TypeOf(app.MCPOAuth{})},
+	{"MCPServer", reflect.TypeOf(app.MCPServer{})},
+	{"MCPServerStatus", reflect.TypeOf(app.MCPServerStatus{})},
+	{"ExtensionCommand", reflect.TypeOf(app.ExtensionCommand{})},
+	{"ExtensionInfo", reflect.TypeOf(app.ExtensionInfo{})},
+	{"ToolPolicy", reflect.TypeOf(app.ToolPolicy{})},
+}
+
+var (
+	rawMessageType = reflect.TypeOf(json.RawMessage{})
+	outputStreamT  = reflect.TypeOf(agent.OutputStream(""))
+)
+
+func typeNameLookup() map[reflect.Type]string {
+	m := make(map[reflect.Type]string, len(canonicalSchemas))
+	for _, entry := range canonicalSchemas {
+		m[entry.Type] = entry.Name
+	}
+	return m
+}
+
+type jsonSchema struct {
+	Ref                  string                 `json:"$ref,omitempty"`
+	Type                 string                 `json:"type,omitempty"`
+	Enum                 []string               `json:"enum,omitempty"`
+	Items                *jsonSchema            `json:"items,omitempty"`
+	AdditionalProperties any                    `json:"additionalProperties,omitempty"`
+	Properties           map[string]*jsonSchema `json:"properties,omitempty"`
+	Required             []string               `json:"required,omitempty"`
+}
+
+func schemaForType(t reflect.Type, known map[reflect.Type]string) *jsonSchema {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == rawMessageType {
+		return &jsonSchema{}
+	}
+	if t == outputStreamT {
+		return &jsonSchema{Type: "string", Enum: []string{"stdout", "stderr"}}
+	}
+	if name, ok := known[t]; ok {
+		return &jsonSchema{Ref: "#/components/schemas/" + name}
+	}
+	switch t.Kind() {
+	case reflect.String:
+		return &jsonSchema{Type: "string"}
+	case reflect.Bool:
+		return &jsonSchema{Type: "boolean"}
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return &jsonSchema{Type: "integer"}
+	case reflect.Float32, reflect.Float64:
+		return &jsonSchema{Type: "number"}
+	case reflect.Slice, reflect.Array:
+		return &jsonSchema{Type: "array", Items: schemaForType(t.Elem(), known)}
+	case reflect.Map:
+		return &jsonSchema{Type: "object", AdditionalProperties: schemaForType(t.Elem(), known)}
+	case reflect.Struct:
+		return structSchema(t, known)
+	default:
+		return &jsonSchema{}
+	}
+}
+
+func collectStructFields(t reflect.Type, known map[reflect.Type]string, props map[string]*jsonSchema, req *[]string) {
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		tag := f.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		if f.Anonymous && tag == "" {
+			ft := f.Type
+			for ft.Kind() == reflect.Pointer {
+				ft = ft.Elem()
+			}
+			if ft.Kind() == reflect.Struct {
+				collectStructFields(ft, known, props, req)
+				continue
+			}
+		}
+		name := f.Name
+		omitempty := false
+		if tag != "" {
+			parts := strings.Split(tag, ",")
+			if parts[0] != "" {
+				name = parts[0]
+			}
+			for _, opt := range parts[1:] {
+				if opt == "omitempty" {
+					omitempty = true
+				}
+			}
+		}
+		fieldSchema := schemaForType(f.Type, known)
+		// Refine well-known string enums.
+		switch {
+		case t == reflect.TypeOf(app.Session{}) && name == "mode":
+			fieldSchema = &jsonSchema{Type: "string", Enum: []string{"read-only", "workspace-write", "full-access"}}
+		case (t == reflect.TypeOf(app.Approval{}) || t == reflect.TypeOf(app.ApprovalAnswer{})) && name == "scope":
+			fieldSchema = &jsonSchema{Type: "string", Enum: []string{"allow_once", "allow_session", "allow_always", "deny"}}
+		case t == reflect.TypeOf(app.Partial{}) && name == "phase":
+			fieldSchema = &jsonSchema{Type: "string", Enum: []string{"requesting", "streaming", "retrying", "compacting"}}
+		case t == reflect.TypeOf(app.RunInput{}) && name == "kind":
+			fieldSchema = &jsonSchema{Type: "string", Enum: []string{"followup", "steering"}}
+		}
+		props[name] = fieldSchema
+		if !omitempty && f.Type.Kind() != reflect.Pointer {
+			*req = append(*req, name)
+		}
+	}
+}
+
+func structSchema(t reflect.Type, known map[reflect.Type]string) *jsonSchema {
+	props := make(map[string]*jsonSchema)
+	var req []string
+	collectStructFields(t, known, props, &req)
+	sort.Strings(req)
+	return &jsonSchema{
+		Type:                 "object",
+		Properties:           props,
+		Required:             req,
+		AdditionalProperties: false,
+	}
+}
+
+func jsonResp(schemaRef string) map[string]any {
+	return map[string]any{
+		"200": map[string]any{
+			"description": "OK",
+			"content": map[string]any{
+				"application/json": map[string]any{
+					"schema": map[string]any{"$ref": "#/components/schemas/" + schemaRef},
+				},
+			},
+		},
+	}
+}
+
+func jsonArrayResp(schemaRef string) map[string]any {
+	return map[string]any{
+		"200": map[string]any{
+			"description": "OK",
+			"content": map[string]any{
+				"application/json": map[string]any{
+					"schema": map[string]any{
+						"type":  "array",
+						"items": map[string]any{"$ref": "#/components/schemas/" + schemaRef},
+					},
+				},
+			},
+		},
+	}
+}
+
+func okResp() map[string]any {
+	return map[string]any{
+		"200": map[string]any{
+			"description": "OK",
+			"content": map[string]any{
+				"application/json": map[string]any{
+					"schema": map[string]any{
+						"type":       "object",
+						"properties": map[string]any{"ok": map[string]any{"type": "boolean"}},
+					},
+				},
+			},
+		},
+	}
+}
+
+// BuildOpenAPI generates the canonical OpenAPI 3.1.0 specification describing
+// cobod's HTTP + SSE protocol and all Go domain payload schemas.
+func BuildOpenAPI() ([]byte, error) {
+	known := typeNameLookup()
+	schemas := make(map[string]*jsonSchema, len(canonicalSchemas))
+	for _, entry := range canonicalSchemas {
+		schemas[entry.Name] = structSchema(entry.Type, known)
+	}
+
+	doc := map[string]any{
+		"openapi": "3.1.0",
+		"info": map[string]any{
+			"title":       "Cobo Daemon API (cobod)",
+			"version":     "0.5.0",
+			"description": "Generated from internal/app and internal/agent Go protocol structs via cmd/proto-gen.",
+		},
+		"paths": map[string]any{
+			"/v1/health": map[string]any{
+				"get": map[string]any{"summary": "Daemon health check", "responses": map[string]any{"200": map[string]any{"description": "Ready"}}},
+			},
+			"/v1/sessions": map[string]any{
+				"get":  map[string]any{"summary": "List sessions", "responses": jsonArrayResp("Session")},
+				"post": map[string]any{"summary": "Create session (optionally in a Git worktree)", "responses": jsonResp("Session")},
+			},
+			"/v1/sessions/{session}": map[string]any{
+				"get":   map[string]any{"summary": "Get session snapshot", "responses": jsonResp("Snapshot")},
+				"patch": map[string]any{"summary": "Update session title or archived status", "responses": jsonResp("Session")},
+			},
+			"/v1/sessions/{session}/files": map[string]any{
+				"get": map[string]any{"summary": "List workspace files for @file completion", "responses": map[string]any{"200": map[string]any{"description": "OK"}}},
+			},
+			"/v1/sessions/{session}/model": map[string]any{
+				"put": map[string]any{"summary": "Select session model profile", "responses": okResp()},
+			},
+			"/v1/sessions/{session}/mode": map[string]any{
+				"put": map[string]any{"summary": "Select session execution mode", "responses": okResp()},
+			},
+			"/v1/sessions/{session}/fork": map[string]any{
+				"post": map[string]any{"summary": "Fork a new independent session from a historical message sequence", "responses": jsonResp("Session")},
+			},
+			"/v1/sessions/{session}/worktree/merge": map[string]any{
+				"post": map[string]any{"summary": "Merge Git worktree branch back into main repository", "responses": map[string]any{"200": map[string]any{"description": "OK"}}},
+			},
+			"/v1/sessions/{session}/worktree": map[string]any{
+				"delete": map[string]any{"summary": "Remove Git worktree and archive session", "responses": jsonResp("Session")},
+			},
+			"/v1/sessions/{session}/compact": map[string]any{
+				"post": map[string]any{"summary": "Compact session context manually", "responses": jsonResp("Compaction")},
+			},
+			"/v1/sessions/{session}/undo": map[string]any{
+				"get":  map[string]any{"summary": "List undo checkpoints", "responses": jsonArrayResp("UndoCheckpoint")},
+				"post": map[string]any{"summary": "Rollback workspace to a checkpoint", "responses": jsonResp("UndoResult")},
+			},
+			"/v1/sessions/{session}/runs": map[string]any{
+				"post": map[string]any{"summary": "Submit a run", "responses": jsonResp("Run")},
+			},
+			"/v1/sessions/{session}/events": map[string]any{
+				"get": map[string]any{
+					"summary": "Stream durable Event records and live Partial updates over SSE",
+					"responses": map[string]any{
+						"200": map[string]any{
+							"description": "Server-Sent Events stream (Event and Partial payloads)",
+							"content": map[string]any{
+								"text/event-stream": map[string]any{
+									"schema": map[string]any{"$ref": "#/components/schemas/Event"},
+								},
+							},
+						},
+					},
+				},
+			},
+			"/v1/sessions/{session}/tools/{call}/output": map[string]any{
+				"get": map[string]any{"summary": "Read full captured output log for a tool call", "responses": jsonResp("ToolLog")},
+			},
+			"/v1/sessions/{session}/diff": map[string]any{
+				"get": map[string]any{"summary": "Get workspace Git diff", "responses": map[string]any{"200": map[string]any{"description": "OK"}}},
+			},
+			"/v1/runs/{run}/cancel": map[string]any{
+				"post": map[string]any{"summary": "Cancel active, queued, or waiting run", "responses": okResp()},
+			},
+			"/v1/runs/{run}/inputs": map[string]any{
+				"post": map[string]any{"summary": "Submit follow-up or steering input to an active run", "responses": jsonResp("RunInput")},
+			},
+			"/v1/approvals/{id}": map[string]any{
+				"post": map[string]any{"summary": "Answer a pending tool approval request", "responses": jsonResp("Approval")},
+			},
+			"/v1/providers": map[string]any{
+				"get": map[string]any{"summary": "List model profiles and default ID", "responses": map[string]any{"200": map[string]any{"description": "OK"}}},
+				"put": map[string]any{"summary": "Create or update a model profile", "responses": jsonResp("Profile")},
+			},
+			"/v1/providers/default": map[string]any{
+				"put": map[string]any{"summary": "Set default model profile", "responses": okResp()},
+			},
+			"/v1/providers/models": map[string]any{
+				"post": map[string]any{"summary": "Discover available models on a provider endpoint", "responses": map[string]any{"200": map[string]any{"description": "OK"}}},
+			},
+			"/v1/providers/test": map[string]any{
+				"post": map[string]any{"summary": "Probe provider text, streaming, and tool calling", "responses": jsonResp("Probe")},
+			},
+			"/v1/mcp": map[string]any{
+				"get": map[string]any{"summary": "Legacy single stdio MCP server config", "responses": jsonResp("MCPConfig")},
+				"put": map[string]any{"summary": "Save legacy single stdio MCP server config", "responses": okResp()},
+			},
+			"/v1/mcp/servers": map[string]any{
+				"get": map[string]any{"summary": "List global + project merged MCP servers", "responses": jsonArrayResp("MCPServer")},
+				"put": map[string]any{"summary": "Save global multi-MCP server list", "responses": okResp()},
+			},
+			"/v1/mcp/servers/{name}/toggle": map[string]any{
+				"post": map[string]any{"summary": "Enable or disable a global MCP server", "responses": jsonResp("MCPServer")},
+			},
+			"/v1/mcp/health": map[string]any{
+				"get": map[string]any{"summary": "Probe health and discovered tools for configured MCP servers", "responses": jsonArrayResp("MCPServerStatus")},
+			},
+			"/v1/extensions": map[string]any{
+				"get": map[string]any{"summary": "List discovered global + project extensions", "responses": jsonArrayResp("ExtensionInfo")},
+			},
+			"/v1/tools/policy": map[string]any{
+				"get": map[string]any{"summary": "Get tool & sandbox policy", "responses": jsonResp("ToolPolicy")},
+				"put": map[string]any{"summary": "Save tool & sandbox policy", "responses": okResp()},
+			},
+		},
+		"components": map[string]any{
+			"schemas": schemas,
+		},
+	}
+
+	raw, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(raw, '\n'), nil
+}
+
+func tsTypeFor(s *jsonSchema) string {
+	if s == nil {
+		return "unknown"
+	}
+	if s.Ref != "" {
+		return strings.TrimPrefix(s.Ref, "#/components/schemas/")
+	}
+	if len(s.Enum) > 0 {
+		parts := make([]string, len(s.Enum))
+		for i, v := range s.Enum {
+			parts[i] = fmt.Sprintf("'%s'", v)
+		}
+		return strings.Join(parts, " | ")
+	}
+	switch s.Type {
+	case "string":
+		return "string"
+	case "integer", "number":
+		return "number"
+	case "boolean":
+		return "boolean"
+	case "array":
+		inner := tsTypeFor(s.Items)
+		if strings.Contains(inner, " | ") {
+			return "(" + inner + ")[]"
+		}
+		return inner + "[]"
+	case "object":
+		if add, ok := s.AdditionalProperties.(map[string]any); ok {
+			raw, _ := json.Marshal(add)
+			var valSchema jsonSchema
+			if json.Unmarshal(raw, &valSchema) == nil {
+				return "Record<string, " + tsTypeFor(&valSchema) + ">"
+			}
+		}
+		return "Record<string, unknown>"
+	default:
+		return "unknown"
+	}
+}
+
+// GenerateTypeScript emits deterministic TypeScript types directly from an
+// OpenAPI 3.1 schema produced by BuildOpenAPI.
+func GenerateTypeScript(openAPIJSON []byte) ([]byte, error) {
+	var parsed struct {
+		Components struct {
+			Schemas map[string]*jsonSchema `json:"schemas"`
+		} `json:"components"`
+	}
+	if err := json.Unmarshal(openAPIJSON, &parsed); err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(parsed.Components.Schemas))
+	for name := range parsed.Components.Schemas {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var buf bytes.Buffer
+	buf.WriteString("// Code generated by cmd/proto-gen from protocol/openapi.json. DO NOT EDIT.\n\n")
+	buf.WriteString("export type SessionMode = 'read-only' | 'workspace-write' | 'full-access';\n")
+	buf.WriteString("export type ApprovalScope = 'allow_once' | 'allow_session' | 'allow_always' | 'deny';\n\n")
+
+	for _, name := range names {
+		sc := parsed.Components.Schemas[name]
+		required := make(map[string]bool, len(sc.Required))
+		for _, r := range sc.Required {
+			required[r] = true
+		}
+		propNames := make([]string, 0, len(sc.Properties))
+		for p := range sc.Properties {
+			propNames = append(propNames, p)
+		}
+		sort.Strings(propNames)
+
+		fmt.Fprintf(&buf, "export type %s = {\n", name)
+		for _, prop := range propNames {
+			propSchema := sc.Properties[prop]
+			ts := tsTypeFor(propSchema)
+			if name == "Session" && prop == "mode" {
+				ts = "SessionMode"
+			}
+			if (name == "Approval" || name == "ApprovalAnswer") && prop == "scope" {
+				ts = "ApprovalScope"
+			}
+			opt := "?"
+			if required[prop] {
+				opt = ""
+			}
+			fmt.Fprintf(&buf, "  %s%s: %s;\n", prop, opt, ts)
+		}
+		buf.WriteString("};\n\n")
+	}
+	return buf.Bytes(), nil
+}

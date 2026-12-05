@@ -1,0 +1,34 @@
+{
+  "name": "daily-digest",
+  "version": "1.0.0",
+  "description": "Collect Git commits and run history for daily standup digests",
+  "tools": [
+    {
+      "name": "collect_git_digest",
+      "description": "Collect recent Git commits and working tree summary for a daily digest.",
+      "effect": "read_only",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "since": { "type": "string", "description": "Git --since window, e.g. '24 hours ago'" }
+        },
+        "additionalProperties": false
+      },
+      "command": "node",
+      "args": ["digest.mjs"]
+    }
+  ],
+  "commands": [
+    {
+      "name": "/digest",
+      "description": "生成今日工作日报（/digest [时间窗口]）",
+      "prompt": "Call ext_daily-digest_collect_git_digest (since={{args}}) and produce a concise Chinese daily engineering digest grouped by Completed, In Progress, and Next."
+    }
+  ],
+  "hooks": {
+    "onRunFinish": {
+      "command": "node",
+      "args": ["on_finish.mjs"]
+    }
+  }
+}

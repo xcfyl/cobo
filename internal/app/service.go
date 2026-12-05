@@ -35,13 +35,13 @@ func New(store Store, models ModelFactory, credentials Credentials, tools ToolFa
 		settings:       store,
 		tools:          tools,
 	}
-	s.runs = run.New(store, store, modelSvc, tools, func() (MCPConfig, ToolPolicy, error) {
-		mcp, err := s.MCP()
+	s.runs = run.New(store, store, modelSvc, tools, func() ([]MCPServer, ToolPolicy, error) {
+		servers, err := s.MCPServers()
 		if err != nil {
-			return MCPConfig{}, ToolPolicy{}, err
+			return nil, ToolPolicy{}, err
 		}
 		policy, err := s.ToolPolicy()
-		return mcp, policy, err
+		return servers, policy, err
 	}, func(rule string) error {
 		policy, err := s.ToolPolicy()
 		if err != nil {
@@ -56,8 +56,81 @@ func New(store Store, models ModelFactory, credentials Credentials, tools ToolFa
 func (s *Service) Sessions(filter SessionListFilter) ([]Session, error) {
 	return s.sessions.List(filter)
 }
-func (s *Service) NewSession(dir, title, profile, mode string) (Session, error) {
-	return s.sessions.Create(dir, title, profile, mode)
+func (s *Service) NewSession(ctx context.Context, dir, title, profile, mode string, worktree bool) (Session, error) {
+	if strings.TrimSpace(profile) != "" {
+		if resolved, err := s.models.ResolveProfile(profile); err == nil {
+			profile = resolved.ID
+		}
+	}
+	if !worktree {
+		return s.sessions.Create(dir, title, profile, mode)
+	}
+	root, cleanTitle, cleanProfile, cleanMode, err := s.sessions.ValidateCreate(dir, title, profile, mode)
+	if err != nil {
+		return Session{}, err
+	}
+	wtPath, repoRoot, branch, err := s.tools.CreateWorktree(ctx, root, cleanTitle)
+	if err != nil {
+		return Session{}, InputError(err.Error())
+	}
+	entry, err := s.sessions.CreateWithMeta(wtPath, cleanTitle, cleanProfile, cleanMode, session.CreateMeta{
+		WorktreeRepo:   repoRoot,
+		WorktreeBranch: branch,
+	})
+	if err != nil {
+		_ = s.tools.RemoveWorktree(ctx, repoRoot, wtPath, branch)
+		return Session{}, err
+	}
+	return entry, nil
+}
+func (s *Service) ForkSession(sessionID string, throughSeq int64, title string) (Session, error) {
+	title = strings.TrimSpace(title)
+	if len(title) > 200 {
+		return Session{}, InputError("session title must be at most 200 characters")
+	}
+	return s.sessionHistory.ForkSession(sessionID, throughSeq, title)
+}
+func (s *Service) MergeWorktree(ctx context.Context, sessionID string) (string, error) {
+	entry, err := s.sessions.Get(sessionID)
+	if err != nil {
+		return "", err
+	}
+	if entry.WorktreeRepo == "" || entry.WorktreeBranch == "" {
+		return "", InputError("session does not use a Git worktree")
+	}
+	active, err := s.sessionHistory.HasActiveRun(sessionID)
+	if err != nil {
+		return "", err
+	}
+	if active {
+		return "", ErrConflict
+	}
+	summary, err := s.tools.MergeWorktree(ctx, entry.WorktreeRepo, entry.Workspace, entry.WorktreeBranch)
+	if err != nil {
+		return "", InputError(err.Error())
+	}
+	return summary, nil
+}
+func (s *Service) CleanupWorktree(ctx context.Context, sessionID string) (Session, error) {
+	entry, err := s.sessions.Get(sessionID)
+	if err != nil {
+		return Session{}, err
+	}
+	if entry.WorktreeRepo == "" || entry.WorktreeBranch == "" {
+		return Session{}, InputError("session does not use a Git worktree")
+	}
+	active, err := s.sessionHistory.HasActiveRun(sessionID)
+	if err != nil {
+		return Session{}, err
+	}
+	if active {
+		return Session{}, ErrConflict
+	}
+	if err := s.tools.RemoveWorktree(ctx, entry.WorktreeRepo, entry.Workspace, entry.WorktreeBranch); err != nil {
+		return Session{}, err
+	}
+	archived := true
+	return s.sessions.Update(sessionID, nil, &archived)
 }
 func (s *Service) UpdateSession(id string, title *string, archived *bool) (Session, error) {
 	return s.sessions.Update(id, title, archived)
@@ -80,9 +153,9 @@ func (s *Service) SessionFiles(ctx context.Context, sessionID, query string, lim
 func (s *Service) Snapshot(id string) (Snapshot, error) {
 	var snap Snapshot
 	var err error
-	s.runs.WithProgressRLock(func(activeSession string, partial Partial) {
+	s.runs.WithSessionProgressRLock(id, func(partial Partial) {
 		snap, err = s.sessionHistory.Snapshot(id)
-		if err == nil && activeSession == id {
+		if err == nil {
 			snap.Partial = partial
 		}
 	})
@@ -176,7 +249,7 @@ func (s *Service) Submit(sessionID, submission, input string, attachments []Atta
 	return s.runs.Submit(sessionID, submission, input, resolved, p)
 }
 
-func (s *Service) AddInput(runID, submission, input string, attachments []AttachmentInput) (RunInput, error) {
+func (s *Service) AddInput(runID, submission, input, kind string, attachments []AttachmentInput) (RunInput, error) {
 	var resolved []agent.Attachment
 	if len(attachments) > 0 {
 		r, err := s.runs.Run(runID)
@@ -192,7 +265,7 @@ func (s *Service) AddInput(runID, submission, input string, attachments []Attach
 			return RunInput{}, err
 		}
 	}
-	return s.runs.AddInput(runID, submission, input, resolved)
+	return s.runs.AddInput(runID, submission, input, kind, resolved)
 }
 
 func (s *Service) AnswerApproval(id string, ans ApprovalAnswer) (Approval, error) {
@@ -233,6 +306,9 @@ func (s *Service) Undo(sessionID, scope, runID string) (UndoResult, error) {
 func (s *Service) Cancel(id string) error { return s.runs.Cancel(id) }
 func (s *Service) SetBeforeToolCall(hook agent.BeforeToolCall) {
 	s.runs.SetBeforeToolCall(hook)
+}
+func (s *Service) SetMaxWorkers(n int) {
+	s.runs.SetMaxWorkers(n)
 }
 func (s *Service) Worker(ctx context.Context) { s.runs.Worker(ctx) }
 

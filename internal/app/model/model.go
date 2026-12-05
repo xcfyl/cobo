@@ -90,6 +90,28 @@ func (s *Service) Profile(id string) (Profile, error) {
 	return s.profiles.Profile(id)
 }
 
+func (s *Service) ResolveProfile(idOrName string) (Profile, error) {
+	ref := strings.TrimSpace(idOrName)
+	if ref == "" {
+		return Profile{}, ErrNotFound
+	}
+	if p, err := s.profiles.Profile(ref); err == nil {
+		return p, nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return Profile{}, err
+	}
+	items, err := s.profiles.Profiles()
+	if err != nil {
+		return Profile{}, err
+	}
+	for _, p := range items {
+		if strings.EqualFold(strings.TrimSpace(p.Name), ref) || strings.EqualFold(strings.TrimSpace(p.Model), ref) {
+			return p, nil
+		}
+	}
+	return Profile{}, ErrNotFound
+}
+
 func (s *Service) DefaultID() (string, error) {
 	return s.settings.Setting("defaultProfile")
 }
