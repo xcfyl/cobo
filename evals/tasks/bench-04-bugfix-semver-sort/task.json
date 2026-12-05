@@ -1,0 +1,39 @@
+{
+  "id": "bench-04-bugfix-semver-sort",
+  "title": "Fix semantic version numeric and prerelease sorting",
+  "category": "bugfix",
+  "language": "go",
+  "prompt": "SortVersions in semver.go compares version numbers lexicographically and ranks prereleases after releases. Fix semver.go so `go test ./...` passes.",
+  "verify": {
+    "program": "go",
+    "args": [
+      "test",
+      "-count=1",
+      "./..."
+    ]
+  },
+  "oracleSteps": [
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "semver.go"
+      }
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "path": "semver.go",
+        "old": "func SortVersions(in []string) []string {\n\tout := append([]string(nil), in...)\n\tsort.Strings(out)\n\treturn out\n}",
+        "new": "type parsed struct {\n\tmajor, minor, patch int\n\tpre                 string\n}\n\nfunc parseVer(s string) parsed {\n\ts = strings.TrimPrefix(s, \"v\")\n\tcore, pre, _ := strings.Cut(s, \"-\")\n\tparts := strings.Split(core, \".\")\n\tvar p parsed\n\tp.pre = pre\n\tif len(parts) > 0 {\n\t\tp.major, _ = strconv.Atoi(parts[0])\n\t}\n\tif len(parts) > 1 {\n\t\tp.minor, _ = strconv.Atoi(parts[1])\n\t}\n\tif len(parts) > 2 {\n\t\tp.patch, _ = strconv.Atoi(parts[2])\n\t}\n\treturn p\n}\n\nfunc compareVer(a, b string) int {\n\tpa, pb := parseVer(a), parseVer(b)\n\tif pa.major != pb.major {\n\t\treturn pa.major - pb.major\n\t}\n\tif pa.minor != pb.minor {\n\t\treturn pa.minor - pb.minor\n\t}\n\tif pa.patch != pb.patch {\n\t\treturn pa.patch - pb.patch\n\t}\n\tif pa.pre == pb.pre {\n\t\treturn 0\n\t}\n\tif pa.pre == \"\" {\n\t\treturn 1\n\t}\n\tif pb.pre == \"\" {\n\t\treturn -1\n\t}\n\treturn strings.Compare(pa.pre, pb.pre)\n}\n\nfunc SortVersions(in []string) []string {\n\tout := append([]string(nil), in...)\n\tsort.Slice(out, func(i, j int) bool { return compareVer(out[i], out[j]) < 0 })\n\treturn out\n}"
+      }
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "path": "semver.go",
+        "old": "import \"sort\"",
+        "new": "import (\n\t\"sort\"\n\t\"strconv\"\n\t\"strings\"\n)"
+      }
+    }
+  ]
+}

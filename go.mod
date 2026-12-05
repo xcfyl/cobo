@@ -17,4 +17,7 @@ require (
 	golang.org/x/oauth2 v0.35.0 // indirect
 )
 
-ignore ./ui
+ignore (
+	./evals
+	./ui
+)

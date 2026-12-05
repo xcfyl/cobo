@@ -1,0 +1,43 @@
+{
+  "id": "bench-12-debug-compile-error",
+  "title": "Fix Go interface signature mismatch and compile errors from build.log",
+  "category": "debugging",
+  "language": "go",
+  "prompt": "Read build.log to diagnose why the package fails to compile, fix json_codec.go so it implements Codec cleanly, and verify `go test ./...` passes.",
+  "verify": {
+    "program": "go",
+    "args": [
+      "test",
+      "-count=1",
+      "./..."
+    ]
+  },
+  "oracleSteps": [
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "build.log"
+      }
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "codec.go"
+      }
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "json_codec.go"
+      }
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "path": "json_codec.go",
+        "old": "import (\n\t\"encoding/json\"\n\t\"fmt\"\n)\n\ntype JSONCodec struct{}\n\nfunc (JSONCodec) Encode(v any) (string, error) {\n\tb, err := json.Marshal(v)\n\treturn string(b), err\n}",
+        "new": "import \"encoding/json\"\n\ntype JSONCodec struct{}\n\nfunc (JSONCodec) Encode(v any) ([]byte, error) {\n\treturn json.Marshal(v)\n}"
+      }
+    }
+  ]
+}

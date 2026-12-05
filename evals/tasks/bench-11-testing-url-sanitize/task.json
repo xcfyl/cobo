@@ -1,0 +1,30 @@
+{
+  "id": "bench-11-testing-url-sanitize",
+  "title": "Write node:test unit tests covering URL sanitizer edge cases",
+  "category": "testing",
+  "language": "js",
+  "prompt": "Inspect sanitize.mjs and write unit tests in sanitize.test.mjs using node:test covering http/https URLs, javascript:/data: rejection, relative paths, and query/fragment preservation.",
+  "verify": {
+    "program": "sh",
+    "args": [
+      "-c",
+      "test -f sanitize.test.mjs && grep -q \"javascript:\" sanitize.test.mjs && node --test sanitize.test.mjs"
+    ]
+  },
+  "oracleSteps": [
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "sanitize.mjs"
+      }
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "path": "sanitize.test.mjs",
+        "create": true,
+        "new": "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport {sanitizeUrl} from './sanitize.mjs';\n\ntest('allows safe http, https, and relative URLs while blocking dangerous schemes', () => {\n  assert.equal(sanitizeUrl('https://example.com/path?a=1#top'), 'https://example.com/path?a=1#top');\n  assert.equal(sanitizeUrl('http://localhost:8080/health'), 'http://localhost:8080/health');\n  assert.equal(sanitizeUrl('/docs/readme?v=2'), '/docs/readme?v=2');\n  assert.equal(sanitizeUrl('javascript:alert(1)'), '');\n  assert.equal(sanitizeUrl('DATA:text/html,<script>'), '');\n  assert.equal(sanitizeUrl('   '), '');\n});\n"
+      }
+    }
+  ]
+}

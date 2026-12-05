@@ -34,3 +34,7 @@ jobs:
         run: make build
       - name: Run Go and TUI tests
         run: make test
+      - name: Verify OpenAPI schema and TypeScript protocol sync
+        run: make proto-check
+      - name: Run offline reliability eval gate
+        run: make eval-offline

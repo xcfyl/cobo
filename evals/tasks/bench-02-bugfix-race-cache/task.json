@@ -1,0 +1,40 @@
+{
+  "id": "bench-02-bugfix-race-cache",
+  "title": "Fix data race in concurrent TTL cache",
+  "category": "bugfix",
+  "language": "go",
+  "prompt": "The cache package fails under `go test -race ./...`. Fix the concurrency bug in cache.go while preserving TTL expiration semantics.",
+  "verify": {
+    "program": "go",
+    "args": [
+      "test",
+      "-race",
+      "-count=1",
+      "./..."
+    ]
+  },
+  "oracleSteps": [
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "cache.go"
+      }
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "path": "cache.go",
+        "old": "import \"time\"\n\ntype entry struct {\n\tval     string\n\texpires time.Time\n}\n\ntype Cache struct {\n\titems map[string]entry\n}",
+        "new": "import (\n\t\"sync\"\n\t\"time\"\n)\n\ntype entry struct {\n\tval     string\n\texpires time.Time\n}\n\ntype Cache struct {\n\tmu    sync.RWMutex\n\titems map[string]entry\n}"
+      }
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "path": "cache.go",
+        "old": "func (c *Cache) Set(k, v string, ttl time.Duration) {\n\tc.items[k] = entry{val: v, expires: time.Now().Add(ttl)}\n}\n\nfunc (c *Cache) Get(k string) (string, bool) {\n\te, ok := c.items[k]\n\tif !ok || time.Now().After(e.expires) {\n\t\treturn \"\", false\n\t}\n\treturn e.val, true\n}",
+        "new": "func (c *Cache) Set(k, v string, ttl time.Duration) {\n\tc.mu.Lock()\n\tc.items[k] = entry{val: v, expires: time.Now().Add(ttl)}\n\tc.mu.Unlock()\n}\n\nfunc (c *Cache) Get(k string) (string, bool) {\n\tc.mu.RLock()\n\te, ok := c.items[k]\n\tc.mu.RUnlock()\n\tif !ok || time.Now().After(e.expires) {\n\t\treturn \"\", false\n\t}\n\treturn e.val, true\n}"
+      }
+    }
+  ]
+}

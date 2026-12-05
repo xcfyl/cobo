@@ -1,0 +1,30 @@
+{
+  "id": "bench-09-testing-table-parser",
+  "title": "Write table-driven unit tests achieving >=90% coverage for ParseDuration",
+  "category": "testing",
+  "language": "go",
+  "prompt": "Inspect duration.go and write comprehensive table-driven unit tests in duration_test.go covering ms, s, m, h, combined durations, empty/invalid inputs, and negative values. Verification requires >=90% statement coverage.",
+  "verify": {
+    "program": "sh",
+    "args": [
+      "-c",
+      "out=$(go test -count=1 -cover ./) && echo \"$out\" && echo \"$out\" | grep -Eq \"coverage: (9[0-9]|100)\\.[0-9]%\""
+    ]
+  },
+  "oracleSteps": [
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "duration.go"
+      }
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "path": "duration_test.go",
+        "create": true,
+        "new": "package dur\n\nimport (\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestParseDuration(t *testing.T) {\n\tcases := []struct {\n\t\tin      string\n\t\twant    time.Duration\n\t\twantErr bool\n\t}{\n\t\t{\"500ms\", 500 * time.Millisecond, false},\n\t\t{\"3s\", 3 * time.Second, false},\n\t\t{\"2m\", 2 * time.Minute, false},\n\t\t{\"1h\", time.Hour, false},\n\t\t{\"1h30m15s\", time.Hour + 30*time.Minute + 15*time.Second, false},\n\t\t{\"\", 0, true},\n\t\t{\"-5s\", 0, true},\n\t\t{\"10x\", 0, true},\n\t\t{\"abc\", 0, true},\n\t}\n\tfor _, tc := range cases {\n\t\tgot, err := Parse(tc.in)\n\t\tif (err != nil) != tc.wantErr {\n\t\t\tt.Fatalf(\"Parse(%q) err=%v wantErr=%v\", tc.in, err, tc.wantErr)\n\t\t}\n\t\tif !tc.wantErr && got != tc.want {\n\t\t\tt.Fatalf(\"Parse(%q) = %v, want %v\", tc.in, got, tc.want)\n\t\t}\n\t}\n}\n"
+      }
+    }
+  ]
+}

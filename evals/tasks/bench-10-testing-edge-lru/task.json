@@ -1,0 +1,43 @@
+{
+  "id": "bench-10-testing-edge-lru",
+  "title": "Add LRU edge-case regression tests and fix MRU promotion bug",
+  "category": "testing",
+  "language": "go",
+  "prompt": "Inspect lru.go, add thorough tests in lru_test.go covering capacity=1, Get-promotes-to-MRU, Put-update-promotes-to-MRU, eviction order, and Delete, and fix any bug discovered in lru.go. Verification checks >=90% coverage and passing tests.",
+  "verify": {
+    "program": "sh",
+    "args": [
+      "-c",
+      "out=$(go test -race -count=1 -cover ./) && echo \"$out\" && echo \"$out\" | grep -Eq \"coverage: (9[0-9]|100)\\.[0-9]%\""
+    ]
+  },
+  "oracleSteps": [
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "lru.go"
+      }
+    },
+    {
+      "tool": "apply_patch",
+      "args": {
+        "files": [
+          {
+            "path": "lru.go",
+            "hunks": [
+              {
+                "old": "\tif el, ok := c.items[k]; ok {\n\t\tel.Value.(*kv).v = v\n\t\treturn\n\t}",
+                "new": "\tif el, ok := c.items[k]; ok {\n\t\tel.Value.(*kv).v = v\n\t\tc.order.MoveToFront(el)\n\t\treturn\n\t}"
+              }
+            ]
+          },
+          {
+            "path": "lru_test.go",
+            "create": true,
+            "content": "package lru\n\nimport \"testing\"\n\nfunc TestLRUEdgeCases(t *testing.T) {\n\tc := New(2)\n\tc.Put(\"a\", \"1\")\n\tc.Put(\"b\", \"2\")\n\tc.Put(\"a\", \"1b\") // promotes \"a\" to MRU\n\tc.Put(\"c\", \"3\")  // must evict \"b\", not \"a\"\n\tif v, ok := c.Get(\"a\"); !ok || v != \"1b\" {\n\t\tt.Fatalf(\"expected a=1b, got %q %v\", v, ok)\n\t}\n\tif _, ok := c.Get(\"b\"); ok {\n\t\tt.Fatal(\"expected b to be evicted\")\n\t}\n\tc.Delete(\"a\")\n\tif _, ok := c.Get(\"a\"); ok {\n\t\tt.Fatal(\"deleted key still present\")\n\t}\n\tc.Delete(\"nonexistent\")\n\tc1 := New(1)\n\tc1.Put(\"x\", \"1\")\n\tc1.Put(\"y\", \"2\")\n\tif _, ok := c1.Get(\"x\"); ok {\n\t\tt.Fatal(\"cap=1 failed to evict x\")\n\t}\n\tif v, ok := c1.Get(\"y\"); !ok || v != \"2\" {\n\t\tt.Fatalf(\"cap=1 missing y: %q %v\", v, ok)\n\t}\n}\n"
+          }
+        ]
+      }
+    }
+  ]
+}

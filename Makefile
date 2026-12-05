@@ -1,15 +1,25 @@
-.PHONY: build test demo proto-gen install-agent uninstall-agent install-cli uninstall-cli
+.PHONY: build test demo proto-gen proto-check eval-offline eval-bench install-agent uninstall-agent install-cli uninstall-cli
 
 BINDIR ?= $(HOME)/.local/bin
 
 build:
 	go build -o build/cobod ./cmd/cobod
 	go build -o build/cobo ./cmd/cobo
+	go build -o build/cobo-eval ./cmd/cobo-eval
 	npm --prefix ui/tui ci
 	npm --prefix ui/tui run build
 
 proto-gen:
 	go run ./cmd/proto-gen
+
+proto-check:
+	go run ./cmd/proto-gen -check
+
+eval-offline:
+	go run ./cmd/cobo-eval run --suite offline --fail-on-fail
+
+eval-bench:
+	go run ./cmd/cobo-eval run --suite benchmark --oracle --concurrency 4 --fail-on-fail
 
 test:
 	go test ./...

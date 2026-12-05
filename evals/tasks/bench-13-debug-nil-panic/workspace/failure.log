@@ -1,0 +1,7 @@
+panic: runtime error: invalid memory address or nil pointer dereference
+goroutine 7 [running]:
+bench/nilpanic.Dispatch(0x0)
+	router.go:9 +0x18
+bench/nilpanic.TestDispatchNilAndHeaders(0xc0000b21a0)
+	router_test.go:7 +0x25
+FAIL	bench/nilpanic	0.004s

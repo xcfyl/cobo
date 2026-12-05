@@ -1,0 +1,30 @@
+{
+  "id": "bench-03-bugfix-csv-quotes",
+  "title": "Fix escaped double-quotes in CSV line parser",
+  "category": "bugfix",
+  "language": "js",
+  "prompt": "parseCsvLine in csv.mjs mishandles escaped quotes (`\"\"`) and commas inside quoted fields. Fix csv.mjs so `node --test` passes.",
+  "verify": {
+    "program": "node",
+    "args": [
+      "--test",
+      "csv.test.mjs"
+    ]
+  },
+  "oracleSteps": [
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "csv.mjs"
+      }
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "path": "csv.mjs",
+        "old": "export function parseCsvLine(line) {\n  return line.split(',').map(s => s.replace(/^\"|\"$/g, ''));\n}",
+        "new": "export function parseCsvLine(line) {\n  const out = [];\n  let cur = '';\n  let quoted = false;\n  for (let i = 0; i < line.length; i++) {\n    const ch = line[i];\n    if (quoted) {\n      if (ch === '\"' && line[i + 1] === '\"') { cur += '\"'; i++; }\n      else if (ch === '\"') quoted = false;\n      else cur += ch;\n    } else if (ch === '\"') {\n      quoted = true;\n    } else if (ch === ',') {\n      out.push(cur);\n      cur = '';\n    } else {\n      cur += ch;\n    }\n  }\n  out.push(cur);\n  return out;\n}"
+      }
+    }
+  ]
+}

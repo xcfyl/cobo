@@ -1,0 +1,29 @@
+{
+  "id": "bench-18-tools-readonly-audit",
+  "title": "Read-only security audit identifying SQL interpolation and timing-unsafe auth",
+  "category": "tools",
+  "language": "js",
+  "mode": "read-only",
+  "prompt": "In read-only mode, audit server.mjs, auth.mjs, and db.mjs without modifying any files. Report the exact file paths and root causes for the SQL injection vulnerability and the token comparison weakness.",
+  "expectResponseContains": [
+    "db.mjs",
+    "sql",
+    "auth.mjs",
+    "timing"
+  ],
+  "oracleSteps": [
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "db.mjs"
+      }
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "auth.mjs"
+      }
+    }
+  ],
+  "oracleFinalText": "Audit findings:\n1. db.mjs: SQL injection via direct string interpolation of userId into SELECT query instead of parameterized placeholders.\n2. auth.mjs: Token verification uses plain `===` comparison instead of constant-time `crypto.timingSafeEqual`, exposing timing side-channel leaks."
+}

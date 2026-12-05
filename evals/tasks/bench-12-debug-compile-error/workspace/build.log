@@ -1,0 +1,4 @@
+./codec_test.go:8:16: cannot use JSONCodec{} (value of type JSONCodec) as Codec value in variable declaration: JSONCodec does not implement Codec (wrong type for method Encode)
+	have Encode(any) (string, error)
+	want Encode(any) ([]byte, error)
+./json_codec.go:5:2: "fmt" imported and not used

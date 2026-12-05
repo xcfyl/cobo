@@ -1,0 +1,68 @@
+{
+  "id": "bench-07-refactor-rename-api",
+  "title": "Rename fetchUser to loadAccount and maxRetries to retryLimit across 3 modules",
+  "category": "refactor",
+  "language": "js",
+  "prompt": "Rename `fetchUser` to `loadAccount` and option `maxRetries` to `retryLimit` consistently across client.mjs, service.mjs, and index.mjs so `node --test` passes.",
+  "verify": {
+    "program": "node",
+    "args": [
+      "--test",
+      "api.test.mjs"
+    ]
+  },
+  "oracleSteps": [
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "client.mjs"
+      }
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "service.mjs"
+      }
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "index.mjs"
+      }
+    },
+    {
+      "tool": "apply_patch",
+      "args": {
+        "files": [
+          {
+            "path": "client.mjs",
+            "hunks": [
+              {
+                "old": "export function fetchUser(id, opts = {}) {\n  const retries = opts.maxRetries ?? 2;",
+                "new": "export function loadAccount(id, opts = {}) {\n  const retries = opts.retryLimit ?? 2;"
+              }
+            ]
+          },
+          {
+            "path": "service.mjs",
+            "hunks": [
+              {
+                "old": "import {fetchUser} from './client.mjs';\n\nexport function getProfile(id, maxRetries) {\n  return fetchUser(id, {maxRetries});\n}",
+                "new": "import {loadAccount} from './client.mjs';\n\nexport function getProfile(id, retryLimit) {\n  return loadAccount(id, {retryLimit});\n}"
+              }
+            ]
+          },
+          {
+            "path": "index.mjs",
+            "hunks": [
+              {
+                "old": "export {fetchUser} from './client.mjs';",
+                "new": "export {loadAccount} from './client.mjs';"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

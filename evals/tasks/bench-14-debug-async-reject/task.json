@@ -1,0 +1,36 @@
+{
+  "id": "bench-14-debug-async-reject",
+  "title": "Fix async batchRun result ordering and error preservation",
+  "category": "debugging",
+  "language": "js",
+  "prompt": "Read test-failure.log and batch.mjs. Fix batchRun so results stay in input index order regardless of completion timing and rejected items record `{ok: false, error: err.message}`.",
+  "verify": {
+    "program": "node",
+    "args": [
+      "--test",
+      "batch.test.mjs"
+    ]
+  },
+  "oracleSteps": [
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "test-failure.log"
+      }
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "batch.mjs"
+      }
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "path": "batch.mjs",
+        "old": "export async function batchRun(tasks) {\n  const out = [];\n  await Promise.all(tasks.map(async fn => {\n    try {\n      out.push({ok: true, value: await fn()});\n    } catch {\n      out.push({ok: false});\n    }\n  }));\n  return out;\n}",
+        "new": "export async function batchRun(tasks) {\n  return Promise.all(tasks.map(async fn => {\n    try {\n      return {ok: true, value: await fn()};\n    } catch (err) {\n      return {ok: false, error: err instanceof Error ? err.message : String(err)};\n    }\n  }));\n}"
+      }
+    }
+  ]
+}

@@ -1,0 +1,37 @@
+{
+  "id": "bench-13-debug-nil-panic",
+  "title": "Diagnose and fix nil-pointer panic from stack trace in failure.log",
+  "category": "debugging",
+  "language": "go",
+  "prompt": "Inspect failure.log and router.go to fix the nil-pointer dereference when Headers or Request is nil/empty, and confirm `go test ./...` passes.",
+  "verify": {
+    "program": "go",
+    "args": [
+      "test",
+      "-count=1",
+      "./..."
+    ]
+  },
+  "oracleSteps": [
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "failure.log"
+      }
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "router.go"
+      }
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "path": "router.go",
+        "old": "func Dispatch(req *Request) string {\n\tauth := req.Headers[\"Authorization\"]\n\tif req.Path == \"/health\" {\n\t\treturn \"200\"\n\t}\n\tif auth == \"\" {\n\t\treturn \"401\"\n\t}\n\treturn \"200:\" + req.Path\n}",
+        "new": "func Dispatch(req *Request) string {\n\tif req == nil {\n\t\treturn \"400\"\n\t}\n\tif req.Path == \"/health\" {\n\t\treturn \"200\"\n\t}\n\tvar auth string\n\tif req.Headers != nil {\n\t\tauth = req.Headers[\"Authorization\"]\n\t}\n\tif auth == \"\" {\n\t\treturn \"401\"\n\t}\n\treturn \"200:\" + req.Path\n}"
+      }
+    }
+  ]
+}

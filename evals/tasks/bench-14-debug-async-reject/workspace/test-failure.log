@@ -1,0 +1,3 @@
+AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+actual:   [{ ok: true, value: 'fast' }, { ok: false }, { ok: true, value: 'slow' }]
+expected: [{ ok: true, value: 'slow' }, { ok: false, error: 'boom' }, { ok: true, value: 'fast' }]

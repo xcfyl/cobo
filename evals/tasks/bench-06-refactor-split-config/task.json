@@ -1,0 +1,44 @@
+{
+  "id": "bench-06-refactor-split-config",
+  "title": "Extract Config.Normalize and validation into validate.go",
+  "category": "refactor",
+  "language": "go",
+  "prompt": "Extract config defaulting and validation into a dedicated validate.go implementing (c *Config) Normalize() error (default Port=8080, default Host=\"127.0.0.1\", trim spaces, reject invalid ports <1 or >65535) and call it from Load in loader.go.",
+  "verify": {
+    "program": "go",
+    "args": [
+      "test",
+      "-count=1",
+      "./..."
+    ]
+  },
+  "oracleSteps": [
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "loader.go"
+      }
+    },
+    {
+      "tool": "apply_patch",
+      "args": {
+        "files": [
+          {
+            "path": "validate.go",
+            "create": true,
+            "content": "package cfg\n\nimport (\n\t\"errors\"\n\t\"strings\"\n)\n\nfunc (c *Config) Normalize() error {\n\tc.Host = strings.TrimSpace(c.Host)\n\tif c.Host == \"\" {\n\t\tc.Host = \"127.0.0.1\"\n\t}\n\tif c.Port == 0 {\n\t\tc.Port = 8080\n\t}\n\tif c.Port < 1 || c.Port > 65535 {\n\t\treturn errors.New(\"port must be between 1 and 65535\")\n\t}\n\treturn nil\n}\n"
+          },
+          {
+            "path": "loader.go",
+            "hunks": [
+              {
+                "old": "\treturn c, nil",
+                "new": "\tif err := c.Normalize(); err != nil {\n\t\treturn Config{}, err\n\t}\n\treturn c, nil"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

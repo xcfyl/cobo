@@ -1,0 +1,62 @@
+{
+  "id": "bench-05-refactor-error-types",
+  "title": "Unify string errors into typed NotFoundError and ValidationError",
+  "category": "refactor",
+  "language": "go",
+  "prompt": "Refactor store.go and service.go to define and return typed NotFoundError (wrapping ErrNotFound) and ValidationError (with Field and Message) so callers can inspect errors with errors.Is and errors.As as tested in service_test.go.",
+  "verify": {
+    "program": "go",
+    "args": [
+      "test",
+      "-count=1",
+      "./..."
+    ]
+  },
+  "oracleSteps": [
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "store.go"
+      }
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "service.go"
+      }
+    },
+    {
+      "tool": "apply_patch",
+      "args": {
+        "files": [
+          {
+            "path": "store.go",
+            "hunks": [
+              {
+                "old": "import \"errors\"\n\ntype Store struct{ data map[string]string }",
+                "new": "import (\n\t\"errors\"\n\t\"fmt\"\n)\n\nvar ErrNotFound = errors.New(\"not found\")\n\ntype NotFoundError struct{ Key string }\n\nfunc (e *NotFoundError) Error() string { return fmt.Sprintf(\"key %q not found\", e.Key) }\nfunc (e *NotFoundError) Unwrap() error { return ErrNotFound }\n\ntype ValidationError struct{ Field, Message string }\n\nfunc (e *ValidationError) Error() string { return fmt.Sprintf(\"%s: %s\", e.Field, e.Message) }\n\ntype Store struct{ data map[string]string }"
+              },
+              {
+                "old": "\tif !ok {\n\t\treturn \"\", errors.New(\"missing key: \" + key)\n\t}",
+                "new": "\tif !ok {\n\t\treturn \"\", &NotFoundError{Key: key}\n\t}"
+              }
+            ]
+          },
+          {
+            "path": "service.go",
+            "hunks": [
+              {
+                "old": "import (\n\t\"errors\"\n\t\"strings\"\n)",
+                "new": "import \"strings\""
+              },
+              {
+                "old": "\tif strings.TrimSpace(key) == \"\" {\n\t\treturn \"\", errors.New(\"key is required\")\n\t}",
+                "new": "\tif strings.TrimSpace(key) == \"\" {\n\t\treturn \"\", &ValidationError{Field: \"key\", Message: \"is required\"}\n\t}"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

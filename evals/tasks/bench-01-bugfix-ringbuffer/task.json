@@ -1,0 +1,39 @@
+{
+  "id": "bench-01-bugfix-ringbuffer",
+  "title": "Fix ring buffer wrap-around overwrite bug",
+  "category": "bugfix",
+  "language": "go",
+  "prompt": "The ring buffer in ring.go fails unit tests when items wrap past capacity. Inspect ring.go and ring_test.go, fix the bug, and ensure `go test ./...` passes.",
+  "verify": {
+    "program": "go",
+    "args": [
+      "test",
+      "-count=1",
+      "./..."
+    ]
+  },
+  "oracleSteps": [
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "ring.go"
+      }
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "path": "ring.go",
+        "old": "\tif r.count == len(r.buf) {\n\t\tr.buf[r.head] = v\n\t\tr.head = (r.head + 1) % len(r.buf)\n\t\treturn\n\t}\n\tidx := (r.head + r.count) % len(r.buf)\n\tr.buf[idx] = v\n\tr.count++",
+        "new": "\tif len(r.buf) == 0 {\n\t\treturn\n\t}\n\tif r.count == len(r.buf) {\n\t\tr.buf[r.head] = v\n\t\tr.head = (r.head + 1) % len(r.buf)\n\t\treturn\n\t}\n\tidx := (r.head + r.count) % len(r.buf)\n\tr.buf[idx] = v\n\tr.count++"
+      }
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "path": "ring.go",
+        "old": "\tfor i := 0; i < r.count; i++ {\n\t\tout[i] = r.buf[(r.head+i+1)%len(r.buf)]\n\t}",
+        "new": "\tfor i := 0; i < r.count; i++ {\n\t\tout[i] = r.buf[(r.head+i)%len(r.buf)]\n\t}"
+      }
+    }
+  ]
+}

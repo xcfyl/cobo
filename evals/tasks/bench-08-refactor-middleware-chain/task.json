@@ -1,0 +1,31 @@
+{
+  "id": "bench-08-refactor-middleware-chain",
+  "title": "Implement composable outer-to-inner Middleware Chain",
+  "category": "refactor",
+  "language": "go",
+  "prompt": "Implement `Chain(h Handler, mws ...Middleware) Handler` in chain.go so middlewares wrap `h` in outer-to-inner order (first middleware runs first on request, last on response) and pass `go test ./...`.",
+  "verify": {
+    "program": "go",
+    "args": [
+      "test",
+      "-count=1",
+      "./..."
+    ]
+  },
+  "oracleSteps": [
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "chain.go"
+      }
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "path": "chain.go",
+        "old": "func Chain(h Handler, mws ...Middleware) Handler {\n\tfor _, mw := range mws {\n\t\th = mw(h)\n\t}\n\treturn h\n}",
+        "new": "func Chain(h Handler, mws ...Middleware) Handler {\n\tfor i := len(mws) - 1; i >= 0; i-- {\n\t\th = mws[i](h)\n\t}\n\treturn h\n}"
+      }
+    }
+  ]
+}

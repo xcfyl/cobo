@@ -1,0 +1,50 @@
+{
+  "id": "bench-16-compact-multi-file",
+  "title": "Preserve rounding invariant across 4 verbose modules after compaction",
+  "category": "compaction",
+  "language": "js",
+  "contextWindow": 4096,
+  "outputBudget": 512,
+  "prompt": "Read alpha.mjs, beta.mjs, gamma.mjs, and pipeline.mjs. Fix pipeline.mjs so totals are rounded to 2 decimal places using half-up rounding (e.g., 1.005 -> 1.01) and pass `node --test`.",
+  "verify": {
+    "program": "node",
+    "args": [
+      "--test",
+      "pipeline.test.mjs"
+    ]
+  },
+  "oracleSteps": [
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "alpha.mjs"
+      }
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "beta.mjs"
+      }
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "gamma.mjs"
+      }
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "pipeline.mjs"
+      }
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "path": "pipeline.mjs",
+        "old": "export function computeTotal(items) {\n  const sum = items.reduce((a, b) => a + b, 0);\n  return Math.floor(sum * 100) / 100;\n}",
+        "new": "export function computeTotal(items) {\n  const sum = items.reduce((a, b) => a + b, 0);\n  return Math.round((sum + Number.EPSILON) * 100) / 100;\n}"
+      }
+    }
+  ]
+}
