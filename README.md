@@ -84,4 +84,4 @@ make test
 
 [CI 工作流](.github/workflows/ci.yml) 在 macOS 上执行 `make build` 和 `make test`，覆盖推送到 `main` 和拉取请求。构建和测试可以在没有模型 API Key 的环境里运行。
 
-分层、开发阶段与首版验收见 [实现计划](IMPLEMENTATION_PLAN.md)。
+分层、开发阶段与首版验收见 [实现计划](IMPLEMENTATION_PLAN.md)，后续演进里程碑见 [路线图](ROADMAP.md)。
