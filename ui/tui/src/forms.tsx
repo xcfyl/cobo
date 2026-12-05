@@ -176,8 +176,8 @@ export function Composer({submit, shortcuts, unsent, draft, change, menu, menuIn
         return;
       }
     }
-    // 翻页键永远先交给外层（输入框不使用 PgUp/PgDn），否则滚动逻辑永远收不到按键。
-    if (key.pageUp || key.pageDown) {shortcuts(input, key); return;}
+    // 翻页键和 Shift+Tab 永远先交给外层（输入框不使用它们）。
+    if (key.pageUp || key.pageDown || (key.shift && key.tab)) {shortcuts(input, key); return;}
     if (shortcuts(input, key) || waiting) return;
     if (key.return) {
       if (key.meta) {

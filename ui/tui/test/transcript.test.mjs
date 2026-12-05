@@ -8,9 +8,11 @@ import {renderMarkdown, renderStreamingMarkdown, stableMarkdownBoundary} from '.
 import {anchorAt, blockAtViewportRow, buildTranscript, describeTool, renderLiveReply, renderTranscript, transcriptTop} from '../dist/transcript.js';
 
 test('slash matching discovers commands without intercepting paths or ordinary prompts', () => {
-  assert.deepEqual(matchCommands('/mo').map(item=>item.name), ['/model']);
+  assert.deepEqual(matchCommands('/mo').map(item=>item.name), ['/model', '/mode']);
   assert.deepEqual(matchCommands('/com').map(item=>item.name), ['/compact']);
-  assert.equal(matchCommands('/').length, 7);
+  assert.deepEqual(matchCommands('/un').map(item=>item.name), ['/undo']);
+  assert.deepEqual(matchCommands('/po').map(item=>item.name), ['/policy']);
+  assert.equal(matchCommands('/').length, 10);
   assert.deepEqual(matchCommands('/usr/local/bin'), []);
   assert.deepEqual(matchCommands('查看 /model'), []);
 });

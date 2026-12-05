@@ -54,7 +54,11 @@ export type Profile = {
   context: number; output: number; hasKey: boolean;
 };
 export type Profiles = {profiles: Profile[]; defaultId: string};
-export type Session = {id: string; title: string; workspace: string; profileId: string; created: string};
+export type SessionMode = 'read-only' | 'workspace-write' | 'full-access';
+export type Session = {
+  id: string; title: string; workspace: string; profileId: string;
+  mode?: SessionMode; created: string;
+};
 export type Usage = {
   inputTokens?: number;
   outputTokens?: number;
@@ -77,17 +81,29 @@ export type Message = {
   reasoningEncrypted?: string; calls?: Call[]; callId?: string; failed?: boolean; usage?: Usage;
 };
 export type OutputChunk = {stream: 'stdout' | 'stderr'; text: string};
-export type Execution = {exitCode?: number; durationMs: number; outcome: string; truncated: boolean; error?: string};
+export type Execution = {
+  exitCode?: number; durationMs: number; outcome: string; truncated: boolean;
+  error?: string; sandbox?: string; sandboxDenied?: boolean;
+};
 export type ToolOutput = {callId: string; chunks: OutputChunk[] | null; truncated: boolean};
 export type ToolLog = {chunks: OutputChunk[]; after: number; truncated: boolean};
 export type ToolRecord = {
   id: string; name: string; runId: string; state: string;
   preview?: OutputChunk[]; outputTruncated?: boolean; execution?: Execution;
 };
+export type ApprovalScope = 'allow_once' | 'allow_session' | 'allow_always' | 'deny';
 export type Approval = {
-  id: string; runId: string; callId: string; tool: string; reason: string;
-  approve?: boolean; note?: string; answered?: string;
+  id: string; runId: string; callId: string; tool: string; args?: unknown;
+  reason: string; suggestedRule?: string; approve?: boolean;
+  scope?: ApprovalScope; rule?: string; note?: string; answered?: string;
 };
+export type UndoCheckpoint = {
+  id: number; runId: string; turn: number; seq: number; created: string;
+};
+export type UndoResult = {
+  checkpointId: number; runId: string; scope: string; restored: string[]; removed: string[];
+};
+export type UndoEvent = {event: number; runId: string; result: UndoResult};
 export type Partial = {
   revision: number; text?: string; reasoning?: string; runId?: string;
   phase?: 'requesting' | 'streaming' | 'retrying' | 'compacting';
@@ -100,11 +116,20 @@ export type Compaction = {
 export type Snapshot = {
   session: Session; messages: Message[]; runs: Run[]; tools: ToolRecord[];
   approvals?: Approval[] | null;
-  compactions?: Compaction[] | null; after: number; partial: Partial;
+  compactions?: Compaction[] | null;
+  undo?: UndoCheckpoint[] | null;
+  undone?: UndoEvent[] | null;
+  after: number; partial: Partial;
 };
 export type Event = {id: number; runId?: string; type: string; data: unknown};
 export type Probe = {text: boolean; streaming: boolean; tools: boolean; detail?: string};
 export type MCP = {name: string; command: string; args: string[] | null};
+export type ToolPolicy = {
+  disabled?: string[];
+  requireApproval?: string[];
+  allow?: string[];
+  allowNetwork?: boolean;
+};
 
 export async function stream(
   id: string, after: number, signal: AbortSignal,

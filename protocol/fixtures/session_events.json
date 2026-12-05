@@ -5,6 +5,7 @@
       "title": "demo",
       "workspace": "/tmp/demo",
       "profileId": "prof_1",
+      "mode": "workspace-write",
       "created": "2026-12-05 12:00:00"
     },
     "messages": [],
@@ -12,6 +13,7 @@
     "tools": [],
     "approvals": [],
     "compactions": [],
+    "undo": [],
     "after": 0,
     "partial": {
       "revision": 0,
@@ -194,7 +196,13 @@
         "runId": "run_1",
         "callId": "call_2",
         "tool": "edit_file",
-        "reason": "confirm file write"
+        "args": {
+          "path": "main.go",
+          "old": "a - b",
+          "new": "a + b"
+        },
+        "reason": "confirm file write",
+        "suggestedRule": "edit_file"
       }
     },
     {
@@ -227,8 +235,15 @@
         "runId": "run_1",
         "callId": "call_2",
         "tool": "edit_file",
+        "args": {
+          "path": "main.go",
+          "old": "a - b",
+          "new": "a + b"
+        },
         "reason": "confirm file write",
+        "suggestedRule": "edit_file",
         "approve": true,
+        "scope": "allow_once",
         "note": "looks good",
         "answered": "2026-12-05 12:00:05"
       }
@@ -321,7 +336,8 @@
           "exitCode": 0,
           "durationMs": 12,
           "outcome": "exited",
-          "truncated": false
+          "truncated": false,
+          "sandbox": "workspace-write"
         }
       }
     },
@@ -400,6 +416,20 @@
           "lastCacheReadTokens": 4920,
           "contextWindow": 32768
         }
+      }
+    },
+    {
+      "id": 25,
+      "runId": "run_1",
+      "type": "workspace.undone",
+      "data": {
+        "checkpointId": 1,
+        "runId": "run_1",
+        "scope": "run",
+        "restored": [
+          "main.go"
+        ],
+        "removed": []
       }
     }
   ]

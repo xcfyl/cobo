@@ -34,7 +34,10 @@ func TestSkillAndStdioTool(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := app.MCPConfig{Name: "fixture", Command: program, Args: []string{"-test.run=^TestMCPFixture$", "--", "mcp-fixture"}}
-	env, err := (Factory{HomeDir: home}).Build(context.Background(), dir, cfg, []string{"git_diff"})
+	env, err := (Factory{HomeDir: home}).Build(context.Background(), dir, app.BuildOptions{
+		MCP:      cfg,
+		Disabled: []string{"git_diff"},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

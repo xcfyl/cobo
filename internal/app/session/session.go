@@ -9,11 +9,22 @@ import (
 	"cobo.local/agent/internal/app/model"
 )
 
+const (
+	ModeReadOnly       = "read-only"
+	ModeWorkspaceWrite = "workspace-write"
+	ModeFullAccess     = "full-access"
+)
+
+func ValidMode(mode string) bool {
+	return mode == ModeReadOnly || mode == ModeWorkspaceWrite || mode == ModeFullAccess
+}
+
 type Session struct {
 	ID        string `json:"id"`
 	Title     string `json:"title"`
 	Workspace string `json:"workspace"`
 	ProfileID string `json:"profileId"`
+	Mode      string `json:"mode"`
 	Created   string `json:"created"`
 }
 
@@ -22,6 +33,7 @@ type Store interface {
 	Create(Session) error
 	Session(string) (Session, error)
 	SelectProfile(string, string) error
+	SelectMode(string, string) error
 }
 
 type ProfileResolver interface {
@@ -51,9 +63,16 @@ func (s *Service) Check(id string) error {
 	return err
 }
 
-func (s *Service) Create(dir, title, profile string) (Session, error) {
+func (s *Service) Create(dir, title, profile, mode string) (Session, error) {
 	if strings.TrimSpace(dir) == "" {
 		return Session{}, model.InputError("enter the workspace directory")
+	}
+	mode = strings.TrimSpace(mode)
+	if mode == "" {
+		mode = ModeWorkspaceWrite
+	}
+	if !ValidMode(mode) {
+		return Session{}, model.InputError("select a supported execution mode (read-only, workspace-write, full-access)")
 	}
 	root, err := filepath.Abs(dir)
 	if err != nil {
@@ -82,7 +101,7 @@ func (s *Service) Create(dir, title, profile string) (Session, error) {
 	if title == "" {
 		title = filepath.Base(root)
 	}
-	entry := Session{ID: agent.ID(), Title: title, Workspace: root, ProfileID: profile}
+	entry := Session{ID: agent.ID(), Title: title, Workspace: root, ProfileID: profile, Mode: mode}
 	if err := s.sessions.Create(entry); err != nil {
 		return Session{}, err
 	}
@@ -94,4 +113,12 @@ func (s *Service) SelectProfile(sessionID, profileID string) error {
 		return err
 	}
 	return s.sessions.SelectProfile(sessionID, profileID)
+}
+
+func (s *Service) SelectMode(sessionID, mode string) error {
+	mode = strings.TrimSpace(mode)
+	if !ValidMode(mode) {
+		return model.InputError("select a supported execution mode (read-only, workspace-write, full-access)")
+	}
+	return s.sessions.SelectMode(sessionID, mode)
 }

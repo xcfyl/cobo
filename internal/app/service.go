@@ -19,6 +19,7 @@ type Service struct {
 	models         *model.Service
 	runs           *run.Service
 	sessionHistory sessionHistoryStore
+	blobs          BlobStore
 	settings       model.Settings
 	tools          ToolFactory
 }
@@ -30,6 +31,7 @@ func New(store Store, models ModelFactory, credentials Credentials, tools ToolFa
 		sessions:       sessionSvc,
 		models:         modelSvc,
 		sessionHistory: store,
+		blobs:          store,
 		settings:       store,
 		tools:          tools,
 	}
@@ -40,16 +42,26 @@ func New(store Store, models ModelFactory, credentials Credentials, tools ToolFa
 		}
 		policy, err := s.ToolPolicy()
 		return mcp, policy, err
+	}, func(rule string) error {
+		policy, err := s.ToolPolicy()
+		if err != nil {
+			return err
+		}
+		policy.Allow = append(policy.Allow, rule)
+		return s.SaveToolPolicy(policy)
 	})
 	return s
 }
 
 func (s *Service) Sessions() ([]Session, error) { return s.sessions.List() }
-func (s *Service) NewSession(dir, title, profile string) (Session, error) {
-	return s.sessions.Create(dir, title, profile)
+func (s *Service) NewSession(dir, title, profile, mode string) (Session, error) {
+	return s.sessions.Create(dir, title, profile, mode)
 }
 func (s *Service) SelectProfile(sessionID, profileID string) error {
 	return s.sessions.SelectProfile(sessionID, profileID)
+}
+func (s *Service) SelectMode(sessionID, mode string) error {
+	return s.sessions.SelectMode(sessionID, mode)
 }
 func (s *Service) CheckSession(id string) error { return s.sessions.Check(id) }
 
@@ -152,8 +164,39 @@ func (s *Service) AddInput(runID, submission, input string) (RunInput, error) {
 	return s.runs.AddInput(runID, submission, input)
 }
 
-func (s *Service) AnswerApproval(id string, approve bool, note string) (Approval, error) {
-	return s.runs.AnswerApproval(id, approve, note)
+func (s *Service) AnswerApproval(id string, ans ApprovalAnswer) (Approval, error) {
+	return s.runs.AnswerApproval(id, ans)
+}
+
+func (s *Service) UndoCheckpoints(sessionID string) ([]UndoCheckpoint, error) {
+	if err := s.sessions.Check(sessionID); err != nil {
+		return nil, err
+	}
+	return s.sessionHistory.UndoCheckpoints(sessionID)
+}
+
+func (s *Service) Undo(sessionID, scope, runID string) (UndoResult, error) {
+	entry, err := s.sessions.Get(sessionID)
+	if err != nil {
+		return UndoResult{}, err
+	}
+	scope = strings.TrimSpace(scope)
+	runID = strings.TrimSpace(runID)
+	if scope == "" {
+		scope = "run"
+	}
+	if scope != "run" && scope != "turn" {
+		return UndoResult{}, InputError("select a supported undo scope (run or turn)")
+	}
+	checkpointID, targetRunID, manifest, err := s.sessionHistory.ResolveUndo(sessionID, scope, runID)
+	if err != nil {
+		return UndoResult{}, err
+	}
+	restored, removed, err := s.tools.RestoreSnapshot(entry.Workspace, manifest, s.blobs)
+	if err != nil {
+		return UndoResult{}, err
+	}
+	return s.sessionHistory.CompleteUndo(sessionID, targetRunID, checkpointID, scope, restored, removed)
 }
 
 func (s *Service) Cancel(id string) error { return s.runs.Cancel(id) }
@@ -199,6 +242,7 @@ func cleanList(items []string) []string {
 func (s *Service) SaveToolPolicy(policy ToolPolicy) error {
 	policy.Disabled = cleanList(policy.Disabled)
 	policy.RequireApproval = cleanList(policy.RequireApproval)
+	policy.Allow = cleanList(policy.Allow)
 	data, err := json.Marshal(policy)
 	if err != nil {
 		return err

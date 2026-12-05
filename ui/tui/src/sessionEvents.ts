@@ -1,4 +1,6 @@
-import type {Approval, Event, Message, OutputChunk, Run, RunUsage, Snapshot, ToolLog, ToolOutput, ToolRecord} from './api.js';
+import {clean, type Approval, type Event, type Message, type OutputChunk, type Run, type RunUsage, type SessionMode, type Snapshot, type ToolLog, type ToolOutput, type ToolRecord, type UndoResult} from './api.js';
+import {computeEditDiff, formatDiffRows} from './diff.js';
+import {paint, truncateWidth} from './theme.js';
 
 function upsert<T extends {id:string}>(items:T[], item:T):T[] {
   const index = items.findIndex(candidate=>candidate.id===item.id);
@@ -82,6 +84,65 @@ export function formatUsageBadge(snapshot: Snapshot | undefined, fallbackContext
   return parts.join(' · ');
 }
 
+export const executionModes: ReadonlyArray<{id: SessionMode; label: string; description: string}> = [
+  {id: 'workspace-write', label: 'Write 沙箱', description: '默认 · 工作区与 /tmp 内免审批写入，越界由系统沙箱拦截'},
+  {id: 'read-only', label: 'Plan 只读', description: '只读分析与规划方案，禁止修改文件与沙箱外写入'},
+  {id: 'full-access', label: 'Full 完全访问', description: '关闭系统沙箱，允许完整本机访问与网络'},
+];
+
+export function nextMode(current?: string): SessionMode {
+  if (current === 'read-only') return 'full-access';
+  if (current === 'full-access') return 'workspace-write';
+  return 'read-only';
+}
+
+export function modeLabel(mode?: string): string {
+  return executionModes.find(item => item.id === mode)?.label ?? 'Write 沙箱';
+}
+
+function quoteToken(text: string): string {
+  const safe = clean(text).replace(/\n/g, '\\n').replace(/\t/g, '\\t');
+  return /^[\w./:@%+=,-]+$/.test(safe) ? safe : "'" + safe.replace(/'/g, "'\\''") + "'";
+}
+
+export function formatApprovalPreview(approval: Approval, width: number): string[] {
+  const args = approval.args && typeof approval.args === 'object' && !Array.isArray(approval.args)
+    ? approval.args as Record<string, unknown>
+    : undefined;
+  if (!args) return [];
+  if (approval.tool === 'run_command' && typeof args.program === 'string') {
+    const argv = Array.isArray(args.args) ? args.args.filter((v): v is string => typeof v === 'string') : [];
+    const cmd = [args.program, ...argv].map(quoteToken).join(' ');
+    return [truncateWidth(paint.muted('$ ') + paint.secondary(cmd), Math.max(10, width))];
+  }
+  if (approval.tool === 'edit_file' && typeof args.path === 'string') {
+    const oldText = typeof args.old === 'string' ? args.old : '';
+    const newText = typeof args.new === 'string' ? args.new : '';
+    const create = args.create === true;
+    const diff = computeEditDiff(oldText, newText, create);
+    const {rows, omitted} = formatDiffRows(diff, Math.max(12, width), 4);
+    const header = truncateWidth(
+      paint.secondary(`${create ? '新建' : '修改'} ${clean(args.path)} `) +
+      paint.diffAdd(`+${diff.added}`) + ' ' + paint.diffDel(`-${diff.removed}`) +
+      (omitted > 0 ? paint.muted(` · 另有 ${omitted} 行`) : ''),
+      Math.max(10, width),
+    );
+    return [header, ...rows];
+  }
+  const summary = clean(JSON.stringify(args));
+  return summary && summary !== '{}' ? [truncateWidth(paint.muted(summary), Math.max(10, width))] : [];
+}
+
+export function formatUndoSummary(result: UndoResult): string {
+  const parts: string[] = [];
+  if (result.restored.length > 0) parts.push(`恢复 ${result.restored.length} 个文件`);
+  if (result.removed.length > 0) parts.push(`移除 ${result.removed.length} 个文件`);
+  const files = [...result.restored, ...result.removed].slice(0, 4).map(clean).join(', ');
+  const extra = result.restored.length + result.removed.length > 4 ? '…' : '';
+  if (parts.length === 0) return '工作区已是快照状态，无需恢复文件。';
+  return `已回滚：${parts.join('，')}${files ? `（${files}${extra}）` : ''}`;
+}
+
 export function applySessionEvent(snapshot: Snapshot, event: Event): Snapshot {
   if (event.id<=snapshot.after) return snapshot;
   const next = {...snapshot,after:event.id};
@@ -126,6 +187,15 @@ export function applySessionEvent(snapshot: Snapshot, event: Event): Snapshot {
     case 'run.usage': {
       const usage = event.data as RunUsage;
       next.runs = snapshot.runs.map(run => run.id === event.runId ? {...run, usage} : run);
+      break;
+    }
+    case 'workspace.undone': {
+      const result = event.data as UndoResult;
+      next.undo = (snapshot.undo ?? []).filter(item => item.id < result.checkpointId);
+      next.undone = [
+        ...(snapshot.undone ?? []),
+        {event: event.id, runId: event.runId ?? result.runId, result},
+      ];
       break;
     }
     case 'run.queued':

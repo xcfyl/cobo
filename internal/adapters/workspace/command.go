@@ -154,16 +154,50 @@ func (c *commandCapture) flush(sink agent.OutputSink) error {
 }
 
 func StreamCommand(ctx context.Context, dir, program string, args []string, sink agent.OutputSink) (string, *agent.Execution, error) {
+	return StreamCommandWithOptions(ctx, dir, program, args, CommandOptions{}, sink)
+}
+
+func StreamCommandWithOptions(ctx context.Context, dir, program string, args []string, opts CommandOptions, sink agent.OutputSink) (string, *agent.Execution, error) {
 	execCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := NewCommand(execCtx, dir, program, args...)
+
+	sandboxMode := opts.Sandbox
+	var cmd *exec.Cmd
+	var cmdTmpDir string
+	if sandboxMode == ModeReadOnly || sandboxMode == ModeWorkspaceWrite {
+		if !SandboxAvailable() {
+			info := &agent.Execution{Outcome: "start_failed", Sandbox: sandboxMode, Error: errSandboxUnavailable.Error()}
+			return "", info, errSandboxUnavailable
+		}
+		if sandboxMode == ModeWorkspaceWrite {
+			if tmp, err := os.MkdirTemp("/private/tmp", "cobo-cmd-*"); err == nil {
+				cmdTmpDir = tmp
+				defer os.RemoveAll(cmdTmpDir)
+			}
+		}
+		policy, err := SeatbeltPolicy(dir, sandboxMode, cmdTmpDir, opts.AllowNetwork)
+		if err != nil {
+			info := &agent.Execution{Outcome: "start_failed", Sandbox: sandboxMode, Error: err.Error()}
+			return "", info, err
+		}
+		sbArgs := make([]string, 0, len(args)+4)
+		sbArgs = append(sbArgs, "-p", policy, "--", program)
+		sbArgs = append(sbArgs, args...)
+		cmd = NewCommand(execCtx, dir, "/usr/bin/sandbox-exec", sbArgs...)
+		if cmdTmpDir != "" {
+			cmd.Env = withEnvOverride(cmd.Env, "TMPDIR", cmdTmpDir)
+		}
+	} else {
+		cmd = NewCommand(execCtx, dir, program, args...)
+	}
+
 	capture := &commandCapture{}
 	out := &captureWriter{capture: capture, stream: capturedStream{name: agent.Stdout}}
 	stderr := &captureWriter{capture: capture, stream: capturedStream{name: agent.Stderr}}
 	cmd.Stdout, cmd.Stderr = out, stderr
 	started := time.Now()
 	if err := cmd.Start(); err != nil {
-		result := &agent.Execution{DurationMs: time.Since(started).Milliseconds(), Outcome: "start_failed", Error: err.Error()}
+		result := &agent.Execution{DurationMs: time.Since(started).Milliseconds(), Outcome: "start_failed", Error: err.Error(), Sandbox: sandboxMode}
 		if ctx.Err() != nil {
 			result.Outcome, result.Error = cancelledOutcome(ctx.Err()), ctx.Err().Error()
 			err = ctx.Err()
@@ -196,7 +230,7 @@ wait:
 	if outputErr == nil {
 		outputErr = capture.flush(sink)
 	}
-	info := &agent.Execution{DurationMs: duration, Outcome: "exited", Truncated: capture.truncated}
+	info := &agent.Execution{DurationMs: duration, Outcome: "exited", Truncated: capture.truncated, Sandbox: sandboxMode}
 	if cmd.ProcessState != nil {
 		if code := cmd.ProcessState.ExitCode(); code >= 0 {
 			info.ExitCode = &code
@@ -219,7 +253,17 @@ wait:
 	if capture.truncated {
 		capture.modelOutput.discarded = true
 	}
-	return capture.modelOutput.text(), info, runErr
+	text := capture.modelOutput.text()
+	if detectSandboxDenial(sandboxMode, text, runErr) {
+		info.SandboxDenied = true
+		hint := sandboxErrorHint(sandboxMode, opts.AllowNetwork)
+		if text != "" {
+			text += "\n" + hint
+		} else {
+			text = hint
+		}
+	}
+	return text, info, runErr
 }
 
 func cancelledOutcome(err error) string {

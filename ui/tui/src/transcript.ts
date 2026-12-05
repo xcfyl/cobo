@@ -1,9 +1,9 @@
 import chalk from 'chalk';
 import stringWidth from 'string-width';
-import {clean, type Call, type Compaction, type Execution, type Message, type OutputChunk, type Run, type ToolRecord} from './api.js';
+import {clean, type Call, type Compaction, type Execution, type Message, type OutputChunk, type Run, type ToolRecord, type UndoEvent} from './api.js';
 import {computeEditDiff, formatDiffRows, styleDiffLine, type EditDiff} from './diff.js';
 import {renderMarkdown, renderStreamingMarkdown, wrapText} from './markdown.js';
-import type {OpenLog} from './sessionEvents.js';
+import {formatUndoSummary, type OpenLog} from './sessionEvents.js';
 import {paint, spinnerFrame, truncateWidth} from './theme.js';
 
 type ToolState = 'queued' | 'awaiting' | 'running' | 'completed' | 'failed' | 'denied' | 'invalid' | 'cancelled' | 'unknown' | 'not_started';
@@ -42,7 +42,7 @@ function toolState(record?: ToolRecord, result?: Message, run?: Run): ToolState 
 }
 
 export function buildTranscript(
-  messages: Message[], records: ToolRecord[], compactions: Compaction[] = [], runs: Run[] = [],
+  messages: Message[], records: ToolRecord[], compactions: Compaction[] = [], runs: Run[] = [], undone: UndoEvent[] = [],
 ): TranscriptBlock[] {
   const byId = new Map(records.map(record => [record.id, record]));
   const byCall = new Map(messages.flatMap(message =>
@@ -91,6 +91,14 @@ export function buildTranscript(
   }
   blocks.push(...reasoning);
   flush(Infinity);
+  for (const item of undone) {
+    blocks.push({
+      kind: 'system',
+      id: 'undo:' + item.event,
+      seq: Infinity,
+      text: formatUndoSummary(item.result),
+    });
+  }
   return blocks;
 }
 
@@ -277,6 +285,7 @@ function stateGlyph(state: ToolState, tick: number, timedOut = false): {glyph: s
 function executionLabel(execution: Execution, truncated: boolean, failed: boolean): string {
   const duration = execution.durationMs < 1000 ? execution.durationMs + 'ms' : (execution.durationMs / 1000).toFixed(1) + 's';
   const parts = [
+    ...(execution.sandboxDenied ? ['沙箱拦截'] : []),
     ...(execution.exitCode !== undefined && (failed || execution.exitCode !== 0) ? ['退出码 ' + execution.exitCode] : []),
     duration,
     ...(truncated ? ['输出已截断'] : []),

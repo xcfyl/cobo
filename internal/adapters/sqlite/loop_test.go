@@ -55,14 +55,14 @@ func TestApprovalIdempotencyAndCancelWaiting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first, err := store.AnswerApproval(apprID, true, "go ahead")
-	if err != nil || first.Approve == nil || !*first.Approve || first.Note != "go ahead" {
-		t.Fatalf("first answer = %+v, %v", first, err)
+	first, _, changed1, err := store.AnswerApproval(apprID, app.ApprovalAnswer{Approve: true, Scope: "allow_once", Note: "go ahead"})
+	if err != nil || !changed1 || first.Approve == nil || !*first.Approve || first.Note != "go ahead" {
+		t.Fatalf("first answer = %+v, changed=%v, %v", first, changed1, err)
 	}
 	// Second answer with different payload must be a no-op returning the original decision.
-	second, err := store.AnswerApproval(apprID, false, "changed mind")
-	if err != nil || second.Approve == nil || !*second.Approve || second.Note != "go ahead" {
-		t.Fatalf("second answer broke idempotency: %+v, %v", second, err)
+	second, _, changed2, err := store.AnswerApproval(apprID, app.ApprovalAnswer{Approve: false, Scope: "deny", Note: "changed mind"})
+	if err != nil || changed2 || second.Approve == nil || !*second.Approve || second.Note != "go ahead" {
+		t.Fatalf("second answer broke idempotency: %+v, changed=%v, %v", second, changed2, err)
 	}
 	events, err := store.Events("s1", snapBefore.After)
 	if err != nil || len(events) != 2 || events[0].Type != "approval.resolved" || events[1].Type != "run.resumed" {

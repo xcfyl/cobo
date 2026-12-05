@@ -24,4 +24,7 @@ type sessionHistoryStore interface {
 	ToolLog(sessionID, callID string) (ToolLog, error)
 	CompactionState(sessionID string) (Run, agent.Checkpoint, []agent.Entry, error)
 	CompactSession(sessionID string, r Run, cp agent.Checkpoint, stats agent.CompactStats) (Compaction, error)
+	UndoCheckpoints(sessionID string) ([]UndoCheckpoint, error)
+	ResolveUndo(sessionID, scope, runID string) (checkpointID int64, targetRunID, manifest string, err error)
+	CompleteUndo(sessionID, targetRunID string, checkpointID int64, scope string, restored, removed []string) (UndoResult, error)
 }

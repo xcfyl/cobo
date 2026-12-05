@@ -3,19 +3,19 @@ import {Box, Text, render, useApp, useStdout, type Key} from 'ink';
 import {randomUUID} from 'node:crypto';
 import stringWidth from 'string-width';
 import wrapAnsi from 'wrap-ansi';
-import {ApiError, api, clean, stream, type Approval, type Compaction, type MCP, type Profile, type Profiles, type Probe, type Run, type Session, type Snapshot, type ToolLog, type ToolOutput} from './api.js';
+import {ApiError, api, clean, stream, type Approval, type ApprovalScope, type Compaction, type MCP, type Profile, type Profiles, type Probe, type Run, type Session, type SessionMode, type Snapshot, type ToolLog, type ToolOutput, type ToolPolicy, type UndoResult} from './api.js';
 import {matchCommands} from './commands.js';
 import {styleDiffLine} from './diff.js';
 import {Composer, Form, commandMenuLimit, composerBoxRows, type Draft, type Field} from './forms.js';
 import {enableMouseTracking, useMouse, useSafeInput} from './mouse.js';
 import {blankProvider, providerPresets} from './providerPresets.js';
-import {activeRun, applyOpenLog, applySessionEvent, formatUsageBadge, hydrateOpenLog, pendingApproval, type OpenLog} from './sessionEvents.js';
+import {activeRun, applyOpenLog, applySessionEvent, executionModes, formatApprovalPreview, formatUndoSummary, formatUsageBadge, hydrateOpenLog, modeLabel, nextMode, pendingApproval, type OpenLog} from './sessionEvents.js';
 import {palette, spinnerFrame} from './theme.js';
 import {anchorAt, blockAtViewportRow, buildTranscript, renderLiveReply, renderTranscript, transcriptTop, type ReasoningBlock, type ToolBlock, type ToolCall, type TranscriptAnchor} from './transcript.js';
 import {Welcome, welcomeRows} from './welcome.js';
 import {shortenPath} from './welcomeInfo.js';
 
-type Screen = 'home' | 'create' | 'task' | 'providers' | 'presets' | 'profile' | 'choose' | 'mcp' | 'diff';
+type Screen = 'home' | 'create' | 'task' | 'providers' | 'presets' | 'profile' | 'choose' | 'mcp' | 'policy' | 'mode' | 'diff';
 type ModelScreen = 'providers' | 'choose';
 type ProfileMode = 'edit' | 'preset' | 'custom';
 const states: Record<string, string> = {
@@ -67,6 +67,7 @@ function App() {
   const [sessionId, setSessionId] = useState('');
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [draftProfileId, setDraftProfileId] = useState('');
+  const [draftMode, setDraftMode] = useState<SessionMode>('workspace-write');
   const [unsent, setUnsent] = useState('');
   const [selected, setSelected] = useState(0);
   const [profile, setProfile] = useState<Profile>(blankProvider);
@@ -74,6 +75,7 @@ function App() {
   const [profileReturn, setProfileReturn] = useState<ModelScreen | 'task'>('providers');
   const [mcp, setMcp] = useState<MCP>({name: '', command: '', args: []});
   const [mcpReturn, setMcpReturn] = useState<'home' | 'task'>('home');
+  const [policy, setPolicy] = useState<ToolPolicy>({});
   const [detail, setDetail] = useState('');
   const [notice, setNotice] = useState('');
   const [connection, setConnection] = useState('');
@@ -217,17 +219,41 @@ function App() {
   function closeMcp() {
     if (mcpReturn === 'task') go('task'); else void openHome();
   }
+  async function openPolicy() {
+    try {
+      setPolicy(await api<ToolPolicy>('/tools/policy'));
+      go('policy');
+      return true;
+    } catch (e) {fail(e); return false;}
+  }
+  async function applyMode(mode: SessionMode) {
+    try {
+      if (sessionId) {
+        await api('/sessions/' + sessionId + '/mode', 'PUT', {mode});
+        setSnapshot(current => current && ({
+          ...current, session: {...current.session, mode},
+        }));
+      } else {
+        setDraftMode(mode);
+      }
+      go('task');
+      setNotice('执行模式已切换为 ' + modeLabel(mode) + '（' + mode + '）');
+      return true;
+    } catch (e) {fail(e); return false;}
+  }
 
   const last = snapshot?.runs.at(-1);
   const spent = last ? elapsed(last) : '';
   const busy = last?.state === 'queued' || last?.state === 'running' || last?.state === 'waiting';
   const modelScreen = screen === 'providers' || screen === 'choose';
   const profileOptions = providers?.profiles ?? [];
-  const listLength = screen === 'presets' ? providerPresets.length + 1 : modelScreen ? profileOptions.length + 1 : sessions.length;
-  const isList = screen === 'home' || screen === 'presets' || modelScreen;
+  const listLength = screen === 'presets' ? providerPresets.length + 1
+    : screen === 'mode' ? executionModes.length
+    : modelScreen ? profileOptions.length + 1 : sessions.length;
+  const isList = screen === 'home' || screen === 'presets' || screen === 'mode' || modelScreen;
   const blocks = useMemo(() => buildTranscript(
-    snapshot?.messages ?? [], snapshot?.tools ?? [], snapshot?.compactions ?? [], snapshot?.runs ?? [],
-  ), [snapshot?.messages, snapshot?.tools, snapshot?.compactions, snapshot?.runs]);
+    snapshot?.messages ?? [], snapshot?.tools ?? [], snapshot?.compactions ?? [], snapshot?.runs ?? [], snapshot?.undone ?? [],
+  ), [snapshot?.messages, snapshot?.tools, snapshot?.compactions, snapshot?.runs, snapshot?.undone]);
   const toolBlocks = useMemo(() => blocks.filter((block): block is ToolBlock => block.kind === 'tool'), [blocks]);
   const details = useMemo(() => {
     const targets = new Map<string, {entry: ReasoningBlock | ToolBlock | ToolCall; parent?: ToolBlock}>();
@@ -302,7 +328,8 @@ function App() {
     (setupRequired && !welcome ? 2 : 0) +
     (connection ? 1 : 0);
   const approval = useMemo(() => pendingApproval(snapshot), [snapshot]);
-  const approvalRows = approval ? 2 : 0;
+  const approvalPreview = useMemo(() => approval ? formatApprovalPreview(approval, width) : [], [approval, width]);
+  const approvalRows = approval ? 2 + approvalPreview.length : 0;
   const menuRows = Math.min(menu.length, commandMenuLimit);
   const composerRows = composerBoxRows(draft.text, width);
   const bottomChromeRows = approvalRows + (notice ? 1 : 0) + (unsent ? 1 : 0) + menuRows + composerRows + 1;
@@ -424,6 +451,13 @@ function App() {
       }
       return;
     }
+    if (screen === 'mode') {
+      if (key.escape) go('task');
+      if (key.return && executionModes[selected]) {
+        void applyMode(executionModes[selected].id);
+      }
+      return;
+    }
     if (screen === 'diff') {
       if (key.escape) go('task');
       else if (key.pageUp || key.upArrow) setOffset(v => Math.max(0, v - (key.upArrow ? 1 : rows)));
@@ -489,6 +523,8 @@ function App() {
                 p.name === preset.name && p.url === preset.url && p.protocol === preset.protocol);
               editProfile(existing ?? preset, profileReturn, 'preset');
             }
+          } else if (screen === 'mode' && executionModes[index]) {
+            void applyMode(executionModes[index].id);
           } else if (screen === 'providers' || screen === 'choose') {
             const item = profileOptions[index];
             if (!item) addProvider(screen);
@@ -506,6 +542,44 @@ function App() {
     if (command === '/logs') {openTools(); return true;}
     if (command === '/sessions') {await openHome(); return true;}
     if (command === '/mcp') return openMcp('task');
+    if (command === '/policy') return openPolicy();
+    if (command === '/mode' || command.startsWith('/mode ')) {
+      const arg = command.slice('/mode'.length).trim();
+      if (!arg) {
+        const current = snapshot?.session.mode ?? draftMode;
+        const idx = executionModes.findIndex(item => item.id === current);
+        go('mode');
+        setSelected(idx >= 0 ? idx : 0);
+        return true;
+      }
+      const normalized = arg === 'plan' ? 'read-only' : arg;
+      if (normalized === 'read-only' || normalized === 'workspace-write' || normalized === 'full-access') {
+        return applyMode(normalized);
+      }
+      setNotice('可选模式：read-only（或 plan）、workspace-write、full-access');
+      return false;
+    }
+    if (command === '/undo' || command.startsWith('/undo ')) {
+      if (!sessionId) {
+        setNotice('开始会话后可以撤销文件改动。');
+        return true;
+      }
+      if (busy) {
+        setNotice('任务运行中，暂不可撤销文件改动。');
+        return true;
+      }
+      const arg = command.slice('/undo'.length).trim();
+      const payload = arg === 'turn' ? {scope: 'turn'} : arg ? {runId: arg} : {};
+      setNotice('正在回滚工作区文件…');
+      try {
+        const result = await api<UndoResult>('/sessions/' + sessionId + '/undo', 'POST', payload);
+        setNotice(formatUndoSummary(result));
+        return true;
+      } catch (e) {
+        fail(e);
+        return false;
+      }
+    }
     if (command === '/diff') {
       if (sessionId) await openDiff();
       else setNotice('开始会话后可以查看 Git diff。');
@@ -558,7 +632,7 @@ function App() {
         }
       }
       if (!id) {
-        const created = await api<Session>('/sessions', 'POST', {workspace: process.cwd(), profileId});
+        const created = await api<Session>('/sessions', 'POST', {workspace: process.cwd(), profileId, mode: draftMode});
         id = created.id;
         setSessionId(id);
       }
@@ -579,18 +653,30 @@ function App() {
     } catch (e) {fail(e); return false;}
   }
 
-  async function resolveApproval(item: Approval, approve: boolean) {
+  async function resolveApproval(item: Approval, scope: ApprovalScope) {
     const note = draft.text.trim();
+    const approve = scope !== 'deny';
     try {
-      await api<Approval>('/approvals/' + item.id, 'POST', {approve, note});
+      const rule = (scope === 'allow_session' || scope === 'allow_always') ? (item.suggestedRule ?? '') : '';
+      await api<Approval>('/approvals/' + item.id, 'POST', {approve, scope, rule, note});
       if (note) setDraft({text: '', position: 0});
-      setNotice(approve ? '已批准该调用，继续执行…' : '已拒绝该调用。');
+      const label = scope === 'allow_session'
+        ? `已在本会话允许 ${clean(rule || item.tool)}，继续执行…`
+        : scope === 'allow_always'
+          ? `已永久允许 ${clean(rule || item.tool)}，继续执行…`
+          : approve ? '已批准该调用，继续执行…' : '已拒绝该调用。';
+      setNotice(label);
     } catch (e) {fail(e);}
   }
 
   function taskKeys(input: string, key: Key) {
     if (focused && (key.escape || (key.ctrl && input === 'l'))) {setFocus(undefined); return true;}
     if (key.escape) {void openHome(); return true;}
+    if (key.shift && key.tab) {
+      const current = snapshot?.session.mode ?? draftMode;
+      void applyMode(nextMode(current));
+      return true;
+    }
     if (key.pageUp || (key.ctrl && input === 'u')) {moveViewport(-pageStep); return true;}
     if (key.pageDown || (key.ctrl && input === 'd')) {moveViewport(pageStep); return true;}
     if (key.end && (anchor || !draft.text || focused)) {setAnchor(undefined); return true;}
@@ -601,10 +687,16 @@ function App() {
     if (key.ctrl && input === 'r') {openThinking(); return true;}
     if (key.ctrl && input === 'o') {void openProviders('choose'); return true;}
     if (key.ctrl && input === 'y' && approval) {
-      void resolveApproval(approval, true); return true;
+      void resolveApproval(approval, 'allow_once'); return true;
+    }
+    if (key.ctrl && input === 's' && approval) {
+      void resolveApproval(approval, 'allow_session'); return true;
+    }
+    if (key.ctrl && input === 'a' && approval) {
+      void resolveApproval(approval, 'allow_always'); return true;
     }
     if (key.ctrl && input === 'n' && approval) {
-      void resolveApproval(approval, false); return true;
+      void resolveApproval(approval, 'deny'); return true;
     }
     if (key.ctrl && input === 'x' && last && busy) {
       void api('/runs/' + last.id + '/cancel', 'POST').catch(fail); return true;
@@ -747,6 +839,55 @@ function App() {
       if (!Array.isArray(args) || !args.every(x => typeof x === 'string')) throw new Error('参数必须是字符串的 JSON 数组。');
       await api('/mcp', 'PUT', {...v, args}); closeMcp();
     }}/>;
+  if (screen === 'policy') {
+    const splitCsv = (raw: string) => raw.split(',').map(item => item.trim()).filter(Boolean);
+    return <Form title="工具与沙箱策略（/policy）" rows={size.rows}
+      fields={[
+        {name: 'disabled', label: '禁用工具（逗号分隔）'},
+        {name: 'requireApproval', label: '需审批规则（工具名 / writes / external / run_command:前缀）'},
+        {name: 'allow', label: '永久允许规则（工具名 / run_command:前缀）'},
+        {name: 'allowNetwork', label: '沙箱允许外网（true / false）'},
+      ]}
+      initial={{
+        disabled: (policy.disabled ?? []).join(', '),
+        requireApproval: (policy.requireApproval ?? []).join(', '),
+        allow: (policy.allow ?? []).join(', '),
+        allowNetwork: policy.allowNetwork ? 'true' : 'false',
+      }}
+      hint="↑↓ 切换字段 · Ctrl+S 保存 · Esc 返回（改动从下一次 Run 生效）"
+      close={() => go('task')}
+      save={async v => {
+        const net = v.allowNetwork.trim().toLowerCase();
+        if (net !== '' && net !== 'true' && net !== 'false') throw new Error('沙箱允许外网请填 true 或 false。');
+        const nextPolicy: ToolPolicy = {
+          disabled: splitCsv(v.disabled),
+          requireApproval: splitCsv(v.requireApproval),
+          allow: splitCsv(v.allow),
+          allowNetwork: net === 'true',
+        };
+        await api('/tools/policy', 'PUT', nextPolicy);
+        setPolicy(nextPolicy);
+        go('task');
+        setNotice('工具与沙箱策略已保存。');
+      }}/>;
+  }
+  if (screen === 'mode') {
+    const current = snapshot?.session.mode ?? draftMode;
+    return <Box flexDirection="column" height={size.rows} paddingX={1}>
+      {banner}
+      <Box height={1}><Text bold color={palette.accentBright}>/mode · 选择执行模式</Text></Box>
+      {rule}
+      <Box flexDirection="column" flexGrow={1}>
+        {executionModes.map((item, i) => <Text key={item.id} wrap="truncate-end" color={selected === i ? palette.accentBright : undefined}>
+          {selected === i ? '› ' : '  '}{item.label} <Text color={palette.muted}>[{item.id}]</Text>
+          {item.id === current ? <Text color={palette.success}> · 当前</Text> : ''}
+          <Text color={palette.muted}>  {item.description}</Text>
+        </Text>)}
+      </Box>
+      {warning && <Box paddingX={1}>{warning}</Box>}
+      <HintBar items={[['↑↓', '选择'], ['Enter', '确认'], ['Esc', '返回']]}/>
+    </Box>;
+  }
   if (screen === 'diff') {
     const diff = clean(detail.trim() || '没有 Git 差异。').replaceAll('\t', '    ');
     const lines = wrapAnsi(diff, width, {hard: true, trim: false}).split('\n');
@@ -764,6 +905,8 @@ function App() {
 
   const activeTitle = clean(snapshot?.session.title ?? (sessionId ? '正在打开会话…' : '新对话'));
   const activeWorkspace = shortenPath(snapshot?.session.workspace ?? process.cwd());
+  const activeMode = snapshot?.session.mode ?? draftMode;
+  const modeColor = activeMode === 'read-only' ? palette.accentBright : activeMode === 'full-access' ? palette.danger : palette.muted;
   const statusColor = busy ? palette.warning : last?.error ? palette.danger : palette.success;
   const statusGlyph = busy ? spinnerFrame(tick) : last?.error ? '✕' : last ? '✓' : '●';
   const phaseText = last?.state === 'running' && snapshot?.partial.phase
@@ -789,8 +932,9 @@ function App() {
     : focused
       ? [['↑↓', '切换记录'], ['Enter/点击', '展开收起'], ['Esc', '回到输入'], ['PgUp/Dn', '翻页']]
       : [
-          ...(approval ? [['Ctrl+Y', '批准'], ['Ctrl+N', '拒绝']] as Array<[string, string]> : []),
+          ...(approval ? [['Ctrl+Y', '本次'], ['Ctrl+S', '本会话'], ['Ctrl+A', '永久'], ['Ctrl+N', '拒绝']] as Array<[string, string]> : []),
           ['Enter', busy ? '补充指令' : '发送'],
+          ['Shift+Tab', '切模式'],
           ['/', '命令'],
           ['点击', '展开/收起'],
           ['滚轮/PgUpDn', '滚动'],
@@ -808,6 +952,7 @@ function App() {
           <Box flexShrink={1}>
             <Text wrap="truncate-end">
               <Text bold color={palette.brand}>Cobo</Text>
+              <Text color={modeColor}> [{modeLabel(activeMode)}]</Text>
               <Text color={palette.secondary}> · {activeTitle}</Text>
               <Text color={palette.muted}>  {activeWorkspace}</Text>
             </Text>
@@ -831,9 +976,12 @@ function App() {
     <Box flexDirection="column" height={transcriptHeight} overflow="hidden">
       {transcript.slice(top, top + transcriptHeight).map(row => <Text key={row.block + ':' + row.line} wrap="truncate-end">{row.text || ' '}</Text>)}
     </Box>
-    {approval && <Box flexDirection="column" height={2}>
+    {approval && <Box flexDirection="column" height={approvalRows}>
       <Text bold color={palette.warning} wrap="truncate-end">◌ 待批准 · {clean(approval.tool)}{approval.reason ? ' · ' + clean(approval.reason) : ''}</Text>
-      <Text color={palette.muted} wrap="truncate-end">Ctrl+Y 批准 · Ctrl+N 拒绝（输入框文字将作为说明）· Ctrl+X 取消任务</Text>
+      {approvalPreview.map((line, i) => <Text key={i} wrap="truncate-end">{line || ' '}</Text>)}
+      <Text color={palette.muted} wrap="truncate-end">
+        Ctrl+Y 仅本次 · Ctrl+S 本会话允许{approval.suggestedRule ? ' (' + clean(approval.suggestedRule) + ')' : ''} · Ctrl+A 永久允许 · Ctrl+N 拒绝
+      </Text>
     </Box>}
     {notice && <Box height={1}><Text color={palette.warning} wrap="truncate-end">{notice}</Text></Box>}
     {unsent && <Box height={1}><Text color={palette.muted} wrap="truncate-end">↑ 取回未发送的消息</Text></Box>}

@@ -47,7 +47,10 @@ func define[T any](name string, effect agent.Effect, descr, properties, required
 	}}
 }
 
-type commandTool struct{ dir string }
+type commandTool struct {
+	dir  string
+	opts workspace.CommandOptions
+}
 
 func (t commandTool) Spec() agent.Spec {
 	return agent.Spec{
@@ -81,7 +84,7 @@ func (t commandTool) Run(ctx context.Context, inv agent.Invocation) (agent.Resul
 	}
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 	defer cancel()
-	output, info, err := workspace.StreamCommand(runCtx, t.dir, args.Program, args.Args, inv.Output)
+	output, info, err := workspace.StreamCommandWithOptions(runCtx, t.dir, args.Program, args.Args, t.opts, inv.Output)
 	status := agent.Completed
 	if err != nil {
 		status = agent.Failed
@@ -93,7 +96,7 @@ func (t commandTool) Run(ctx context.Context, inv agent.Invocation) (agent.Resul
 }
 
 // Core returns the built-in local workspace tools.
-func Core(w *workspace.Workspace) []agent.Tool {
+func Core(w *workspace.Workspace, cmdOpts workspace.CommandOptions) []agent.Tool {
 	return []agent.Tool{
 		define("list_files", agent.ReadOnly, "List files and directories relative to the workspace.", `{"path":{"type":"string","description":"Directory relative to workspace, defaults to ."}}`, `[]`,
 			func(ctx context.Context, a struct{ Path string }) (string, error) {
@@ -117,24 +120,31 @@ func Core(w *workspace.Workspace) []agent.Tool {
 			}) (string, error) {
 				return w.Edit(ctx, a.Path, a.Old, a.New, a.Create)
 			}),
-		commandTool{dir: w.Dir()},
+		commandTool{dir: w.Dir(), opts: cmdOpts},
 		define("git_diff", agent.ReadOnly, "Show changes and untracked file names in the selected workspace.", `{}`, `[]`,
 			func(ctx context.Context, _ struct{}) (string, error) { return workspace.Diff(ctx, w.Dir()) }),
 	}
 }
 
-func (f Factory) Build(ctx context.Context, dir string, cfg app.MCPConfig, disabled []string) (app.Environment, error) {
+func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (app.Environment, error) {
 	ws, err := workspace.Open(dir)
 	if err != nil {
 		return app.Environment{}, err
 	}
-	all := Core(ws)
+	mode := opts.Mode
+	if mode == "" {
+		mode = workspace.ModeWorkspaceWrite
+	}
+	all := Core(ws, workspace.CommandOptions{
+		Sandbox:      mode,
+		AllowNetwork: opts.AllowNetwork,
+	})
 	instructions, skillTool, closeSkills := skill.Load(ws.Root(), f.SkillsDir)
 	if skillTool != nil {
 		all = append(all, skillTool)
 	}
 	external, closeMCP, err := mcpclient.Connect(ctx, dir, workspace.Environment(), mcpclient.Server{
-		Name: cfg.Name, Command: cfg.Command, Args: cfg.Args,
+		Name: opts.MCP.Name, Command: opts.MCP.Command, Args: opts.MCP.Args,
 	})
 	cleanup := func() {
 		if closeMCP != nil {
@@ -147,8 +157,8 @@ func (f Factory) Build(ctx context.Context, dir string, cfg app.MCPConfig, disab
 		cleanup()
 		return app.Environment{}, err
 	}
-	blocked := make(map[string]bool, len(disabled))
-	for _, name := range disabled {
+	blocked := make(map[string]bool, len(opts.Disabled))
+	for _, name := range opts.Disabled {
 		blocked[name] = true
 	}
 	var enabled []agent.Tool
@@ -163,6 +173,9 @@ func (f Factory) Build(ctx context.Context, dir string, cfg app.MCPConfig, disab
 		return app.Environment{}, err
 	}
 	parts := []string{"Workspace: " + dir}
+	if mode == workspace.ModeReadOnly {
+		parts = append(parts, "Execution mode: read-only (Plan Mode). Inspect the codebase and propose a clear plan. Do not attempt to edit files; write tools are blocked in this mode.")
+	}
 	if projectInstructions := workspace.DiscoverInstructions(dir, f.HomeDir); projectInstructions != "" {
 		parts = append(parts, projectInstructions)
 	}
@@ -178,4 +191,12 @@ func (f Factory) Build(ctx context.Context, dir string, cfg app.MCPConfig, disab
 
 func (f Factory) Diff(ctx context.Context, dir string) (string, error) {
 	return workspace.Diff(ctx, dir)
+}
+
+func (f Factory) CaptureSnapshot(dir, prevManifest string, blobs app.BlobStore) (string, error) {
+	return workspace.CaptureSnapshot(dir, prevManifest, blobs)
+}
+
+func (f Factory) RestoreSnapshot(dir, manifest string, blobs app.BlobStore) ([]string, []string, error) {
+	return workspace.RestoreSnapshot(dir, manifest, blobs)
 }

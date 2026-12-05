@@ -61,14 +61,34 @@ type ToolLog struct {
 }
 
 type Approval struct {
-	ID       string `json:"id"`
-	RunID    string `json:"runId"`
-	CallID   string `json:"callId"`
-	Tool     string `json:"tool"`
-	Reason   string `json:"reason"`
-	Approve  *bool  `json:"approve,omitempty"`
-	Note     string `json:"note,omitempty"`
-	Answered string `json:"answered,omitempty"`
+	ID            string          `json:"id"`
+	RunID         string          `json:"runId"`
+	CallID        string          `json:"callId"`
+	Tool          string          `json:"tool"`
+	Args          json.RawMessage `json:"args,omitempty"`
+	Reason        string          `json:"reason"`
+	SuggestedRule string          `json:"suggestedRule,omitempty"`
+	Approve       *bool           `json:"approve,omitempty"`
+	Scope         string          `json:"scope,omitempty"`
+	Rule          string          `json:"rule,omitempty"`
+	Note          string          `json:"note,omitempty"`
+	Answered      string          `json:"answered,omitempty"`
+}
+
+type UndoCheckpoint struct {
+	ID      int64  `json:"id"`
+	RunID   string `json:"runId"`
+	Turn    int    `json:"turn"`
+	Seq     int64  `json:"seq"`
+	Created string `json:"created"`
+}
+
+type UndoResult struct {
+	CheckpointID int64    `json:"checkpointId"`
+	RunID        string   `json:"runId"`
+	Scope        string   `json:"scope"`
+	Restored     []string `json:"restored"`
+	Removed      []string `json:"removed"`
 }
 
 type Input struct {
@@ -95,20 +115,35 @@ type MCPConfig struct {
 	Args    []string `json:"args"`
 }
 
-// ToolPolicy controls which tools are hidden from the model and which require
-// user approval before running. RequireApproval accepts tool names or effect
-// classes ("writes", "external").
+// ToolPolicy controls which tools are hidden from the model, which require
+// user approval before running, permanent allow rules, and optional sandbox
+// network access.
 type ToolPolicy struct {
 	Disabled        []string `json:"disabled,omitempty"`
 	RequireApproval []string `json:"requireApproval,omitempty"`
+	Allow           []string `json:"allow,omitempty"`
+	AllowNetwork    bool     `json:"allowNetwork,omitempty"`
 }
 
-// ToolSnapshot captures the exact tool definitions, MCP config and policy
-// bound to a run on its first execution so resumes preserve them.
+// ToolSnapshot captures the exact tool definitions, MCP config, policy, and
+// execution mode bound to a run on its first execution so resumes preserve them.
 type ToolSnapshot struct {
 	Digests map[string]string `json:"digests"`
 	MCP     MCPConfig         `json:"mcp,omitempty"`
 	Policy  ToolPolicy        `json:"policy,omitempty"`
+	Mode    string            `json:"mode,omitempty"`
+}
+
+type BuildOptions struct {
+	MCP          MCPConfig
+	Disabled     []string
+	Mode         string
+	AllowNetwork bool
+}
+
+type BlobStore interface {
+	PutBlob(hash string, data []byte) error
+	GetBlob(hash string) ([]byte, error)
 }
 
 // Environment is the per-run execution context prepared by ToolFactory.
@@ -119,29 +154,35 @@ type Environment struct {
 }
 
 type ToolFactory interface {
-	Build(ctx context.Context, workspace string, mcp MCPConfig, disabled []string) (Environment, error)
+	Build(ctx context.Context, workspace string, opts BuildOptions) (Environment, error)
 	Diff(ctx context.Context, workspace string) (string, error)
+	CaptureSnapshot(workspace, prevManifest string, blobs BlobStore) (string, error)
+	RestoreSnapshot(workspace, manifest string, blobs BlobStore) (restored []string, removed []string, err error)
 }
 
 type Job struct {
 	Run
 	Workspace string
+	Mode      string
 	Profile   model.Profile
 	Tools     *ToolSnapshot
 }
 
 type Store interface {
+	BlobStore
 	Submit(session, submission string, input string, profile model.Profile) (Run, error)
 	AddInput(runID, submission, text string) (Input, error)
 	Run(string) (Run, error)
 	Claim() (Job, error)
 	SaveTools(runID string, snapshot ToolSnapshot) error
 	Pause(Run, string) error
-	AnswerApproval(id string, approve bool, note string) (Approval, error)
+	AnswerApproval(id string, ans ApprovalAnswer) (approval Approval, sessionID string, changed bool, err error)
 	Finish(Run, string, string) error
 	CancelQueuedOrWaiting(string) (bool, error)
 	Recover() error
 	LoadState(runID, sessionID string) (agent.State, error)
+	LatestUndoManifest(sessionID string) (string, error)
+	SaveUndoCheckpoint(r Run, turn int, seq int64, manifest string) error
 }
 
 type JournalStore interface {
@@ -159,33 +200,38 @@ type ModelOpener interface {
 }
 
 type OptionsProvider func() (MCPConfig, ToolPolicy, error)
+type AllowPersister func(rule string) error
 
 type Service struct {
-	runs    Store
-	records JournalStore
-	models  ModelOpener
-	tools   ToolFactory
-	options OptionsProvider
-	wake    chan struct{}
+	runs         Store
+	records      JournalStore
+	models       ModelOpener
+	tools        ToolFactory
+	options      OptionsProvider
+	persistAllow AllowPersister
+	wake         chan struct{}
 
-	gate   sync.Mutex
-	active string
-	cancel context.CancelCauseFunc
-	before agent.BeforeToolCall
+	gate         sync.Mutex
+	active       string
+	cancel       context.CancelCauseFunc
+	before       agent.BeforeToolCall
+	sessionAllow map[string][]string
 
 	progress       sync.RWMutex
 	partial        Partial
 	partialSession string
 }
 
-func New(runs Store, records JournalStore, models ModelOpener, tools ToolFactory, options OptionsProvider) *Service {
+func New(runs Store, records JournalStore, models ModelOpener, tools ToolFactory, options OptionsProvider, persistAllow AllowPersister) *Service {
 	return &Service{
-		runs:    runs,
-		records: records,
-		models:  models,
-		tools:   tools,
-		options: options,
-		wake:    make(chan struct{}, 1),
+		runs:         runs,
+		records:      records,
+		models:       models,
+		tools:        tools,
+		options:      options,
+		persistAllow: persistAllow,
+		wake:         make(chan struct{}, 1),
+		sessionAllow: make(map[string][]string),
 	}
 }
 
@@ -202,7 +248,7 @@ func (s *Service) SetBeforeToolCall(hook agent.BeforeToolCall) {
 	s.before = hook
 }
 
-func (s *Service) beforeHook(policy ToolPolicy) agent.BeforeToolCall {
+func (s *Service) beforeHook(sessionID, mode string, policy ToolPolicy) agent.BeforeToolCall {
 	s.gate.Lock()
 	custom := s.before
 	s.gate.Unlock()
@@ -211,7 +257,16 @@ func (s *Service) beforeHook(policy ToolPolicy) agent.BeforeToolCall {
 		if err != nil || decision.Verdict != agent.Allow {
 			return decision, err
 		}
-		if requiresApproval(policy.RequireApproval, ch) {
+		if mode == "read-only" && ch.Spec.Effect == agent.Writes {
+			return agent.Decision{
+				Verdict: agent.Deny,
+				Reason:  "Session is in read-only (Plan) mode. Switch to workspace-write or full-access with /mode before editing files.",
+			}, nil
+		}
+		if s.isAllowed(sessionID, policy, ch) {
+			return agent.Decision{Verdict: agent.Allow}, nil
+		}
+		if matchesAny(policy.RequireApproval, ch) {
 			return agent.Decision{Verdict: agent.Ask, Reason: "Approval required by tool policy."}, nil
 		}
 		if custom == nil {
@@ -221,22 +276,37 @@ func (s *Service) beforeHook(policy ToolPolicy) agent.BeforeToolCall {
 	}
 }
 
-func requiresApproval(rules []string, ch agent.Check) bool {
-	for _, rule := range rules {
-		switch strings.ToLower(strings.TrimSpace(rule)) {
-		case ch.Call.Name:
+func (s *Service) isAllowed(sessionID string, snapshotPolicy ToolPolicy, ch agent.Check) bool {
+	if matchesAny(snapshotPolicy.Allow, ch) {
+		return true
+	}
+	s.gate.Lock()
+	sessionRules := append([]string(nil), s.sessionAllow[sessionID]...)
+	s.gate.Unlock()
+	if matchesAny(sessionRules, ch) {
+		return true
+	}
+	if s.options != nil {
+		if _, live, err := s.options(); err == nil && matchesAny(live.Allow, ch) {
 			return true
-		case "writes":
-			if ch.Spec.Effect == agent.Writes {
-				return true
-			}
-		case "external":
-			if ch.Spec.Effect == agent.External {
-				return true
-			}
 		}
 	}
 	return false
+}
+
+func (s *Service) addSessionAllow(sessionID, rule string) {
+	rule = strings.TrimSpace(rule)
+	if sessionID == "" || rule == "" {
+		return
+	}
+	s.gate.Lock()
+	defer s.gate.Unlock()
+	for _, existing := range s.sessionAllow[sessionID] {
+		if existing == rule {
+			return
+		}
+	}
+	s.sessionAllow[sessionID] = append(s.sessionAllow[sessionID], rule)
 }
 
 func (s *Service) Submit(sessionID, submission, input string, p model.Profile) (Run, error) {
@@ -259,15 +329,29 @@ func (s *Service) AddInput(runID, submission, input string) (Input, error) {
 	return s.runs.AddInput(runID, submission, input)
 }
 
-func (s *Service) AnswerApproval(id string, approve bool, note string) (Approval, error) {
-	if len(note) > 10000 {
-		return Approval{}, model.InputError("approval note is too long")
+func (s *Service) AnswerApproval(id string, ans ApprovalAnswer) (Approval, error) {
+	norm, err := NormalizeApprovalAnswer(ans)
+	if err != nil {
+		return Approval{}, err
 	}
-	approval, err := s.runs.AnswerApproval(id, approve, strings.TrimSpace(note))
-	if err == nil {
-		s.wakeWorker()
+	approval, sessionID, changed, err := s.runs.AnswerApproval(id, norm)
+	if err != nil {
+		return Approval{}, err
 	}
-	return approval, err
+	if changed {
+		switch approval.Scope {
+		case ScopeAllowSession:
+			s.addSessionAllow(sessionID, approval.Rule)
+		case ScopeAllowAlways:
+			if s.persistAllow != nil && approval.Rule != "" {
+				if err := s.persistAllow(approval.Rule); err != nil {
+					slog.Error("persist allow rule", "rule", approval.Rule, "error", err)
+				}
+			}
+		}
+	}
+	s.wakeWorker()
+	return approval, nil
 }
 
 func (s *Service) Cancel(id string) error {
@@ -377,16 +461,28 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, error) {
 	}
 	var mcp MCPConfig
 	var policy ToolPolicy
+	mode := j.Mode
+	if mode == "" {
+		mode = "workspace-write"
+	}
 	if resumed {
 		mcp = j.Tools.MCP
 		policy = j.Tools.Policy
+		if j.Tools.Mode != "" {
+			mode = j.Tools.Mode
+		}
 	} else if s.options != nil {
 		mcp, policy, err = s.options()
 		if err != nil {
 			return agent.Outcome{}, err
 		}
 	}
-	env, err := s.tools.Build(ctx, j.Workspace, mcp, policy.Disabled)
+	env, err := s.tools.Build(ctx, j.Workspace, BuildOptions{
+		MCP:          mcp,
+		Disabled:     policy.Disabled,
+		Mode:         mode,
+		AllowNetwork: policy.AllowNetwork,
+	})
 	if err != nil {
 		if resumed {
 			return agent.Outcome{}, interruptError{err}
@@ -401,6 +497,7 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, error) {
 			Digests: env.Tools.Digests(),
 			MCP:     mcp,
 			Policy:  policy,
+			Mode:    mode,
 		}); err != nil {
 			return agent.Outcome{}, err
 		}
@@ -410,13 +507,28 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, error) {
 		return agent.Outcome{}, err
 	}
 	state.History = completeHistory(state.History, state.Open)
-	rec := journal{s: s, r: j.Run}
+	var lastSeq int64
+	for i := len(state.History) - 1; i >= 0; i-- {
+		if state.History[i].Role == "assistant" {
+			lastSeq = state.History[i].Seq
+			break
+		}
+	}
+	rec := &journal{
+		s:         s,
+		r:         j.Run,
+		workspace: j.Workspace,
+		mode:      mode,
+		tools:     env.Tools,
+		turn:      state.Turns,
+		lastSeq:   lastSeq,
+	}
 	loop := &agent.Loop{
 		Model:    m,
 		Tools:    env.Tools,
 		Recorder: rec,
 		Observe:  rec.observe,
-		Before:   s.beforeHook(policy),
+		Before:   s.beforeHook(j.SessionID, mode, policy),
 		Config: agent.Config{
 			Instructions: env.Instructions,
 			Window:       j.Profile.Context,
@@ -427,43 +539,69 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, error) {
 }
 
 type journal struct {
-	s *Service
-	r Run
+	s           *Service
+	r           Run
+	workspace   string
+	mode        string
+	tools       *agent.Toolset
+	turn        int
+	lastSeq     int64
+	snapshotted int64
 }
 
-func (j journal) TakeInputs() ([]agent.Entry, error) {
+func (j *journal) TakeInputs() ([]agent.Entry, error) {
 	return j.s.records.TakeInputs(j.r)
 }
 
-func (j journal) Reply(m agent.Message) (int64, error) {
+func (j *journal) Reply(m agent.Message) (int64, error) {
 	j.s.progress.Lock()
 	defer j.s.progress.Unlock()
 	n, err := j.s.records.Reply(j.r, m)
 	if err == nil {
 		j.s.partial = Partial{Revision: j.s.partial.Revision + 1}
+		j.turn++
+		j.lastSeq = n
 	}
 	return n, err
 }
 
-func (j journal) Begin(c agent.Call) error { return j.s.records.Begin(j.r, c) }
+func (j *journal) Begin(c agent.Call) error {
+	if j.mode != "read-only" && j.tools != nil && j.lastSeq > 0 && j.snapshotted != j.lastSeq {
+		if tool, ok := j.tools.Lookup(c.Name); ok && tool.Spec().Effect != agent.ReadOnly {
+			prev, err := j.s.runs.LatestUndoManifest(j.r.SessionID)
+			if err != nil {
+				return err
+			}
+			manifest, err := j.s.tools.CaptureSnapshot(j.workspace, prev, j.s.runs)
+			if err != nil {
+				return err
+			}
+			if err := j.s.runs.SaveUndoCheckpoint(j.r, j.turn, j.lastSeq, manifest); err != nil {
+				return err
+			}
+			j.snapshotted = j.lastSeq
+		}
+	}
+	return j.s.records.Begin(j.r, c)
+}
 
-func (j journal) Output(c agent.Call, chunks []agent.OutputChunk, truncated bool) error {
+func (j *journal) Output(c agent.Call, chunks []agent.OutputChunk, truncated bool) error {
 	return j.s.records.Output(j.r, ToolOutput{CallID: c.ID, Chunks: chunks, Truncated: truncated})
 }
 
-func (j journal) Finish(c agent.Call, res agent.Result) (int64, error) {
+func (j *journal) Finish(c agent.Call, res agent.Result) (int64, error) {
 	return j.s.records.FinishCall(j.r, c, res)
 }
 
-func (j journal) Await(c agent.Call, req agent.ApprovalRequest) (string, error) {
+func (j *journal) Await(c agent.Call, req agent.ApprovalRequest) (string, error) {
 	return j.s.records.Await(j.r, c, req)
 }
 
-func (j journal) Compact(cp agent.Checkpoint, stats agent.CompactStats) error {
+func (j *journal) Compact(cp agent.Checkpoint, stats agent.CompactStats) error {
 	return j.s.records.Compact(j.r, cp, stats)
 }
 
-func (j journal) observe(ev agent.Event) {
+func (j *journal) observe(ev agent.Event) {
 	j.s.progress.Lock()
 	defer j.s.progress.Unlock()
 	p := &j.s.partial

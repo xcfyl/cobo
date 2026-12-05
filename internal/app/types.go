@@ -18,20 +18,25 @@ type (
 
 	Session = session.Session
 
-	Run          = run.Run
-	RunUsage     = run.RunUsage
-	ToolRecord   = run.ToolRecord
-	ToolOutput   = run.ToolOutput
-	ToolLog      = run.ToolLog
-	Approval     = run.Approval
-	RunInput     = run.Input
-	Partial      = run.Partial
-	MCPConfig    = run.MCPConfig
-	ToolPolicy   = run.ToolPolicy
-	ToolSnapshot = run.ToolSnapshot
-	Environment  = run.Environment
-	ToolFactory  = run.ToolFactory
-	Job          = run.Job
+	Run            = run.Run
+	RunUsage       = run.RunUsage
+	ToolRecord     = run.ToolRecord
+	ToolOutput     = run.ToolOutput
+	ToolLog        = run.ToolLog
+	Approval       = run.Approval
+	ApprovalAnswer = run.ApprovalAnswer
+	UndoCheckpoint = run.UndoCheckpoint
+	UndoResult     = run.UndoResult
+	RunInput       = run.Input
+	Partial        = run.Partial
+	MCPConfig      = run.MCPConfig
+	ToolPolicy     = run.ToolPolicy
+	ToolSnapshot   = run.ToolSnapshot
+	BuildOptions   = run.BuildOptions
+	BlobStore      = run.BlobStore
+	Environment    = run.Environment
+	ToolFactory    = run.ToolFactory
+	Job            = run.Job
 )
 
 var (
@@ -54,12 +59,13 @@ type Compaction struct {
 }
 
 type Snapshot struct {
-	Session     Session       `json:"session"`
-	Messages    []agent.Entry `json:"messages"`
-	Runs        []Run         `json:"runs"`
-	Tools       []ToolRecord  `json:"tools"`
-	Approvals   []Approval    `json:"approvals,omitempty"`
-	Compactions []Compaction  `json:"compactions"`
-	After       int64         `json:"after"`
-	Partial     Partial       `json:"partial"`
+	Session     Session          `json:"session"`
+	Messages    []agent.Entry    `json:"messages"`
+	Runs        []Run            `json:"runs"`
+	Tools       []ToolRecord     `json:"tools"`
+	Approvals   []Approval       `json:"approvals,omitempty"`
+	Compactions []Compaction     `json:"compactions"`
+	Undo        []UndoCheckpoint `json:"undo,omitempty"`
+	After       int64            `json:"after"`
+	Partial     Partial          `json:"partial"`
 }

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -26,7 +27,13 @@ func New(s *app.Service, token string) http.Handler {
 		respond(w, snap, err)
 	})
 	mux.HandleFunc("PUT /v1/sessions/{session}/model", api.selectModel)
+	mux.HandleFunc("PUT /v1/sessions/{session}/mode", api.selectMode)
 	mux.HandleFunc("POST /v1/sessions/{session}/compact", api.compact)
+	mux.HandleFunc("GET /v1/sessions/{session}/undo", func(w http.ResponseWriter, r *http.Request) {
+		items, err := s.UndoCheckpoints(r.PathValue("session"))
+		respond(w, items, err)
+	})
+	mux.HandleFunc("POST /v1/sessions/{session}/undo", api.undo)
 	mux.HandleFunc("POST /v1/sessions/{session}/runs", api.submit)
 	mux.HandleFunc("GET /v1/sessions/{session}/events", api.events)
 	mux.HandleFunc("GET /v1/sessions/{session}/tools/{call}/output", func(w http.ResponseWriter, r *http.Request) {
@@ -113,11 +120,11 @@ func parse(w http.ResponseWriter, r *http.Request, v any) bool {
 	return true
 }
 func (a server) create(w http.ResponseWriter, r *http.Request) {
-	var req struct{ Workspace, Title, ProfileID string }
+	var req struct{ Workspace, Title, ProfileID, Mode string }
 	if !parse(w, r, &req) {
 		return
 	}
-	result, err := a.s.NewSession(req.Workspace, req.Title, req.ProfileID)
+	result, err := a.s.NewSession(req.Workspace, req.Title, req.ProfileID, req.Mode)
 	respond(w, result, err)
 }
 func (a server) selectModel(w http.ResponseWriter, r *http.Request) {
@@ -126,8 +133,42 @@ func (a server) selectModel(w http.ResponseWriter, r *http.Request) {
 		respond(w, map[string]bool{"ok": true}, a.s.SelectProfile(r.PathValue("session"), req.ProfileID))
 	}
 }
+func (a server) selectMode(w http.ResponseWriter, r *http.Request) {
+	var req struct{ Mode string }
+	if parse(w, r, &req) {
+		respond(w, map[string]bool{"ok": true}, a.s.SelectMode(r.PathValue("session"), req.Mode))
+	}
+}
 func (a server) compact(w http.ResponseWriter, r *http.Request) {
 	result, err := a.s.Compact(r.Context(), r.PathValue("session"))
+	respond(w, result, err)
+}
+func (a server) undo(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Scope string `json:"scope"`
+		RunID string `json:"runId"`
+	}
+	if r.Body != nil {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+		if err != nil {
+			respond(w, nil, app.InputError("invalid request: "+err.Error()))
+			return
+		}
+		if len(raw) > 0 {
+			d := json.NewDecoder(bytes.NewReader(raw))
+			d.DisallowUnknownFields()
+			if err := d.Decode(&req); err != nil {
+				respond(w, nil, app.InputError("invalid request: "+err.Error()))
+				return
+			}
+			var extra any
+			if err := d.Decode(&extra); err != io.EOF {
+				respond(w, nil, app.InputError("expected one JSON object"))
+				return
+			}
+		}
+	}
+	result, err := a.s.Undo(r.PathValue("session"), req.Scope, req.RunID)
 	respond(w, result, err)
 }
 func (a server) submit(w http.ResponseWriter, r *http.Request) {
@@ -147,14 +188,11 @@ func (a server) addInput(w http.ResponseWriter, r *http.Request) {
 	respond(w, result, err)
 }
 func (a server) answerApproval(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Approve bool   `json:"approve"`
-		Note    string `json:"note"`
-	}
+	var req app.ApprovalAnswer
 	if !parse(w, r, &req) {
 		return
 	}
-	result, err := a.s.AnswerApproval(r.PathValue("id"), req.Approve, req.Note)
+	result, err := a.s.AnswerApproval(r.PathValue("id"), req)
 	respond(w, result, err)
 }
 

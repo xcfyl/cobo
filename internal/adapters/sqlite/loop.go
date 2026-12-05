@@ -8,6 +8,7 @@ import (
 
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app"
+	"cobo.local/agent/internal/app/run"
 )
 
 const loopMigration = `
@@ -34,15 +35,25 @@ PRAGMA user_version=3;`
 
 func readApproval(row scan) (app.Approval, error) {
 	var a app.Approval
-	var ans string
-	if err := row.Scan(&a.ID, &a.RunID, &a.CallID, &a.Tool, &a.Reason, &ans, &a.Note, &a.Answered); err != nil {
+	var args, ans string
+	if err := row.Scan(&a.ID, &a.RunID, &a.CallID, &a.Tool, &args, &a.Reason, &ans, &a.Scope, &a.Rule, &a.Note, &a.Answered); err != nil {
 		return a, missing(err)
 	}
+	if args != "" && args != "null" {
+		a.Args = json.RawMessage(args)
+	}
+	a.SuggestedRule = run.SuggestedRule(a.Tool, a.Args)
 	if ans != "" {
 		v := ans == "approve"
 		a.Approve = &v
 	}
 	return a, nil
+}
+
+func readUndoCheckpoint(row scan) (app.UndoCheckpoint, error) {
+	var c app.UndoCheckpoint
+	err := row.Scan(&c.ID, &c.RunID, &c.Turn, &c.Seq, &c.Created)
+	return c, err
 }
 
 func parseToolSnapshot(raw string) (*app.ToolSnapshot, error) {
@@ -269,8 +280,18 @@ func (s *Store) Await(r app.Run, c agent.Call, req agent.ApprovalRequest) (strin
 		if _, err := tx.Exec("INSERT INTO approvals(id,run,call,reason) VALUES(?,?,?,?)", id, r.ID, c.ID, req.Reason); err != nil {
 			return err
 		}
+		var args json.RawMessage
+		if len(c.Args) > 0 && string(c.Args) != "null" {
+			args = c.Args
+		}
 		return event(tx, r, "approval.requested", app.Approval{
-			ID: id, RunID: r.ID, CallID: c.ID, Tool: c.Name, Reason: req.Reason,
+			ID:            id,
+			RunID:         r.ID,
+			CallID:        c.ID,
+			Tool:          c.Name,
+			Args:          args,
+			Reason:        req.Reason,
+			SuggestedRule: run.SuggestedRule(c.Name, args),
 		})
 	})
 	return id, err
@@ -289,40 +310,48 @@ func (s *Store) Pause(r app.Run, _ string) error {
 	})
 }
 
-func (s *Store) AnswerApproval(id string, approve bool, note string) (app.Approval, error) {
+func (s *Store) AnswerApproval(id string, ans app.ApprovalAnswer) (app.Approval, string, bool, error) {
 	var out app.Approval
+	var sessionID string
+	var changed bool
 	err := s.tx(func(tx *sql.Tx) error {
 		var err error
 		out, err = readApproval(tx.QueryRow(
-			"SELECT a.id,a.run,a.call,t.name,a.reason,a.answer,a.note,a.answered FROM approvals a JOIN tool_calls t ON t.id=a.call WHERE a.id=?",
+			"SELECT a.id,a.run,a.call,t.name,t.args,a.reason,a.answer,a.scope,a.rule,a.note,a.answered FROM approvals a JOIN tool_calls t ON t.id=a.call WHERE a.id=?",
 			id,
 		))
 		if err != nil {
 			return err
 		}
-		if out.Approve != nil {
-			// Idempotent: repeated answers return the original decision.
-			return nil
-		}
 		r, err := readRun(tx.QueryRow("SELECT "+runColumns+" FROM runs WHERE id=?", out.RunID))
 		if err != nil {
 			return err
 		}
+		sessionID = r.SessionID
+		if out.Approve != nil {
+			// Idempotent: repeated answers return the original decision.
+			return nil
+		}
 		if r.State != "waiting" {
 			return app.ErrConflict
 		}
-		ans := "deny"
-		if approve {
-			ans = "approve"
+		answerStr := "deny"
+		if ans.Approve {
+			answerStr = "approve"
+		}
+		rule := ans.Rule
+		if rule == "" && (ans.Scope == run.ScopeAllowSession || ans.Scope == run.ScopeAllowAlways) {
+			rule = out.SuggestedRule
 		}
 		if err := tx.QueryRow(
-			"UPDATE approvals SET answer=?,note=?,answered=CURRENT_TIMESTAMP WHERE id=? RETURNING answered",
-			ans, note, id,
+			"UPDATE approvals SET answer=?,scope=?,rule=?,note=?,answered=CURRENT_TIMESTAMP WHERE id=? RETURNING answered",
+			answerStr, ans.Scope, rule, ans.Note, id,
 		).Scan(&out.Answered); err != nil {
 			return err
 		}
-		v := approve
-		out.Approve, out.Note = &v, note
+		v := ans.Approve
+		out.Approve, out.Scope, out.Rule, out.Note = &v, ans.Scope, rule, ans.Note
+		changed = true
 		if _, err := tx.Exec("UPDATE tool_calls SET state='answered' WHERE id=? AND run=? AND state='awaiting'", out.CallID, out.RunID); err != nil {
 			return err
 		}
@@ -335,7 +364,7 @@ func (s *Store) AnswerApproval(id string, approve bool, note string) (app.Approv
 		}
 		return event(tx, r, "run.resumed", r)
 	})
-	return out, err
+	return out, sessionID, changed, err
 }
 
 func (s *Store) CancelQueuedOrWaiting(id string) (bool, error) {
@@ -587,4 +616,127 @@ func (s *Store) CompactSession(sessionID string, r app.Run, cp agent.Checkpoint,
 		return nil
 	})
 	return out, err
+}
+
+func (s *Store) PutBlob(hash string, data []byte) error {
+	_, err := s.db.Exec("INSERT OR IGNORE INTO undo_blobs(hash,data) VALUES(?,?)", hash, data)
+	return err
+}
+
+func (s *Store) GetBlob(hash string) ([]byte, error) {
+	var data []byte
+	err := s.db.QueryRow("SELECT data FROM undo_blobs WHERE hash=?", hash).Scan(&data)
+	return data, missing(err)
+}
+
+func (s *Store) LatestUndoManifest(sessionID string) (string, error) {
+	var manifest string
+	err := s.db.QueryRow("SELECT manifest FROM undo_checkpoints WHERE session=? ORDER BY id DESC LIMIT 1", sessionID).Scan(&manifest)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return manifest, err
+}
+
+func (s *Store) SaveUndoCheckpoint(r app.Run, turn int, seq int64, manifest string) error {
+	return s.tx(func(tx *sql.Tx) error {
+		var existing int
+		if err := tx.QueryRow("SELECT count(*) FROM undo_checkpoints WHERE run=? AND seq=? AND undone=0", r.ID, seq).Scan(&existing); err != nil {
+			return err
+		}
+		if existing > 0 {
+			return nil
+		}
+		_, err := tx.Exec(
+			"INSERT INTO undo_checkpoints(session,run,turn,seq,manifest) VALUES(?,?,?,?,?)",
+			r.SessionID, r.ID, turn, seq, manifest,
+		)
+		return err
+	})
+}
+
+func (s *Store) UndoCheckpoints(sessionID string) ([]app.UndoCheckpoint, error) {
+	return list(s.db, "SELECT id,run,turn,seq,created FROM undo_checkpoints WHERE session=? AND undone=0 ORDER BY id", readUndoCheckpoint, sessionID)
+}
+
+func (s *Store) ResolveUndo(sessionID, scope, runID string) (int64, string, string, error) {
+	var id int64
+	var targetRunID, manifest string
+	err := s.tx(func(tx *sql.Tx) error {
+		var active int
+		if err := tx.QueryRow("SELECT count(*) FROM runs WHERE session=? AND state IN ('queued','running','waiting')", sessionID).Scan(&active); err != nil {
+			return err
+		}
+		if active > 0 {
+			return app.ErrConflict
+		}
+		var err error
+		switch {
+		case runID != "":
+			err = tx.QueryRow(
+				"SELECT id,run,manifest FROM undo_checkpoints WHERE session=? AND run=? AND undone=0 ORDER BY id ASC LIMIT 1",
+				sessionID, runID,
+			).Scan(&id, &targetRunID, &manifest)
+			if errors.Is(err, sql.ErrNoRows) {
+				return app.InputError("no undo checkpoint found for that run")
+			}
+		case scope == "turn":
+			err = tx.QueryRow(
+				"SELECT id,run,manifest FROM undo_checkpoints WHERE session=? AND undone=0 ORDER BY id DESC LIMIT 1",
+				sessionID,
+			).Scan(&id, &targetRunID, &manifest)
+			if errors.Is(err, sql.ErrNoRows) {
+				return app.InputError("no file changes available to undo")
+			}
+		default:
+			var latestRun string
+			err = tx.QueryRow(
+				"SELECT run FROM undo_checkpoints WHERE session=? AND undone=0 ORDER BY id DESC LIMIT 1",
+				sessionID,
+			).Scan(&latestRun)
+			if errors.Is(err, sql.ErrNoRows) {
+				return app.InputError("no file changes available to undo")
+			}
+			if err != nil {
+				return err
+			}
+			err = tx.QueryRow(
+				"SELECT id,run,manifest FROM undo_checkpoints WHERE session=? AND run=? AND undone=0 ORDER BY id ASC LIMIT 1",
+				sessionID, latestRun,
+			).Scan(&id, &targetRunID, &manifest)
+		}
+		return err
+	})
+	return id, targetRunID, manifest, err
+}
+
+func (s *Store) CompleteUndo(sessionID, targetRunID string, checkpointID int64, scope string, restored, removed []string) (app.UndoResult, error) {
+	if restored == nil {
+		restored = []string{}
+	}
+	if removed == nil {
+		removed = []string{}
+	}
+	res := app.UndoResult{
+		CheckpointID: checkpointID,
+		RunID:        targetRunID,
+		Scope:        scope,
+		Restored:     restored,
+		Removed:      removed,
+	}
+	err := s.tx(func(tx *sql.Tx) error {
+		var active int
+		if err := tx.QueryRow("SELECT count(*) FROM runs WHERE session=? AND state IN ('queued','running','waiting')", sessionID).Scan(&active); err != nil {
+			return err
+		}
+		if active > 0 {
+			return app.ErrConflict
+		}
+		if _, err := tx.Exec("UPDATE undo_checkpoints SET undone=1 WHERE session=? AND id>=? AND undone=0", sessionID, checkpointID); err != nil {
+			return err
+		}
+		r := app.Run{ID: targetRunID, SessionID: sessionID}
+		return event(tx, r, "workspace.undone", res)
+	})
+	return res, err
 }

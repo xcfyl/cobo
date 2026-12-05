@@ -59,6 +59,27 @@ const usageMigration = `
 ALTER TABLE runs ADD COLUMN usage TEXT NOT NULL DEFAULT '';
 PRAGMA user_version=4;`
 
+const safetyMigration = `
+ALTER TABLE sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'workspace-write';
+ALTER TABLE approvals ADD COLUMN scope TEXT NOT NULL DEFAULT '';
+ALTER TABLE approvals ADD COLUMN rule TEXT NOT NULL DEFAULT '';
+CREATE TABLE undo_blobs (
+ hash TEXT PRIMARY KEY,
+ data BLOB NOT NULL
+);
+CREATE TABLE undo_checkpoints (
+ id INTEGER PRIMARY KEY,
+ session TEXT NOT NULL REFERENCES sessions(id),
+ run TEXT NOT NULL REFERENCES runs(id),
+ turn INTEGER NOT NULL,
+ seq INTEGER NOT NULL,
+ manifest TEXT NOT NULL,
+ created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ undone INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX undo_session_active ON undo_checkpoints(session, id) WHERE undone = 0;
+PRAGMA user_version=5;`
+
 func Open(path string) (*Store, error) {
 	uri := (&url.URL{Scheme: "file", Path: path, RawQuery: "_foreign_keys=on&_journal_mode=WAL&_busy_timeout=5000&_synchronous=FULL"}).String()
 	db, err := sql.Open("sqlite3", uri)
@@ -89,9 +110,14 @@ func Open(path string) (*Store, error) {
 			}
 			fallthrough
 		case 3:
-			_, err := tx.Exec(usageMigration)
-			return err
+			if _, err := tx.Exec(usageMigration); err != nil {
+				return err
+			}
+			fallthrough
 		case 4:
+			_, err := tx.Exec(safetyMigration)
+			return err
+		case 5:
 			return nil
 		default:
 			return fmt.Errorf("unsupported database version %d", version)
@@ -146,18 +172,24 @@ func list[T any](q querier, query string, f func(scan) (T, error), args ...any) 
 	return out, rows.Err()
 }
 
-const sessionColumns = "id,title,workspace,profile,created"
+const sessionColumns = "id,title,workspace,profile,mode,created"
 
 func readSession(row scan) (app.Session, error) {
 	var x app.Session
-	err := row.Scan(&x.ID, &x.Title, &x.Workspace, &x.ProfileID, &x.Created)
+	err := row.Scan(&x.ID, &x.Title, &x.Workspace, &x.ProfileID, &x.Mode, &x.Created)
+	if err == nil && x.Mode == "" {
+		x.Mode = "workspace-write"
+	}
 	return x, missing(err)
 }
 func (s *Store) Sessions() ([]app.Session, error) {
 	return list(s.db, "SELECT "+sessionColumns+" FROM sessions ORDER BY rowid DESC", readSession)
 }
 func (s *Store) Create(x app.Session) error {
-	_, err := s.db.Exec("INSERT INTO sessions(id,title,workspace,profile) VALUES(?,?,?,?)", x.ID, x.Title, x.Workspace, x.ProfileID)
+	if x.Mode == "" {
+		x.Mode = "workspace-write"
+	}
+	_, err := s.db.Exec("INSERT INTO sessions(id,title,workspace,profile,mode) VALUES(?,?,?,?,?)", x.ID, x.Title, x.Workspace, x.ProfileID, x.Mode)
 	return err
 }
 func (s *Store) Session(id string) (app.Session, error) {
@@ -165,6 +197,17 @@ func (s *Store) Session(id string) (app.Session, error) {
 }
 func (s *Store) SelectProfile(id, profile string) error {
 	res, err := s.db.Exec("UPDATE sessions SET profile=? WHERE id=?", profile, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
+		return app.ErrNotFound
+	}
+	return err
+}
+func (s *Store) SelectMode(id, mode string) error {
+	res, err := s.db.Exec("UPDATE sessions SET mode=? WHERE id=?", mode, id)
 	if err != nil {
 		return err
 	}
@@ -255,7 +298,7 @@ func (s *Store) Claim() (app.Job, error) {
 			}
 			job.Tools = snap
 		}
-		if err := tx.QueryRow("SELECT workspace FROM sessions WHERE id=?", job.SessionID).Scan(&job.Workspace); err != nil {
+		if err := tx.QueryRow("SELECT workspace,mode FROM sessions WHERE id=?", job.SessionID).Scan(&job.Workspace, &job.Mode); err != nil {
 			return err
 		}
 		if err := tx.QueryRow("UPDATE runs SET state='running',started=CASE WHEN started='' THEN CURRENT_TIMESTAMP ELSE started END WHERE id=? RETURNING started", job.ID).Scan(&job.Started); err != nil {
@@ -324,7 +367,11 @@ func (s *Store) Snapshot(id string) (app.Snapshot, error) {
 		if err != nil {
 			return err
 		}
-		snap.Approvals, err = list(tx, "SELECT a.id,a.run,a.call,t.name,a.reason,a.answer,a.note,a.answered FROM approvals a JOIN tool_calls t ON t.id=a.call JOIN runs r ON r.id=a.run WHERE r.session=? ORDER BY a.rowid", readApproval, id)
+		snap.Approvals, err = list(tx, "SELECT a.id,a.run,a.call,t.name,t.args,a.reason,a.answer,a.scope,a.rule,a.note,a.answered FROM approvals a JOIN tool_calls t ON t.id=a.call JOIN runs r ON r.id=a.run WHERE r.session=? ORDER BY a.rowid", readApproval, id)
+		if err != nil {
+			return err
+		}
+		snap.Undo, err = list(tx, "SELECT id,run,turn,seq,created FROM undo_checkpoints WHERE session=? AND undone=0 ORDER BY id", readUndoCheckpoint, id)
 		if err != nil {
 			return err
 		}

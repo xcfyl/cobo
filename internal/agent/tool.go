@@ -53,11 +53,13 @@ type OutputChunk struct {
 }
 
 type Execution struct {
-	ExitCode   *int   `json:"exitCode,omitempty"`
-	DurationMs int64  `json:"durationMs"`
-	Outcome    string `json:"outcome"`
-	Truncated  bool   `json:"truncated"`
-	Error      string `json:"error,omitempty"`
+	ExitCode      *int   `json:"exitCode,omitempty"`
+	DurationMs    int64  `json:"durationMs"`
+	Outcome       string `json:"outcome"`
+	Truncated     bool   `json:"truncated"`
+	Error         string `json:"error,omitempty"`
+	Sandbox       string `json:"sandbox,omitempty"`
+	SandboxDenied bool   `json:"sandboxDenied,omitempty"`
 }
 
 type OutputSink func(chunks []OutputChunk, truncated bool) error

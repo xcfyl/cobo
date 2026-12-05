@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import stripAnsi from 'strip-ansi';
-import {applyOpenLog, applySessionEvent, formatUsageBadge, hydrateOpenLog} from '../dist/sessionEvents.js';
+import {applyOpenLog, applySessionEvent, formatApprovalPreview, formatUndoSummary, formatUsageBadge, hydrateOpenLog, modeLabel, nextMode} from '../dist/sessionEvents.js';
 import {matchCommands} from '../dist/commands.js';
 import {anchorAt, buildTranscript, commandOutputLines, renderTranscript, transcriptTop} from '../dist/transcript.js';
 
@@ -183,4 +183,29 @@ test('run.usage events, usage badge formatting, and /compact command matching', 
   const blocks = buildTranscript(snapshot.messages, snapshot.tools, snapshot.compactions, snapshot.runs);
   const rendered = renderTranscript(blocks, 100, new Set(), undefined).map(row => stripAnsi(row.text)).join('\n');
   assert.match(rendered, /上下文已压缩（手动）/);
+});
+
+test('approval preview, mode cycling, sandbox denial label, and undo event updates', () => {
+  assert.equal(nextMode('workspace-write'), 'read-only');
+  assert.equal(nextMode('read-only'), 'full-access');
+  assert.equal(nextMode('full-access'), 'workspace-write');
+  assert.equal(modeLabel('read-only'), 'Plan 只读');
+
+  const cmdPreview = formatApprovalPreview({
+    id: 'a1', runId: 'r1', callId: 'c1', tool: 'run_command', reason: 'policy',
+    args: {program: 'git', args: ['status', '--short']},
+  }, 80).map(stripAnsi).join('\n');
+  assert.match(cmdPreview, /\$ git status --short/);
+
+  let snapshot = {
+    ...initial,
+    undo: [{id: 1, runId: 'r1', turn: 1, seq: 2, created: ''}, {id: 2, runId: 'r1', turn: 2, seq: 4, created: ''}],
+  };
+  snapshot = applySessionEvent(snapshot, {
+    id: 10, runId: 'r1', type: 'workspace.undone',
+    data: {checkpointId: 2, runId: 'r1', scope: 'turn', restored: ['a.txt'], removed: ['b.txt']},
+  });
+  assert.equal(snapshot.undo?.length, 1);
+  assert.equal(snapshot.undo?.[0].id, 1);
+  assert.match(formatUndoSummary(snapshot.undone[0].result), /恢复 1 个文件，移除 1 个文件/);
 });
