@@ -1,0 +1,96 @@
+package sqlite
+
+import (
+	"database/sql"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"cobo.local/agent/internal/agent"
+	"cobo.local/agent/internal/app"
+)
+
+func TestMigrateRetainsHistoryAndReopensCommandOutput(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	old, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Exec(schema + `
+		INSERT INTO sessions(id,title,workspace,profile) VALUES('s','existing','/private/tmp','p');
+		INSERT INTO runs(id,session,submission,state,provider,model,snapshot,credential) VALUES('old','s','a','completed','p','m','{}','');
+		INSERT INTO tool_calls(id,run,name,state) VALUES('old-call','old','run_command','completed');
+		INSERT INTO messages(session,run,body) VALUES('s','old','{"role":"user","text":"old history"}');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	oldSnap, err := store.Snapshot("s")
+	if err != nil || len(oldSnap.Messages) != 1 || oldSnap.Messages[0].Text != "old history" ||
+		len(oldSnap.Tools) != 1 || oldSnap.Tools[0].Execution != nil {
+		t.Fatalf("migrated snapshot: %+v (%v)", oldSnap, err)
+	}
+	r, err := store.Submit("s", "b", "new", app.Profile{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Claim(); err != nil {
+		t.Fatal(err)
+	}
+	c := agent.Call{ID: "new-call", Name: "run_command"}
+	if err := store.Start(r, c); err != nil {
+		t.Fatal(err)
+	}
+	first := strings.Repeat("中", 1600)
+	has := app.ToolOutput{CallID: c.ID, Chunks: []agent.OutputChunk{
+		{Stream: agent.Stdout, Text: first}, {Stream: agent.Stderr, Text: "warning\n"},
+	}, Truncated: true}
+	if err := store.Output(r, has); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := store.Snapshot("s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool := snapshot.Tools[len(snapshot.Tools)-1]
+	n := 0
+	for _, chunk := range tool.Preview {
+		n += len(chunk.Text)
+		if !utf8.ValidString(chunk.Text) {
+			t.Fatal("preview split a rune")
+		}
+	}
+	if n > previewBytes || !tool.OutputTruncated || tool.State != "running" {
+		t.Fatalf("unexpected preview: bytes=%d state=%s truncated=%v", n, tool.State, tool.OutputTruncated)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log, err := store.ToolLog("s", c.ID)
+	if err != nil || len(log.Chunks) != 2 || log.Chunks[0].Text != first || !log.Truncated || log.After <= oldSnap.After {
+		t.Fatal("reopened command log lost stored output")
+	}
+	if _, err := store.ToolLog("another-session", c.ID); !errors.Is(err, app.ErrNotFound) {
+		t.Fatalf("expected session-scoped tool lookup, got %v", err)
+	}
+	if err := store.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	events, err := store.Events("s", snapshot.After)
+	if err != nil || len(events) != 2 || events[0].Type != "tool.finished" || events[1].Type != "run.interrupted" {
+		t.Fatalf("interruption replay: %+v (%v)", events, err)
+	}
+}

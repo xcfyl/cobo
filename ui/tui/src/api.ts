@@ -1,0 +1,103 @@
+import {readFile} from 'node:fs/promises';
+import {homedir} from 'node:os';
+import {join} from 'node:path';
+import stripAnsi from 'strip-ansi';
+
+const directory = process.env.COBO_HOME || join(homedir(), 'Library', 'Application Support', 'Cobo');
+
+type Endpoint = {url: string; token: string};
+async function endpoint(): Promise<Endpoint> {
+  let entry: Endpoint;
+  try {
+    entry = JSON.parse(await readFile(join(directory, 'endpoint.json'), 'utf8'));
+  } catch {
+    throw new Error('无法连接 Cobo 后台，请先启动 cobod。');
+  }
+  const url = new URL(entry.url);
+  if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || url.username || url.password || url.pathname !== '/' || url.search || url.hash || !/^[0-9a-f]{64}$/.test(entry.token)) {
+    throw new Error('Cobo 的本机连接信息无效。');
+  }
+  return entry;
+}
+
+async function request(path: string, method: string, signal?: AbortSignal, data?: unknown) {
+  const {url, token} = await endpoint();
+  const response = await fetch(url + '/v1' + path, {
+    method,
+    signal,
+    redirect: 'error',
+    headers: {
+      authorization: 'Bearer ' + token,
+      ...(data === undefined ? {} : {'content-type': 'application/json'}),
+    },
+    body: data === undefined ? undefined : JSON.stringify(data),
+  });
+  if (!response.ok) {
+    const problem = await response.json().catch(() => null) as {error?: string} | null;
+    throw new Error(problem?.error ?? '后台请求失败（HTTP ' + response.status + '）');
+  }
+  return response;
+}
+export async function api<T>(path: string, method = 'GET', data?: unknown, signal?: AbortSignal): Promise<T> {
+  const response = await request(path, method, signal ?? AbortSignal.timeout(180_000), data);
+  return response.json() as Promise<T>;
+}
+
+export type Profile = {
+  id: string; name: string; protocol: string; url: string; model: string;
+  context: number; output: number; hasKey: boolean;
+};
+export type Profiles = {profiles: Profile[]; defaultId: string};
+export type Session = {id: string; title: string; workspace: string; profileId: string; created: string};
+export type Run = {id: string; state: string; error?: string; provider: string; model: string};
+export type Call = {id: string; name: string; args: unknown};
+export type Message = {seq: number; role: string; text: string; calls?: Call[]; callId?: string; failed?: boolean};
+export type OutputChunk = {stream: 'stdout' | 'stderr'; text: string};
+export type Execution = {exitCode?: number; durationMs: number; outcome: string; truncated: boolean; error?: string};
+export type ToolOutput = {callId: string; chunks: OutputChunk[] | null; truncated: boolean};
+export type ToolLog = {chunks: OutputChunk[]; after: number; truncated: boolean};
+export type ToolRecord = {
+  id: string; name: string; runId: string; state: string;
+  preview?: OutputChunk[]; outputTruncated?: boolean; execution?: Execution;
+};
+export type Partial = {revision: number; text?: string; runId?: string};
+export type Snapshot = {session: Session; messages: Message[]; runs: Run[]; tools: ToolRecord[]; after: number; partial: Partial};
+export type Event = {id: number; runId?: string; type: string; data: unknown};
+export type Probe = {text: boolean; streaming: boolean; tools: boolean; detail?: string};
+export type MCP = {name: string; command: string; args: string[] | null};
+
+export async function stream(
+  id: string, after: number, signal: AbortSignal,
+  onEvent: (event: Event) => void | Promise<void>, onPartial: (partial: Partial) => void,
+) {
+  const response = await request('/sessions/' + id + '/events?after=' + after, 'GET', signal);
+  if (!response.body) throw new Error('后台事件流不可用。');
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  try {
+    let buffer = '';
+    while (!signal.aborted) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      buffer += chunk.value;
+      if (buffer.length > 2_000_000) throw new Error('收到过大的后台事件。');
+      let end: number;
+      while ((end = buffer.indexOf('\n\n')) >= 0) {
+        const block = buffer.slice(0, end);
+        buffer = buffer.slice(end + 2);
+        const lines = block.split('\n');
+        const body = lines.filter(line => line.startsWith('data: ')).map(line => line.slice(6)).join('\n');
+        if (!body) continue;
+        if (lines.includes('event: partial')) onPartial(JSON.parse(body) as Partial);
+        else await onEvent(JSON.parse(body) as Event);
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+export function clean(value: string) {
+  // Keep terminal control sequences out of tool output and external model text.
+  return stripAnsi(value).replace(/\r\n/g,'\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '');
+}

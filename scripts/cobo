@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+
+entry=$0
+case "$entry" in
+  */*) ;;
+  *) entry="$(command -v "$entry")" ;;
+esac
+while [ -L "$entry" ]; do
+  target="$(readlink "$entry")"
+  case "$target" in
+    /*) entry="$target" ;;
+    *) entry="$(dirname "$entry")/$target" ;;
+  esac
+done
+project="$(CDPATH= cd "$(dirname "$entry")/.." && pwd -P)"
+tui="$project/ui/tui/dist/index.js"
+
+if [ ! -f "$tui" ]; then
+  printf 'Cobo TUI 尚未构建。请先运行 make -C "%s" build。\n' "$project" >&2
+  exit 1
+fi
+if ! command -v node >/dev/null 2>&1 || ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 22 ? 1 : 0)'; then
+  printf 'Cobo TUI 需要 PATH 中的 Node.js 22 或更高版本。\n' >&2
+  exit 1
+fi
+
+exec node "$tui"

@@ -1,0 +1,242 @@
+package httpapi
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"time"
+
+	"cobo.local/agent/internal/app"
+)
+
+type server struct{ s *app.Service }
+
+func New(s *app.Service, token string) http.Handler {
+	api := server{s}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, _ *http.Request) { send(w, http.StatusOK, map[string]bool{"ready": true}) })
+	mux.HandleFunc("GET /v1/sessions", func(w http.ResponseWriter, _ *http.Request) { items, err := s.Sessions(); respond(w, items, err) })
+	mux.HandleFunc("POST /v1/sessions", api.create)
+	mux.HandleFunc("GET /v1/sessions/{session}", func(w http.ResponseWriter, r *http.Request) {
+		snap, err := s.Snapshot(r.PathValue("session"))
+		respond(w, snap, err)
+	})
+	mux.HandleFunc("PUT /v1/sessions/{session}/model", api.selectModel)
+	mux.HandleFunc("POST /v1/sessions/{session}/runs", api.submit)
+	mux.HandleFunc("GET /v1/sessions/{session}/events", api.events)
+	mux.HandleFunc("GET /v1/sessions/{session}/tools/{call}/output", func(w http.ResponseWriter, r *http.Request) {
+		log, err := s.ToolLog(r.PathValue("session"), r.PathValue("call"))
+		respond(w, log, err)
+	})
+	mux.HandleFunc("GET /v1/sessions/{session}/diff", func(w http.ResponseWriter, r *http.Request) {
+		diff, err := s.Diff(r.Context(), r.PathValue("session"))
+		respond(w, map[string]string{"diff": diff}, err)
+	})
+	mux.HandleFunc("POST /v1/runs/{run}/cancel", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, map[string]bool{"ok": true}, s.Cancel(r.PathValue("run")))
+	})
+	mux.HandleFunc("GET /v1/providers", func(w http.ResponseWriter, _ *http.Request) {
+		items, id, err := s.Profiles()
+		respond(w, map[string]any{"profiles": items, "defaultId": id}, err)
+	})
+	mux.HandleFunc("PUT /v1/providers", api.save)
+	mux.HandleFunc("PUT /v1/providers/default", api.setDefault)
+	mux.HandleFunc("POST /v1/providers/models", api.models)
+	mux.HandleFunc("POST /v1/providers/test", api.probe)
+	mux.HandleFunc("GET /v1/mcp", func(w http.ResponseWriter, _ *http.Request) { cfg, err := s.MCP(); respond(w, cfg, err) })
+	mux.HandleFunc("PUT /v1/mcp", func(w http.ResponseWriter, r *http.Request) {
+		var cfg app.MCPConfig
+		if parse(w, r, &cfg) {
+			respond(w, map[string]bool{"ok": true}, s.SaveMCP(cfg))
+		}
+	})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+			send(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+func send(w http.ResponseWriter, code int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(value)
+}
+func respond(w http.ResponseWriter, value any, err error) {
+	if err == nil {
+		send(w, http.StatusOK, value)
+		return
+	}
+	code := http.StatusInternalServerError
+	var input app.InputError
+	switch {
+	case errors.As(err, &input):
+		code = http.StatusBadRequest
+	case errors.Is(err, app.ErrNotFound):
+		code = http.StatusNotFound
+	case errors.Is(err, app.ErrConflict):
+		code = http.StatusConflict
+	}
+	send(w, code, map[string]string{"error": err.Error()})
+}
+func parse(w http.ResponseWriter, r *http.Request, v any) bool {
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 512<<10))
+	d.DisallowUnknownFields()
+	if err := d.Decode(v); err != nil {
+		respond(w, nil, app.InputError("invalid request: "+err.Error()))
+		return false
+	}
+	var extra any
+	if err := d.Decode(&extra); err != io.EOF {
+		respond(w, nil, app.InputError("expected one JSON object"))
+		return false
+	}
+	return true
+}
+func (a server) create(w http.ResponseWriter, r *http.Request) {
+	var req struct{ Workspace, Title, ProfileID string }
+	if !parse(w, r, &req) {
+		return
+	}
+	result, err := a.s.NewSession(req.Workspace, req.Title, req.ProfileID)
+	respond(w, result, err)
+}
+func (a server) selectModel(w http.ResponseWriter, r *http.Request) {
+	var req struct{ ProfileID string }
+	if parse(w, r, &req) {
+		respond(w, map[string]bool{"ok": true}, a.s.SelectProfile(r.PathValue("session"), req.ProfileID))
+	}
+}
+func (a server) submit(w http.ResponseWriter, r *http.Request) {
+	var req struct{ SubmissionID, Input string }
+	if !parse(w, r, &req) {
+		return
+	}
+	result, err := a.s.Submit(r.PathValue("session"), req.SubmissionID, req.Input)
+	respond(w, result, err)
+}
+
+type profileInput struct {
+	Profile  app.Profile `json:"profile"`
+	Key      string      `json:"key"`
+	ClearKey bool        `json:"clearKey"`
+}
+
+func (a server) save(w http.ResponseWriter, r *http.Request) {
+	var input profileInput
+	if !parse(w, r, &input) {
+		return
+	}
+	result, err := a.s.SaveProfile(input.Profile, input.Key, input.ClearKey)
+	respond(w, result, err)
+}
+func (a server) setDefault(w http.ResponseWriter, r *http.Request) {
+	var req struct{ ProfileID string }
+	if parse(w, r, &req) {
+		respond(w, map[string]bool{"ok": true}, a.s.Default(req.ProfileID))
+	}
+}
+func (a server) models(w http.ResponseWriter, r *http.Request) {
+	var input profileInput
+	if !parse(w, r, &input) {
+		return
+	}
+	result, err := a.s.Models(r.Context(), input.Profile, input.Key, input.ClearKey)
+	respond(w, result, err)
+}
+func (a server) probe(w http.ResponseWriter, r *http.Request) {
+	var input profileInput
+	if !parse(w, r, &input) {
+		return
+	}
+	result, err := a.s.Probe(r.Context(), input.Profile, input.Key, input.ClearKey)
+	respond(w, result, err)
+}
+func (a server) events(w http.ResponseWriter, r *http.Request) {
+	sid := r.PathValue("session")
+	raw := r.Header.Get("Last-Event-ID")
+	if raw == "" {
+		raw = r.URL.Query().Get("after")
+	}
+	after := int64(0)
+	if raw != "" {
+		var err error
+		after, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil || after < 0 {
+			respond(w, nil, app.InputError("invalid event cursor"))
+			return
+		}
+	}
+	if err := a.s.CheckSession(sid); err != nil {
+		respond(w, nil, err)
+		return
+	}
+	rc := http.NewResponseController(w)
+	w.Header().Set("Content-Type", "text/event-stream")
+	if _, err := io.WriteString(w, ": connected\n\n"); err != nil {
+		return
+	}
+	if err := rc.Flush(); err != nil {
+		return
+	}
+	tick := time.NewTicker(150 * time.Millisecond)
+	keep := time.NewTicker(12 * time.Second)
+	defer tick.Stop()
+	defer keep.Stop()
+	var partial uint64
+	for {
+		_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		events, err := a.s.Events(sid, after)
+		if err != nil {
+			return
+		}
+		for _, event := range events {
+			raw, err := json.Marshal(event)
+			if err != nil {
+				return
+			}
+			if _, err := fmt.Fprintf(w, "id: %d\ndata: %s\n\n", event.ID, raw); err != nil {
+				return
+			}
+			after = event.ID
+		}
+		latest := a.s.Partial(sid)
+		changed := latest.Revision != partial
+		if changed {
+			raw, err := json.Marshal(latest)
+			if err != nil {
+				return
+			}
+			if _, err := fmt.Fprintf(w, "event: partial\ndata: %s\n\n", raw); err != nil {
+				return
+			}
+			partial = latest.Revision
+		}
+		if len(events) > 0 || changed {
+			if err := rc.Flush(); err != nil {
+				return
+			}
+		}
+		if len(events) == 128 {
+			continue
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-tick.C:
+		case <-keep.C:
+			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+				return
+			}
+			if err := rc.Flush(); err != nil {
+				return
+			}
+		}
+	}
+}
