@@ -3,7 +3,7 @@ import test from 'node:test';
 import stripAnsi from 'strip-ansi';
 import stringWidth from 'string-width';
 import {expandExtensionCommand, matchCommands} from '../dist/commands.js';
-import {composerBoxRows, layoutComposer} from '../dist/forms.js';
+import {composerBoxRows, composerCursorPosition, layoutComposer} from '../dist/forms.js';
 import {renderMarkdown, renderStreamingMarkdown, stableMarkdownBoundary} from '../dist/markdown.js';
 import {anchorAt, blockAtViewportRow, buildTranscript, describeTool, renderLiveReply, renderTranscript, renderTranscriptLine, transcriptTop} from '../dist/transcript.js';
 
@@ -236,6 +236,17 @@ test('multi-line composer layout tracks cursor rows and bounds box height', () =
   assert.equal(layout.rows.filter(r => r.hasCursor).length, 1);
   assert.equal(composerBoxRows('单行消息', 60), 3);
   assert.equal(composerBoxRows('a\nb\nc\nd\ne', 60), 6);
+});
+
+test('terminal caret uses display columns and follows the visible row after wrapping', () => {
+  const mixed = layoutComposer('中a🙂文', 3, 20);
+  assert.deepEqual(composerCursorPosition(mixed.rows, 20, 3, true), {x: 10, y: 21});
+
+  const wrapped = layoutComposer('甲乙丙丁', 3, 7, 2);
+  assert.deepEqual(composerCursorPosition(wrapped.rows, 19, 4, true), {x: 5, y: 21});
+
+  const scrolled = layoutComposer('甲\n乙\n丙', 5, 20, 1);
+  assert.deepEqual(composerCursorPosition(scrolled.rows, 20, 3, true), {x: 7, y: 21});
 });
 
 test('a single successful command stays on one row at several terminal widths', () => {

@@ -1,5 +1,5 @@
 import React, {useState} from 'react';
-import {Box, Text, type Key} from 'ink';
+import {Box, Text, useCursor, type Key} from 'ink';
 import stringWidth from 'string-width';
 import {clean} from './api.js';
 import {commands} from './commands.js';
@@ -143,7 +143,29 @@ export function composerBoxRows(text: string, width: number): number {
 export type Draft = {text: string; position: number};
 export const commandMenuLimit = 5;
 
-export function Composer({submit, shortcuts, unsent, draft, change, menu, menuIndex, onMenuIndex, dismiss, fileMenu = [], fileMenuIndex = 0, onFileMenuIndex, onPickFile, dismissFileMenu, width, height, menuRows, focused}: {
+const composerPrompt = '› ';
+
+export function composerCursorPosition(rows: VisualRow[], startRow: number, height: number, hasFooter: boolean) {
+  const line = rows.findIndex(row => row.hasCursor);
+  if (line < 0) return undefined;
+
+  const bordered = height >= 3;
+  const last = rows.at(-1)!;
+  const lastRowHasText = rows.length === height &&
+    (rows.length === 1 || Boolean((last.before + (last.cursor ?? '') + last.after).trimEnd()));
+  // Ink 6.8 moves one line too far up when a fullscreen frame has no trailing newline.
+  const inkRowAdjustment = hasFooter || bordered || lastRowHasText ? 1 : 0;
+  return {
+    x: 1 + (bordered ? 2 : 0) + stringWidth(composerPrompt + rows[line].before),
+    y: startRow - 1 + (bordered ? 1 : 0) + line + inkRowAdjustment,
+  };
+}
+
+export function Composer({
+  submit, shortcuts, unsent, draft, change, menu, menuIndex, onMenuIndex, dismiss,
+  fileMenu = [], fileMenuIndex = 0, onFileMenuIndex, onPickFile, dismissFileMenu,
+  width, height, startRow, hasFooter, menuRows, focused,
+}: {
   submit(input: string): Promise<boolean>;
   shortcuts(input: string, key: Key): boolean;
   unsent: string;
@@ -160,10 +182,13 @@ export function Composer({submit, shortcuts, unsent, draft, change, menu, menuIn
   dismissFileMenu?(): void;
   width: number;
   height: number;
+  startRow: number;
+  hasFooter: boolean;
   menuRows: number;
   focused: boolean;
 }) {
   const [waiting, setWaiting] = useState(false);
+  const {setCursorPosition} = useCursor();
   const {text: value, position} = draft;
   const index = Math.min(menuIndex, Math.max(0, menu.length - 1));
   const first = menuWindowStart(index, menuRows);
@@ -229,9 +254,12 @@ export function Composer({submit, shortcuts, unsent, draft, change, menu, menuIn
     else if (caret !== position) change({text: value, position: caret});
   });
 
-  if (height === 0) return null;
   const bordered = height >= 3;
-  const {rows} = layoutComposer(value, position, width - (bordered ? 6 : 2), height - (bordered ? 2 : 0));
+  const rows = height > 0
+    ? layoutComposer(value, position, width - (bordered ? 6 : 2), height - (bordered ? 2 : 0)).rows
+    : [];
+  setCursorPosition(focused ? composerCursorPosition(rows, startRow, height, hasFooter) : undefined);
+  if (height === 0) return null;
   const borderColor = focused ? palette.accent : palette.divider;
   const promptColor = focused ? palette.accentBright : palette.muted;
   const placeholder = !value && focused;
@@ -252,11 +280,11 @@ export function Composer({submit, shortcuts, unsent, draft, change, menu, menuIn
     <Box flexDirection="column" height={height} borderStyle={bordered ? 'round' : undefined}
       borderColor={borderColor} paddingX={bordered ? 1 : 0}>
       {rows.map((row, idx) => <Box key={idx}>
-        <Text color={promptColor}>{idx === 0 ? '› ' : '  '}</Text>
+        <Text color={promptColor}>{idx === 0 ? composerPrompt : '  '}</Text>
         {row.hasCursor
           ? <Text wrap="truncate-end">
               {row.before}
-              <Text inverse>{row.cursor}</Text>
+              {row.cursor}
               {row.after}
               {placeholder && <Text color={palette.muted}>输入任务，@ 引用文件或图片，/ 查看命令…</Text>}
             </Text>

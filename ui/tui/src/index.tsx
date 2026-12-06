@@ -1326,7 +1326,8 @@ function App() {
         }
       }}
       dismissFileMenu={() => setDismissedFileToken(atTokenKey)}
-      width={width} height={layout.composer.height} menuRows={layout.menu.height} focused={!focused}/>
+      width={width} height={layout.composer.height} startRow={layout.composer.start}
+      hasFooter={layout.footerRows > 0} menuRows={layout.menu.height} focused={!focused}/>
     {layout.footerRows > 0 && <HintBar items={footerItems}/>}
   </Box>;
 }
