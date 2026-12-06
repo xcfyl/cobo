@@ -1,0 +1,200 @@
+package sqlite
+
+import (
+	"cobo.local/agent/internal/agent"
+	"cobo.local/agent/internal/app"
+	"database/sql"
+	"encoding/json"
+	"errors"
+)
+
+func (s *Store) CompactionState(sessionID string) (app.Run, agent.Checkpoint, []agent.Entry, error) {
+	var latest app.Run
+	var cp agent.Checkpoint
+	var history []agent.Entry
+	err := s.tx(func(tx *sql.Tx) error {
+		if _, err := readSession(tx.QueryRow("SELECT "+sessionColumns+" FROM sessions WHERE id=?", sessionID)); err != nil {
+			return err
+		}
+		var active int
+		if err := tx.QueryRow("SELECT count(*) FROM runs WHERE session=? AND state IN ('queued','running','waiting')", sessionID).Scan(&active); err != nil {
+			return err
+		}
+		if active > 0 {
+			return app.ErrConflict
+		}
+		var err error
+		latest, err = readRun(tx.QueryRow("SELECT "+runColumns+" FROM runs WHERE session=? ORDER BY rowid DESC LIMIT 1", sessionID))
+		if err != nil {
+			if errors.Is(err, app.ErrNotFound) {
+				return app.InputError("no conversation history to compact")
+			}
+			return err
+		}
+		err = tx.QueryRow("SELECT through_seq,summary,focus FROM checkpoints WHERE session=?", sessionID).
+			Scan(&cp.Through, &cp.Summary, &cp.Focus)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		history, err = list(tx, "SELECT seq,body FROM messages WHERE session=? AND seq>? ORDER BY seq", readEntry, sessionID, cp.Through)
+		return err
+	})
+	return latest, cp, history, err
+}
+
+func (s *Store) CompactSession(sessionID string, r app.Run, cp agent.Checkpoint, stats agent.CompactStats) (app.Compaction, error) {
+	var out app.Compaction
+	err := s.tx(func(tx *sql.Tx) error {
+		var active int
+		if err := tx.QueryRow("SELECT count(*) FROM runs WHERE session=? AND state IN ('queued','running','waiting')", sessionID).Scan(&active); err != nil {
+			return err
+		}
+		if active > 0 {
+			return app.ErrConflict
+		}
+		var currentThrough int64
+		err := tx.QueryRow("SELECT through_seq FROM checkpoints WHERE session=?", sessionID).Scan(&currentThrough)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if currentThrough >= cp.Through {
+			return app.ErrConflict
+		}
+		if _, err := tx.Exec(
+			"INSERT INTO checkpoints(session,through_seq,summary,focus) VALUES(?,?,?,?) ON CONFLICT(session) DO UPDATE SET through_seq=excluded.through_seq,summary=excluded.summary,focus=excluded.focus",
+			sessionID, cp.Through, cp.Summary, cp.Focus,
+		); err != nil {
+			return err
+		}
+		payload := map[string]any{"through": cp.Through}
+		if stats.Reason != "" {
+			payload["reason"] = stats.Reason
+		}
+		if stats.Estimate > 0 {
+			payload["estimate"] = stats.Estimate
+		}
+		if stats.Budget > 0 {
+			payload["budget"] = stats.Budget
+		}
+		data, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		res, err := tx.Exec("INSERT INTO events(session,run,type,data) VALUES(?,?,?,?)", sessionID, r.ID, "context.compacted", string(data))
+		if err != nil {
+			return err
+		}
+		eventID, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		st := stats
+		out = app.Compaction{
+			Event:   eventID,
+			RunID:   r.ID,
+			Through: cp.Through,
+			Stats:   &st,
+		}
+		return nil
+	})
+	return out, err
+}
+
+func (s *Store) ForkSession(sourceSessionID string, throughSeq int64, title string) (app.Session, error) {
+	var forked app.Session
+	err := s.tx(func(tx *sql.Tx) error {
+		source, err := readSession(tx.QueryRow("SELECT "+sessionColumns+" FROM sessions WHERE id=?", sourceSessionID))
+		if err != nil {
+			return err
+		}
+		allMsgs, err := list(tx, "SELECT seq,body FROM messages WHERE session=? ORDER BY seq", readEntry, sourceSessionID)
+		if err != nil {
+			return err
+		}
+		if len(allMsgs) == 0 {
+			return app.InputError("cannot fork a session with no messages")
+		}
+		cutIdx := len(allMsgs) - 1
+		if throughSeq > 0 {
+			cutIdx = -1
+			for i, entry := range allMsgs {
+				if entry.Seq == throughSeq {
+					cutIdx = i
+					break
+				}
+			}
+			if cutIdx < 0 {
+				return app.InputError("message sequence not found in session")
+			}
+		}
+		// Keep assistant(tool_calls) paired with all immediately following tool messages.
+		endIdx := cutIdx
+		if allMsgs[endIdx].Role == "assistant" && len(allMsgs[endIdx].Calls) > 0 {
+			for endIdx+1 < len(allMsgs) && allMsgs[endIdx+1].Role == "tool" {
+				endIdx++
+			}
+		} else if allMsgs[endIdx].Role == "tool" {
+			for endIdx+1 < len(allMsgs) && allMsgs[endIdx+1].Role == "tool" {
+				endIdx++
+			}
+		}
+		copied := allMsgs[:endIdx+1]
+		effectiveThrough := copied[len(copied)-1].Seq
+
+		if title == "" {
+			title = source.Title + " (fork)"
+			if len(title) > 200 {
+				title = title[:200]
+			}
+		}
+		newID := agent.ID()
+		if _, err := tx.Exec(
+			"INSERT INTO sessions(id,title,workspace,profile,mode,archived,parent_id,fork_seq,worktree_repo,worktree_branch) VALUES(?,?,?,?,?,0,?,?,'','')",
+			newID, title, source.Workspace, source.ProfileID, source.Mode, source.ID, effectiveThrough,
+		); err != nil {
+			return err
+		}
+		seedRun := app.Run{
+			ID:        "fork_" + agent.ID(),
+			SessionID: newID,
+			State:     "completed",
+			Provider:  "fork",
+			Model:     "fork",
+		}
+		if _, err := tx.Exec(
+			"INSERT INTO runs(id,session,submission,state,provider,model,snapshot,credential,started,finished) VALUES(?,?,?,?,?,?,'{}','',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+			seedRun.ID, newID, "fork", seedRun.State, seedRun.Provider, seedRun.Model,
+		); err != nil {
+			return err
+		}
+		var cp agent.Checkpoint
+		cpErr := tx.QueryRow("SELECT through_seq,summary,focus FROM checkpoints WHERE session=?", sourceSessionID).
+			Scan(&cp.Through, &cp.Summary, &cp.Focus)
+		if cpErr != nil && !errors.Is(cpErr, sql.ErrNoRows) {
+			return cpErr
+		}
+		hasCP := cpErr == nil && cp.Through > 0 && cp.Through <= effectiveThrough
+
+		var mappedCPThrough int64
+		for _, entry := range copied {
+			newSeq, err := appendMessage(tx, seedRun, entry.Message)
+			if err != nil {
+				return err
+			}
+			if hasCP && entry.Seq <= cp.Through {
+				mappedCPThrough = newSeq
+			}
+		}
+		if hasCP && mappedCPThrough > 0 {
+			if _, err := tx.Exec(
+				"INSERT INTO checkpoints(session,through_seq,summary,focus) VALUES(?,?,?,?)",
+				newID, mappedCPThrough, cp.Summary, cp.Focus,
+			); err != nil {
+				return err
+			}
+		}
+		forked, err = readSession(tx.QueryRow("SELECT "+sessionColumns+" FROM sessions WHERE id=?", newID))
+		return err
+	})
+	return forked, err
+}

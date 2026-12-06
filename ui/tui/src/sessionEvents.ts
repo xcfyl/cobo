@@ -173,7 +173,7 @@ export function formatUndoSummary(result: UndoResult): string {
   if (result.removed.length > 0) parts.push(`移除 ${result.removed.length} 个文件`);
   const files = [...result.restored, ...result.removed].slice(0, 4).map(clean).join(', ');
   const extra = result.restored.length + result.removed.length > 4 ? '…' : '';
-  if (parts.length === 0) return '工作区已是快照状态，无需恢复文件。';
+  if (parts.length === 0) return '回滚未恢复或移除文件。';
   return `已回滚：${parts.join('，')}${files ? `（${files}${extra}）` : ''}`;
 }
 

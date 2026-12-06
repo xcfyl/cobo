@@ -3,18 +3,20 @@ import {Box, Text, render, useApp, useStdout, type Key} from 'ink';
 import {randomUUID} from 'node:crypto';
 import stringWidth from 'string-width';
 import wrapAnsi from 'wrap-ansi';
-import {ApiError, api, clean, stream, type Approval, type ApprovalScope, type Compaction, type ExtensionCommand, type ExtensionInfo, type MCP, type MCPServerStatus, type Profile, type Profiles, type Probe, type Run, type Session, type SessionMode, type Snapshot, type ToolLog, type ToolOutput, type ToolPolicy, type UndoResult} from './api.js';
+import {ApiError, api, clean, type Approval, type ApprovalScope, type Compaction, type ExtensionCommand, type ExtensionInfo, type MCP, type MCPServerStatus, type Profile, type Profiles, type Probe, type Run, type Session, type SessionMode, type Snapshot, type ToolLog, type ToolPolicy, type UndoResult} from './api.js';
 import {activeAtQuery, applyAtCompletion, extractImageAttachments, fuzzyMatchFiles} from './atFiles.js';
 import {expandExtensionCommand, matchCommands} from './commands.js';
+import {containsRow, conversationLayout, menuWindowStart} from './conversationLayout.js';
 import {styleDiffLine} from './diff.js';
 import {Composer, Form, commandMenuLimit, composerBoxRows, type Draft, type Field} from './forms.js';
 import {enableMouseTracking, useMouse, useSafeInput} from './mouse.js';
 import {blankProvider, providerPresets} from './providerPresets.js';
-import {activeRun, activeSubagent, applyOpenLog, applySessionEvent, executionModes, formatApprovalPreview, formatUndoSummary, formatUsageBadge, hydrateOpenLog, modeLabel, nextMode, pendingApproval, type OpenLog} from './sessionEvents.js';
+import {activeRun, activeSubagent, executionModes, formatApprovalPreview, formatUndoSummary, formatUsageBadge, hydrateOpenLog, modeLabel, nextMode, pendingApproval} from './sessionEvents.js';
 import {palette, spinnerFrame} from './theme.js';
-import {anchorAt, blockAtViewportRow, buildTranscript, renderLiveReply, renderTranscript, transcriptTop, type ReasoningBlock, type ToolBlock, type ToolCall, type TranscriptAnchor} from './transcript.js';
-import {Welcome, welcomeRows} from './welcome.js';
+import {anchorAt, blockAtViewportRow, buildTranscript, renderLiveReply, renderTranscript, renderTranscriptLine, transcriptTop, type ReasoningBlock, type ToolBlock, type ToolCall, type TranscriptAnchor} from './transcript.js';
+import {ConversationHeading, markRows, showMark, Welcome, welcomeRows} from './welcome.js';
 import {shortenPath} from './welcomeInfo.js';
+import {useSessionStream} from './useSessionStream.js';
 
 type Screen = 'home' | 'create' | 'rename' | 'task' | 'providers' | 'presets' | 'profile' | 'choose' | 'mcp' | 'mcpList' | 'extensions' | 'policy' | 'mode' | 'diff';
 type ModelScreen = 'providers' | 'choose';
@@ -66,7 +68,7 @@ function App() {
   const [providers, setProviders] = useState<Profiles>();
   const [providersReady, setProvidersReady] = useState(false);
   const [sessionId, setSessionId] = useState('');
-  const [snapshot, setSnapshot] = useState<Snapshot>();
+  const {snapshot, setSnapshot, connection, setConnection, openLogs, setOpenLogs} = useSessionStream(sessionId);
   const [draftProfileId, setDraftProfileId] = useState('');
   const [draftMode, setDraftMode] = useState<SessionMode>('workspace-write');
   const [unsent, setUnsent] = useState('');
@@ -81,7 +83,6 @@ function App() {
   const [policy, setPolicy] = useState<ToolPolicy>({});
   const [detail, setDetail] = useState('');
   const [notice, setNotice] = useState('');
-  const [connection, setConnection] = useState('');
   const [offset, setOffset] = useState(0);
   const [size, setSize] = useState({rows: stdout.rows || 28, columns: stdout.columns || 80});
   const rows = Math.max(4, size.rows - 6);
@@ -99,7 +100,6 @@ function App() {
   const [anchor, setAnchor] = useState<TranscriptAnchor>();
   const [focus, setFocus] = useState<string>();
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
-  const [openLogs, setOpenLogs] = useState<ReadonlyMap<string, OpenLog>>(() => new Map());
   const [models, setModels] = useState<string[]>([]);
   const [nextModel, setNextModel] = useState(0);
   const [menuIndex, setMenuIndex] = useState(0);
@@ -146,7 +146,7 @@ function App() {
   }
   function openSession(id: string) {
     if (id !== sessionId) {
-      setSnapshot(undefined); setSessionId(id); setUnsent('');
+      setSnapshot(undefined); setConnection(''); setSessionId(id); setUnsent('');
       setDraft({text: '', position: 0}); setDismissedMenu(undefined);
       setDismissedFileToken(undefined); setPendingImages([]);
       setAnchor(undefined); setFocus(undefined); setExpanded(new Set());
@@ -169,39 +169,6 @@ function App() {
       .finally(() => { if (!stop.signal.aborted) setProvidersReady(true); });
     return () => stop.abort();
   }, []);
-  useEffect(() => {
-    if (!sessionId) return;
-    const stop = new AbortController();
-    const id = sessionId;
-    let retry: ReturnType<typeof setTimeout> | undefined;
-    async function connect() {
-      try {
-        const initial = await api<Snapshot>('/sessions/' + id, 'GET', undefined, stop.signal);
-        if (stop.signal.aborted) return;
-        setOpenLogs(new Map()); setSnapshot(initial); setConnection('');
-        await stream(id, initial.after, stop.signal, event => {
-          if (stop.signal.aborted) return;
-          setSnapshot(current => current?.session.id === id ? applySessionEvent(current, event) : current);
-          if (event.type === 'tool.output') {
-            const output = event.data as ToolOutput;
-            setOpenLogs(current => {
-              const open = current.get(output.callId);
-              return open ? new Map(current).set(output.callId, applyOpenLog(open, event.id, output)) : current;
-            });
-          }
-        }, partial => {
-          if (!stop.signal.aborted) setSnapshot(current => current && partial.revision >= current.partial.revision
-            ? {...current, partial} : current);
-        });
-      } catch (e) {
-        if (!stop.signal.aborted) setConnection(clean(String((e as Error).message ?? e)));
-      } finally {
-        if (!stop.signal.aborted) retry = setTimeout(() => void connect(), 1000);
-      }
-    }
-    void connect();
-    return () => {stop.abort(); clearTimeout(retry);};
-  }, [sessionId]);
 
   function addProvider(from: ModelScreen | 'task') {
     setProfileReturn(from);
@@ -372,12 +339,11 @@ function App() {
   const extensionCommands = useMemo<ExtensionCommand[]>(() =>
     extensions.filter(e => e.enabled).flatMap(e => e.commands ?? []), [extensions]);
 
-  const history = useMemo(() => renderTranscript(blocks, width, expanded, focus, openLogs, tick), [blocks, width, expanded, focus, openLogs, tick]);
+  const history = useMemo(() => renderTranscript(blocks, width, expanded, focus, openLogs), [blocks, width, expanded, focus, openLogs]);
   const visibleDetails = useMemo(() => [...new Set(history.filter(row => row.interactive).map(row => row.block))], [history]);
   const focused = focus && visibleDetails.includes(focus) ? focus : undefined;
   const menu = !focused && draft.text !== dismissedMenu ? matchCommands(draft.text, extensionCommands) : [];
   const activeMenuIndex = Math.min(menuIndex, Math.max(0, menu.length - 1));
-  const menuFirst = Math.max(0, activeMenuIndex - commandMenuLimit + 1);
   const atMatch = useMemo(() => !focused && menu.length === 0 ? activeAtQuery(draft.text, draft.position) : undefined, [focused, menu.length, draft.text, draft.position]);
   const atTokenKey = atMatch ? `${atMatch.start}:${atMatch.query}` : undefined;
   const fileMenu = useMemo(() => {
@@ -385,37 +351,40 @@ function App() {
     return fuzzyMatchFiles(workspaceFiles, atMatch.query, commandMenuLimit);
   }, [atMatch, atTokenKey, dismissedFileToken, workspaceFiles]);
   const activeFileIndex = Math.min(fileMenuIndex, Math.max(0, fileMenu.length - 1));
-  const fileMenuFirst = Math.max(0, activeFileIndex - commandMenuLimit + 1);
   const live = useMemo(() => (snapshot?.partial.text || snapshot?.partial.reasoning)
-    ? renderLiveReply(snapshot.partial.runId ?? '', snapshot.partial.text ?? '', snapshot.partial.reasoning ?? '', width, tick) : [], [snapshot?.partial, width, tick]);
+    ? renderLiveReply(snapshot.partial.runId ?? '', snapshot.partial.text ?? '', snapshot.partial.reasoning ?? '', width) : [], [snapshot?.partial, width]);
   const transcript = useMemo(() => [...history, ...live], [history, live]);
   const setupRequired = !!providers && profileOptions.length === 0;
   const emptySession = !!sessionId && !!snapshot && snapshot.session.id === sessionId &&
     snapshot.messages.length === 0 && snapshot.runs.length === 0;
-  const welcome = size.rows >= 14 && (!sessionId || emptySession);
-  const welcomeProfile = useMemo(() => {
+  const wantsWelcome = !sessionId || emptySession;
+  const activeProfile = useMemo(() => {
     if (!providers) return undefined;
-    const preferred = (emptySession ? snapshot?.session.profileId : '') || draftProfileId || providers.defaultId;
+    const preferred = snapshot?.session.profileId || draftProfileId || providers.defaultId;
     return providers.profiles.find(item => item.id === preferred) ??
       providers.profiles.find(item => item.id === providers.defaultId);
-  }, [providers, emptySession, snapshot?.session.profileId, draftProfileId]);
+  }, [providers, snapshot?.session.profileId, draftProfileId]);
+  const usageBadge = useMemo(() => formatUsageBadge(snapshot, activeProfile?.context ?? 0), [snapshot, activeProfile?.context]);
 
-  const topChromeRows = (welcome ? welcomeRows(width) : 2) +
-    (setupRequired && !welcome ? 2 : 0) +
-    (connection ? 1 : 0);
   const approval = useMemo(() => pendingApproval(snapshot), [snapshot]);
   const approvalPreview = useMemo(() => approval ? formatApprovalPreview(approval, width) : [], [approval, width]);
-  const approvalRows = approval ? 2 + approvalPreview.length : 0;
   const runningSubagent = useMemo(() => activeSubagent(snapshot), [snapshot]);
-  const subagentRows = runningSubagent ? 1 : 0;
-  const menuRows = menu.length > 0 ? Math.min(menu.length, commandMenuLimit) : Math.min(fileMenu.length, commandMenuLimit);
-  const attachRows = pendingImages.length > 0 ? 1 : 0;
-  const composerRows = composerBoxRows(draft.text, width);
-  const bottomChromeRows = approvalRows + subagentRows + (notice ? 1 : 0) + (unsent ? 1 : 0) + attachRows + menuRows + composerRows + 1;
-  const transcriptHeight = Math.max(0, size.rows - topChromeRows - bottomChromeRows);
-  const transcriptStartRow = 1 + topChromeRows;
-  const menuStartRow = transcriptStartRow + transcriptHeight + approvalRows + subagentRows + (notice ? 1 : 0) + (unsent ? 1 : 0) + attachRows;
-  const composerStartRow = menuStartRow + menuRows;
+  const composerRows = useMemo(() => composerBoxRows(draft.text, width), [draft.text, width]);
+  const layout = conversationLayout({
+    rows: size.rows,
+    expandedHeaderRows: wantsWelcome ? welcomeRows : showMark(width) ? markRows + 2 : 0,
+    wantsWelcome,
+    setupRequired,
+    connectionRows: connection ? 1 : 0,
+    approvalRows: approval ? 2 + approvalPreview.length : 0,
+    subagentRows: runningSubagent ? 1 : 0,
+    menuRows: Math.min(menu.length || fileMenu.length, commandMenuLimit),
+    noticeRows: notice ? 1 : 0,
+    unsentRows: unsent ? 1 : 0,
+    attachmentRows: pendingImages.length > 0 ? 1 : 0,
+    composerRows,
+  });
+  const transcriptHeight = layout.transcript.height;
 
   const pageStep = Math.max(1, transcriptHeight - 2);
   const top = transcriptTop(transcript, transcriptHeight, anchor);
@@ -431,7 +400,7 @@ function App() {
     if (parentId && !expanded.has(parentId)) {
       const opened = new Set(expanded).add(parentId);
       setExpanded(opened);
-      rows = renderTranscript(blocks, width, opened, id, openLogs, tick);
+      rows = renderTranscript(blocks, width, opened, id, openLogs);
     }
     const line = rows.findIndex(row => row.block === id);
     if (line >= 0) setAnchor(anchorAt(rows, Math.max(0, line - 2)));
@@ -623,14 +592,15 @@ function App() {
     onClick(click) {
       if (click.button !== 'left') return;
       if (screen === 'task') {
-        if (click.row >= transcriptStartRow && click.row < transcriptStartRow + transcriptHeight) {
-          const hit = blockAtViewportRow(transcript, top, click.row - transcriptStartRow);
+        if (containsRow(layout.transcript, click.row)) {
+          const hit = blockAtViewportRow(transcript, top, click.row - layout.transcript.start);
           if (hit) toggleBlock(hit, Boolean(focused));
           return;
         }
-        if (menuRows > 0 && click.row >= menuStartRow && click.row < menuStartRow + menuRows) {
+        if (containsRow(layout.menu, click.row)) {
+          const row = click.row - layout.menu.start;
           if (menu.length > 0) {
-            const item = menu[menuFirst + (click.row - menuStartRow)];
+            const item = menu[menuWindowStart(activeMenuIndex, layout.menu.height) + row];
             if (item) {
               void sendTask(item.name).then(ok => {
                 if (ok) {
@@ -640,7 +610,7 @@ function App() {
               });
             }
           } else if (atMatch && fileMenu.length > 0) {
-            const picked = fileMenu[fileMenuFirst + (click.row - menuStartRow)];
+            const picked = fileMenu[menuWindowStart(activeFileIndex, layout.menu.height) + row];
             if (picked) {
               setDraft(applyAtCompletion(draft, atMatch, picked));
               setFileMenuIndex(0);
@@ -648,11 +618,11 @@ function App() {
           }
           return;
         }
-        if (click.row >= composerStartRow && click.row < composerStartRow + composerRows && focused) {
+        if (containsRow(layout.composer, click.row) && focused) {
           setFocus(undefined);
           return;
         }
-        if (!welcome && anchor && click.row === 2 && click.col > Math.max(1, width - 26)) {
+        if (anchor && click.row === layout.dividerRow && click.col > Math.max(1, width - 26)) {
           setAnchor(undefined);
         }
         return;
@@ -935,7 +905,7 @@ function App() {
       return true;
     }
     if (key.pageUp || (key.ctrl && input === 'u')) {moveViewport(-pageStep); return true;}
-    if (key.pageDown || (key.ctrl && input === 'd')) {moveViewport(pageStep); return true;}
+    if (key.pageDown) {moveViewport(pageStep); return true;}
     if (key.end && (anchor || !draft.text || focused)) {setAnchor(undefined); return true;}
     if (key.home) {moveViewport(-transcript.length); return true;}
     if ((key.upArrow || key.downArrow) && !focused) {moveViewport(key.upArrow ? -1 : 1); return true;}
@@ -1262,22 +1232,14 @@ function App() {
   const activeTitle = clean(snapshot?.session.title ?? (sessionId ? '正在打开会话…' : '新对话'));
   const activeWorkspace = shortenPath(snapshot?.session.workspace ?? process.cwd());
   const activeMode = snapshot?.session.mode ?? draftMode;
-  const modeColor = activeMode === 'read-only' ? palette.accentBright : activeMode === 'full-access' ? palette.danger : palette.muted;
   const statusColor = busy ? palette.warning : last?.error ? palette.danger : palette.success;
   const statusGlyph = busy ? spinnerFrame(tick) : last?.error ? '✕' : last ? '✓' : '●';
   const phaseText = last?.state === 'running' && snapshot?.partial.phase
     ? `${phases[snapshot.partial.phase] ?? states[last.state]}${snapshot.partial.phase === 'retrying' && snapshot.partial.attempt ? ' #' + snapshot.partial.attempt : ''}`
     : last ? (states[last.state] ?? last.state) : '';
-  const activeProfile = useMemo(() => {
-    if (!providers) return undefined;
-    const preferred = snapshot?.session.profileId || draftProfileId || providers.defaultId;
-    return providers.profiles.find(item => item.id === preferred) ??
-      providers.profiles.find(item => item.id === providers.defaultId);
-  }, [providers, snapshot?.session.profileId, draftProfileId]);
-  const usageBadge = useMemo(() => formatUsageBadge(snapshot, activeProfile?.context ?? 0), [snapshot, activeProfile?.context]);
   const statusSummary = last
     ? `${statusGlyph} ${phaseText} · ${clean(last.model)}${usageBadge ? ' · ' + usageBadge : ''}${spent ? ' · ' + spent : ''}${last.error ? ' · ' + clean(last.error) : ''}`
-    : (welcomeProfile ? `${clean(welcomeProfile.model)}` : '');
+    : (activeProfile ? clean(activeProfile.model) : '');
   const scrollBadge = anchor && transcript.length > transcriptHeight
     ? ` ↑ ${Math.round(((top + transcriptHeight) / Math.max(1, transcript.length)) * 100)}% · End 回到最新 `
     : '';
@@ -1303,57 +1265,45 @@ function App() {
         ];
 
   return <Box flexDirection="column" height={size.rows} paddingX={1}>
-    {welcome
-      ? <Welcome profile={welcomeProfile} providers={providers} providersReady={providersReady}
+    {layout.welcome
+      ? <Welcome profile={activeProfile} providers={providers} providersReady={providersReady}
           workspace={snapshot?.session.id === sessionId ? snapshot.session.workspace : process.cwd()} width={width}/>
-      : <>
-        <Box height={1} justifyContent="space-between">
-          <Box flexShrink={1}>
-            <Text wrap="truncate-end">
-              <Text bold color={palette.brand}>Cobo</Text>
-              <Text color={modeColor}> [{modeLabel(activeMode)}]</Text>
-              {snapshot?.session.worktreeBranch && <Text color={palette.accent}> [wt:{clean(snapshot.session.worktreeBranch)}]</Text>}
-              {snapshot?.session.parentId && <Text color={palette.muted}> [fork]</Text>}
-              <Text color={palette.secondary}> · {activeTitle}</Text>
-              <Text color={palette.muted}>  {activeWorkspace}</Text>
-            </Text>
-          </Box>
-          {statusSummary && <Box flexShrink={0} marginLeft={1}>
-            <Text wrap="truncate-end" color={last ? statusColor : palette.muted}>{statusSummary}</Text>
-          </Box>}
-        </Box>
-        <Box height={1}>
+      : layout.headerRows > 0 && <>
+        <ConversationHeading height={layout.headerRows - (layout.dividerRow ? 1 : 0)}
+          logo={layout.expandedHeader} mode={activeMode} session={snapshot?.session}
+          title={activeTitle} workspace={activeWorkspace} status={statusSummary} statusColor={last ? statusColor : palette.muted}/>
+        {layout.dividerRow && <Box height={1}>
           <Text wrap="truncate-end">
             <Text color={palette.divider}>{'─'.repeat(dividerDashCount)}</Text>
             {scrollBadge && <Text color={palette.accentBright}>{scrollBadge}</Text>}
           </Text>
-        </Box>
+        </Box>}
       </>}
-    {setupRequired && !welcome && <Box flexDirection="column" height={2}>
-      <Text bold color={palette.warning}>Setup Required</Text>
+    {layout.setupRows > 0 && <Box flexDirection="column" height={layout.setupRows}>
+      {layout.setupRows > 1 && <Text bold color={palette.warning}>Setup Required</Text>}
       <Text wrap="truncate-end">输入 <Text color={palette.accent}>/setup</Text> 添加第一个模型提供商。</Text>
     </Box>}
-    {connection && <Box height={1}><Text wrap="truncate-end" color={palette.warning}>尝试重连 · {connection}</Text></Box>}
+    {layout.connectionRows > 0 && <Box height={1}><Text wrap="truncate-end" color={palette.warning}>尝试重连 · {connection}</Text></Box>}
     <Box flexDirection="column" height={transcriptHeight} overflow="hidden">
-      {transcript.slice(top, top + transcriptHeight).map(row => <Text key={row.block + ':' + row.line} wrap="truncate-end">{row.text || ' '}</Text>)}
+      {transcript.slice(top, top + transcriptHeight).map(row => <Text key={row.block + ':' + row.line} wrap="truncate-end">{renderTranscriptLine(row, tick) || ' '}</Text>)}
     </Box>
-    {approval && <Box flexDirection="column" height={approvalRows}>
+    {approval && layout.approvalRows > 0 && <Box flexDirection="column" height={layout.approvalRows}>
       <Text bold color={palette.warning} wrap="truncate-end">◌ 待批准 · {clean(approval.tool)}{approval.reason ? ' · ' + clean(approval.reason) : ''}</Text>
-      {approvalPreview.map((line, i) => <Text key={i} wrap="truncate-end">{line || ' '}</Text>)}
-      <Text color={palette.muted} wrap="truncate-end">
+      {approvalPreview.slice(0, Math.max(0, layout.approvalRows - 2)).map((line, i) => <Text key={i} wrap="truncate-end">{line || ' '}</Text>)}
+      {layout.approvalRows > 1 && <Text color={palette.muted} wrap="truncate-end">
         Ctrl+Y 仅本次 · Ctrl+S 本会话允许{approval.suggestedRule ? ' (' + clean(approval.suggestedRule) + ')' : ''} · Ctrl+A 永久允许 · Ctrl+N 拒绝
-      </Text>
+      </Text>}
     </Box>}
-    {runningSubagent && <Box height={1}>
+    {runningSubagent && layout.subagentRows > 0 && <Box height={1}>
       <Text color={palette.accentBright} wrap="truncate-end">
         {spinnerFrame(tick)} 子 Agent [{clean(runningSubagent.role)}] · {clean(runningSubagent.model)}
         {runningSubagent.turn ? ` · Turn ${runningSubagent.turn}` : ''}
         {runningSubagent.detail ? ' · ' + clean(runningSubagent.detail) : ''}
       </Text>
     </Box>}
-    {notice && <Box height={1}><Text color={palette.warning} wrap="truncate-end">{notice}</Text></Box>}
-    {unsent && <Box height={1}><Text color={palette.muted} wrap="truncate-end">↑ 取回未发送的消息</Text></Box>}
-    {pendingImages.length > 0 && <Box height={1}>
+    {layout.noticeRows > 0 && <Box height={1}><Text color={palette.warning} wrap="truncate-end">{notice}</Text></Box>}
+    {layout.unsentRows > 0 && <Box height={1}><Text color={palette.muted} wrap="truncate-end">↑ 取回未发送的消息</Text></Box>}
+    {layout.attachmentRows > 0 && <Box height={1}>
       <Text color={palette.accentBright} wrap="truncate-end">
         附件：{pendingImages.map(clean).join(' · ')} <Text color={palette.muted}>（Ctrl+K 清空）</Text>
       </Text>
@@ -1376,8 +1326,8 @@ function App() {
         }
       }}
       dismissFileMenu={() => setDismissedFileToken(atTokenKey)}
-      width={width} focused={!focused}/>
-    <HintBar items={footerItems}/>
+      width={width} height={layout.composer.height} menuRows={layout.menu.height} focused={!focused}/>
+    {layout.footerRows > 0 && <HintBar items={footerItems}/>}
   </Box>;
 }
 

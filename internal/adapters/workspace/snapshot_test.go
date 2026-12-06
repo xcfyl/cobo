@@ -1,12 +1,86 @@
 package workspace
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 )
+
+func TestSnapshotLeavesOversizedFilesInPlace(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "large.bin")
+	data := make([]byte, maxSnapshotFileBytes+1)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	blobs := memBlobs{}
+	snapshot, err := CaptureSnapshot(dir, "", blobs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{path, filepath.Join(dir, "moved.bin")} {
+		if name != path {
+			if err := os.Rename(path, name); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, removed, err := RestoreSnapshot(dir, snapshot, blobs); err != nil || len(removed) != 0 {
+			t.Fatalf("restore with %s: removed=%v error=%v", name, removed, err)
+		}
+		if info, err := os.Stat(name); err != nil || info.Size() != int64(len(data)) {
+			t.Fatalf("restore changed oversized file %s: %v", name, err)
+		}
+	}
+}
+
+func TestLegacySnapshotRestoresCapturedFilesWithoutDeletingUnknownFiles(t *testing.T) {
+	dir := t.TempDir()
+	before := []byte("before")
+	hash := fmt.Sprintf("%x", sha256.Sum256(before))
+	raw, err := json.Marshal(Manifest{"captured.txt": {Hash: hash, Mode: 0600}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"captured.txt", "not-in-legacy-snapshot.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("after"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	restored, removed, err := RestoreSnapshot(dir, string(raw), memBlobs{hash: before})
+	if err != nil || !slices.Equal(restored, []string{"captured.txt"}) || len(removed) != 0 {
+		t.Fatalf("legacy restore: restored=%v removed=%v error=%v", restored, removed, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "not-in-legacy-snapshot.txt")); err != nil || string(data) != "after" {
+		t.Fatalf("legacy restore changed uncaptured file: %q, %v", data, err)
+	}
+}
+
+func TestSnapshotWithWorktreeMarkerStillRemovesAddedFiles(t *testing.T) {
+	dir := t.TempDir()
+	gitFile := filepath.Join(dir, ".git")
+	marker := []byte("gitdir: ../repository/.git/worktrees/test\n")
+	if err := os.WriteFile(gitFile, marker, 0600); err != nil {
+		t.Fatal(err)
+	}
+	blobs := memBlobs{}
+	snapshot, err := CaptureSnapshot(dir, "", blobs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "added.txt"), []byte("added"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, removed, err := RestoreSnapshot(dir, snapshot, blobs); err != nil || !slices.Equal(removed, []string{"added.txt"}) {
+		t.Fatalf("restore: removed=%v error=%v", removed, err)
+	}
+	if content, err := os.ReadFile(gitFile); err != nil || !slices.Equal(content, marker) {
+		t.Fatalf("worktree marker changed during restore: %q, %v", content, err)
+	}
+}
 
 type memBlobs map[string][]byte
 

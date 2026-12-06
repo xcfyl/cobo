@@ -12,6 +12,19 @@ import (
 	"cobo.local/agent/internal/app/session"
 )
 
+type ToolFactory interface {
+	run.ToolFactory
+	Diff(ctx context.Context, workspace string) (string, error)
+	ListFiles(ctx context.Context, workspace, query string, limit int) ([]string, error)
+	RestoreSnapshot(workspace, manifest string, blobs BlobStore) (restored []string, removed []string, err error)
+	CreateWorktree(ctx context.Context, repoDir, label string) (worktreePath, repoRoot, branch string, err error)
+	MergeWorktree(ctx context.Context, repoRoot, worktreePath, branch string) (string, error)
+	RemoveWorktree(ctx context.Context, repoRoot, worktreePath, branch string) error
+	MCPHealth(ctx context.Context, workspace string, global []MCPServer) ([]MCPServerStatus, error)
+	ListMCPServers(workspace string, global []MCPServer) ([]MCPServer, error)
+	ListExtensions(workspace string) ([]ExtensionInfo, error)
+}
+
 // Service coordinates the session, model and run use-case services and serves
 // session snapshots and workspace diffs.
 type Service struct {
@@ -98,6 +111,16 @@ func (s *Service) MergeWorktree(ctx context.Context, sessionID string) (string, 
 	if entry.WorktreeRepo == "" || entry.WorktreeBranch == "" {
 		return "", InputError("session does not use a Git worktree")
 	}
+	release, err := s.runs.ReserveWorkspace(entry.Workspace)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	releaseRepo, err := s.runs.ReserveWorkspace(entry.WorktreeRepo)
+	if err != nil {
+		return "", err
+	}
+	defer releaseRepo()
 	active, err := s.sessionHistory.HasActiveRun(sessionID)
 	if err != nil {
 		return "", err
@@ -119,6 +142,11 @@ func (s *Service) CleanupWorktree(ctx context.Context, sessionID string) (Sessio
 	if entry.WorktreeRepo == "" || entry.WorktreeBranch == "" {
 		return Session{}, InputError("session does not use a Git worktree")
 	}
+	release, err := s.runs.ReserveWorkspace(entry.Workspace)
+	if err != nil {
+		return Session{}, err
+	}
+	defer release()
 	active, err := s.sessionHistory.HasActiveRun(sessionID)
 	if err != nil {
 		return Session{}, err
@@ -246,7 +274,7 @@ func (s *Service) Submit(sessionID, submission, input string, attachments []Atta
 	if err != nil {
 		return Run{}, err
 	}
-	return s.runs.Submit(sessionID, submission, input, resolved, p)
+	return s.runs.Submit(entry.Workspace, sessionID, submission, input, resolved, p)
 }
 
 func (s *Service) AddInput(runID, submission, input, kind string, attachments []AttachmentInput) (RunInput, error) {
@@ -292,6 +320,11 @@ func (s *Service) Undo(sessionID, scope, runID string) (UndoResult, error) {
 	if scope != "run" && scope != "turn" {
 		return UndoResult{}, InputError("select a supported undo scope (run or turn)")
 	}
+	release, err := s.runs.ReserveWorkspace(entry.Workspace)
+	if err != nil {
+		return UndoResult{}, err
+	}
+	defer release()
 	checkpointID, targetRunID, manifest, err := s.sessionHistory.ResolveUndo(sessionID, scope, runID)
 	if err != nil {
 		return UndoResult{}, err

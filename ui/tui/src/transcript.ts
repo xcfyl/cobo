@@ -22,7 +22,7 @@ export type ReasoningBlock = {kind: 'reasoning'; id: string; text: string; seq: 
 export type SystemBlock = {kind: 'system'; id: string; text: string; seq: number};
 export type MessageBlock = {kind: 'user' | 'assistant'; id: string; text: string; seq: number};
 export type TranscriptBlock = ToolBlock | ReasoningBlock | SystemBlock | MessageBlock;
-export type TranscriptLine = {block: string; line: number; text: string; interactive?: boolean; parent?: string};
+export type TranscriptLine = {block: string; line: number; text: string; interactive?: boolean; parent?: string; spinning?: boolean};
 export type TranscriptAnchor = {block: string; line: number; index: number; parent?: string};
 
 function toolState(record?: ToolRecord, result?: Message, run?: Run): ToolState {
@@ -299,12 +299,14 @@ function renderStandardResult(
   return detailRows(rows, width, focused, line => styleToolOutputLine(tool.call.name, line));
 }
 
-function stateGlyph(state: ToolState, tick: number, timedOut = false): {glyph: string; label: string; color: (s: string) => string} {
+const firstSpinnerFrame = spinnerFrame(0);
+
+function stateGlyph(state: ToolState, timedOut = false): {glyph: string; label: string; color: (s: string) => string} {
   if (timedOut) return {glyph: '✕', label: '超时', color: paint.danger};
   switch (state) {
     case 'queued': return {glyph: '○', label: '等待', color: paint.muted};
     case 'awaiting': return {glyph: '◌', label: '待批准', color: paint.warning};
-    case 'running': return {glyph: spinnerFrame(tick), label: '执行中', color: paint.warning};
+    case 'running': return {glyph: firstSpinnerFrame, label: '执行中', color: paint.warning};
     case 'completed': return {glyph: '✓', label: '', color: paint.success};
     case 'failed': return {glyph: '✕', label: '失败', color: paint.danger};
     case 'denied': return {glyph: '⊘', label: '已拒绝', color: paint.danger};
@@ -355,13 +357,12 @@ function toolTitle(
   width: number,
   focused: boolean,
   expanded: boolean,
-  tick: number,
   diff?: EditDiff,
   capturedCount?: number,
 ): string[] {
   const execution = tool.record?.execution;
   const timedOut = execution?.outcome === 'timed_out';
-  const badge = stateGlyph(tool.state, tick, timedOut);
+  const badge = stateGlyph(tool.state, timedOut);
   const statusPart = badge.color(badge.glyph + (badge.label ? ' ' + badge.label : ''));
   const rawDesc = describeTool(tool.call);
   const meta = execution
@@ -423,7 +424,7 @@ function renderCaptured(
   return {rows, lineCount: output.length};
 }
 
-function renderToolSummary(block: ToolBlock, width: number, expanded: boolean, focused: boolean, tick: number): string {
+function renderToolSummary(block: ToolBlock, width: number, expanded: boolean, focused: boolean) {
   const calls = block.entries.filter(entry => entry.kind === 'call');
   const running = calls.filter(tool => tool.state === 'running');
   const awaiting = calls.filter(tool => tool.state === 'awaiting');
@@ -446,7 +447,7 @@ function renderToolSummary(block: ToolBlock, width: number, expanded: boolean, f
     cancelled.length && cancelled.length + ' 项已取消',
     skipped.length && skipped.length + ' 项未执行',
   ].filter(Boolean);
-  const badge = stateGlyph(active?.state ?? issue?.state ?? 'completed', tick);
+  const badge = stateGlyph(active?.state ?? issue?.state ?? 'completed');
   const subject = current ?? latest ?? active ?? calls.at(-1);
   const exitCode = subject?.state === 'failed' ? subject.record?.execution?.exitCode : undefined;
   const progress = running.length > 1 ? running.length + ' 项执行中'
@@ -461,10 +462,11 @@ function renderToolSummary(block: ToolBlock, width: number, expanded: boolean, f
   ].filter(Boolean).join(' ');
   const meta = (active || issue) && completed ? completed + ' 项已完成' : '';
   const hasDanger = issue?.state === 'failed' || issue?.state === 'denied' || issue?.state === 'invalid';
-  return summaryLine(
+  const text = summaryLine(
     disclosurePrefix(expanded, focused), width, status, hasDanger ? paint.danger : badge.color,
     subject ? describeTool(subject.call) : '', meta,
   );
+  return {text, spinning: running.length > 0};
 }
 
 function renderToolGroup(
@@ -473,11 +475,11 @@ function renderToolGroup(
   expanded: ReadonlySet<string>,
   focused: string | undefined,
   openLogs: ReadonlyMap<string, OpenLog>,
-  tick: number,
 ): TranscriptLine[] {
   const shown = expanded.has(block.id);
-  const summary = renderToolSummary(block, width, shown, focused === block.id, tick);
-  const header = rowsFor(block.id, [summary], true);
+  const summary = renderToolSummary(block, width, shown, focused === block.id);
+  const header = rowsFor(block.id, [summary.text], true);
+  header[0].spinning = summary.spinning;
   if (!shown) return header;
 
   const inner = Math.max(1, width - 2);
@@ -490,12 +492,16 @@ function renderToolGroup(
     } else if (open) {
       const diff = editDiffFor(entry);
       const captured = renderCaptured(entry, inner, selected, openLogs.get(entry.call.id));
-      lines = toolTitle(entry, inner, selected, true, tick, diff, captured?.lineCount)
+      lines = toolTitle(entry, inner, selected, true, diff, captured?.lineCount)
         .concat(captured?.rows ?? renderStandardResult(entry, inner, selected, diff));
     } else {
-      lines = toolTitle(entry, inner, selected, false, tick);
+      lines = toolTitle(entry, inner, selected, false);
     }
-    return rowsFor(entry.id, lines.map(line => '  ' + line), true, block.id);
+    const rows = rowsFor(entry.id, lines.map(line => '  ' + line), true, block.id);
+    if (entry.kind === 'call' && entry.state === 'running' && entry.record?.execution?.outcome !== 'timed_out') {
+      rows[0].spinning = true;
+    }
+    return rows;
   });
   return header.concat(children);
 }
@@ -565,14 +571,13 @@ export function renderTranscript(
   expanded: ReadonlySet<string>,
   focused: string | undefined,
   openLogs: ReadonlyMap<string, OpenLog> = new Map(),
-  tick = 0,
 ): TranscriptLine[] {
   return blocks.flatMap((block, index) => {
     const tight = blocks[index - 1]?.kind === 'assistant' && (block.kind === 'tool' || block.kind === 'reasoning');
     let rows: TranscriptLine[];
     switch (block.kind) {
       case 'tool':
-        rows = renderToolGroup(block, width, expanded, focused, openLogs, tick);
+        rows = renderToolGroup(block, width, expanded, focused, openLogs);
         break;
       case 'user':
         rows = rowsFor(block.id, renderUser(block, width));
@@ -591,7 +596,7 @@ export function renderTranscript(
   });
 }
 
-export function renderLiveReply(id: string, text: string, reasoning: string, width: number, tick = 0): TranscriptLine[] {
+export function renderLiveReply(id: string, text: string, reasoning: string, width: number): TranscriptLine[] {
   const rows: string[] = [''];
   if (text.trim()) {
     const rendered = renderStreamingMarkdown(text, Math.max(1, width - 2));
@@ -604,9 +609,16 @@ export function renderLiveReply(id: string, text: string, reasoning: string, wid
       return '  ' + line;
     }));
   } else if (reasoning.trim()) {
-    rows.push('  ' + paint.thinking(truncateWidth(spinnerFrame(tick) + ' 思考中…', Math.max(0, width - 2))));
+    rows.push('  ' + paint.thinking(truncateWidth(firstSpinnerFrame + ' 思考中…', Math.max(0, width - 2))));
+    const rendered = rowsFor('live:' + id, rows, false);
+    rendered[1].spinning = true;
+    return rendered;
   }
   return rowsFor('live:' + id, rows, false);
+}
+
+export function renderTranscriptLine(row: TranscriptLine, tick: number): string {
+  return row.spinning ? row.text.replace(firstSpinnerFrame, spinnerFrame(tick)) : row.text;
 }
 
 export function blockAtViewportRow(rows: TranscriptLine[], top: number, viewportRow: number): string | undefined {

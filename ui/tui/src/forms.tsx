@@ -3,6 +3,7 @@ import {Box, Text, type Key} from 'ink';
 import stringWidth from 'string-width';
 import {clean} from './api.js';
 import {commands} from './commands.js';
+import {menuWindowStart} from './conversationLayout.js';
 import {useSafeInput} from './mouse.js';
 import {palette} from './theme.js';
 
@@ -62,7 +63,7 @@ type VisualRow = {
 
 const maxComposerLines = 4;
 
-export function layoutComposer(value: string, position: number, innerWidth: number): {rows: VisualRow[]; totalRows: number} {
+export function layoutComposer(value: string, position: number, innerWidth: number, maxLines = maxComposerLines): {rows: VisualRow[]; totalRows: number} {
   const safeWidth = Math.max(2, innerWidth);
   const chars = Array.from(value);
   const clampedPos = Math.max(0, Math.min(chars.length, position));
@@ -107,8 +108,8 @@ export function layoutComposer(value: string, position: number, innerWidth: numb
     }
   }
 
-  const windowStart = Math.max(0, Math.min(cursorRow - maxComposerLines + 1, segments.length - maxComposerLines));
-  const visible = segments.slice(windowStart, windowStart + maxComposerLines);
+  const windowStart = Math.max(0, Math.min(cursorRow - maxLines + 1, segments.length - maxLines));
+  const visible = segments.slice(windowStart, windowStart + maxLines);
 
   const glyph = (c: string) => c === '\t' ? '  ' : c;
   const rows: VisualRow[] = visible.map((seg, i) => {
@@ -142,7 +143,7 @@ export function composerBoxRows(text: string, width: number): number {
 export type Draft = {text: string; position: number};
 export const commandMenuLimit = 5;
 
-export function Composer({submit, shortcuts, unsent, draft, change, menu, menuIndex, onMenuIndex, dismiss, fileMenu = [], fileMenuIndex = 0, onFileMenuIndex, onPickFile, dismissFileMenu, width, focused}: {
+export function Composer({submit, shortcuts, unsent, draft, change, menu, menuIndex, onMenuIndex, dismiss, fileMenu = [], fileMenuIndex = 0, onFileMenuIndex, onPickFile, dismissFileMenu, width, height, menuRows, focused}: {
   submit(input: string): Promise<boolean>;
   shortcuts(input: string, key: Key): boolean;
   unsent: string;
@@ -158,14 +159,16 @@ export function Composer({submit, shortcuts, unsent, draft, change, menu, menuIn
   onPickFile?(path: string): void;
   dismissFileMenu?(): void;
   width: number;
+  height: number;
+  menuRows: number;
   focused: boolean;
 }) {
   const [waiting, setWaiting] = useState(false);
   const {text: value, position} = draft;
   const index = Math.min(menuIndex, Math.max(0, menu.length - 1));
-  const first = Math.max(0, index - commandMenuLimit + 1);
+  const first = menuWindowStart(index, menuRows);
   const fileIndex = Math.min(fileMenuIndex, Math.max(0, fileMenu.length - 1));
-  const fileFirst = Math.max(0, fileIndex - commandMenuLimit + 1);
+  const fileFirst = menuWindowStart(fileIndex, menuRows);
   function update(text: string, caret: number) {
     change({text, position: caret});
     onMenuIndex(0);
@@ -226,26 +229,28 @@ export function Composer({submit, shortcuts, unsent, draft, change, menu, menuIn
     else if (caret !== position) change({text: value, position: caret});
   });
 
-  const innerWidth = Math.max(2, width - 6);
-  const {rows} = layoutComposer(value, position, innerWidth);
+  if (height === 0) return null;
+  const bordered = height >= 3;
+  const {rows} = layoutComposer(value, position, width - (bordered ? 6 : 2), height - (bordered ? 2 : 0));
   const borderColor = focused ? palette.accent : palette.divider;
   const promptColor = focused ? palette.accentBright : palette.muted;
   const placeholder = !value && focused;
 
-  return <Box flexDirection="column">
-    {menu.slice(first, first + commandMenuLimit).map((item, i) => {
+  return <Box flexDirection="column" flexShrink={0}>
+    {menu.slice(first, first + menuRows).map((item, i) => {
       const active = first + i === index;
       return <Text key={item.name} wrap="truncate-end" color={active ? palette.accentBright : palette.secondary}>
         {active ? '  ▸ ' : '    '}{item.name.padEnd(11)}<Text color={palette.muted}>{item.description}</Text>
       </Text>;
     })}
-    {menu.length === 0 && fileMenu.slice(fileFirst, fileFirst + commandMenuLimit).map((file, i) => {
+    {menu.length === 0 && fileMenu.slice(fileFirst, fileFirst + menuRows).map((file, i) => {
       const active = fileFirst + i === fileIndex;
       return <Text key={file} wrap="truncate-end" color={active ? palette.accentBright : palette.secondary}>
         {active ? '  ▸ ' : '    '}@{clean(file)}
       </Text>;
     })}
-    <Box flexDirection="column" height={2 + rows.length} borderStyle="round" borderColor={borderColor} paddingX={1}>
+    <Box flexDirection="column" height={height} borderStyle={bordered ? 'round' : undefined}
+      borderColor={borderColor} paddingX={bordered ? 1 : 0}>
       {rows.map((row, idx) => <Box key={idx}>
         <Text color={promptColor}>{idx === 0 ? '› ' : '  '}</Text>
         {row.hasCursor

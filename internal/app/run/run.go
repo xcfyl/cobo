@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
 
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app/model"
@@ -241,16 +240,7 @@ type Environment struct {
 
 type ToolFactory interface {
 	Build(ctx context.Context, workspace string, opts BuildOptions) (Environment, error)
-	Diff(ctx context.Context, workspace string) (string, error)
-	ListFiles(ctx context.Context, workspace, query string, limit int) ([]string, error)
 	CaptureSnapshot(workspace, prevManifest string, blobs BlobStore) (string, error)
-	RestoreSnapshot(workspace, manifest string, blobs BlobStore) (restored []string, removed []string, err error)
-	CreateWorktree(ctx context.Context, repoDir, label string) (worktreePath, repoRoot, branch string, err error)
-	MergeWorktree(ctx context.Context, repoRoot, worktreePath, branch string) (string, error)
-	RemoveWorktree(ctx context.Context, repoRoot, worktreePath, branch string) error
-	MCPHealth(ctx context.Context, workspace string, global []MCPServer) ([]MCPServerStatus, error)
-	ListMCPServers(workspace string, global []MCPServer) ([]MCPServer, error)
-	ListExtensions(workspace string) ([]ExtensionInfo, error)
 }
 
 type Job struct {
@@ -317,6 +307,7 @@ type Service struct {
 	maxWorkers     int
 	active         map[string]activeRun
 	busyWorkspaces map[string]string
+	reservations   map[string]struct{}
 	before         agent.BeforeToolCall
 	sessionAllow   map[string][]string
 
@@ -336,28 +327,9 @@ func New(runs Store, records JournalStore, models ModelOpener, tools ToolFactory
 		maxWorkers:     4,
 		active:         make(map[string]activeRun),
 		busyWorkspaces: make(map[string]string),
+		reservations:   make(map[string]struct{}),
 		sessionAllow:   make(map[string][]string),
 		partials:       make(map[string]Partial),
-	}
-}
-
-func (s *Service) SetMaxWorkers(n int) {
-	if n < 1 {
-		n = 1
-	}
-	if n > 32 {
-		n = 32
-	}
-	s.gate.Lock()
-	s.maxWorkers = n
-	s.gate.Unlock()
-	s.wakeWorker()
-}
-
-func (s *Service) wakeWorker() {
-	select {
-	case s.wake <- struct{}{}:
-	default:
 	}
 }
 
@@ -444,12 +416,19 @@ func (s *Service) addSessionAllow(sessionID, rule string) {
 	s.sessionAllow[sessionID] = append(s.sessionAllow[sessionID], rule)
 }
 
-func (s *Service) Submit(sessionID, submission, input string, attachments []agent.Attachment, p model.Profile) (Run, error) {
+func (s *Service) Submit(workspace, sessionID, submission, input string, attachments []agent.Attachment, p model.Profile) (Run, error) {
 	input = strings.TrimSpace(input)
 	if (input == "" && len(attachments) == 0) || len(input) > 100000 || submission == "" || len(submission) > 128 {
 		return Run{}, model.InputError("provide a non-empty task and submission ID")
 	}
+	key := canonicalWorkspace(workspace)
+	s.gate.Lock()
+	if _, reserved := s.reservations[key]; reserved {
+		s.gate.Unlock()
+		return Run{}, ErrConflict
+	}
 	r, err := s.runs.Submit(sessionID, submission, input, attachments, p)
+	s.gate.Unlock()
 	if err == nil {
 		s.wakeWorker()
 	}
@@ -525,376 +504,6 @@ func (s *Service) WithSessionProgressRLock(sessionID string, fn func(partial Par
 	fn(s.partials[sessionID])
 }
 
-func canonicalWorkspace(dir string) string {
-	dir = strings.TrimSpace(dir)
-	if dir == "" {
-		return ""
-	}
-	if abs, err := filepath.Abs(dir); err == nil {
-		dir = abs
-	}
-	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
-		dir = resolved
-	}
-	return filepath.Clean(dir)
-}
-
-type interruptError struct{ err error }
-
-func (e interruptError) Error() string { return e.err.Error() }
-func (e interruptError) Unwrap() error { return e.err }
-
-func (s *Service) Worker(ctx context.Context) {
-	tick := time.NewTicker(time.Second)
-	defer tick.Stop()
-	var wg sync.WaitGroup
-	defer wg.Wait()
-
-	for ctx.Err() == nil {
-		for ctx.Err() == nil {
-			s.gate.Lock()
-			if len(s.active) >= s.maxWorkers {
-				s.gate.Unlock()
-				break
-			}
-			exclude := make([]string, 0, len(s.busyWorkspaces))
-			for ws := range s.busyWorkspaces {
-				exclude = append(exclude, ws)
-			}
-			job, err := s.runs.Claim(exclude)
-			if err != nil {
-				s.gate.Unlock()
-				if !errors.Is(err, model.ErrNotFound) {
-					slog.Error("claim run", "error", err)
-				}
-				break
-			}
-			runCtx, cancel := context.WithCancelCause(context.Background())
-			stopBridge := context.AfterFunc(ctx, func() { cancel(agent.ErrShutdown) })
-			wsKey := canonicalWorkspace(job.Workspace)
-			s.active[job.ID] = activeRun{
-				sessionID: job.SessionID,
-				workspace: wsKey,
-				cancel:    cancel,
-			}
-			if wsKey != "" {
-				s.busyWorkspaces[wsKey] = job.ID
-			}
-			s.gate.Unlock()
-
-			wg.Add(1)
-			go func(job Job, runCtx context.Context, cancel context.CancelCauseFunc, stopBridge func() bool, wsKey string) {
-				defer wg.Done()
-				defer s.wakeWorker()
-				outcome, hooks, runErr := s.execute(runCtx, job)
-				stopBridge()
-
-				s.gate.Lock()
-				wasCancelled := runCtx.Err() != nil
-				cancel(nil)
-				delete(s.active, job.ID)
-				s.gate.Unlock()
-
-				finalState, finalDetail := s.finalizeRun(ctx, job, outcome, runErr, wasCancelled)
-
-				s.gate.Lock()
-				if wsKey != "" && s.busyWorkspaces[wsKey] == job.ID {
-					delete(s.busyWorkspaces, wsKey)
-				}
-				s.gate.Unlock()
-
-				if hooks != nil && finalState != "" {
-					hooks.OnRunFinish(context.Background(), job.SessionID, job.ID, finalState, finalDetail)
-				}
-			}(job, runCtx, cancel, stopBridge, wsKey)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-		case <-s.wake:
-		}
-	}
-}
-
-func (s *Service) finalizeRun(ctx context.Context, job Job, outcome agent.Outcome, runErr error, wasCancelled bool) (string, string) {
-	s.progress.Lock()
-	defer s.progress.Unlock()
-	cur := s.partials[job.SessionID]
-	s.partials[job.SessionID] = Partial{Revision: cur.Revision + 1}
-	switch {
-	case ctx.Err() != nil || errors.Is(runErr, agent.ErrShutdown):
-		// Daemon is shutting down; leave run state intact so Recover resumes it on restart.
-		return "", ""
-	case runErr == nil && outcome.Kind == agent.Paused:
-		if err := s.runs.Pause(job.Run, outcome.Approval); err != nil {
-			slog.Error("pause run", "run", job.ID, "error", err)
-		}
-		return "", ""
-	default:
-		state, detail := "completed", ""
-		var interrupt interruptError
-		switch {
-		case wasCancelled:
-			state = "cancelled"
-		case errors.As(runErr, &interrupt):
-			state, detail = "interrupted", interrupt.Error()
-		case runErr != nil:
-			state, detail = "failed", runErr.Error()
-		}
-		if err := s.runs.Finish(job.Run, state, detail); err != nil {
-			slog.Error("finalize run", "run", job.ID, "error", err)
-			return "", ""
-		}
-		return state, detail
-	}
-}
-
-func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleHooks, error) {
-	resumed := j.Tools != nil && len(j.Tools.Digests) > 0
-	m, err := s.models.Open(j.Profile)
-	if err != nil {
-		if resumed {
-			return agent.Outcome{}, nil, interruptError{err}
-		}
-		return agent.Outcome{}, nil, err
-	}
-	var mcpServers []MCPServer
-	var policy ToolPolicy
-	mode := j.Mode
-	if mode == "" {
-		mode = "workspace-write"
-	}
-	if resumed {
-		mcpServers = EffectiveMCPServers(j.Tools.MCP, j.Tools.MCPServers)
-		policy = j.Tools.Policy
-		if j.Tools.Mode != "" {
-			mode = j.Tools.Mode
-		}
-	} else if s.options != nil {
-		mcpServers, policy, err = s.options()
-		if err != nil {
-			return agent.Outcome{}, nil, err
-		}
-	}
-	env, err := s.tools.Build(ctx, j.Workspace, BuildOptions{
-		MCPServers:   mcpServers,
-		Disabled:     policy.Disabled,
-		Mode:         mode,
-		AllowNetwork: policy.AllowNetwork,
-	})
-	if err != nil {
-		if resumed {
-			return agent.Outcome{}, nil, interruptError{err}
-		}
-		return agent.Outcome{}, nil, err
-	}
-	if env.Cleanup != nil {
-		defer env.Cleanup()
-	}
-	subDisabled := false
-	for _, name := range policy.Disabled {
-		if name == "run_subagent" {
-			subDisabled = true
-			break
-		}
-	}
-	if !subDisabled {
-		allTools := make([]agent.Tool, 0, len(env.Tools.Specs())+1)
-		for _, spec := range env.Tools.Specs() {
-			if t, ok := env.Tools.Lookup(spec.Name); ok {
-				allTools = append(allTools, t)
-			}
-		}
-		allTools = append(allTools, subagentTool{
-			s:          s,
-			job:        j,
-			mode:       mode,
-			mcpServers: mcpServers,
-			policy:     policy,
-		})
-		merged, err := agent.NewToolset(allTools)
-		if err != nil {
-			return agent.Outcome{}, env.Hooks, err
-		}
-		env.Tools = merged
-	}
-	if !resumed {
-		if err := s.runs.SaveTools(j.ID, ToolSnapshot{
-			Digests:    env.Tools.Digests(),
-			MCPServers: mcpServers,
-			Policy:     policy,
-			Mode:       mode,
-		}); err != nil {
-			return agent.Outcome{}, env.Hooks, err
-		}
-	}
-	state, err := s.runs.LoadState(j.ID, j.SessionID)
-	if err != nil {
-		return agent.Outcome{}, env.Hooks, err
-	}
-	state.History = completeHistory(state.History, state.Open)
-	var lastSeq int64
-	for i := len(state.History) - 1; i >= 0; i-- {
-		if state.History[i].Role == "assistant" {
-			lastSeq = state.History[i].Seq
-			break
-		}
-	}
-	rec := &journal{
-		s:         s,
-		r:         j.Run,
-		workspace: j.Workspace,
-		mode:      mode,
-		tools:     env.Tools,
-		hooks:     env.Hooks,
-		turn:      state.Turns,
-		lastSeq:   lastSeq,
-	}
-	loop := &agent.Loop{
-		Model:    m,
-		Tools:    env.Tools,
-		Recorder: rec,
-		Observe:  rec.observe,
-		Before:   s.beforeHook(j.SessionID, j.ID, mode, policy, env.Hooks),
-		Config: agent.Config{
-			Instructions: env.Instructions,
-			Window:       j.Profile.Context,
-			Output:       j.Profile.Output,
-		},
-	}
-	outcome, runErr := loop.Run(ctx, state)
-	return outcome, env.Hooks, runErr
-}
-
-type journal struct {
-	s           *Service
-	r           Run
-	workspace   string
-	mode        string
-	tools       *agent.Toolset
-	hooks       LifecycleHooks
-	turn        int
-	lastSeq     int64
-	snapshotted int64
-}
-
-func (j *journal) TakeInputs() ([]agent.Entry, error) {
-	return j.s.records.TakeInputs(j.r)
-}
-
-func (j *journal) HasSteering() (bool, error) {
-	return j.s.records.HasSteering(j.r)
-}
-
-func (j *journal) Reply(m agent.Message) (int64, error) {
-	j.s.progress.Lock()
-	defer j.s.progress.Unlock()
-	n, err := j.s.records.Reply(j.r, m)
-	if err == nil {
-		cur := j.s.partials[j.r.SessionID]
-		j.s.partials[j.r.SessionID] = Partial{Revision: cur.Revision + 1}
-		j.turn++
-		j.lastSeq = n
-	}
-	return n, err
-}
-
-func (j *journal) Begin(c agent.Call) error {
-	if j.mode != "read-only" && j.tools != nil && j.lastSeq > 0 && j.snapshotted != j.lastSeq {
-		if tool, ok := j.tools.Lookup(c.Name); ok && tool.Spec().Effect != agent.ReadOnly {
-			prev, err := j.s.runs.LatestUndoManifest(j.r.SessionID)
-			if err != nil {
-				return err
-			}
-			manifest, err := j.s.tools.CaptureSnapshot(j.workspace, prev, j.s.runs)
-			if err != nil {
-				return err
-			}
-			if err := j.s.runs.SaveUndoCheckpoint(j.r, j.turn, j.lastSeq, manifest); err != nil {
-				return err
-			}
-			j.snapshotted = j.lastSeq
-		}
-	}
-	return j.s.records.Begin(j.r, c)
-}
-
-func (j *journal) Output(c agent.Call, chunks []agent.OutputChunk, truncated bool) error {
-	return j.s.records.Output(j.r, ToolOutput{CallID: c.ID, Chunks: chunks, Truncated: truncated})
-}
-
-func (j *journal) Finish(c agent.Call, res agent.Result) (int64, error) {
-	seq, err := j.s.records.FinishCall(j.r, c, res)
-	if err == nil && j.hooks != nil {
-		j.hooks.AfterToolCall(context.Background(), j.r.SessionID, j.r.ID, c, res)
-	}
-	return seq, err
-}
-
-func (j *journal) Await(c agent.Call, req agent.ApprovalRequest) (string, error) {
-	return j.s.records.Await(j.r, c, req)
-}
-
-func (j *journal) Compact(cp agent.Checkpoint, stats agent.CompactStats) error {
-	err := j.s.records.Compact(j.r, cp, stats)
-	if err == nil && j.hooks != nil {
-		j.hooks.OnCompaction(context.Background(), j.r.SessionID, j.r.ID, cp, stats)
-	}
-	return err
-}
-
-func (j *journal) observe(ev agent.Event) {
-	j.s.progress.Lock()
-	defer j.s.progress.Unlock()
-	p := j.s.partials[j.r.SessionID]
-	switch e := ev.(type) {
-	case agent.ModelRequest:
-		p = Partial{
-			RunID:    j.r.ID,
-			Phase:    "requesting",
-			Attempt:  e.Attempt,
-			Revision: p.Revision + 1,
-		}
-	case agent.ModelDelta:
-		if e.Text == "" {
-			return
-		}
-		if e.Reasoning {
-			if len(p.Reasoning)+len(e.Text) > 128000 {
-				return
-			}
-			p.Reasoning += e.Text
-		} else {
-			if len(p.Text)+len(e.Text) > 128000 {
-				return
-			}
-			p.Text += e.Text
-		}
-		p.RunID = j.r.ID
-		p.Phase = "streaming"
-		p.RetryAt = ""
-		p.Revision++
-	case agent.ModelRetry:
-		p = Partial{
-			RunID:    j.r.ID,
-			Phase:    "retrying",
-			Attempt:  e.Attempt,
-			RetryAt:  time.Now().Add(e.Delay).UTC().Format(time.RFC3339),
-			Revision: p.Revision + 1,
-		}
-	case agent.Compacting:
-		p = Partial{
-			RunID:    j.r.ID,
-			Phase:    "compacting",
-			Revision: p.Revision + 1,
-		}
-	default:
-		return
-	}
-	j.s.partials[j.r.SessionID] = p
-}
-
 func containsGitSegment(path string) bool {
 	if path == "" {
 		return false
@@ -933,33 +542,3 @@ func defaultBeforeToolCall(_ context.Context, ch agent.Check) (agent.Decision, e
 // an earlier interrupted run that were never settled receive a synthetic
 // result for model context only. Open calls belonging to the current run are
 // left for Loop.Run to settle.
-func completeHistory(entries []agent.Entry, open []agent.CallState) []agent.Entry {
-	skip := make(map[string]bool, len(open))
-	for _, cs := range open {
-		skip[cs.Call.ID] = true
-	}
-	out := make([]agent.Entry, 0, len(entries))
-	for i := 0; i < len(entries); i++ {
-		e := entries[i]
-		out = append(out, e)
-		if len(e.Calls) == 0 {
-			continue
-		}
-		results := map[string]agent.Entry{}
-		for i+1 < len(entries) && entries[i+1].Role == "tool" {
-			i++
-			results[entries[i].CallID] = entries[i]
-		}
-		for _, c := range e.Calls {
-			if result, ok := results[c.ID]; ok {
-				out = append(out, result)
-			} else if !skip[c.ID] {
-				out = append(out, agent.Entry{Seq: e.Seq, Message: agent.Message{
-					Role: "tool", CallID: c.ID, Failed: true,
-					Text: "Previous run stopped before a result was recorded. Execution outcome is unknown. Inspect state before repeating.",
-				}})
-			}
-		}
-	}
-	return out
-}

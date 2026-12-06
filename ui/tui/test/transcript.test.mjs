@@ -5,7 +5,7 @@ import stringWidth from 'string-width';
 import {expandExtensionCommand, matchCommands} from '../dist/commands.js';
 import {composerBoxRows, layoutComposer} from '../dist/forms.js';
 import {renderMarkdown, renderStreamingMarkdown, stableMarkdownBoundary} from '../dist/markdown.js';
-import {anchorAt, blockAtViewportRow, buildTranscript, describeTool, renderLiveReply, renderTranscript, transcriptTop} from '../dist/transcript.js';
+import {anchorAt, blockAtViewportRow, buildTranscript, describeTool, renderLiveReply, renderTranscript, renderTranscriptLine, transcriptTop} from '../dist/transcript.js';
 
 test('slash matching discovers commands without intercepting paths or ordinary prompts', () => {
   assert.deepEqual(matchCommands('/mo').map(item=>item.name), ['/model', '/mode']);
@@ -281,7 +281,25 @@ test('a live thinking block only uses one status row and gives way to prose', ()
   const live = renderLiveReply('r', '', thinking, 30).filter(row => row.text.trim());
   assert.equal(live.length, 1);
   assert.match(stripAnsi(live[0].text), /思考中/);
+  assert.notEqual(renderTranscriptLine(live[0], 1), renderTranscriptLine(live[0], 0));
   const answer = renderLiveReply('r', '这是回答。', thinking, 30).map(row => stripAnsi(row.text)).join('\n');
   assert.match(answer, /这是回答/);
   assert.doesNotMatch(answer, /思考中|推理正文/);
+});
+
+test('animation changes running tool badges and leaves historical text intact', () => {
+  const call = {id: 'read', name: 'read_file', args: {path: 'file.txt'}};
+  const blocks = buildTranscript([
+    {seq: 1, role: 'assistant', text: 'A historical reply with the literal character ⠋.'},
+    {seq: 2, role: 'assistant', text: '', calls: [call]},
+  ], [{id: call.id, runId: 'run', name: call.name, state: 'running'}]);
+  const rows = renderTranscript(blocks, 80, new Set(['tool:read']), undefined);
+  for (const id of ['tool:read', 'call:read']) {
+    const row = rows.find(line => line.block === id);
+    assert.notEqual(renderTranscriptLine(row, 1), renderTranscriptLine(row, 0));
+    assert.match(stripAnsi(renderTranscriptLine(row, 1)), /⠙ 执行中/);
+  }
+  const reply = rows.find(row => row.block === 'message:1');
+  assert.equal(renderTranscriptLine(reply, 1), reply.text);
+  assert.match(stripAnsi(reply.text), /⠋/);
 });

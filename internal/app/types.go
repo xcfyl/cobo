@@ -19,17 +19,17 @@ type (
 	Session           = session.Session
 	SessionListFilter = session.ListFilter
 
-	Run            = run.Run
-	RunUsage       = run.RunUsage
-	ToolRecord     = run.ToolRecord
-	ToolOutput     = run.ToolOutput
-	ToolLog        = run.ToolLog
-	Approval       = run.Approval
-	ApprovalAnswer = run.ApprovalAnswer
-	UndoCheckpoint = run.UndoCheckpoint
-	UndoResult     = run.UndoResult
-	RunInput       = run.Input
-	SubagentEvent  = run.SubagentEvent
+	Run              = run.Run
+	RunUsage         = run.RunUsage
+	ToolRecord       = run.ToolRecord
+	ToolOutput       = run.ToolOutput
+	ToolLog          = run.ToolLog
+	Approval         = run.Approval
+	ApprovalAnswer   = run.ApprovalAnswer
+	UndoCheckpoint   = run.UndoCheckpoint
+	UndoResult       = run.UndoResult
+	RunInput         = run.Input
+	SubagentEvent    = run.SubagentEvent
 	Partial          = run.Partial
 	MCPConfig        = run.MCPConfig
 	MCPOAuth         = run.MCPOAuth
@@ -43,7 +43,6 @@ type (
 	BuildOptions     = run.BuildOptions
 	BlobStore        = run.BlobStore
 	Environment      = run.Environment
-	ToolFactory      = run.ToolFactory
 	Job              = run.Job
 )
 
