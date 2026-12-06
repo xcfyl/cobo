@@ -11,8 +11,7 @@ import (
 )
 
 // TestProtocolSchemaAndGeneratedTypesInSync verifies that protocol/openapi.json
-// and ui/tui/src/protocol.generated.ts match the live Go structs in
-// internal/app and internal/agent with zero drift.
+// matches the live Go structs in internal/app and internal/agent with zero drift.
 func TestProtocolSchemaAndGeneratedTypesInSync(t *testing.T) {
 	wantSchema, err := protocolgen.BuildOpenAPI()
 	if err != nil {
@@ -30,18 +29,5 @@ func TestProtocolSchemaAndGeneratedTypesInSync(t *testing.T) {
 	}
 	if !bytes.Equal(gotSchema, wantSchema) {
 		t.Fatalf("%s drifted from Go protocol structs; run `make proto-gen` to regenerate", schemaPath)
-	}
-
-	wantTS, err := protocolgen.GenerateTypeScript(wantSchema)
-	if err != nil {
-		t.Fatalf("GenerateTypeScript: %v", err)
-	}
-	tsPath := filepath.Join("..", "..", "ui", "tui", "src", "protocol.generated.ts")
-	gotTS, err := os.ReadFile(tsPath)
-	if err != nil {
-		t.Fatalf("read %s: %v (run `make proto-gen`)", tsPath, err)
-	}
-	if !bytes.Equal(gotTS, wantTS) {
-		t.Fatalf("%s drifted from protocol/openapi.json; run `make proto-gen` to regenerate", tsPath)
 	}
 }

@@ -1,0 +1,1369 @@
+package cobotui
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"cobo.local/agent/internal/app"
+	"cobo.local/agent/pkg/tui/buffer"
+	"cobo.local/agent/pkg/tui/color"
+	"cobo.local/agent/pkg/tui/diffview"
+	"cobo.local/agent/pkg/tui/edit"
+	"cobo.local/agent/pkg/tui/input"
+	"cobo.local/agent/pkg/tui/layout"
+	"cobo.local/agent/pkg/tui/markdown"
+	"cobo.local/agent/pkg/tui/render"
+	"cobo.local/agent/pkg/tui/scene"
+	"cobo.local/agent/pkg/tui/term"
+	"cobo.local/agent/pkg/tui/text"
+	"cobo.local/agent/pkg/tui/theme"
+	"cobo.local/agent/pkg/tui/toolrender"
+	"cobo.local/agent/pkg/tui/widget"
+)
+
+// Options configures launching the live Cobo TUI against cobod.
+type Options struct {
+	HomeDir     string
+	URL         string
+	Token       string
+	SessionID   string
+	Workspace   string
+	ThemeID     string
+	Transparent *bool
+}
+
+type stagedAttachment struct {
+	label string
+	input app.AttachmentInput
+}
+
+// Root is Cobo's Chronicle Tape live TUI controller backed by pkg/tui/*.
+// Full-width single-axis timeline, zero idle sidebars, borderless prompt dock
+// with graduated viewfinder rule badges, and strict single-pulse status.
+type Root struct {
+	client   *Client
+	opts     Options
+	prefs    Prefs
+	alloc    *scene.HitAlloc
+	scroll   *widget.ScrollBox
+	composer *widget.TextArea
+	mdCache  *markdown.BlockCache
+	tools    *toolrender.Registry
+
+	txHits      *TranscriptHits
+	apprBase    uint32
+	hitModel    uint32
+	hitMode     uint32
+	hitDiff     uint32
+	hitSubagent uint32
+	hitCtx      uint32
+
+	// Live daemon state.
+	state          *SessionState
+	profiles       []app.Profile
+	defaultProfID  string
+	recentSessions []app.Session
+	mcpHealth      []app.MCPServerStatus
+	extensions     []app.ExtensionInfo
+	extCmds        []app.ExtensionCommand
+	filesCache     []string
+	connState      string // "connecting" | "connected" | "reconnecting" | "error"
+	connErr        string
+
+	// UI state.
+	expanded    map[string]bool
+	sideOpen    bool // persisted preference for optional on-demand inspector drawer
+	splitDiff   bool
+	attachments []stagedAttachment
+	lastCursor  render.CursorSpec
+	lastEscAt   time.Time
+	sseCancel   context.CancelFunc
+	appCancel   context.CancelFunc
+	appCtx      context.Context
+	started     bool
+
+	// Active approval card state (bound to approvalID so new approvals reset selection).
+	approvalID      string
+	approvalSel     int
+	approvalSending bool
+	rejectNote      *edit.Buffer
+
+	// Set when user triggers Ctrl+X e / /edit so Run() suspends raw mode cleanly for $EDITOR.
+	wantEditor  bool
+	editorDraft string
+}
+
+// NewRoot builds a live Root controller (also usable headlessly with pkg/tui/testkit).
+func NewRoot(client *Client, opts Options) *Root {
+	prefs := LoadPrefs(opts.HomeDir)
+	splitDiff := true
+	if prefs.SplitDiff != nil {
+		splitDiff = *prefs.SplitDiff
+	}
+	sideOpen := false
+	if prefs.SideOpen != nil {
+		sideOpen = *prefs.SideOpen
+	}
+	alloc := scene.NewHitAlloc()
+	appCtx, appCancel := context.WithCancel(context.Background())
+
+	ta := widget.NewTextArea(alloc)
+	ta.Borderless = true
+	ta.Prompt = "❯ "
+	ta.MaxVisibleRows = 5
+	ta.Placeholder = "输入指令，/ 唤起命令，@ 引用文件，! 执行 Shell…"
+
+	r := &Root{
+		client:      client,
+		opts:        opts,
+		prefs:       prefs,
+		alloc:       alloc,
+		scroll:      widget.NewScrollBox(alloc, true),
+		composer:    ta,
+		mdCache:     markdown.NewBlockCache(512),
+		tools:       toolrender.NewDefaultRegistry(),
+		txHits:      &TranscriptHits{Base: alloc.Range(4096), Max: 4096, GroupByID: map[uint32]string{}, LogByID: map[uint32]string{}, SubByID: map[uint32]string{}, SessionByID: map[uint32]string{}},
+		apprBase:    alloc.Range(4),
+		hitModel:    alloc.One(),
+		hitMode:     alloc.One(),
+		hitDiff:     alloc.One(),
+		hitSubagent: alloc.One(),
+		hitCtx:      alloc.One(),
+		connState:   "connecting",
+		expanded:    map[string]bool{},
+		sideOpen:    sideOpen,
+		splitDiff:   splitDiff,
+		appCtx:      appCtx,
+		appCancel:   appCancel,
+		rejectNote:  edit.NewBuffer(),
+	}
+
+	r.composer.Providers = edit.ChainProvider{
+		&edit.SlashProvider{Commands: func() []edit.SlashCommand { return MergedSlashCommands(r.extCmds) }},
+		&edit.AtFileProvider{Files: func() []string { return r.filesCache }, Limit: 8},
+	}
+	r.composer.OnSubmit = r.handleSubmit
+	r.composer.OnToggleSteer = func(ctx *scene.Context) {
+		if r.state == nil || r.state.ActiveRun() == nil {
+			ctx.ShowToast("运行中按 Tab 可切换立即转向（»）", scene.ToastInfo)
+			return
+		}
+		r.composer.Steer = !r.composer.Steer
+	}
+	r.composer.OnOpenHelp = r.openHelp
+
+	r.scroll.OnRowClick = func(ctx *scene.Context, hitID uint32) bool {
+		if key, ok := r.txHits.GroupByID[hitID]; ok {
+			r.expanded[key] = !r.expanded[key]
+			return true
+		}
+		if callID, ok := r.txHits.LogByID[hitID]; ok {
+			r.openToolLog(ctx, callID)
+			return true
+		}
+		if subID, ok := r.txHits.SubByID[hitID]; ok {
+			r.openSubagents(ctx, subID)
+			return true
+		}
+		if sid, ok := r.txHits.SessionByID[hitID]; ok {
+			r.attachSession(ctx, sid)
+			return true
+		}
+		return false
+	}
+	return r
+}
+
+// SetSnapshot injects an initial snapshot directly (handy for headless tests and --dump).
+func (r *Root) SetSnapshot(snap app.Snapshot) {
+	r.state = NewSessionState(snap)
+	r.connState = "connected"
+	r.started = true
+}
+
+// Close cancels background SSE and metadata requests.
+func (r *Root) Close() {
+	if r.sseCancel != nil {
+		r.sseCancel()
+		r.sseCancel = nil
+	}
+	if r.appCancel != nil {
+		r.appCancel()
+	}
+}
+
+// BuildKeymap returns Cobo's canonical direct + <leader> (Ctrl+X) bindings.
+func BuildKeymap() *input.Keymap {
+	km := input.NewKeymap("ctrl+x", 1200*time.Millisecond)
+	km.Bind("ctrl+c", "quit")
+	km.Bind("ctrl+p", "palette")
+	km.Bind("ctrl+t", "themes")
+	km.Bind("ctrl+b", "sidebar")
+	km.Bind("ctrl+d", "diff")
+	km.BindChord("p", "palette")
+	km.BindChord("t", "themes")
+	km.BindChord("b", "sidebar")
+	km.BindChord("d", "diff")
+	km.BindChord("s", "sessions")
+	km.BindChord("a", "agents")
+	km.BindChord("m", "cycle_mode")
+	km.BindChord("l", "logs")
+	km.BindChord("k", "cancel")
+	km.BindChord("e", "editor")
+	km.BindChord("c", "clear_attach")
+	km.BindChord("q", "quit")
+	return km
+}
+
+// ResolveInitialTheme applies CLI override > saved tui_prefs.json > terminal light/dark polarity.
+func ResolveInitialTheme(opts Options) theme.Theme {
+	prefs := LoadPrefs(opts.HomeDir)
+	id := strings.TrimSpace(opts.ThemeID)
+	if id == "" {
+		id = prefs.ThemeID
+	}
+	transparent := prefs.Transparent
+	if opts.Transparent != nil {
+		transparent = *opts.Transparent
+	}
+	if id != "" {
+		if th, ok := theme.ByID(id); ok {
+			return th.WithTransparent(transparent)
+		}
+	}
+	return theme.Default(term.DetectLightTheme(os.Getenv)).WithTransparent(transparent)
+}
+
+func (r *Root) savePrefs(th theme.Theme) {
+	r.prefs.ThemeID = th.ID
+	r.prefs.Transparent = th.Transparent
+	r.prefs.SideOpen = boolPtr(r.sideOpen)
+	r.prefs.SplitDiff = boolPtr(r.splitDiff)
+	_ = SavePrefs(r.opts.HomeDir, r.prefs)
+}
+
+func (r *Root) bootstrap(ctx *scene.Context) {
+	if r.started || r.client == nil {
+		return
+	}
+	r.started = true
+	ws := strings.TrimSpace(r.opts.Workspace)
+	if ws == "" {
+		if cwd, err := os.Getwd(); err == nil {
+			ws = cwd
+		}
+	}
+	targetSID := strings.TrimSpace(r.opts.SessionID)
+
+	go func() {
+		if err := r.client.Health(r.appCtx); err != nil {
+			if r.appCtx.Err() != nil {
+				return
+			}
+			ctx.Post(func(*scene.Context) {
+				r.connState = "error"
+				r.connErr = err.Error()
+			})
+			return
+		}
+		if profs, err := r.client.Profiles(r.appCtx); err == nil {
+			ctx.Post(func(*scene.Context) {
+				r.profiles = profs.Profiles
+				r.defaultProfID = profs.DefaultID
+			})
+		}
+
+		var allSessions []app.Session
+		if list, err := r.client.Sessions(r.appCtx, "", "false"); err == nil {
+			allSessions = list
+		}
+		sid := targetSID
+		if sid == "" && len(allSessions) > 0 {
+			absWS, _ := filepath.Abs(ws)
+			if realWS, rerr := filepath.EvalSymlinks(absWS); rerr == nil {
+				absWS = realWS
+			}
+			for _, s := range allSessions {
+				if s.Workspace == absWS || s.Workspace == ws {
+					sid = s.ID
+					break
+				}
+			}
+		}
+		if sid == "" {
+			created, err := r.client.CreateSession(r.appCtx, ws, "", "", "workspace-write", false)
+			if err != nil {
+				ctx.Post(func(*scene.Context) {
+					r.connState = "error"
+					r.connErr = "创建会话失败：" + err.Error()
+				})
+				return
+			}
+			sid = created.ID
+		}
+		var others []app.Session
+		for _, s := range allSessions {
+			if s.ID != sid {
+				others = append(others, s)
+			}
+		}
+		ctx.Post(func(c *scene.Context) {
+			r.recentSessions = others
+			r.attachSession(c, sid)
+		})
+	}()
+}
+
+func (r *Root) attachSession(ctx *scene.Context, sessionID string) {
+	if r.sseCancel != nil {
+		r.sseCancel()
+		r.sseCancel = nil
+	}
+	sctx, cancel := context.WithCancel(r.appCtx)
+	r.sseCancel = cancel
+	r.connState = "connecting"
+	r.connErr = ""
+	r.approvalID = ""
+	r.approvalSel = 0
+	r.approvalSending = false
+	r.rejectNote.Clear()
+
+	go func() {
+		backoff := 500 * time.Millisecond
+		for sctx.Err() == nil {
+			snap, err := r.client.Snapshot(sctx, sessionID)
+			if err != nil {
+				if sctx.Err() != nil {
+					return
+				}
+				ctx.Post(func(*scene.Context) {
+					r.connState = "reconnecting"
+					r.connErr = err.Error()
+				})
+				select {
+				case <-sctx.Done():
+					return
+				case <-time.After(backoff):
+					backoff = min(4*time.Second, backoff*2)
+					continue
+				}
+			}
+			backoff = 500 * time.Millisecond
+			after := snap.After
+			ws := snap.Session.Workspace
+			ctx.Post(func(*scene.Context) {
+				r.state = NewSessionState(snap)
+				r.connState = "connected"
+				r.connErr = ""
+				r.scroll.ScrollToBottom()
+			})
+
+			go r.refreshSessionMeta(sctx, ctx, sessionID, ws)
+
+			streamErr := r.client.StreamSessionEvents(sctx, sessionID, after,
+				func(ev app.Event) {
+					after = max(after, ev.ID)
+					ctx.Post(func(*scene.Context) {
+						if r.state == nil || r.state.Snap.Session.ID != sessionID {
+							return
+						}
+						if r.state.ApplyEvent(ev) {
+							if ev.Type == "run.completed" || ev.Type == "run.failed" || ev.Type == "run.cancelled" {
+								r.composer.Steer = false
+							}
+						}
+					})
+				},
+				func(p app.Partial) {
+					ctx.Post(func(*scene.Context) {
+						if r.state != nil && r.state.Snap.Session.ID == sessionID {
+							r.state.ApplyPartial(p)
+						}
+					})
+				},
+			)
+			if sctx.Err() != nil {
+				return
+			}
+			if streamErr != nil {
+				ctx.Post(func(*scene.Context) {
+					r.connState = "reconnecting"
+					r.connErr = streamErr.Error()
+				})
+			}
+			select {
+			case <-sctx.Done():
+				return
+			case <-time.After(backoff):
+				backoff = min(4*time.Second, backoff*2)
+			}
+		}
+	}()
+}
+
+func (r *Root) refreshSessionMeta(sctx context.Context, ui *scene.Context, sessionID, workspace string) {
+	if files, err := r.client.SessionFiles(sctx, sessionID, "", 300); err == nil {
+		ui.Post(func(*scene.Context) { r.filesCache = files })
+	}
+	if exts, err := r.client.Extensions(sctx, workspace, sessionID); err == nil {
+		ui.Post(func(*scene.Context) {
+			r.extensions = exts
+			r.extCmds = CollectExtensionCommands(exts)
+		})
+	}
+	hctx, cancel := context.WithTimeout(sctx, 8*time.Second)
+	defer cancel()
+	if statuses, err := r.client.MCPHealth(hctx, workspace, sessionID); err == nil {
+		ui.Post(func(*scene.Context) { r.mcpHealth = statuses })
+	}
+}
+
+func (r *Root) activeProfile() *app.Profile {
+	if r.state == nil {
+		return nil
+	}
+	pid := r.state.Snap.Session.ProfileID
+	if pid == "" {
+		pid = r.defaultProfID
+	}
+	for i := range r.profiles {
+		if r.profiles[i].ID == pid {
+			return &r.profiles[i]
+		}
+	}
+	return nil
+}
+
+func (r *Root) activeModelName() string {
+	if p := r.activeProfile(); p != nil {
+		if p.Model != "" {
+			return p.Model
+		}
+		return p.Name
+	}
+	if r.state != nil && len(r.state.Snap.Runs) > 0 {
+		return r.state.Snap.Runs[len(r.state.Snap.Runs)-1].Model
+	}
+	return ""
+}
+
+func (r *Root) activeContextWindow() int {
+	if p := r.activeProfile(); p != nil {
+		return p.Context
+	}
+	return 0
+}
+
+func (r *Root) NeedsTick(_ time.Time) bool {
+	if r.connState == "connecting" || r.connState == "reconnecting" {
+		return true
+	}
+	if r.state == nil {
+		return false
+	}
+	if ar := r.state.ActiveRun(); ar != nil && ar.State != "waiting" {
+		return true
+	}
+	for _, sa := range r.state.Snap.Subagents {
+		if IsSubagentRunning(sa) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Root) Tick(_ *scene.Context) bool { return r.NeedsTick(time.Now()) }
+
+func (r *Root) HandleAction(ctx *scene.Context, action string) {
+	switch action {
+	case "palette":
+		r.openPalette(ctx)
+	case "themes":
+		r.openThemes(ctx)
+	case "sidebar":
+		r.sideOpen = !r.sideOpen
+		r.savePrefs(ctx.Theme)
+		if r.sideOpen {
+			r.openInspector(ctx)
+		}
+	case "diff":
+		r.openDiff(ctx, "")
+	case "sessions":
+		r.openSessions(ctx)
+	case "agents":
+		r.openSubagents(ctx, "")
+	case "cycle_mode":
+		r.cycleMode(ctx)
+	case "logs":
+		r.openLogs(ctx)
+	case "cancel":
+		r.cancelActiveRun(ctx)
+	case "editor":
+		r.wantEditor = true
+		r.editorDraft = r.composer.Buf.Text()
+		ctx.Quit()
+	case "clear_attach":
+		if len(r.attachments) > 0 {
+			r.attachments = nil
+			ctx.ShowToast("已清空待发送图片附件", scene.ToastInfo)
+		}
+	case "quit":
+		ctx.Quit()
+	}
+}
+
+func (r *Root) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
+	if appr := r.state.PendingApproval(); appr != nil {
+		return r.handleApprovalKey(ctx, appr, ev)
+	}
+	if ev.Code == input.KeyTab && ev.Mod&input.ModShift != 0 {
+		r.cycleMode(ctx)
+		return true
+	}
+	if ev.Code == input.KeyEscape {
+		if r.composer.MenuRows() > 0 {
+			return r.composer.HandleKey(ctx, ev)
+		}
+		if r.state != nil && r.state.ActiveRun() != nil {
+			if ctx.Now.Sub(r.lastEscAt) <= 900*time.Millisecond {
+				r.lastEscAt = time.Time{}
+				r.cancelActiveRun(ctx)
+			} else {
+				r.lastEscAt = ctx.Now
+				ctx.ShowToast("再按一次 Esc 取消当前执行（或 Ctrl+X k）", scene.ToastWarn)
+			}
+			return true
+		}
+	}
+	switch ev.Code {
+	case input.KeyPageUp:
+		r.scroll.ScrollBy(-max(4, r.scroll.LastRect().H-2))
+		return true
+	case input.KeyPageDown:
+		r.scroll.ScrollBy(max(4, r.scroll.LastRect().H-2))
+		return true
+	}
+	if r.connState == "error" && ev.Code == input.KeyText && ev.Text == "r" && ev.Mod == 0 && r.composer.Buf.Empty() {
+		r.started = false
+		r.connState = "connecting"
+		r.connErr = ""
+		r.bootstrap(ctx)
+		return true
+	}
+	return r.composer.HandleKey(ctx, ev)
+}
+
+func (r *Root) handleApprovalKey(ctx *scene.Context, appr *app.Approval, ev input.KeyEvent) bool {
+	if r.approvalID != appr.ID {
+		r.approvalID = appr.ID
+		r.approvalSel = 0
+		r.approvalSending = false
+		r.rejectNote.Clear()
+	}
+	if r.approvalSending {
+		return true
+	}
+	switch ev.Code {
+	case input.KeyUp:
+		r.approvalSel = (r.approvalSel + 3) % 4
+		return true
+	case input.KeyDown:
+		r.approvalSel = (r.approvalSel + 1) % 4
+		return true
+	case input.KeyEscape:
+		r.sendApproval(ctx, appr, 3)
+		return true
+	case input.KeyEnter:
+		r.sendApproval(ctx, appr, r.approvalSel)
+		return true
+	case input.KeyBackspace:
+		if r.approvalSel == 3 {
+			return r.rejectNote.Backspace(ctx.Now)
+		}
+	case input.KeyLeft:
+		if r.approvalSel == 3 {
+			r.rejectNote.MoveLeft(false)
+		}
+	case input.KeyRight:
+		if r.approvalSel == 3 {
+			r.rejectNote.MoveRight(false)
+		}
+	case input.KeyText:
+		if ev.Mod == 0 {
+			if (ev.Text == "1" || ev.Text == "2" || ev.Text == "3" || ev.Text == "4") &&
+				(r.approvalSel != 3 || r.rejectNote.Empty()) {
+				r.sendApproval(ctx, appr, int(ev.Text[0]-'1'))
+				return true
+			}
+			r.approvalSel = 3
+			r.rejectNote.Insert(ev.Text, ctx.Now)
+			return true
+		}
+	}
+	return true
+}
+
+func (r *Root) sendApproval(ctx *scene.Context, appr *app.Approval, choice int) {
+	if r.approvalSending || r.client == nil {
+		return
+	}
+	r.approvalSending = true
+	rule := strings.TrimSpace(appr.SuggestedRule)
+	note := strings.TrimSpace(r.rejectNote.Text())
+	var ans app.ApprovalAnswer
+	switch choice {
+	case 0:
+		ans = app.ApprovalAnswer{Approve: true, Scope: "allow_once"}
+	case 1:
+		ans = app.ApprovalAnswer{Approve: true, Scope: "allow_session", Rule: rule}
+	case 2:
+		ans = app.ApprovalAnswer{Approve: true, Scope: "allow_always", Rule: rule}
+	default:
+		ans = app.ApprovalAnswer{Approve: false, Scope: "deny", Note: note}
+	}
+	id := appr.ID
+	go func() {
+		_, err := r.client.AnswerApproval(r.appCtx, id, ans)
+		ctx.Post(func(c *scene.Context) {
+			r.approvalSending = false
+			if err != nil {
+				c.ShowToast("提交审批失败："+err.Error(), scene.ToastError)
+				return
+			}
+			r.rejectNote.Clear()
+			if ans.Approve {
+				c.ShowToast("已批准（"+ans.Scope+"）", scene.ToastOK)
+			} else if note != "" {
+				c.ShowToast("已拒绝并发送指导意见", scene.ToastWarn)
+			} else {
+				c.ShowToast("已拒绝该操作", scene.ToastWarn)
+			}
+		})
+	}()
+}
+
+func (r *Root) HandlePaste(ctx *scene.Context, ev input.PasteEvent) bool {
+	if appr := r.state.PendingApproval(); appr != nil {
+		if r.approvalID != appr.ID {
+			r.approvalID = appr.ID
+			r.rejectNote.Clear()
+		}
+		r.approvalSel = 3
+		r.rejectNote.Insert(strings.ReplaceAll(ev.Text, "\n", " "), ctx.Now)
+		return true
+	}
+	return r.composer.HandlePaste(ctx, ev)
+}
+
+func (r *Root) HandleMouse(ctx *scene.Context, ev input.MouseEvent, hitID uint32) bool {
+	if ev.Kind == input.MousePress && ev.Button == input.ButtonLeft {
+		if appr := r.state.PendingApproval(); appr != nil && hitID >= r.apprBase && hitID < r.apprBase+4 {
+			r.sendApproval(ctx, appr, int(hitID-r.apprBase))
+			return true
+		}
+		switch hitID {
+		case r.hitModel:
+			r.openModels(ctx)
+			return true
+		case r.hitMode:
+			r.openModes(ctx)
+			return true
+		case r.hitDiff:
+			r.openDiff(ctx, "")
+			return true
+		case r.hitSubagent:
+			r.openSubagents(ctx, "")
+			return true
+		case r.hitCtx:
+			r.openInspector(ctx)
+			return true
+		}
+	}
+	if r.state.PendingApproval() == nil && r.composer.HandleMouse(ctx, ev, hitID) {
+		return true
+	}
+	return r.scroll.HandleMouse(ctx, ev, hitID)
+}
+
+func (r *Root) Paint(ctx *scene.Context, screen buffer.Rect) {
+	r.lastCursor = render.CursorSpec{}
+	if !r.started {
+		r.bootstrap(ctx)
+	}
+	if screen.Empty() {
+		return
+	}
+	t := ctx.Theme
+	b := ctx.Buf
+	mode := b.WidthMode()
+	g := computeTapeGrid(screen.W)
+
+	// 1. Minimal single-line instrument top bar + hairline rule on the global left/right axis.
+	hdr, rest := layout.SplitV(screen, 2, 0)
+	r.paintTopBar(ctx, hdr, g)
+
+	// Offline state (only before any snapshot is hydrated).
+	if r.connState == "error" && (r.state == nil || !r.state.Loaded) {
+		msg := r.connErr
+		if msg == "" {
+			msg = "无法连接 cobod"
+		}
+		y := rest.Y + max(2, rest.H/3)
+		b.SetRune(g.padX, y, '✕', t.Danger, color.None, buffer.AttrBold)
+		b.DrawTextTrunc(g.padX+3, y, max(0, g.frameW-3), msg, t.TextPrimary, color.None, buffer.AttrBold)
+		b.DrawTextTrunc(g.padX+3, y+2, max(0, g.frameW-3), "按 r 重试连接 · 启动后台：./build/cobod · 离线体验：./build/cobo-tui --demo", t.TextMuted, color.None, 0)
+		return
+	}
+
+	appr := r.state.PendingApproval()
+	if appr != nil && r.approvalID != appr.ID {
+		r.approvalID = appr.ID
+		r.approvalSel = 0
+		r.approvalSending = false
+		r.rejectNote.Clear()
+	}
+
+	// 2. Seamless full-width bottom dock (Borderless Prompt Dock OR Morphed 4-Tier Approval Dock).
+	var dockH int
+	attachRows := 0
+	airy := rest.H >= 14
+	if appr != nil {
+		dockH = min(13, max(7, rest.H/2))
+	} else {
+		if len(r.attachments) > 0 {
+			attachRows = 1
+		}
+		inputRows := r.composer.DesiredHeight(g.frameW, mode)
+		padRows := 0
+		if airy {
+			padRows = 1 // subtle breathing gap between prompt and hint row
+		}
+		dockH = 1 + attachRows + inputRows + padRows + 1 // rule + attach + prompt + breath + hints
+	}
+
+	feedArea, dockArea := layout.SplitBottom(rest, min(dockH, max(1, rest.H-2)), 0)
+	feedRect := buffer.Rect{X: screen.X, Y: feedArea.Y, W: screen.W, H: max(0, feedArea.H-1)}
+
+	// 3. Full-width Chronicle Tape transcript stream.
+	var ws, modeID, wtBranch string
+	if r.state != nil {
+		ws = r.state.Snap.Session.Workspace
+		modeID = r.state.Snap.Session.Mode
+		wtBranch = r.state.Snap.Session.WorktreeBranch
+	}
+	rows := BuildTranscriptRows(ctx, r.state, TranscriptConfig{
+		ScreenW:        screen.W,
+		ViewportH:      feedRect.H,
+		SplitDiff:      r.splitDiff,
+		Expanded:       r.expanded,
+		Cache:          r.mdCache,
+		Tools:          r.tools,
+		Hits:           r.txHits,
+		ModelName:      r.activeModelName(),
+		ContextWindow:  r.activeContextWindow(),
+		ModeID:         modeID,
+		Workspace:      ws,
+		WorktreeBranch: wtBranch,
+		ConnState:      r.connState,
+		RecentSessions: r.recentSessions,
+	})
+	r.scroll.BarX = screen.Right() - 1
+	r.scroll.ShowBar = len(rows) > feedRect.H && screen.W >= 40
+	r.scroll.PaintRows(ctx, feedRect, rows)
+
+	if appr != nil {
+		r.paintApprovalDock(ctx, appr, dockArea, g)
+		return
+	}
+
+	// Inline floating autocomplete popup directly above the graduated dock rule, locked to padX.
+	if mRows := r.composer.MenuRows(); mRows > 0 && feedArea.H >= mRows+1 {
+		menuR := buffer.Rect{X: g.padX, Y: dockArea.Y - mRows, W: min(g.frameW, 74), H: mRows}
+		r.composer.PaintMenu(ctx, menuR)
+	}
+
+	r.paintPromptDock(ctx, dockArea, g, attachRows, airy)
+}
+
+func (r *Root) paintTopBar(ctx *scene.Context, hdr buffer.Rect, g tapeGrid) {
+	t := ctx.Theme
+	b := ctx.Buf
+	mode := b.WidthMode()
+	x := g.padX
+	rightX := g.padX + g.frameW
+
+	// Right readout (NEVER duplicates a running spinner or bottom ctx percentage).
+	var rightSegs []widget.RuleSeg
+	if r.connState == "reconnecting" {
+		rightSegs = []widget.RuleSeg{{Text: "reconnecting…", FG: t.Warning}}
+	} else if r.connState == "error" {
+		rightSegs = []widget.RuleSeg{{Text: "offline", FG: t.Danger}}
+	} else if r.state.PendingApproval() != nil {
+		rightSegs = []widget.RuleSeg{{Text: "◇ awaiting approval", FG: t.Warning}}
+	} else {
+		cu := r.state.ComputeContextUsage(r.activeContextWindow())
+		if cu.HasData && cu.LastInput > 0 && cu.ContextWindow > 0 && !cu.Compacted {
+			lbl := fmt.Sprintf("%s / %s", formatCompactTokens(cu.LastInput), formatCompactTokens(cu.ContextWindow))
+			rightSegs = []widget.RuleSeg{{Text: lbl, FG: t.TextMuted}}
+		} else if r.connState == "connected" && (r.state == nil || len(r.state.Snap.Messages) == 0) {
+			rightSegs = []widget.RuleSeg{{Text: "● ", FG: t.Success}, {Text: "cobod", FG: t.TextMuted}}
+		}
+	}
+	rw := 0
+	for _, s := range rightSegs {
+		rw += text.StringWidth(s.Text, mode)
+	}
+
+	limitX := rightX
+	if rw > 0 && g.frameW > rw+18 {
+		rx := rightX - rw
+		for _, s := range rightSegs {
+			rx += b.DrawText(rx, hdr.Y, rightX-rx, s.Text, s.FG, color.None, s.Attr)
+		}
+		limitX = rightX - rw - 2
+	}
+
+	cx := x
+	cx += b.DrawText(cx, hdr.Y, max(0, limitX-cx), "cobo", t.TextPrimary, color.None, buffer.AttrBold)
+	if r.state != nil && r.state.Loaded {
+		sess := r.state.Snap.Session
+		title := CleanText(sess.Title)
+		wsShort := shortHomePath(CleanText(sess.Workspace))
+		if title == "" {
+			title = filepath.Base(sess.Workspace)
+		}
+		if title != "" && !strings.EqualFold(title, "cobo") && cx+4 < limitX {
+			cx += b.DrawText(cx, hdr.Y, max(0, limitX-cx), " / ", t.Rail, color.None, 0)
+			cx += b.DrawTextTrunc(cx, hdr.Y, max(0, limitX-cx), title, t.TextSecondary, color.None, 0)
+		}
+		if wsShort != "" && wsShort != title && cx+3+len(wsShort) <= limitX {
+			cx += b.DrawText(cx, hdr.Y, max(0, limitX-cx), "  "+wsShort, t.TextMuted, color.None, 0)
+		}
+		if sess.WorktreeBranch != "" && cx+5 < limitX {
+			cx += b.DrawText(cx, hdr.Y, max(0, limitX-cx), " · ", t.Rail, color.None, 0)
+			b.DrawTextTrunc(cx, hdr.Y, max(0, limitX-cx), CleanText(sess.WorktreeBranch), t.TextMuted, color.None, 0)
+		}
+	}
+
+	if hdr.H >= 2 {
+		b.DrawHLine(g.padX, hdr.Y+1, g.frameW, '─', t.Hairline, color.None)
+	}
+}
+
+func (r *Root) paintPromptDock(ctx *scene.Context, area buffer.Rect, g tapeGrid, attachRows int, airy bool) {
+	t := ctx.Theme
+	b := ctx.Buf
+	mode := b.WidthMode()
+
+	// Build inline graduated rule badges (only show non-empty telemetry — zero "无本会话编辑"!).
+	dotCol := t.Success
+	if r.connState == "reconnecting" || r.connState == "connecting" {
+		dotCol = t.Warning
+	} else if r.connState == "error" {
+		dotCol = t.Danger
+	}
+	modelName := CleanText(r.activeModelName())
+	if modelName == "" {
+		modelName = "未配置模型"
+	}
+	modeID := "workspace-write"
+	if r.state != nil {
+		modeID = r.state.Snap.Session.Mode
+	}
+	modeCol := t.TextMuted
+	if modeID == "full-access" {
+		modeCol = t.Warning
+	}
+
+	leftBadges := []widget.RuleBadge{
+		{
+			HitID:    r.hitModel,
+			Priority: 100,
+			Segs: []widget.RuleSeg{
+				{Text: "● ", FG: dotCol},
+				{Text: modelName, FG: t.TextSecondary},
+			},
+		},
+		{
+			HitID:    r.hitMode,
+			Priority: 70,
+			Segs:     []widget.RuleSeg{{Text: ModeShort(modeID), FG: modeCol}},
+		},
+	}
+
+	// Only surface diff stat when files were actually edited in this session.
+	if files := r.state.ChangedFilesFromHistory(); len(files) > 0 {
+		addSum, remSum := 0, 0
+		for _, f := range files {
+			addSum += f.Added
+			remSum += f.Removed
+		}
+		var dSegs []widget.RuleSeg
+		if addSum > 0 || remSum > 0 {
+			dSegs = append(dSegs, widget.RuleSeg{Text: fmt.Sprintf("+%d", addSum), FG: t.DiffAddFG})
+			if remSum > 0 {
+				dSegs = append(dSegs, widget.RuleSeg{Text: fmt.Sprintf(" -%d", remSum), FG: t.DiffDelFG})
+			}
+		} else {
+			dSegs = append(dSegs, widget.RuleSeg{Text: fmt.Sprintf("%d files", len(files)), FG: t.TextSecondary})
+		}
+		leftBadges = append(leftBadges, widget.RuleBadge{HitID: r.hitDiff, Priority: 60, Segs: dSegs})
+	}
+
+	// Only surface subagent pill when subagents exist in this session.
+	if r.state != nil && len(r.state.Snap.Subagents) > 0 {
+		running, failed := 0, 0
+		for _, sa := range r.state.Snap.Subagents {
+			if IsSubagentRunning(sa) {
+				running++
+			} else if sa.Phase == "failed" {
+				failed++
+			}
+		}
+		var sSegs []widget.RuleSeg
+		if running > 0 {
+			sSegs = []widget.RuleSeg{
+				{Text: "● ", FG: widget.PulseColor(ctx.Now, t.Accent, t.TextMuted)},
+				{Text: fmt.Sprintf("%d sub", running), FG: t.AccentSoft},
+			}
+		} else if failed > 0 {
+			sSegs = []widget.RuleSeg{{Text: fmt.Sprintf("✕ %d sub", failed), FG: t.Danger}}
+		} else {
+			sSegs = []widget.RuleSeg{{Text: fmt.Sprintf("✓ %d sub", len(r.state.Snap.Subagents)), FG: t.TextMuted}}
+		}
+		leftBadges = append(leftBadges, widget.RuleBadge{HitID: r.hitSubagent, Priority: 50, Segs: sSegs})
+	}
+
+	// Single context readout on the entire screen (fine hairline meter, zero chunky blocks).
+	var rightBadges []widget.RuleBadge
+	cu := r.state.ComputeContextUsage(r.activeContextWindow())
+	if cu.HasData {
+		if cu.Compacted {
+			rightBadges = append(rightBadges, widget.RuleBadge{
+				HitID: r.hitCtx,
+				Segs:  []widget.RuleSeg{{Text: "已压缩", FG: t.TextMuted}},
+			})
+		} else if cu.LastInput > 0 && cu.ContextWindow > 0 {
+			pct := min(100, int(cu.Ratio*100+0.5))
+			meterCells := 8
+			filled := int(cu.Ratio*float32(meterCells) + 0.5)
+			if cu.Ratio > 0 && filled == 0 {
+				filled = 1
+			}
+			mCol, pCol := t.Accent, t.TextSecondary
+			if cu.Warning {
+				mCol, pCol = t.Warning, t.Warning
+			}
+			segs := []widget.RuleSeg{
+				{Text: strings.Repeat("━", filled), FG: mCol},
+				{Text: strings.Repeat("─", meterCells-filled), FG: t.Rail},
+				{Text: fmt.Sprintf(" %d%%", pct), FG: pCol},
+			}
+			ctxPrio := 80
+			if cu.Warning {
+				ctxPrio = 95
+			}
+			rightBadges = append(rightBadges, widget.RuleBadge{HitID: r.hitCtx, Priority: ctxPrio, Segs: segs})
+			if cu.Warning {
+				rightBadges = append(rightBadges, widget.RuleBadge{
+					HitID:    r.hitCtx,
+					Priority: 90,
+					Segs:     []widget.RuleSeg{{Text: "/compact", FG: t.Warning}},
+				})
+			} else if cu.CachePct > 0 {
+				rightBadges = append(rightBadges, widget.RuleBadge{
+					HitID:    r.hitCtx,
+					Priority: 20,
+					Segs:     []widget.RuleSeg{{Text: fmt.Sprintf("%d%% cache", cu.CachePct), FG: t.TextMuted}},
+				})
+			}
+		}
+	}
+
+	y := area.Y
+	ruleCol := t.Hairline
+	if r.composer.Steer {
+		ruleCol = t.Warning.WithAlpha(180)
+	}
+	widget.DrawGraduatedRule(ctx, g.padX, y, g.frameW, ruleCol, leftBadges, rightBadges)
+	y++
+
+	if attachRows > 0 && y < area.Bottom() {
+		var labels []string
+		for _, a := range r.attachments {
+			labels = append(labels, "📎 "+a.label)
+		}
+		b.DrawTextTrunc(g.padX+2, y, max(0, g.frameW-2), strings.Join(labels, "  ")+"   (Ctrl+X c 清空)", t.AccentSoft, color.None, 0)
+		y++
+	}
+
+	hintReserve := 1
+	if airy && area.Bottom()-y >= 3 {
+		hintReserve = 2
+	}
+	promptH := max(1, area.Bottom()-hintReserve-y)
+	r.composer.Paint(ctx, buffer.Rect{X: g.padX, Y: y, W: g.frameW, H: promptH})
+	r.lastCursor = r.composer.Cursor(ctx)
+
+	// Ultra-quiet bottom hint row sharing the EXACT Canvas surface and padX alignment.
+	hy := area.Bottom() - 1
+	if hy > y {
+		if ctx.Keymap != nil && ctx.Keymap.LeaderArmed(ctx.Now) {
+			widget.DrawHints(ctx, g.padX, hy, g.frameW, []widget.Hint{
+				{Key: "LEADER", Desc: ""},
+				{Key: "p", Desc: "面板"},
+				{Key: "t", Desc: "主题"},
+				{Key: "d", Desc: "Diff"},
+				{Key: "s", Desc: "会话"},
+				{Key: "a", Desc: "子Agent"},
+				{Key: "m", Desc: "模式"},
+				{Key: "l", Desc: "日志"},
+				{Key: "b", Desc: "概览"},
+				{Key: "e", Desc: "编辑器"},
+				{Key: "k", Desc: "取消"},
+			})
+			return
+		}
+		rightHints := []widget.Hint{
+			{Key: "Ctrl+X", Desc: "leader"},
+			{Key: "?", Desc: "帮助"},
+		}
+		rw := widget.MeasureHints(rightHints, mode)
+		var leftHints []widget.Hint
+		if r.composer.Steer {
+			leftHints = []widget.Hint{
+				{Key: "»", Desc: "立即转向模式"},
+				{Key: "Enter", Desc: "跳过本轮剩余工具"},
+				{Key: "Tab", Desc: "退出转向"},
+			}
+		} else if r.state != nil && r.state.ActiveRun() != nil {
+			leftHints = []widget.Hint{
+				{Key: "Enter", Desc: "排队追问"},
+				{Key: "Tab", Desc: "立即转向 »"},
+				{Key: "Esc×2", Desc: "取消"},
+			}
+		} else {
+			leftHints = []widget.Hint{
+				{Key: "Ctrl+P", Desc: "面板"},
+				{Key: "Ctrl+T", Desc: "主题"},
+				{Key: "Ctrl+D", Desc: "Diff"},
+				{Key: "Ctrl+B", Desc: "概览"},
+				{Key: "Shift+Tab", Desc: "切模式"},
+			}
+		}
+		availL := g.frameW
+		if g.frameW > rw+22 {
+			widget.DrawHints(ctx, g.padX+g.frameW-rw, hy, rw, rightHints)
+			availL = g.frameW - rw - 3
+		}
+		widget.DrawHints(ctx, g.padX, hy, max(0, availL), leftHints)
+	}
+}
+
+func (r *Root) paintApprovalDock(ctx *scene.Context, appr *app.Approval, area buffer.Rect, g tapeGrid) {
+	t := ctx.Theme
+	b := ctx.Buf
+	b.FillRect(area, t.Recess)
+
+	args := decodeArgs(appr.Args)
+	info := toolrender.CallInfo{Name: appr.Tool, Args: args}
+	title := strings.TrimPrefix(r.tools.ApprovalHeadline(info), "确认")
+	if p, ok := args["path"].(string); ok && p != "" {
+		title = strings.TrimSuffix(title, "文件") + " " + CleanText(p)
+	}
+
+	leftBadges := []widget.RuleBadge{
+		{Segs: []widget.RuleSeg{
+			{Text: "◇ 审批 · ", FG: t.Warning, Attr: buffer.AttrBold},
+			{Text: title, FG: t.TextPrimary, Attr: buffer.AttrBold},
+		}},
+	}
+	var editDiff *diffview.Diff
+	if appr.Tool == "edit_file" {
+		if newS, ok := args["new"].(string); ok {
+			p, _ := args["path"].(string)
+			oldS, _ := args["old"].(string)
+			create, _ := args["create"].(bool)
+			d := diffview.Compute(p, oldS, newS, create)
+			editDiff = &d
+			leftBadges = append(leftBadges, widget.RuleBadge{
+				Segs: []widget.RuleSeg{
+					{Text: fmt.Sprintf("+%d", d.Added), FG: t.DiffAddFG},
+					{Text: fmt.Sprintf(" -%d", d.Removed), FG: t.DiffDelFG},
+				},
+			})
+		}
+	}
+	var rightBadges []widget.RuleBadge
+	if appr.Reason != "" {
+		rightBadges = append(rightBadges, widget.RuleBadge{
+			Segs: []widget.RuleSeg{{Text: "原因：" + singleLineSnippet(CleanText(appr.Reason), 28), FG: t.TextMuted}},
+		})
+	}
+	widget.DrawGraduatedRule(ctx, g.padX, area.Y, g.frameW, t.Warning.WithAlpha(180), leftBadges, rightBadges)
+
+	y := area.Y + 1
+	if area.H >= 11 {
+		y++ // balanced vertical padding below approval rule
+	}
+	optStart := max(y, area.Bottom()-5)
+	previewMax := max(0, optStart-y)
+	if area.H >= 12 && previewMax > 1 {
+		previewMax-- // leave 1 calm breathing row between diff preview and options
+	}
+	if previewMax > 0 {
+		if editDiff != nil {
+			urows, _ := editDiff.UnifiedRows(previewMax)
+			for _, ur := range urows {
+				diffview.PaintUnifiedRow(b, g.padX+2, y, max(0, g.frameW-2), ur, t)
+				y++
+			}
+		} else if appr.Tool == "run_command" || appr.Tool == "start_terminal" {
+			b.DrawTextTrunc(g.padX+2, y, max(0, g.frameW-2), "$ "+r.tools.Describe(info), t.TextSecondary, color.None, 0)
+			y++
+		} else if appr.Tool == "apply_patch" {
+			b.DrawTextTrunc(g.padX+2, y, max(0, g.frameW-2), r.tools.Describe(info), t.TextSecondary, color.None, 0)
+			y++
+		} else if len(appr.Args) > 0 && string(appr.Args) != "{}" {
+			b.DrawTextTrunc(g.padX+2, y, max(0, g.frameW-2), CleanText(string(appr.Args)), t.TextMuted, color.None, 0)
+			y++
+		}
+	}
+
+	optY := max(y, area.Bottom()-5)
+	ruleTag := ""
+	if appr.SuggestedRule != "" {
+		ruleTag = " (" + CleanText(appr.SuggestedRule) + ")"
+	}
+	opts := [4]string{
+		"1  仅本次允许",
+		"2  本会话放行" + ruleTag,
+		"3  永久记住规则" + ruleTag,
+		"4  拒绝并附指导：",
+	}
+	for i, lbl := range opts {
+		ry := optY + i
+		if ry >= area.Bottom()-1 {
+			break
+		}
+		active := i == r.approvalSel
+		if active {
+			b.FillRect(buffer.Rect{X: g.padX, Y: ry, W: g.frameW, H: 1}, t.Selected)
+		}
+		b.RegisterHit(buffer.Rect{X: g.padX, Y: ry, W: g.frameW, H: 1}, r.apprBase+uint32(i))
+		fg, prefix := t.TextSecondary, "  "
+		var attr buffer.Attr
+		if active {
+			prefix = "❯ "
+			attr = buffer.AttrBold
+			if i == 3 {
+				fg = t.Danger
+			} else {
+				fg = t.AccentSoft
+			}
+		}
+		used := b.DrawTextTrunc(g.padX, ry, g.frameW, prefix+lbl, fg, color.None, attr)
+		if i == 3 {
+			nx := g.padX + used
+			nw := max(0, g.padX+g.frameW-nx)
+			note := r.rejectNote.Text()
+			if note == "" {
+				b.DrawTextTrunc(nx, ry, nw, "直接打字输入替代方案…", t.TextMuted, color.None, 0)
+			} else {
+				b.DrawTextTrunc(nx, ry, nw, note, t.TextPrimary, color.None, 0)
+			}
+			if active && nw > 0 {
+				bw := text.StringWidth(r.rejectNote.Slice(0, r.rejectNote.Cursor()), b.WidthMode())
+				r.lastCursor = render.CursorSpec{X: nx + min(nw-1, bw), Y: ry, Visible: true, Style: render.CursorBar}
+			}
+		}
+	}
+
+	hy := area.Bottom() - 1
+	widget.DrawHints(ctx, g.padX, hy, max(0, g.frameW-10), []widget.Hint{
+		{Key: "↑↓", Desc: "选择"},
+		{Key: "1–4", Desc: "快捷确认"},
+		{Key: "直接打字", Desc: "拒签并指导"},
+	})
+	escHint := []widget.Hint{{Key: "Esc", Desc: "拒绝"}}
+	ew := widget.MeasureHints(escHint, b.WidthMode())
+	if g.frameW > ew+12 {
+		widget.DrawHints(ctx, g.padX+g.frameW-ew, hy, ew, escHint)
+	}
+}
+
+// openInspector opens a crisp on-demand floating session overview (Ctrl+B / click ctx meter)
+// replacing the permanent empty right-hand dashboard sidebar.
+func (r *Root) openInspector(ctx *scene.Context) {
+	d := newListDialog(r.alloc, "会话概览 · Inspector", "↑↓ 选择 · Enter 跳转", 32)
+	d.onClose = func(c *scene.Context, _ bool) {
+		r.sideOpen = false
+		r.savePrefs(c.Theme)
+	}
+	var items []widget.ListItem
+
+	cu := r.state.ComputeContextUsage(r.activeContextWindow())
+	ctxDesc := "尚无 token 记录"
+	if cu.HasData {
+		ctxDesc = cu.Label
+		if cu.CachePct > 0 {
+			ctxDesc += fmt.Sprintf(" · %d%% cache hit", cu.CachePct)
+		}
+	}
+	items = append(items, widget.ListItem{ID: "ctx", Label: "上下文窗口", Description: ctxDesc, Tag: cu.FooterText})
+
+	if files := r.state.ChangedFilesFromHistory(); len(files) > 0 {
+		for _, f := range files {
+			stat := ""
+			if f.Added > 0 || f.Removed > 0 {
+				stat = fmt.Sprintf("+%d -%d", f.Added, f.Removed)
+			}
+			items = append(items, widget.ListItem{ID: "file:" + f.Path, Label: "改动 · " + filepath.Base(f.Path), Description: f.Path, Tag: stat, Data: f.Path})
+		}
+	} else {
+		items = append(items, widget.ListItem{ID: "diff", Label: "工作区 Diff", Description: "查看未提交 Git 变更", Tag: "Ctrl+D"})
+	}
+
+	if r.state != nil && len(r.state.Snap.Undo) > 0 {
+		items = append(items, widget.ListItem{
+			ID:          "undo",
+			Label:       "回滚检查点",
+			Description: fmt.Sprintf("共 %d 个可恢复检查点", len(r.state.Snap.Undo)),
+			Tag:         "/undo",
+		})
+	}
+	if r.state != nil && len(r.state.Snap.Subagents) > 0 {
+		items = append(items, widget.ListItem{
+			ID:          "agents",
+			Label:       "子 Agent",
+			Description: fmt.Sprintf("共 %d 个委派任务", len(r.state.Snap.Subagents)),
+			Tag:         "/agents",
+		})
+	}
+	for _, st := range r.mcpHealth {
+		tag := "○ disabled"
+		if st.Enabled {
+			if st.Healthy {
+				tag = fmt.Sprintf("● %d tools", len(st.Tools))
+			} else {
+				tag = "✕ error"
+			}
+		}
+		items = append(items, widget.ListItem{ID: "mcp", Label: "MCP · " + CleanText(st.Name), Description: st.Transport, Tag: tag})
+	}
+	items = append(items, widget.ListItem{
+		ID:          "daemon",
+		Label:       "后台守护进程",
+		Description: "cobod (" + r.connState + ")",
+		Tag:         ctx.Theme.Name,
+	})
+
+	d.list.SetItems(items)
+	d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
+		c.PopOverlay(false)
+		switch {
+		case strings.HasPrefix(it.ID, "file:"):
+			r.openDiff(c, it.Data.(string))
+		case it.ID == "diff":
+			r.openDiff(c, "")
+		case it.ID == "undo":
+			r.openUndo(c)
+		case it.ID == "agents":
+			r.openSubagents(c, "")
+		case it.ID == "mcp":
+			r.openMCP(c)
+		case it.ID == "ctx":
+			r.execCompact(c)
+		}
+	}
+	ctx.PushOverlay(d)
+}
+
+func (r *Root) Cursor(_ *scene.Context) render.CursorSpec { return r.lastCursor }
+
+// Run launches the interactive Cobo TUI bound to stdio, supporting clean external $EDITOR handoff.
+func Run(opts Options) error {
+	cli := NewClient(opts.HomeDir, opts.URL, opts.Token)
+	root := NewRoot(cli, opts)
+	defer root.Close()
+	km := BuildKeymap()
+	th := ResolveInitialTheme(opts)
+
+	for {
+		tty, err := term.NewUnix(os.Stdin, os.Stdout)
+		if err != nil {
+			return fmt.Errorf("cobo-tui 需要交互式终端：%w", err)
+		}
+		if _, err := tty.Enter(term.DefaultOptions()); err != nil {
+			return fmt.Errorf("初始化终端失败：%w", err)
+		}
+		var runErr error
+		func() {
+			defer func() {
+				_ = tty.Restore()
+				if rec := recover(); rec != nil {
+					runErr = fmt.Errorf("cobo-tui panic (terminal restored): %v", rec)
+				}
+			}()
+			appInst, err := scene.NewApp(tty, root, th, km)
+			if err != nil {
+				runErr = err
+				return
+			}
+			appInst.OnAction(root.HandleAction)
+			runErr = appInst.Run()
+			th = appInst.Theme()
+		}()
+		if runErr != nil {
+			return runErr
+		}
+		if !root.wantEditor {
+			return nil
+		}
+		root.wantEditor = false
+		edited, err := editInExternalEditor(root.editorDraft)
+		if err == nil {
+			root.composer.Buf.SetText(edited)
+		}
+	}
+}
+
+func editInExternalEditor(initial string) (string, error) {
+	editor := strings.TrimSpace(os.Getenv("VISUAL"))
+	if editor == "" {
+		editor = strings.TrimSpace(os.Getenv("EDITOR"))
+	}
+	if editor == "" {
+		editor = "vi"
+	}
+	tmp, err := os.CreateTemp("", "cobo-draft-*.md")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if _, err := tmp.WriteString(initial); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	_ = tmp.Close()
+
+	parts := strings.Fields(editor)
+	cmd := exec.Command(parts[0], append(parts[1:], tmpPath)...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return "", err
+	}
+	raw, err := os.ReadFile(tmpPath)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimRight(string(raw), "\r\n"), nil
+}

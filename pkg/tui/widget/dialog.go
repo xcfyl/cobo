@@ -1,0 +1,637 @@
+package widget
+
+import (
+	"strings"
+
+	"cobo.local/agent/pkg/tui/buffer"
+	"cobo.local/agent/pkg/tui/color"
+	"cobo.local/agent/pkg/tui/edit"
+	"cobo.local/agent/pkg/tui/input"
+	"cobo.local/agent/pkg/tui/layout"
+	"cobo.local/agent/pkg/tui/render"
+	"cobo.local/agent/pkg/tui/scene"
+	"cobo.local/agent/pkg/tui/text"
+	"cobo.local/agent/pkg/tui/theme"
+)
+
+// PaintDialogFrame renders Cobo's signature floating surface: translucent drop shadow,
+// elevated Float plane, left accent agency bar (┃), and closed hairline top/right/bottom rules
+// so modal edges stay razor-sharp even on light themes and transparent glass terminals.
+func PaintDialogFrame(ctx *scene.Context, box buffer.Rect, modalHitID uint32, accent color.RGBA) {
+	t := ctx.Theme
+	b := ctx.Buf
+	if accent.IsNone() {
+		accent = t.Accent
+	}
+	b.DrawDropShadow(box, t.Shadow)
+	b.FillRect(box, t.Float)
+	b.DrawBorder(box, buffer.BorderLeftRail, accent, color.None)
+	if box.W > 2 {
+		b.DrawHLine(box.X+1, box.Y, box.W-2, '─', t.Hairline, color.None)
+		b.SetRune(box.Right()-1, box.Y, '┐', t.Hairline, color.None, 0)
+		if box.H > 1 {
+			b.DrawHLine(box.X+1, box.Bottom()-1, box.W-2, '─', t.Hairline, color.None)
+			b.SetRune(box.Right()-1, box.Bottom()-1, '┘', t.Hairline, color.None, 0)
+		}
+		if box.H > 2 {
+			b.DrawVLine(box.Right()-1, box.Y+1, box.H-2, '│', t.Hairline, color.None)
+		}
+	} else if box.W == 2 {
+		b.SetRune(box.X+1, box.Y, '─', t.Hairline, color.None, 0)
+	}
+	if modalHitID != 0 {
+		b.RegisterHit(box, modalHitID)
+	}
+}
+
+// PaletteAction defines one searchable action inside CommandPalette.
+type PaletteAction struct {
+	ID          string
+	Name        string
+	Description string
+	Shortcut    string
+	Run         func(ctx *scene.Context)
+}
+
+// CommandPalette is a floating fuzzy action launcher (Ctrl+P) implementing scene.Overlay.
+type CommandPalette struct {
+	Actions     []PaletteAction
+	Placeholder string
+	query       *edit.Buffer
+	list        *SelectList
+	modalHit    uint32
+	lastCursor  render.CursorSpec
+}
+
+// NewCommandPalette creates a reusable CommandPalette overlay.
+func NewCommandPalette(alloc *scene.HitAlloc, actions []PaletteAction) *CommandPalette {
+	cp := &CommandPalette{
+		Actions:     actions,
+		Placeholder: "搜索命令或动作…",
+		query:       edit.NewBuffer(),
+		list:        NewSelectList(alloc, 24),
+		modalHit:    alloc.One(),
+	}
+	cp.list.EmptyText = "无匹配命令"
+	cp.list.LabelWidth = 22
+	cp.list.OnConfirm = func(ctx *scene.Context, _ int, it ListItem) {
+		act := it.Data.(PaletteAction)
+		ctx.PopOverlay(false)
+		if act.Run != nil {
+			act.Run(ctx)
+		}
+	}
+	cp.rebuild()
+	return cp
+}
+
+func (cp *CommandPalette) rebuild() {
+	q := strings.ToLower(strings.TrimSpace(cp.query.Text()))
+	var items []ListItem
+	for _, a := range cp.Actions {
+		if q != "" && !strings.Contains(strings.ToLower(a.Name+" "+a.Description+" "+a.ID), q) {
+			continue
+		}
+		items = append(items, ListItem{
+			ID:          a.ID,
+			Label:       a.Name,
+			Description: a.Description,
+			Tag:         a.Shortcut,
+			Data:        a,
+		})
+	}
+	cp.list.SetItems(items)
+	cp.list.Selected = 0
+}
+
+func (cp *CommandPalette) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
+	if ev.Code == input.KeyEscape {
+		ctx.PopOverlay(true)
+		return true
+	}
+	if cp.list.HandleKey(ctx, ev) {
+		return true
+	}
+	switch ev.Code {
+	case input.KeyBackspace:
+		if cp.query.Backspace(ctx.Now) {
+			cp.rebuild()
+			return true
+		}
+	case input.KeyLeft:
+		cp.query.MoveLeft(false)
+		return true
+	case input.KeyRight:
+		cp.query.MoveRight(false)
+		return true
+	case input.KeyText:
+		if ev.Mod&(input.ModCtrl|input.ModAlt|input.ModSuper) == 0 {
+			cp.query.Insert(ev.Text, ctx.Now)
+			cp.rebuild()
+			return true
+		}
+	}
+	return true
+}
+
+func (cp *CommandPalette) HandlePaste(ctx *scene.Context, ev input.PasteEvent) bool {
+	clean := strings.ReplaceAll(ev.Text, "\n", " ")
+	cp.query.Insert(clean, ctx.Now)
+	cp.rebuild()
+	return true
+}
+
+func (cp *CommandPalette) HandleMouse(ctx *scene.Context, ev input.MouseEvent, hitID uint32) bool {
+	return cp.list.HandleMouse(ctx, ev, hitID)
+}
+
+func (cp *CommandPalette) OnClose(_ *scene.Context, _ bool) {}
+
+func (cp *CommandPalette) Paint(ctx *scene.Context, screen buffer.Rect) {
+	t := ctx.Theme
+	b := ctx.Buf
+	w := min(74, max(36, screen.W-8))
+	h := min(max(6, min(len(cp.Actions), 10)+4), max(6, screen.H-4))
+	box := layout.Center(screen, w, h)
+	PaintDialogFrame(ctx, box, cp.modalHit, t.Accent)
+
+	q := cp.query.Text()
+	b.DrawText(box.X+3, box.Y+1, 2, "› ", t.Accent, color.None, buffer.AttrBold)
+	if q == "" {
+		b.DrawTextTrunc(box.X+5, box.Y+1, max(0, box.W-13), cp.Placeholder, t.TextMuted, color.None, 0)
+	} else {
+		b.DrawTextTrunc(box.X+5, box.Y+1, max(0, box.W-13), q, t.TextPrimary, color.None, 0)
+	}
+	b.DrawText(box.Right()-6, box.Y+1, 3, "Esc", t.TextMuted, color.None, 0)
+	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
+
+	listR := buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: max(0, box.H-4)}
+	cp.list.Paint(ctx, listR)
+
+	beforeW := text.StringWidth(cp.query.Slice(0, cp.query.Cursor()), b.WidthMode())
+	cp.lastCursor = render.CursorSpec{
+		X:       box.X + 5 + min(max(0, box.W-13), beforeW),
+		Y:       box.Y + 1,
+		Visible: true,
+		Style:   render.CursorBar,
+	}
+}
+
+func (cp *CommandPalette) Cursor(_ *scene.Context) render.CursorSpec { return cp.lastCursor }
+
+// ThemePicker is a live-preview floating theme switcher with optical color swatches
+// and glass/transparent toggle (`g`), reverting cleanly on Esc.
+type ThemePicker struct {
+	Themes      []theme.Theme
+	list        *SelectList
+	modalHit    uint32
+	origTheme   theme.Theme
+	transparent bool
+	OnApply     func(ctx *scene.Context, chosen theme.Theme)
+}
+
+func NewThemePicker(alloc *scene.HitAlloc, current theme.Theme, themes []theme.Theme, onApply func(*scene.Context, theme.Theme)) *ThemePicker {
+	if len(themes) == 0 {
+		themes = theme.Builtins
+	}
+	tp := &ThemePicker{
+		Themes:      themes,
+		list:        NewSelectList(alloc, uint32(len(themes)+2)),
+		modalHit:    alloc.One(),
+		origTheme:   current,
+		transparent: current.Transparent,
+		OnApply:     onApply,
+	}
+	tp.list.LabelWidth = 15
+	items := make([]ListItem, len(themes))
+	sel := 0
+	for i, th := range themes {
+		if th.ID == current.ID {
+			sel = i
+		}
+		items[i] = ListItem{
+			ID:          th.ID,
+			Label:       th.Name,
+			Description: th.Description,
+			Swatches:    []color.RGBA{th.Canvas, th.Plane, th.Accent},
+			Data:        th,
+		}
+	}
+	tp.list.SetItems(items)
+	tp.list.Selected = sel
+	tp.list.OnChange = func(ctx *scene.Context, _ int, it ListItem) {
+		th := it.Data.(theme.Theme).WithTransparent(tp.transparent)
+		ctx.SetTheme(th)
+		if tp.transparent {
+			ctx.ForceFull()
+		}
+	}
+	tp.list.OnConfirm = func(ctx *scene.Context, _ int, it ListItem) {
+		th := it.Data.(theme.Theme).WithTransparent(tp.transparent)
+		ctx.SetTheme(th)
+		ctx.PopOverlay(false)
+		if tp.OnApply != nil {
+			tp.OnApply(ctx, th)
+		}
+	}
+	return tp
+}
+
+func (tp *ThemePicker) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
+	if ev.Code == input.KeyEscape {
+		ctx.PopOverlay(true)
+		return true
+	}
+	if ev.Code == input.KeyText && ev.Text == "g" && ev.Mod == 0 {
+		tp.transparent = !tp.transparent
+		if it, ok := tp.list.Current(); ok {
+			ctx.SetTheme(it.Data.(theme.Theme).WithTransparent(tp.transparent))
+			ctx.ForceFull()
+		}
+		return true
+	}
+	tp.list.HandleKey(ctx, ev)
+	return true
+}
+
+func (tp *ThemePicker) HandleMouse(ctx *scene.Context, ev input.MouseEvent, hitID uint32) bool {
+	return tp.list.HandleMouse(ctx, ev, hitID)
+}
+
+func (tp *ThemePicker) OnClose(ctx *scene.Context, cancelled bool) {
+	if cancelled {
+		ctx.SetTheme(tp.origTheme)
+		ctx.ForceFull()
+	}
+}
+
+func (tp *ThemePicker) Paint(ctx *scene.Context, screen buffer.Rect) {
+	t := ctx.Theme
+	b := ctx.Buf
+	w := min(70, max(38, screen.W-8))
+	h := min(len(tp.Themes)+5, max(7, screen.H-4))
+	box := layout.Center(screen, w, h)
+	PaintDialogFrame(ctx, box, tp.modalHit, t.Accent)
+
+	b.DrawText(box.X+3, box.Y+1, max(0, box.W-18), "选择主题（实时预览）", t.TextPrimary, color.None, buffer.AttrBold)
+	gTag := "g: 实色 ○"
+	if tp.transparent {
+		gTag = "g: 透明 ●"
+	}
+	gw := text.StringWidth(gTag, b.WidthMode())
+	b.DrawText(box.Right()-gw-3, box.Y+1, gw, gTag, t.Accent, color.None, 0)
+	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
+
+	listR := buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: max(0, box.H-4)}
+	tp.list.Paint(ctx, listR)
+	b.DrawTextTrunc(box.X+3, box.Bottom()-1, max(0, box.W-6), " ↑↓ 预览 · g 透明 · Enter 应用 · Esc 取消 ", t.TextMuted, t.Float, 0)
+}
+
+// HelpModal shows a clean 2-column floating shortcut reference with live mouse toggle.
+type HelpModal struct {
+	Title    string
+	Left     []Hint
+	Right    []Hint
+	modalHit uint32
+}
+
+func NewHelpModal(alloc *scene.HitAlloc, title string, left, right []Hint) *HelpModal {
+	return &HelpModal{Title: title, Left: left, Right: right, modalHit: alloc.One()}
+}
+
+func (hm *HelpModal) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
+	if ev.Code == input.KeyEscape || ev.Code == input.KeyEnter || (ev.Code == input.KeyText && ev.Text == "?") {
+		ctx.PopOverlay(false)
+		return true
+	}
+	if ev.Code == input.KeyText && ev.Text == "m" && ev.Mod == 0 {
+		ctx.SetMouse(!ctx.MouseOn)
+		if ctx.MouseOn {
+			ctx.ShowToast("鼠标捕获已开启（支持分栏划词）", scene.ToastInfo)
+		} else {
+			ctx.ShowToast("鼠标捕获已暂停（原生拖选复制）", scene.ToastOK)
+		}
+		return true
+	}
+	return true
+}
+
+func (hm *HelpModal) HandleMouse(ctx *scene.Context, ev input.MouseEvent, _ uint32) bool {
+	if ev.Kind == input.MousePress && ev.Button == input.ButtonLeft {
+		ctx.PopOverlay(false)
+		return true
+	}
+	return false
+}
+
+func (hm *HelpModal) OnClose(_ *scene.Context, _ bool) {}
+
+func (hm *HelpModal) Paint(ctx *scene.Context, screen buffer.Rect) {
+	t := ctx.Theme
+	b := ctx.Buf
+	twoCol := screen.W >= 74
+	rows := max(len(hm.Left), len(hm.Right))
+	if !twoCol {
+		rows = len(hm.Left) + len(hm.Right)
+	}
+	w := min(76, max(36, screen.W-6))
+	h := min(rows+6, max(8, screen.H-4))
+	box := layout.Center(screen, w, h)
+	PaintDialogFrame(ctx, box, hm.modalHit, t.Accent)
+
+	title := hm.Title
+	if title == "" {
+		title = "快捷键"
+	}
+	b.DrawText(box.X+3, box.Y+1, box.W-15, title, t.TextPrimary, color.None, buffer.AttrBold)
+	b.DrawText(box.Right()-11, box.Y+1, 8, "Esc 关闭", t.TextMuted, color.None, 0)
+	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
+
+	drawPair := func(x, y, maxW int, p Hint) {
+		b.DrawTextTrunc(x, y, 13, p.Key, t.AccentSoft, color.None, 0)
+		b.DrawTextTrunc(x+13, y, max(0, maxW-13), p.Desc, t.TextSecondary, color.None, 0)
+	}
+
+	bodyH := max(1, box.H-5)
+	if twoCol {
+		half := (box.W - 8) / 2
+		for i := 0; i < rows && i < bodyH; i++ {
+			y := box.Y + 3 + i
+			if i < len(hm.Left) {
+				drawPair(box.X+3, y, half, hm.Left[i])
+			}
+			if i < len(hm.Right) {
+				drawPair(box.X+5+half, y, half, hm.Right[i])
+			}
+		}
+	} else {
+		all := append(append([]Hint(nil), hm.Left...), hm.Right...)
+		for i := 0; i < len(all) && i < bodyH; i++ {
+			drawPair(box.X+3, box.Y+3+i, box.W-6, all[i])
+		}
+	}
+
+	mStatus := "鼠标捕获：已开启（按 m 暂停以原生拖选，或直接分栏划词复制）"
+	mCol := t.TextMuted
+	if !ctx.MouseOn {
+		mStatus = "鼠标捕获：已暂停（可直接拖选，按 m 恢复）"
+		mCol = t.Success
+	}
+	b.DrawTextTrunc(box.X+3, box.Bottom()-2, max(0, box.W-6), mStatus, mCol, color.None, 0)
+}
+
+// FieldKind identifies the interaction style of a Form/SettingsList row.
+type FieldKind uint8
+
+const (
+	FieldText FieldKind = iota
+	FieldSecret
+	FieldBool
+	FieldEnum
+)
+
+// FormField defines a single editable text, secret, toggle, or enum-cycle setting.
+type FormField struct {
+	Name    string
+	Label   string
+	Kind    FieldKind
+	Options []string // for FieldEnum
+	Value   string
+	buf     *edit.Buffer
+}
+
+// Form combines classic forms and Pi-style SettingsList rows (text, secret, bool toggle, enum cycle).
+type Form struct {
+	Title    string
+	Subtitle string
+	Fields   []*FormField
+	Selected int
+	Error    string
+	Working  bool
+	OnSave   func(ctx *scene.Context, values map[string]string)
+	OnCancel func(ctx *scene.Context)
+
+	lastCursor render.CursorSpec
+}
+
+// NewForm initializes edit buffers for all text/secret fields.
+func NewForm(title string, fields []*FormField) *Form {
+	for _, f := range fields {
+		if f.Kind == FieldText || f.Kind == FieldSecret {
+			f.buf = edit.NewBuffer()
+			f.buf.SetText(f.Value)
+		}
+	}
+	return &Form{Title: title, Fields: fields}
+}
+
+// Values extracts the current string map keyed by Field.Name.
+func (fm *Form) Values() map[string]string {
+	out := make(map[string]string, len(fm.Fields))
+	for _, f := range fm.Fields {
+		if f.buf != nil {
+			out[f.Name] = f.buf.Text()
+		} else {
+			out[f.Name] = f.Value
+		}
+	}
+	return out
+}
+
+func (fm *Form) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
+	if fm.Working || len(fm.Fields) == 0 {
+		return false
+	}
+	if ev.Code == input.KeyEscape {
+		if fm.OnCancel != nil {
+			fm.OnCancel(ctx)
+		}
+		return true
+	}
+	if ev.String() == "ctrl+s" {
+		if fm.OnSave != nil {
+			fm.OnSave(ctx, fm.Values())
+		}
+		return true
+	}
+	f := fm.Fields[fm.Selected]
+	switch ev.Code {
+	case input.KeyUp:
+		fm.Selected = (fm.Selected - 1 + len(fm.Fields)) % len(fm.Fields)
+		return true
+	case input.KeyDown:
+		fm.Selected = (fm.Selected + 1) % len(fm.Fields)
+		return true
+	case input.KeyTab:
+		if ev.Mod&input.ModShift != 0 {
+			fm.Selected = (fm.Selected - 1 + len(fm.Fields)) % len(fm.Fields)
+		} else {
+			fm.Selected = (fm.Selected + 1) % len(fm.Fields)
+		}
+		return true
+	case input.KeyEnter:
+		if f.Kind == FieldBool {
+			if f.Value == "true" {
+				f.Value = "false"
+			} else {
+				f.Value = "true"
+			}
+			return true
+		}
+		if f.Kind == FieldEnum && len(f.Options) > 0 {
+			fm.cycleEnum(f, 1)
+			return true
+		}
+		if fm.Selected == len(fm.Fields)-1 {
+			if fm.OnSave != nil {
+				fm.OnSave(ctx, fm.Values())
+			}
+		} else {
+			fm.Selected++
+		}
+		return true
+	}
+
+	if f.Kind == FieldBool {
+		if ev.Code == input.KeyText && ev.Text == " " {
+			if f.Value == "true" {
+				f.Value = "false"
+			} else {
+				f.Value = "true"
+			}
+			return true
+		}
+		return false
+	}
+	if f.Kind == FieldEnum && len(f.Options) > 0 {
+		if ev.Code == input.KeyLeft {
+			fm.cycleEnum(f, -1)
+			return true
+		}
+		if ev.Code == input.KeyRight || (ev.Code == input.KeyText && ev.Text == " ") {
+			fm.cycleEnum(f, 1)
+			return true
+		}
+		return false
+	}
+	if f.buf == nil {
+		return false
+	}
+	switch ev.Code {
+	case input.KeyLeft:
+		f.buf.MoveLeft(false)
+		return true
+	case input.KeyRight:
+		f.buf.MoveRight(false)
+		return true
+	case input.KeyHome:
+		f.buf.MoveLineStart(false)
+		return true
+	case input.KeyEnd:
+		f.buf.MoveLineEnd(false)
+		return true
+	case input.KeyBackspace:
+		return f.buf.Backspace(ctx.Now)
+	case input.KeyDelete:
+		return f.buf.Delete(ctx.Now)
+	case input.KeyText:
+		if ev.Mod&(input.ModCtrl|input.ModAlt|input.ModSuper) == 0 {
+			f.buf.Insert(ev.Text, ctx.Now)
+			return true
+		}
+	}
+	return false
+}
+
+func (fm *Form) cycleEnum(f *FormField, delta int) {
+	idx := 0
+	for i, opt := range f.Options {
+		if opt == f.Value {
+			idx = i
+			break
+		}
+	}
+	f.Value = f.Options[(idx+delta+len(f.Options))%len(f.Options)]
+}
+
+func (fm *Form) Paint(ctx *scene.Context, r buffer.Rect) {
+	fm.lastCursor = render.CursorSpec{}
+	if r.Empty() {
+		return
+	}
+	t := ctx.Theme
+	b := ctx.Buf
+	mode := b.WidthMode()
+	labelW := 10
+	for _, f := range fm.Fields {
+		labelW = max(labelW, text.StringWidth(f.Label, mode)+2)
+	}
+	labelW = min(labelW, max(10, r.W*45/100))
+	valW := max(6, r.W-labelW-3)
+
+	y := r.Y
+	if fm.Subtitle != "" && y < r.Bottom() {
+		b.DrawTextTrunc(r.X+2, y, max(0, r.W-2), fm.Subtitle, t.TextMuted, color.None, 0)
+		y += 2
+	}
+	for i, f := range fm.Fields {
+		if y >= r.Bottom() {
+			break
+		}
+		active := i == fm.Selected
+		rowR := buffer.Rect{X: r.X, Y: y, W: r.W, H: 1}
+		if active {
+			b.FillRect(rowR, t.Plane)
+		}
+		rail, rCol := '│', t.Rail
+		lCol := t.TextSecondary
+		var lAttr buffer.Attr
+		if active {
+			rail, rCol = '┃', t.Accent
+			lCol = t.AccentSoft
+			lAttr = buffer.AttrBold
+		}
+		b.SetRune(r.X, y, rail, rCol, color.None, 0)
+		b.DrawTextTrunc(r.X+2, y, labelW-1, f.Label, lCol, color.None, lAttr)
+
+		vx := r.X + 2 + labelW
+		switch f.Kind {
+		case FieldBool:
+			if f.Value == "true" {
+				b.DrawText(vx, y, valW, "● 开启", t.Success, color.None, 0)
+			} else {
+				b.DrawText(vx, y, valW, "○ 关闭", t.TextMuted, color.None, 0)
+			}
+		case FieldEnum:
+			b.DrawTextTrunc(vx, y, valW, "◂ "+f.Value+" ▸", lCol, color.None, 0)
+		case FieldSecret:
+			raw := f.buf.Text()
+			masked := strings.Repeat("•", len(text.Graphemes(raw)))
+			if masked == "" {
+				b.DrawText(vx, y, valW, "—", t.TextMuted, color.None, 0)
+			} else {
+				b.DrawTextTrunc(vx, y, valW, masked, t.TextPrimary, color.None, 0)
+			}
+			if active {
+				fm.lastCursor = render.CursorSpec{X: vx + min(valW-1, f.buf.Cursor()), Y: y, Visible: true, Style: render.CursorBar}
+			}
+		default:
+			raw := f.buf.Text()
+			if raw == "" && !active {
+				b.DrawText(vx, y, valW, "—", t.TextMuted, color.None, 0)
+			} else {
+				b.DrawTextTrunc(vx, y, valW, raw, t.TextPrimary, color.None, 0)
+			}
+			if active {
+				bw := text.StringWidth(f.buf.Slice(0, f.buf.Cursor()), mode)
+				fm.lastCursor = render.CursorSpec{X: vx + min(valW-1, bw), Y: y, Visible: true, Style: render.CursorBar}
+			}
+		}
+		y++
+	}
+	if fm.Error != "" && y+1 < r.Bottom() {
+		b.DrawTextTrunc(r.X+2, y+1, max(0, r.W-2), "✕ "+fm.Error, t.Danger, color.None, 0)
+	}
+}
+
+func (fm *Form) Cursor(_ *scene.Context) render.CursorSpec { return fm.lastCursor }

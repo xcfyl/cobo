@@ -12,7 +12,7 @@ owns_link() {
 
 case "${1:-}" in
   install)
-    if [ ! -f "$project/ui/tui/dist/index.js" ]; then
+    if [ ! -x "$project/build/cobo" ]; then
       printf '请先运行 make -C "%s" build。\n' "$project" >&2
       exit 1
     fi

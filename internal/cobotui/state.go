@@ -1,0 +1,570 @@
+package cobotui
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"cobo.local/agent/internal/agent"
+	"cobo.local/agent/internal/app"
+	"cobo.local/agent/pkg/tui/diffview"
+)
+
+const maxToolPreviewBytes = 4096
+
+// UndoEvent records a completed workspace.undone SSE notification in the timeline.
+type UndoEvent struct {
+	Event  int64          `json:"event"`
+	RunID  string         `json:"runId"`
+	Result app.UndoResult `json:"result"`
+}
+
+// SessionState holds the client-side projection of a cobod session snapshot plus
+// incremental SSE deltas matching protocol/fixtures/session_events.json.
+type SessionState struct {
+	Snap   app.Snapshot
+	Undone []UndoEvent
+	Loaded bool
+}
+
+// NewSessionState initializes a SessionState from a hydrated GET /v1/sessions/{id} Snapshot.
+func NewSessionState(snap app.Snapshot) *SessionState {
+	return &SessionState{Snap: snap, Loaded: true}
+}
+
+// ApplyEvent folds one persisted SSE Event into s. Events with ID <= Snap.After are ignored.
+func (s *SessionState) ApplyEvent(ev app.Event) bool {
+	if s == nil || ev.ID <= s.Snap.After {
+		return false
+	}
+	s.Snap.After = ev.ID
+	switch ev.Type {
+	case "message.added":
+		var msg agent.Entry
+		if json.Unmarshal(ev.Data, &msg) == nil {
+			s.Snap.Messages = append(s.Snap.Messages, msg)
+			if msg.Role == "assistant" && s.Snap.Partial.RunID == ev.RunID {
+				s.Snap.Partial = app.Partial{Revision: s.Snap.Partial.Revision}
+			}
+		}
+
+	case "tool.pending", "tool.started", "tool.finished":
+		var rec app.ToolRecord
+		if json.Unmarshal(ev.Data, &rec) == nil {
+			s.Snap.Tools = upsertTool(s.Snap.Tools, rec)
+		}
+
+	case "tool.output":
+		var out app.ToolOutput
+		if json.Unmarshal(ev.Data, &out) == nil {
+			for i := range s.Snap.Tools {
+				if s.Snap.Tools[i].ID == out.CallID {
+					combined := append(append([]agent.OutputChunk(nil), s.Snap.Tools[i].Preview...), out.Chunks...)
+					s.Snap.Tools[i].Preview = trimPreview(combined, maxToolPreviewBytes)
+					s.Snap.Tools[i].OutputTruncated = out.Truncated
+					break
+				}
+			}
+		}
+
+	case "approval.requested", "approval.resolved":
+		var appr app.Approval
+		if json.Unmarshal(ev.Data, &appr) == nil {
+			s.Snap.Approvals = upsertApproval(s.Snap.Approvals, appr)
+		}
+
+	case "context.compacted":
+		var data struct {
+			Through  int64  `json:"through"`
+			Reason   string `json:"reason"`
+			Estimate int    `json:"estimate"`
+			Budget   int    `json:"budget"`
+		}
+		if json.Unmarshal(ev.Data, &data) == nil {
+			var stats *agent.CompactStats
+			if data.Reason != "" || data.Estimate != 0 || data.Budget != 0 {
+				stats = &agent.CompactStats{
+					Reason:   data.Reason,
+					Estimate: data.Estimate,
+					Budget:   data.Budget,
+				}
+			}
+			s.Snap.Compactions = append(s.Snap.Compactions, app.Compaction{
+				Event:   ev.ID,
+				RunID:   ev.RunID,
+				Through: data.Through,
+				Stats:   stats,
+			})
+		}
+
+	case "run.usage":
+		var usage app.RunUsage
+		if json.Unmarshal(ev.Data, &usage) == nil {
+			for i := range s.Snap.Runs {
+				if s.Snap.Runs[i].ID == ev.RunID {
+					u := usage
+					s.Snap.Runs[i].Usage = &u
+					break
+				}
+			}
+		}
+
+	case "workspace.undone":
+		var res app.UndoResult
+		if json.Unmarshal(ev.Data, &res) == nil {
+			kept := s.Snap.Undo[:0]
+			for _, cp := range s.Snap.Undo {
+				if cp.ID < res.CheckpointID {
+					kept = append(kept, cp)
+				}
+			}
+			s.Snap.Undo = kept
+			runID := ev.RunID
+			if runID == "" {
+				runID = res.RunID
+			}
+			s.Undone = append(s.Undone, UndoEvent{Event: ev.ID, RunID: runID, Result: res})
+		}
+
+	case "subagent.updated":
+		var sub app.SubagentEvent
+		if json.Unmarshal(ev.Data, &sub) == nil {
+			s.Snap.Subagents = upsertSubagent(s.Snap.Subagents, sub)
+		}
+
+	case "run.queued", "run.started", "run.waiting", "run.resumed",
+		"run.completed", "run.failed", "run.cancelled", "run.interrupted":
+		var r app.Run
+		if json.Unmarshal(ev.Data, &r) == nil {
+			s.Snap.Runs = upsertRun(s.Snap.Runs, r)
+			if r.State != "queued" && r.State != "running" && s.Snap.Partial.RunID == r.ID {
+				s.Snap.Partial = app.Partial{Revision: s.Snap.Partial.Revision}
+			}
+		}
+	}
+	return true
+}
+
+// ApplyPartial updates the ephemeral streaming partial when revision advances.
+func (s *SessionState) ApplyPartial(p app.Partial) bool {
+	if s == nil || p.Revision < s.Snap.Partial.Revision {
+		return false
+	}
+	s.Snap.Partial = p
+	return true
+}
+
+// ActiveRun returns the latest run if queued, running, or waiting for approval.
+func (s *SessionState) ActiveRun() *app.Run {
+	if s == nil || len(s.Snap.Runs) == 0 {
+		return nil
+	}
+	last := &s.Snap.Runs[len(s.Snap.Runs)-1]
+	if last.State == "queued" || last.State == "running" || last.State == "waiting" {
+		return last
+	}
+	return nil
+}
+
+// PendingApproval returns the unanswered Approval belonging to the active waiting run.
+func (s *SessionState) PendingApproval() *app.Approval {
+	if s == nil || len(s.Snap.Runs) == 0 {
+		return nil
+	}
+	last := &s.Snap.Runs[len(s.Snap.Runs)-1]
+	if last.State != "waiting" {
+		return nil
+	}
+	for i := range s.Snap.Approvals {
+		a := &s.Snap.Approvals[i]
+		if a.RunID == last.ID && a.Approve == nil {
+			return a
+		}
+	}
+	return nil
+}
+
+// ToolByID looks up the live ToolRecord for a call ID.
+func (s *SessionState) ToolByID(callID string) *app.ToolRecord {
+	if s == nil {
+		return nil
+	}
+	for i := range s.Snap.Tools {
+		if s.Snap.Tools[i].ID == callID {
+			return &s.Snap.Tools[i]
+		}
+	}
+	return nil
+}
+
+// ToolResultMap builds a callID -> Entry lookup across all tool messages.
+func (s *SessionState) ToolResultMap() map[string]agent.Entry {
+	out := make(map[string]agent.Entry, len(s.Snap.Tools))
+	if s == nil {
+		return out
+	}
+	for _, m := range s.Snap.Messages {
+		if m.Role == "tool" && m.CallID != "" {
+			out[m.CallID] = m
+		}
+	}
+	return out
+}
+
+// ContextUsage summarizes the latest turn's token footprint for the optical MeterBar and footer.
+type ContextUsage struct {
+	HasData       bool
+	Compacted     bool
+	LastInput     int
+	ContextWindow int
+	Ratio         float32
+	CachePct      int
+	Label         string
+	FooterText    string
+	Warning       bool
+}
+
+// ComputeContextUsage derives token ratio, cache hit %, and compaction state from the latest run.
+func (s *SessionState) ComputeContextUsage(fallbackWindow int) ContextUsage {
+	if s == nil {
+		return ContextUsage{}
+	}
+	var usage *app.RunUsage
+	for i := len(s.Snap.Runs) - 1; i >= 0; i-- {
+		if s.Snap.Runs[i].Usage != nil {
+			usage = s.Snap.Runs[i].Usage
+			break
+		}
+	}
+	if usage == nil {
+		return ContextUsage{}
+	}
+	var lastAssistantSeq int64
+	for i := len(s.Snap.Messages) - 1; i >= 0; i-- {
+		if s.Snap.Messages[i].Role == "assistant" {
+			lastAssistantSeq = s.Snap.Messages[i].Seq
+			break
+		}
+	}
+	var latestThrough int64
+	for _, c := range s.Snap.Compactions {
+		if c.Through > latestThrough {
+			latestThrough = c.Through
+		}
+	}
+	compacted := latestThrough > 0 && lastAssistantSeq > 0 && latestThrough >= lastAssistantSeq
+
+	cu := ContextUsage{
+		HasData:       true,
+		Compacted:     compacted,
+		LastInput:     usage.LastInputTokens,
+		ContextWindow: usage.ContextWindow,
+	}
+	if cu.ContextWindow <= 0 {
+		cu.ContextWindow = fallbackWindow
+	}
+	if cu.LastInput > 0 && usage.LastCacheReadTokens > 0 {
+		cu.CachePct = min(100, int(math.Round(float64(usage.LastCacheReadTokens)/float64(cu.LastInput)*100)))
+	} else if usage.InputTokens > 0 && usage.CacheReadTokens > 0 {
+		cu.CachePct = min(100, int(math.Round(float64(usage.CacheReadTokens)/float64(usage.InputTokens)*100)))
+	}
+	if compacted {
+		cu.Label = "已压缩"
+		cu.FooterText = "已压缩"
+		return cu
+	}
+	if cu.LastInput > 0 && cu.ContextWindow > 0 {
+		ratio := float64(cu.LastInput) / float64(cu.ContextWindow)
+		if ratio > 1 {
+			ratio = 1
+		}
+		cu.Ratio = float32(ratio)
+		pct := min(100, int(math.Round(ratio*100)))
+		cu.Label = fmt.Sprintf("%s / %s tokens", formatCompactTokens(cu.LastInput), formatCompactTokens(cu.ContextWindow))
+		if pct >= 80 {
+			cu.Warning = true
+			cu.FooterText = fmt.Sprintf("%d%% ctx · /compact", pct)
+		} else {
+			cu.FooterText = fmt.Sprintf("%d%% ctx", pct)
+		}
+	} else if cu.LastInput > 0 {
+		cu.Label = formatCompactTokens(cu.LastInput) + " tokens"
+		cu.FooterText = formatCompactTokens(cu.LastInput) + " ctx"
+	}
+	return cu
+}
+
+// ChangedFileStat aggregates modified file stats extracted from completed edit_file/apply_patch calls.
+type ChangedFileStat struct {
+	Path    string
+	Added   int
+	Removed int
+	Diff    *diffview.Diff
+}
+
+// ChangedFilesFromHistory extracts unique edited files from assistant tool calls in order.
+func (s *SessionState) ChangedFilesFromHistory() []ChangedFileStat {
+	if s == nil {
+		return nil
+	}
+	results := s.ToolResultMap()
+	byPath := make(map[string]int)
+	var out []ChangedFileStat
+	addStat := func(p string, add, rem int, d *diffview.Diff) {
+		p = CleanText(strings.TrimSpace(p))
+		if p == "" {
+			return
+		}
+		if idx, ok := byPath[p]; ok {
+			out[idx].Added += add
+			out[idx].Removed += rem
+			if d != nil {
+				out[idx].Diff = d
+			}
+			return
+		}
+		byPath[p] = len(out)
+		out = append(out, ChangedFileStat{Path: p, Added: add, Removed: rem, Diff: d})
+	}
+	for _, m := range s.Snap.Messages {
+		if m.Role != "assistant" {
+			continue
+		}
+		for _, c := range m.Calls {
+			if res, ok := results[c.ID]; ok && res.Failed {
+				continue
+			}
+			args := decodeArgs(c.Args)
+			switch c.Name {
+			case "edit_file":
+				p, _ := args["path"].(string)
+				oldS, _ := args["old"].(string)
+				newS, _ := args["new"].(string)
+				create, _ := args["create"].(bool)
+				d := diffview.Compute(p, oldS, newS, create)
+				addStat(p, d.Added, d.Removed, &d)
+			case "apply_patch":
+				files, _ := args["files"].([]any)
+				for _, raw := range files {
+					if fm, ok := raw.(map[string]any); ok {
+						p, _ := fm["path"].(string)
+						addStat(p, 0, 0, nil)
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// IsSubagentRunning reports whether a subagent is still active.
+func IsSubagentRunning(a app.SubagentEvent) bool {
+	return a.Phase == "queued" || a.Phase == "started" || a.Phase == "running"
+}
+
+// ModeOption defines a supported Cobo execution mode.
+type ModeOption struct {
+	ID          string
+	Short       string
+	Label       string
+	Description string
+}
+
+// ExecutionModes mirrors internal/app/session modes.
+var ExecutionModes = []ModeOption{
+	{ID: "workspace-write", Short: "write", Label: "Write 沙箱", Description: "默认 · 工作区与 /tmp 内免审批写入，越界由系统沙箱拦截"},
+	{ID: "read-only", Short: "plan", Label: "Plan 只读", Description: "只读分析与规划方案，禁止修改文件与沙箱外写入"},
+	{ID: "full-access", Short: "full", Label: "Full 完全访问", Description: "关闭系统沙箱，允许完整本机访问与网络"},
+}
+
+func ModeLabel(id string) string {
+	for _, m := range ExecutionModes {
+		if m.ID == id {
+			return m.Label
+		}
+	}
+	return "Write 沙箱"
+}
+
+func ModeShort(id string) string {
+	for _, m := range ExecutionModes {
+		if m.ID == id {
+			return m.Short
+		}
+	}
+	return "write"
+}
+
+func NextMode(current string) string {
+	switch current {
+	case "read-only":
+		return "full-access"
+	case "full-access":
+		return "workspace-write"
+	default:
+		return "read-only"
+	}
+}
+
+// FormatUndoSummary produces a concise Chinese summary for workspace.undone events.
+func FormatUndoSummary(res app.UndoResult) string {
+	var parts []string
+	if len(res.Restored) > 0 {
+		parts = append(parts, fmt.Sprintf("恢复 %d 个文件", len(res.Restored)))
+	}
+	if len(res.Removed) > 0 {
+		parts = append(parts, fmt.Sprintf("移除 %d 个文件", len(res.Removed)))
+	}
+	if len(parts) == 0 {
+		return "回滚未恢复或移除文件。"
+	}
+	all := make([]string, 0, len(res.Restored)+len(res.Removed))
+	for _, f := range res.Restored {
+		all = append(all, CleanText(f))
+	}
+	for _, f := range res.Removed {
+		all = append(all, CleanText(f))
+	}
+	extra := ""
+	if len(all) > 4 {
+		all = all[:4]
+		extra = "…"
+	}
+	return fmt.Sprintf("已回滚：%s（%s%s）", strings.Join(parts, "，"), strings.Join(all, ", "), extra)
+}
+
+func formatCompactTokens(tokens int) string {
+	if tokens >= 1_000_000 {
+		s := fmt.Sprintf("%.1f", float64(tokens)/1_000_000)
+		return strings.TrimSuffix(s, ".0") + "M"
+	}
+	if tokens >= 1_000 {
+		s := fmt.Sprintf("%.1f", float64(tokens)/1_000)
+		return strings.TrimSuffix(s, ".0") + "k"
+	}
+	return fmt.Sprintf("%d", tokens)
+}
+
+// trimPreview keeps the trailing maxBytes of chunks without splitting a UTF-8 code point.
+func trimPreview(chunks []agent.OutputChunk, maxBytes int) []agent.OutputChunk {
+	rem := maxBytes
+	for i := len(chunks) - 1; i >= 0; i-- {
+		b := []byte(chunks[i].Text)
+		if len(b) > rem {
+			cut := len(b) - rem
+			for cut < len(b) && (b[cut]&0xc0) == 0x80 {
+				cut++
+			}
+			tail := append([]agent.OutputChunk(nil), chunks[i+1:]...)
+			if cut < len(b) {
+				cp := chunks[i]
+				cp.Text = string(b[cut:])
+				tail = append([]agent.OutputChunk{cp}, tail...)
+			}
+			return tail
+		}
+		rem -= len(b)
+		if rem == 0 {
+			return append([]agent.OutputChunk(nil), chunks[i:]...)
+		}
+	}
+	return chunks
+}
+
+func upsertTool(items []app.ToolRecord, item app.ToolRecord) []app.ToolRecord {
+	for i := range items {
+		if items[i].ID == item.ID {
+			items[i] = item
+			return items
+		}
+	}
+	return append(items, item)
+}
+
+func upsertApproval(items []app.Approval, item app.Approval) []app.Approval {
+	for i := range items {
+		if items[i].ID == item.ID {
+			items[i] = item
+			return items
+		}
+	}
+	return append(items, item)
+}
+
+func upsertSubagent(items []app.SubagentEvent, item app.SubagentEvent) []app.SubagentEvent {
+	for i := range items {
+		if items[i].ID == item.ID {
+			items[i] = item
+			return items
+		}
+	}
+	return append(items, item)
+}
+
+func upsertRun(items []app.Run, item app.Run) []app.Run {
+	for i := range items {
+		if items[i].ID == item.ID {
+			items[i] = item
+			return items
+		}
+	}
+	return append(items, item)
+}
+
+func decodeArgs(raw json.RawMessage) map[string]any {
+	if len(raw) == 0 {
+		return nil
+	}
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		return nil
+	}
+	return m
+}
+
+// Prefs stores lightweight user UI preferences in $COBO_HOME/tui_prefs.json.
+type Prefs struct {
+	ThemeID     string `json:"themeId,omitempty"`
+	Transparent bool   `json:"transparent,omitempty"`
+	SideOpen    *bool  `json:"sideOpen,omitempty"`
+	SplitDiff   *bool  `json:"splitDiff,omitempty"`
+}
+
+func LoadPrefs(homeDir string) Prefs {
+	dir, err := HomeDir(homeDir)
+	if err != nil {
+		return Prefs{}
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "tui_prefs.json"))
+	if err != nil {
+		return Prefs{}
+	}
+	var p Prefs
+	_ = json.Unmarshal(raw, &p)
+	return p
+}
+
+func SavePrefs(homeDir string, p Prefs) error {
+	dir, err := HomeDir(homeDir)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, "tui_prefs.json.tmp")
+	dst := filepath.Join(dir, "tui_prefs.json")
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, dst)
+}
+
+func boolPtr(v bool) *bool { return &v }

@@ -20,7 +20,11 @@ import (
 
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app"
+	"cobo.local/agent/internal/cobotui"
 )
+
+// tuiRunner is swapped in unit tests to verify default/flag routing without a TTY.
+var tuiRunner = cobotui.Run
 
 const (
 	ExitCompleted = 0
@@ -142,11 +146,19 @@ func main() {
 }
 
 func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+	if len(args) == 0 {
+		return runTUI(nil, stderr)
+	}
+	if args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
 		printUsage(stderr)
 		return ExitUsage
 	}
+	if strings.HasPrefix(args[0], "-") {
+		return runTUI(args, stderr)
+	}
 	switch args[0] {
+	case "tui":
+		return runTUI(args[1:], stderr)
 	case "exec":
 		return runExec(ctx, args[1:], stdin, stdout, stderr)
 	case "run":
@@ -162,12 +174,61 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	}
 }
 
+func runTUI(args []string, stderr io.Writer) int {
+	fs := flag.NewFlagSet("tui", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	sessionID := fs.String("session", "", "Attach directly to an existing session ID")
+	workspace := fs.String("workspace", "", "Workspace directory when selecting or creating a session")
+	fs.StringVar(workspace, "C", "", "Workspace directory (shorthand)")
+	home := fs.String("home", "", "Override COBO_HOME directory")
+	daemonURL := fs.String("url", "", "Direct cobod base URL")
+	token := fs.String("token", "", "Direct cobod bearer token")
+	themeID := fs.String("theme", "", "Theme ID (phosphor-moss, paper-draft, graphite-amber, titanium-mono, vesper-ember, obsidian-lens)")
+	transparent := fs.Bool("transparent", false, "Enable transparent glass canvas")
+	if err := fs.Parse(args); err != nil {
+		return ExitUsage
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected argument %q (use `cobo exec` for headless prompts)\n", fs.Arg(0))
+		return ExitUsage
+	}
+	var transOverride *bool
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "transparent" {
+			v := *transparent
+			transOverride = &v
+		}
+	})
+	if err := tuiRunner(cobotui.Options{
+		HomeDir:     *home,
+		URL:         *daemonURL,
+		Token:       *token,
+		SessionID:   *sessionID,
+		Workspace:   *workspace,
+		ThemeID:     *themeID,
+		Transparent: transOverride,
+	}); err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return ExitFailed
+	}
+	return ExitCompleted
+}
+
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `Usage:
+  cobo [tui] [flags]                   Launch the interactive pure-Go TUI (default)
   cobo exec [flags] "<prompt>"         Create a session and execute a headless run
   cobo run --session ID [flags] "<p>"  Continue an existing session headlessly
   cobo mcp health [flags]              Check health of global + project MCP servers
   cobo extensions [flags]              List discovered global + project extensions
+
+Interactive TUI flags:
+  --session ID       Attach directly to an existing session
+  --workspace, -C    Workspace directory for session lookup/creation
+  --theme ID         Override theme (phosphor-moss|paper-draft|graphite-amber|titanium-mono|vesper-ember|obsidian-lens)
+  --transparent      Enable transparent glass canvas
+  --home DIR         Override COBO_HOME directory
+  --url / --token    Connect directly to a cobod endpoint
 
 Exit codes:
   0  completed

@@ -1,0 +1,413 @@
+package widget
+
+import (
+	"fmt"
+	"math"
+	"time"
+
+	"cobo.local/agent/pkg/tui/anim"
+	"cobo.local/agent/pkg/tui/buffer"
+	"cobo.local/agent/pkg/tui/color"
+	"cobo.local/agent/pkg/tui/scene"
+	"cobo.local/agent/pkg/tui/text"
+)
+
+var brailleSpinner = [10]string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+
+// SpinnerFrame returns the current deterministic braille frame for timestamp now.
+func SpinnerFrame(now time.Time) string {
+	idx := (now.UnixMilli() / 85) % int64(len(brailleSpinner))
+	if idx < 0 {
+		idx += int64(len(brailleSpinner))
+	}
+	return brailleSpinner[idx]
+}
+
+// PulseColor smoothly breathes between accent and dim over a calm 1.4s sine cycle
+// (used for Chronicle Tape's single phosphor LED indicator instead of frantic spinners).
+func PulseColor(now time.Time, accent, dim color.RGBA) color.RGBA {
+	phase := float64(now.UnixMilli()%1400) / 1400.0 * 2.0 * math.Pi
+	t := float32(0.5 + 0.5*math.Cos(phase)) // 1.0 -> 0.0 -> 1.0
+	return dim.Lerp(accent, 0.30+0.70*t)
+}
+
+// DrawFineMeter draws a sleek single-height horizontal hairline meter (`━` over `─`),
+// avoiding chunky stippled block bars.
+func DrawFineMeter(b *buffer.Buffer, x, y, w int, ratio float32, fg, trackFG color.RGBA) int {
+	if w <= 0 {
+		return 0
+	}
+	if ratio < 0 {
+		ratio = 0
+	} else if ratio > 1 {
+		ratio = 1
+	}
+	filled := int(ratio*float32(w) + 0.5)
+	if ratio > 0 && filled == 0 {
+		filled = 1
+	}
+	for i := range w {
+		if i < filled {
+			b.SetRune(x+i, y, '━', fg, color.None, 0)
+		} else {
+			b.SetRune(x+i, y, '─', trackFG, color.None, 0)
+		}
+	}
+	return w
+}
+
+// RuleSeg is a single colored run inside a RuleBadge embedded on a graduated rule.
+type RuleSeg struct {
+	Text string
+	FG   color.RGBA
+	Attr buffer.Attr
+}
+
+// RuleBadge is an inline clickable telemetry chip embedded seamlessly into a horizontal rule.
+// Priority controls deterministic graceful degradation on narrow terminals (higher survives longer).
+type RuleBadge struct {
+	Segs     []RuleSeg
+	HitID    uint32
+	Priority int
+}
+
+func measureBadge(rb RuleBadge, mode text.WidthMode) int {
+	w := 0
+	for _, s := range rb.Segs {
+		w += text.StringWidth(s.Text, mode)
+	}
+	return w
+}
+
+// DrawGraduatedRule renders a full-width viewfinder hairline rule (`─`) with inline left
+// and right telemetry badges cleanly separated by short hairlines. When width is tight,
+// the lowest-Priority badges are shed first while preserving relative left/right order.
+func DrawGraduatedRule(ctx *scene.Context, x, y, w int, lineCol color.RGBA, left, right []RuleBadge) {
+	if w <= 0 {
+		return
+	}
+	b := ctx.Buf
+	mode := b.WidthMode()
+	b.DrawHLine(x, y, w, '─', lineCol, color.None)
+
+	if w < 16 {
+		return
+	}
+	const edgeLead = 2
+	const gapRule = 2
+
+	leftW := make([]int, len(left))
+	keepL := make([]bool, len(left))
+	for i, lb := range left {
+		leftW[i] = measureBadge(lb, mode)
+		keepL[i] = leftW[i] > 0
+	}
+	rightW := make([]int, len(right))
+	keepR := make([]bool, len(right))
+	for i, rb := range right {
+		rightW[i] = measureBadge(rb, mode)
+		keepR[i] = rightW[i] > 0
+	}
+
+	totalUsed := func() int {
+		sum := 0
+		lCnt := 0
+		for i, ok := range keepL {
+			if ok {
+				sum += leftW[i] + 2
+				if lCnt > 0 {
+					sum += gapRule
+				}
+				lCnt++
+			}
+		}
+		rCnt := 0
+		for i, ok := range keepR {
+			if ok {
+				sum += rightW[i] + 2
+				if rCnt > 0 {
+					sum += gapRule
+				}
+				rCnt++
+			}
+		}
+		return sum
+	}
+
+	// Drop the lowest-priority badge repeatedly until all remaining badges fit with breathing room.
+	// Ties break right-before-left and outer-index-first to stay deterministic.
+	avail := w - edgeLead*2 - 2
+	for totalUsed() > avail {
+		dropSide := 0 // 1=left, 2=right
+		dropIdx := -1
+		minPrio := int(^uint(0) >> 1)
+		for i := len(right) - 1; i >= 0; i-- {
+			if keepR[i] && right[i].Priority < minPrio {
+				minPrio = right[i].Priority
+				dropSide, dropIdx = 2, i
+			}
+		}
+		for i := len(left) - 1; i >= 0; i-- {
+			if keepL[i] && left[i].Priority < minPrio {
+				minPrio = left[i].Priority
+				dropSide, dropIdx = 1, i
+			}
+		}
+		if dropSide == 0 {
+			break
+		}
+		if dropSide == 1 {
+			keepL[dropIdx] = false
+		} else {
+			keepR[dropIdx] = false
+		}
+	}
+
+	cx := x + edgeLead
+	for i, ok := range keepL {
+		if !ok {
+			continue
+		}
+		startX := cx
+		b.SetRune(cx, y, ' ', lineCol, color.None, 0)
+		cx++
+		for _, seg := range left[i].Segs {
+			cx += b.DrawText(cx, y, x+w-cx, seg.Text, seg.FG, color.None, seg.Attr)
+		}
+		b.SetRune(cx, y, ' ', lineCol, color.None, 0)
+		cx++
+		if left[i].HitID != 0 {
+			b.RegisterHit(buffer.Rect{X: startX, Y: y, W: cx - startX, H: 1}, left[i].HitID)
+		}
+		cx += gapRule
+	}
+
+	rx := x + w - edgeLead
+	for i := len(right) - 1; i >= 0; i-- {
+		if !keepR[i] {
+			continue
+		}
+		total := rightW[i] + 2
+		startX := rx - total
+		px := startX
+		b.SetRune(px, y, ' ', lineCol, color.None, 0)
+		px++
+		for _, seg := range right[i].Segs {
+			px += b.DrawText(px, y, rx-px, seg.Text, seg.FG, color.None, seg.Attr)
+		}
+		b.SetRune(px, y, ' ', lineCol, color.None, 0)
+		if right[i].HitID != 0 {
+			b.RegisterHit(buffer.Rect{X: startX, Y: y, W: total, H: 1}, right[i].HitID)
+		}
+		rx = startX - gapRule
+	}
+}
+
+// MeterBar paints an animated sub-cell fractional optical progress bar (▏▎▍▌▋▊▉█).
+type MeterBar struct {
+	TrackName string
+	Ratio     float32
+	WarnAt    float32 // 0 disables threshold recoloring (default 0.80)
+	DangerAt  float32
+	ShowPct   bool
+}
+
+// SetRatio smoothly eases the meter toward target via ctx.Timeline.
+func (m *MeterBar) SetRatio(tl *anim.Timeline, target float32, now time.Time) {
+	if target < 0 {
+		target = 0
+	} else if target > 1 {
+		target = 1
+	}
+	prev := m.Ratio
+	m.Ratio = target
+	if tl != nil && m.TrackName != "" {
+		tl.To(m.TrackName, prev, target, 420*time.Millisecond, anim.OutCubic, now)
+	}
+}
+
+// Paint renders the meter bar onto ctx.Buf within r.
+func (m *MeterBar) Paint(ctx *scene.Context, r buffer.Rect) {
+	if r.Empty() {
+		return
+	}
+	t := ctx.Theme
+	val := m.Ratio
+	if ctx.Timeline != nil && m.TrackName != "" {
+		val = ctx.Timeline.Value(m.TrackName, m.Ratio)
+	}
+	warnAt := m.WarnAt
+	if warnAt == 0 {
+		warnAt = 0.80
+	}
+	fg := t.Accent
+	pctFG := t.TextSecondary
+	if m.DangerAt > 0 && val >= m.DangerAt {
+		fg, pctFG = t.Danger, t.Danger
+	} else if val >= warnAt {
+		fg, pctFG = t.Warning, t.Warning
+	}
+	barW := r.W
+	if m.ShowPct && r.W >= 10 {
+		barW = r.W - 5
+	}
+	ctx.Buf.DrawMeter(r.X, r.Y, barW, val, fg, t.Hairline, color.None)
+	if m.ShowPct && r.W >= 10 {
+		pct := int(val*100 + 0.5)
+		ctx.Buf.DrawText(r.X+barW+1, r.Y, 4, fmt.Sprintf("%3d%%", pct), pctFG, color.None, 0)
+	}
+}
+
+// Hint represents a quiet keybinding pair inside a status bar or footer.
+type Hint struct {
+	Key  string
+	Desc string
+}
+
+// DrawHints draws compact separated hints starting at x, stopping cleanly within maxW.
+func DrawHints(ctx *scene.Context, x, y, maxW int, hints []Hint) int {
+	t := ctx.Theme
+	mode := ctx.Buf.WidthMode()
+	used := 0
+	for i, h := range hints {
+		sep := ""
+		if i > 0 {
+			sep = " · "
+		}
+		need := text.StringWidth(sep+h.Key, mode)
+		if h.Desc != "" {
+			need += 1 + text.StringWidth(h.Desc, mode)
+		}
+		if used+need > maxW {
+			break
+		}
+		if sep != "" {
+			used += ctx.Buf.DrawText(x+used, y, maxW-used, sep, t.Hairline, color.None, 0)
+		}
+		used += ctx.Buf.DrawText(x+used, y, maxW-used, h.Key, t.TextSecondary, color.None, 0)
+		if h.Desc != "" {
+			used += ctx.Buf.DrawText(x+used, y, maxW-used, " "+h.Desc, t.TextMuted, color.None, 0)
+		}
+	}
+	return used
+}
+
+// MeasureHints returns the exact column width of hints.
+func MeasureHints(hints []Hint, mode text.WidthMode) int {
+	total := 0
+	for i, h := range hints {
+		if i > 0 {
+			total += 3
+		}
+		total += text.StringWidth(h.Key, mode)
+		if h.Desc != "" {
+			total += 1 + text.StringWidth(h.Desc, mode)
+		}
+	}
+	return total
+}
+
+// StatusBar renders a single quiet recessed strip with left metadata and right-aligned hints.
+type StatusBar struct {
+	Left  string
+	Hints []Hint
+}
+
+func (s StatusBar) Paint(ctx *scene.Context, r buffer.Rect) {
+	if r.Empty() {
+		return
+	}
+	t := ctx.Theme
+	mode := ctx.Buf.WidthMode()
+	ctx.Buf.FillRect(r, t.Recess)
+
+	// Fit as many right-aligned hints as comfortably leave breathing room after Left.
+	leftPad := "  " + s.Left
+	leftW := text.StringWidth(leftPad, mode)
+	fit := s.Hints
+	for len(fit) > 0 {
+		hw := MeasureHints(fit, mode) + 2
+		if leftW+hw+4 <= r.W {
+			break
+		}
+		fit = fit[:len(fit)-1]
+	}
+	rightW := 0
+	if len(fit) > 0 {
+		rightW = MeasureHints(fit, mode) + 2
+	}
+	ctx.Buf.DrawTextTrunc(r.X, r.Y, max(0, r.W-rightW-2), leftPad, t.TextSecondary, color.None, 0)
+	if len(fit) > 0 {
+		DrawHints(ctx, r.Right()-rightW, r.Y, rightW-2, fit)
+	}
+}
+
+// Breadcrumb renders a clickable single-line navigation header (← Back · Title   right).
+type Breadcrumb struct {
+	BackLabel string
+	Title     string
+	Right     string
+	BackHitID uint32
+}
+
+func (bc Breadcrumb) Paint(ctx *scene.Context, r buffer.Rect) {
+	if r.Empty() {
+		return
+	}
+	t := ctx.Theme
+	mode := ctx.Buf.WidthMode()
+	x := r.X
+	if bc.BackLabel != "" {
+		lbl := "← " + bc.BackLabel
+		w := ctx.Buf.DrawText(x, r.Y, r.W, lbl, t.Accent, color.None, 0)
+		if bc.BackHitID != 0 {
+			ctx.Buf.RegisterHit(buffer.Rect{X: x, Y: r.Y, W: w, H: 1}, bc.BackHitID)
+		}
+		x += w
+		x += ctx.Buf.DrawText(x, r.Y, max(0, r.Right()-x), "  ·  ", t.Hairline, color.None, 0)
+	}
+	rw := 0
+	if bc.Right != "" {
+		rw = text.StringWidth(bc.Right, mode) + 2
+	}
+	ctx.Buf.DrawTextTrunc(x, r.Y, max(0, r.Right()-x-rw), bc.Title, t.TextPrimary, color.None, buffer.AttrBold)
+	if bc.Right != "" && r.W > rw+4 {
+		ctx.Buf.DrawText(r.Right()-rw+2, r.Y, rw-2, bc.Right, t.TextMuted, color.None, 0)
+	}
+}
+
+// Tabs renders a quiet horizontal tab strip with subtle underline indicator on active item.
+type Tabs struct {
+	Labels   []string
+	Active   int
+	HitBase  uint32 // must reserve >= len(Labels) IDs
+	OnSelect func(ctx *scene.Context, idx int)
+}
+
+func (tb *Tabs) Paint(ctx *scene.Context, r buffer.Rect) {
+	if r.Empty() {
+		return
+	}
+	t := ctx.Theme
+	x := r.X
+	for i, lbl := range tb.Labels {
+		if x >= r.Right() {
+			break
+		}
+		active := i == tb.Active
+		fg := t.TextMuted
+		var attr buffer.Attr
+		if active {
+			fg = t.AccentSoft
+			attr = buffer.AttrBold
+		}
+		w := ctx.Buf.DrawText(x, r.Y, r.Right()-x, " "+lbl+" ", fg, color.None, attr)
+		if active && r.H >= 2 {
+			ctx.Buf.DrawHLine(x, r.Y+1, w, '─', t.Accent, color.None)
+		}
+		if tb.HitBase != 0 {
+			ctx.Buf.RegisterHit(buffer.Rect{X: x, Y: r.Y, W: w, H: 1}, tb.HitBase+uint32(i))
+		}
+		x += w + 1
+	}
+}

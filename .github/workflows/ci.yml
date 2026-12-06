@@ -25,16 +25,11 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: ui/tui/package-lock.json
-      - name: Build the daemon and TUI
+      - name: Build the daemon, single-binary CLI/TUI, and eval runner
         run: make build
-      - name: Run Go and TUI tests
+      - name: Run Go race test suite
         run: make test
-      - name: Verify OpenAPI schema and TypeScript protocol sync
+      - name: Verify OpenAPI schema and protocol sync
         run: make proto-check
       - name: Run offline reliability eval gate
         run: make eval-offline

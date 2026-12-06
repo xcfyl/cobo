@@ -1,0 +1,1173 @@
+package cobotui
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"cobo.local/agent/internal/agent"
+	"cobo.local/agent/internal/app"
+	"cobo.local/agent/pkg/tui/diffview"
+	"cobo.local/agent/pkg/tui/input"
+	"cobo.local/agent/pkg/tui/scene"
+	"cobo.local/agent/pkg/tui/theme"
+	"cobo.local/agent/pkg/tui/toolrender"
+	"cobo.local/agent/pkg/tui/widget"
+)
+
+func (r *Root) handleSubmit(ctx *scene.Context, value string) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" && len(r.attachments) == 0 {
+		return
+	}
+
+	// Quick local shell command (!cmd).
+	if strings.HasPrefix(trimmed, "!") && len(trimmed) > 1 {
+		r.runQuickShell(ctx, strings.TrimSpace(trimmed[1:]))
+		return
+	}
+
+	// Slash command routing (all 16 canonical commands + TUI helpers + extensions).
+	if strings.HasPrefix(trimmed, "/") {
+		cmdName, arg, _ := strings.Cut(trimmed, " ")
+		arg = strings.TrimSpace(arg)
+		switch cmdName {
+		case "/model":
+			r.openModels(ctx)
+			return
+		case "/setup":
+			r.openSetup(ctx, nil)
+			return
+		case "/mode":
+			if arg == "read-only" || arg == "workspace-write" || arg == "full-access" {
+				r.applyMode(ctx, arg)
+			} else {
+				r.openModes(ctx)
+			}
+			return
+		case "/policy":
+			r.openPolicy(ctx)
+			return
+		case "/undo":
+			if arg != "" {
+				r.execUndo(ctx, "run", arg)
+			} else {
+				r.openUndo(ctx)
+			}
+			return
+		case "/attach":
+			r.attachImage(ctx, arg)
+			return
+		case "/fork":
+			r.execFork(ctx, arg)
+			return
+		case "/steer":
+			if arg == "" {
+				if r.state != nil && r.state.ActiveRun() != nil {
+					r.composer.Steer = !r.composer.Steer
+				} else {
+					ctx.ShowToast("用法：/steer 转向指令（运行中可用）", scene.ToastInfo)
+				}
+			} else {
+				r.sendPrompt(ctx, arg, "steering")
+			}
+			return
+		case "/worktree":
+			r.execWorktree(ctx, arg)
+			return
+		case "/compact":
+			r.execCompact(ctx)
+			return
+		case "/logs":
+			r.openLogs(ctx)
+			return
+		case "/agents":
+			r.openSubagents(ctx, "")
+			return
+		case "/diff":
+			r.openDiff(ctx, "")
+			return
+		case "/new":
+			r.execNewSession(ctx, arg)
+			return
+		case "/sessions":
+			r.openSessions(ctx)
+			return
+		case "/mcp":
+			r.openMCP(ctx)
+			return
+		case "/extensions":
+			r.openExtensions(ctx)
+			return
+		case "/theme":
+			r.openThemes(ctx)
+			return
+		case "/sidebar", "/info":
+			r.HandleAction(ctx, "sidebar")
+			return
+		case "/edit":
+			r.HandleAction(ctx, "editor")
+			return
+		case "/help":
+			r.openHelp(ctx)
+			return
+		case "/exit", "/quit", "/q":
+			ctx.Quit()
+			return
+		default:
+			if expanded, ok := ExpandExtensionCommand(trimmed, r.extCmds); ok {
+				r.sendPrompt(ctx, expanded, "")
+				return
+			}
+		}
+	}
+
+	kind := ""
+	if r.composer.Steer {
+		kind = "steering"
+		r.composer.Steer = false
+	}
+	r.sendPrompt(ctx, trimmed, kind)
+}
+
+func (r *Root) sendPrompt(ctx *scene.Context, textInput, kind string) {
+	if r.client == nil {
+		ctx.ShowToast("离线预览模式 · 运行 ./build/cobo 连接真实后台", scene.ToastInfo)
+		return
+	}
+	if r.state == nil || !r.state.Loaded {
+		ctx.ShowToast("尚未连接到会话，请稍候", scene.ToastWarn)
+		return
+	}
+	sid := r.state.Snap.Session.ID
+	var atts []app.AttachmentInput
+	for _, sa := range r.attachments {
+		atts = append(atts, sa.input)
+	}
+	r.attachments = nil
+	subID := agent.ID()
+	ar := r.state.ActiveRun()
+
+	go func() {
+		var err error
+		if ar != nil {
+			k := kind
+			if k == "" {
+				k = "followup"
+			}
+			_, err = r.client.AddInput(r.appCtx, ar.ID, subID, textInput, k, atts)
+		} else {
+			_, err = r.client.Submit(r.appCtx, sid, subID, textInput, atts)
+		}
+		ctx.Post(func(c *scene.Context) {
+			if err != nil {
+				c.ShowToast("发送失败："+err.Error(), scene.ToastError)
+				return
+			}
+			if ar != nil {
+				if kind == "steering" {
+					c.ShowToast("已发送立即转向指令", scene.ToastWarn)
+				} else {
+					c.ShowToast("已加入追问队列", scene.ToastInfo)
+				}
+			}
+			r.scroll.ScrollToBottom()
+		})
+	}()
+}
+
+func (r *Root) attachImage(ctx *scene.Context, arg string) {
+	if len(r.attachments) >= maxAttachmentsPerDraft {
+		ctx.ShowToast(fmt.Sprintf("每条消息最多附带 %d 张图片", maxAttachmentsPerDraft), scene.ToastWarn)
+		return
+	}
+	ws := ""
+	if r.state != nil {
+		ws = r.state.Snap.Session.Workspace
+	}
+	att, label, err := LoadImageAttachment(ws, arg)
+	if err != nil {
+		ctx.ShowToast(err.Error(), scene.ToastError)
+		return
+	}
+	r.attachments = append(r.attachments, stagedAttachment{label: label, input: att})
+	ctx.ShowToast("已附加图片："+label, scene.ToastOK)
+}
+
+func (r *Root) cancelActiveRun(ctx *scene.Context) {
+	ar := r.state.ActiveRun()
+	if ar == nil || r.client == nil {
+		return
+	}
+	runID := ar.ID
+	go func() {
+		err := r.client.CancelRun(r.appCtx, runID)
+		ctx.Post(func(c *scene.Context) {
+			if err != nil {
+				c.ShowToast("取消失败："+err.Error(), scene.ToastError)
+			} else {
+				c.ShowToast("已请求取消当前执行", scene.ToastWarn)
+			}
+		})
+	}()
+}
+
+func (r *Root) cycleMode(ctx *scene.Context) {
+	if r.state == nil || !r.state.Loaded {
+		return
+	}
+	next := NextMode(r.state.Snap.Session.Mode)
+	r.applyMode(ctx, next)
+}
+
+func (r *Root) applyMode(ctx *scene.Context, mode string) {
+	if r.state == nil || !r.state.Loaded {
+		return
+	}
+	sid := r.state.Snap.Session.ID
+	go func() {
+		err := r.client.SelectMode(r.appCtx, sid, mode)
+		ctx.Post(func(c *scene.Context) {
+			if err != nil {
+				c.ShowToast("切换模式失败："+err.Error(), scene.ToastError)
+				return
+			}
+			if r.state != nil && r.state.Snap.Session.ID == sid {
+				r.state.Snap.Session.Mode = mode
+			}
+			c.ShowToast("执行模式："+ModeLabel(mode), scene.ToastOK)
+		})
+	}()
+}
+
+func (r *Root) execCompact(ctx *scene.Context) {
+	if r.state == nil || !r.state.Loaded {
+		return
+	}
+	sid := r.state.Snap.Session.ID
+	ctx.ShowToast("正在压缩上下文…", scene.ToastInfo)
+	go func() {
+		_, err := r.client.Compact(r.appCtx, sid)
+		ctx.Post(func(c *scene.Context) {
+			if err != nil {
+				c.ShowToast("压缩失败："+err.Error(), scene.ToastError)
+			} else {
+				c.ShowToast("上下文压缩完成", scene.ToastOK)
+			}
+		})
+	}()
+}
+
+func (r *Root) execFork(ctx *scene.Context, arg string) {
+	if r.state == nil || !r.state.Loaded {
+		return
+	}
+	var seq int64
+	if arg != "" {
+		n, err := strconv.ParseInt(arg, 10, 64)
+		if err != nil || n < 0 {
+			ctx.ShowToast("用法：/fork [消息序号]", scene.ToastWarn)
+			return
+		}
+		seq = n
+	}
+	sid := r.state.Snap.Session.ID
+	go func() {
+		forked, err := r.client.ForkSession(r.appCtx, sid, seq, "")
+		ctx.Post(func(c *scene.Context) {
+			if err != nil {
+				c.ShowToast("分叉失败："+err.Error(), scene.ToastError)
+				return
+			}
+			c.ShowToast("已分叉新会话："+CleanText(forked.Title), scene.ToastOK)
+			r.attachSession(c, forked.ID)
+		})
+	}()
+}
+
+func (r *Root) execWorktree(ctx *scene.Context, arg string) {
+	if r.state == nil || !r.state.Loaded {
+		return
+	}
+	sid := r.state.Snap.Session.ID
+	switch strings.ToLower(arg) {
+	case "merge":
+		ctx.ShowToast("正在合并 Worktree…", scene.ToastInfo)
+		go func() {
+			summary, err := r.client.MergeWorktree(r.appCtx, sid)
+			ctx.Post(func(c *scene.Context) {
+				if err != nil {
+					c.ShowToast("合并失败："+err.Error(), scene.ToastError)
+					return
+				}
+				if summary == "" {
+					summary = "Worktree 合并完成"
+				}
+				c.ShowToast(CleanText(summary), scene.ToastOK)
+			})
+		}()
+	case "cleanup", "clean", "delete":
+		go func() {
+			sess, err := r.client.CleanupWorktree(r.appCtx, sid)
+			ctx.Post(func(c *scene.Context) {
+				if err != nil {
+					c.ShowToast("清理失败："+err.Error(), scene.ToastError)
+					return
+				}
+				if r.state != nil && r.state.Snap.Session.ID == sid {
+					r.state.Snap.Session = sess
+				}
+				c.ShowToast("Worktree 已清理", scene.ToastOK)
+			})
+		}()
+	default:
+		ctx.ShowToast("用法：/worktree merge | cleanup", scene.ToastInfo)
+	}
+}
+
+func (r *Root) execUndo(ctx *scene.Context, scope, runID string) {
+	if r.state == nil || !r.state.Loaded {
+		return
+	}
+	sid := r.state.Snap.Session.ID
+	go func() {
+		res, err := r.client.Undo(r.appCtx, sid, scope, runID)
+		ctx.Post(func(c *scene.Context) {
+			if err != nil {
+				c.ShowToast("回滚失败："+err.Error(), scene.ToastError)
+				return
+			}
+			c.ShowToast(FormatUndoSummary(res), scene.ToastOK)
+		})
+	}()
+}
+
+func (r *Root) runQuickShell(ctx *scene.Context, command string) {
+	ws := ""
+	if r.state != nil {
+		ws = r.state.Snap.Session.Workspace
+	}
+	tv := newTextViewerOverlay(r.alloc, "! "+command, "running…", nil)
+	tv.loading = true
+	ctx.PushOverlay(tv)
+
+	go func() {
+		sctx, cancel := context.WithTimeout(r.appCtx, 20*time.Second)
+		defer cancel()
+		start := time.Now()
+		cmd := exec.CommandContext(sctx, "/bin/sh", "-lc", command)
+		if ws != "" {
+			cmd.Dir = ws
+		}
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &out
+		err := cmd.Run()
+		dur := time.Since(start).Round(time.Millisecond)
+		cleaned := CleanText(strings.TrimRight(out.String(), "\n"))
+		var lines []string
+		if cleaned != "" {
+			lines = strings.Split(cleaned, "\n")
+		}
+		meta := fmt.Sprintf("exit 0 · %s", dur)
+		if err != nil {
+			meta = fmt.Sprintf("%v · %s", err, dur)
+		}
+		ctx.Post(func(*scene.Context) {
+			tv.loading = false
+			tv.lines = lines
+			tv.meta = meta
+		})
+	}()
+}
+
+func (r *Root) execNewSession(ctx *scene.Context, title string) {
+	if r.client == nil {
+		ctx.ShowToast("离线预览模式 · 运行 ./build/cobo 连接真实后台", scene.ToastInfo)
+		return
+	}
+	ws := strings.TrimSpace(r.opts.Workspace)
+	profileID := ""
+	mode := "workspace-write"
+	var prev *app.Session
+	if r.state != nil && r.state.Loaded {
+		cp := r.state.Snap.Session
+		prev = &cp
+		if cp.Workspace != "" {
+			ws = cp.Workspace
+		}
+		profileID = cp.ProfileID
+		if cp.Mode != "" {
+			mode = cp.Mode
+		}
+	}
+	if ws == "" {
+		if cwd, err := os.Getwd(); err == nil {
+			ws = cwd
+		}
+	}
+	go func() {
+		created, err := r.client.CreateSession(r.appCtx, ws, strings.TrimSpace(title), profileID, mode, false)
+		ctx.Post(func(c *scene.Context) {
+			if err != nil {
+				c.ShowToast("新建会话失败："+err.Error(), scene.ToastError)
+				return
+			}
+			if prev != nil && prev.ID != "" && prev.ID != created.ID {
+				next := make([]app.Session, 0, len(r.recentSessions)+1)
+				next = append(next, *prev)
+				for _, s := range r.recentSessions {
+					if s.ID != prev.ID && s.ID != created.ID {
+						next = append(next, s)
+					}
+				}
+				r.recentSessions = next
+			}
+			r.attachments = nil
+			clear(r.expanded)
+			r.composer.Steer = false
+			r.attachSession(c, created.ID)
+			c.ShowToast("已切换至新会话："+CleanText(created.Title), scene.ToastOK)
+		})
+	}()
+}
+
+func (r *Root) openPalette(ctx *scene.Context) {
+	actions := []widget.PaletteAction{
+		{ID: "new", Name: "新建会话 (/new)", Description: "在当前工作区开启空白对话", Shortcut: "/new", Run: func(c *scene.Context) { r.execNewSession(c, "") }},
+		{ID: "sessions", Name: "会话列表 (/sessions)", Description: "切换、新建或归档会话", Shortcut: "Ctrl+X s", Run: r.openSessions},
+		{ID: "model", Name: "切换模型 (/model)", Description: "选择提供商或新增配置", Shortcut: "/model", Run: r.openModels},
+		{ID: "mode", Name: "切换执行模式 (/mode)", Description: "Plan / Write 沙箱 / Full", Shortcut: "Ctrl+X m", Run: r.openModes},
+		{ID: "diff", Name: "工作区 Git Diff (/diff)", Description: "双栏 Split / 统一 Unified 视图", Shortcut: "Ctrl+D", Run: func(c *scene.Context) { r.openDiff(c, "") }},
+		{ID: "agents", Name: "子 Agent (/agents)", Description: "查看状态、实时钻取与发送消息", Shortcut: "Ctrl+X a", Run: func(c *scene.Context) { r.openSubagents(c, "") }},
+		{ID: "logs", Name: "工具输出日志 (/logs)", Description: "懒加载完整 stdout/stderr", Shortcut: "Ctrl+X l", Run: r.openLogs},
+		{ID: "undo", Name: "文件回滚 (/undo)", Description: "按 Run 检查点恢复工作区", Shortcut: "/undo", Run: r.openUndo},
+		{ID: "compact", Name: "压缩上下文 (/compact)", Description: "手动生成摘要释放窗口", Shortcut: "/compact", Run: r.execCompact},
+		{ID: "policy", Name: "工具与审批策略 (/policy)", Description: "禁用工具、允许规则、沙箱网络", Shortcut: "/policy", Run: r.openPolicy},
+		{ID: "mcp", Name: "MCP 服务管理 (/mcp)", Description: "健康检查、启停切换与新增", Shortcut: "/mcp", Run: r.openMCP},
+		{ID: "ext", Name: "本地扩展 (/extensions)", Description: "查看已加载工具、命令与 Hook", Shortcut: "/extensions", Run: r.openExtensions},
+		{ID: "theme", Name: "切换光学主题 (/theme)", Description: "6 套原创主题实时预览 + g 透明玻璃", Shortcut: "Ctrl+T", Run: r.openThemes},
+		{ID: "sidebar", Name: "会话概览 (/info)", Description: "上下文窗口、改动文件、检查点与 MCP 健康", Shortcut: "Ctrl+B", Run: func(c *scene.Context) { r.HandleAction(c, "sidebar") }},
+		{ID: "editor", Name: "外部编辑器 ($EDITOR)", Description: "挂起 TUI 编辑长提示词", Shortcut: "Ctrl+X e", Run: func(c *scene.Context) { r.HandleAction(c, "editor") }},
+		{ID: "help", Name: "快捷键与鼠标说明", Description: "查看按键与 m 鼠标捕获开关", Shortcut: "?", Run: r.openHelp},
+		{ID: "quit", Name: "退出 Cobo", Description: "安全恢复终端状态", Shortcut: "Ctrl+C", Run: func(c *scene.Context) { c.Quit() }},
+	}
+	ctx.PushOverlay(widget.NewCommandPalette(r.alloc, actions))
+}
+
+func (r *Root) openThemes(ctx *scene.Context) {
+	ctx.PushOverlay(widget.NewThemePicker(r.alloc, ctx.Theme, theme.Builtins, func(c *scene.Context, chosen theme.Theme) {
+		r.savePrefs(chosen)
+		mode := "实色"
+		if chosen.Transparent {
+			mode = "透明玻璃"
+		}
+		c.ShowToast("已保存主题 "+chosen.Name+" · "+mode, scene.ToastOK)
+	}))
+}
+
+func (r *Root) openHelp(ctx *scene.Context) {
+	left := []widget.Hint{
+		{Key: "Ctrl+P", Desc: "命令面板"},
+		{Key: "Ctrl+T", Desc: "主题切换（g 透明）"},
+		{Key: "Ctrl+D", Desc: "Git Diff 检视器"},
+		{Key: "Ctrl+B", Desc: "会话概览 Inspector"},
+		{Key: "Shift+Tab", Desc: "循环切换执行模式"},
+		{Key: "Ctrl+X …", Desc: "Leader 和弦前缀"},
+	}
+	right := []widget.Hint{
+		{Key: "Ctrl+X s/a/l", Desc: "会话 / 子Agent / 日志"},
+		{Key: "Ctrl+X e", Desc: "外部 $EDITOR 编辑"},
+		{Key: "Tab", Desc: "补全 / 立即转向 »"},
+		{Key: "Esc×2 / X k", Desc: "取消当前执行"},
+		{Key: "!cmd", Desc: "快速执行 Shell"},
+		{Key: "双击 / 拖选", Desc: "分栏划词复制"},
+	}
+	ctx.PushOverlay(widget.NewHelpModal(r.alloc, "cobo · 快捷键与鼠标", left, right))
+}
+
+func (r *Root) openModes(ctx *scene.Context) {
+	d := newListDialog(r.alloc, "选择执行模式", "↑↓ 选择 · Enter 应用 · Esc 关闭", 8)
+	d.list.LabelWidth = 18
+	cur := ""
+	if r.state != nil {
+		cur = r.state.Snap.Session.Mode
+	}
+	items := make([]widget.ListItem, len(ExecutionModes))
+	sel := 0
+	for i, m := range ExecutionModes {
+		if m.ID == cur {
+			sel = i
+		}
+		tag := ""
+		if m.ID == cur {
+			tag = "当前"
+		}
+		items[i] = widget.ListItem{ID: m.ID, Label: m.Label, Description: m.Description, Tag: tag, Data: m.ID}
+	}
+	d.list.SetItems(items)
+	d.list.Selected = sel
+	d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
+		c.PopOverlay(false)
+		r.applyMode(c, it.Data.(string))
+	}
+	ctx.PushOverlay(d)
+}
+
+func (r *Root) openModels(ctx *scene.Context) {
+	d := newListDialog(r.alloc, "模型与提供商", "Enter 选用 · d 设为默认 · n 新增 · e 编辑 · Esc 关闭", 32)
+	d.list.EmptyText = "暂无已配置模型（按 n 新增）"
+	fill := func() {
+		curID := ""
+		if r.state != nil {
+			curID = r.state.Snap.Session.ProfileID
+		}
+		items := make([]widget.ListItem, len(r.profiles))
+		sel := 0
+		for i, p := range r.profiles {
+			if p.ID == curID {
+				sel = i
+			}
+			tag := p.Protocol
+			if p.ID == r.defaultProfID {
+				tag = "★ 默认 · " + tag
+			}
+			items[i] = widget.ListItem{ID: p.ID, Label: CleanText(p.Name), Description: CleanText(p.Model), Tag: tag, Data: p}
+		}
+		d.list.SetItems(items)
+		d.list.Selected = sel
+	}
+	fill()
+	d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
+		p := it.Data.(app.Profile)
+		c.PopOverlay(false)
+		if r.state == nil {
+			return
+		}
+		sid := r.state.Snap.Session.ID
+		go func() {
+			err := r.client.SelectModel(r.appCtx, sid, p.ID)
+			c.Post(func(uc *scene.Context) {
+				if err != nil {
+					uc.ShowToast("切换模型失败："+err.Error(), scene.ToastError)
+					return
+				}
+				if r.state != nil && r.state.Snap.Session.ID == sid {
+					r.state.Snap.Session.ProfileID = p.ID
+				}
+				uc.ShowToast("已切换模型："+CleanText(p.Model), scene.ToastOK)
+			})
+		}()
+	}
+	d.onKey = func(c *scene.Context, ev input.KeyEvent) bool {
+		if ev.Code != input.KeyText || ev.Mod != 0 {
+			return false
+		}
+		switch ev.Text {
+		case "n":
+			c.PopOverlay(false)
+			r.openSetup(c, nil)
+			return true
+		case "e":
+			if it, ok := d.list.Current(); ok {
+				p := it.Data.(app.Profile)
+				c.PopOverlay(false)
+				r.openSetup(c, &p)
+			}
+			return true
+		case "d":
+			if it, ok := d.list.Current(); ok {
+				p := it.Data.(app.Profile)
+				go func() {
+					err := r.client.SetDefaultProfile(r.appCtx, p.ID)
+					c.Post(func(uc *scene.Context) {
+						if err != nil {
+							uc.ShowToast("设置默认失败："+err.Error(), scene.ToastError)
+							return
+						}
+						r.defaultProfID = p.ID
+						fill()
+						uc.ShowToast("已设为默认模型："+CleanText(p.Name), scene.ToastOK)
+					})
+				}()
+			}
+			return true
+		}
+		return false
+	}
+	ctx.PushOverlay(d)
+	go func() {
+		if resp, err := r.client.Profiles(r.appCtx); err == nil {
+			ctx.Post(func(*scene.Context) {
+				r.profiles = resp.Profiles
+				r.defaultProfID = resp.DefaultID
+				fill()
+			})
+		}
+	}()
+}
+
+func (r *Root) openSetup(ctx *scene.Context, existing *app.Profile) {
+	p := app.Profile{Protocol: "anthropic", Context: 200000, Output: 8192}
+	title := "新增模型提供商"
+	if existing != nil {
+		p = *existing
+		title = "编辑提供商 · " + CleanText(p.Name)
+	}
+	fm := widget.NewForm(title, []*widget.FormField{
+		{Name: "name", Label: "名称", Kind: widget.FieldText, Value: p.Name},
+		{Name: "protocol", Label: "协议", Kind: widget.FieldEnum, Value: p.Protocol, Options: []string{"anthropic", "responses", "chat-completions"}},
+		{Name: "url", Label: "Base URL", Kind: widget.FieldText, Value: p.URL},
+		{Name: "model", Label: "模型 ID", Kind: widget.FieldText, Value: p.Model},
+		{Name: "context", Label: "上下文窗口", Kind: widget.FieldText, Value: strconv.Itoa(p.Context)},
+		{Name: "output", Label: "最大输出", Kind: widget.FieldText, Value: strconv.Itoa(p.Output)},
+		{Name: "key", Label: "API Key", Kind: widget.FieldSecret, Value: ""},
+	})
+	buildProfile := func(vals map[string]string) (app.Profile, string) {
+		out := p
+		out.Name = strings.TrimSpace(vals["name"])
+		out.Protocol = vals["protocol"]
+		out.URL = strings.TrimSpace(vals["url"])
+		out.Model = strings.TrimSpace(vals["model"])
+		out.Context = parsePositiveInt(vals["context"], 32768)
+		out.Output = parsePositiveInt(vals["output"], 4096)
+		return out, strings.TrimSpace(vals["key"])
+	}
+	fm.Subtitle = "留空 API Key 保留已存密钥 · Ctrl+T 测试连通性"
+	fm.OnCancel = func(c *scene.Context) { c.PopOverlay(true) }
+	fm.OnSave = func(c *scene.Context, vals map[string]string) {
+		prof, key := buildProfile(vals)
+		fm.Working = true
+		fm.Error = ""
+		go func() {
+			saved, err := r.client.SaveProfile(r.appCtx, prof, key, false)
+			c.Post(func(uc *scene.Context) {
+				fm.Working = false
+				if err != nil {
+					fm.Error = err.Error()
+					return
+				}
+				uc.PopOverlay(false)
+				uc.ShowToast("已保存提供商："+CleanText(saved.Name), scene.ToastOK)
+				go func() {
+					if resp, err := r.client.Profiles(r.appCtx); err == nil {
+						uc.Post(func(*scene.Context) {
+							r.profiles = resp.Profiles
+							r.defaultProfID = resp.DefaultID
+						})
+					}
+				}()
+			})
+		}()
+	}
+	fd := &formDialog{
+		form:   fm,
+		footer: "↑↓ 移动 · ←→ 切协议 · Ctrl+T 测通 · Ctrl+S 保存 · Esc 取消",
+		hitID:  r.alloc.One(),
+		onKey: func(c *scene.Context, ev input.KeyEvent) bool {
+			if ev.String() == "ctrl+t" && !fm.Working {
+				prof, key := buildProfile(fm.Values())
+				fm.Working = true
+				fm.Error = ""
+				c.ShowToast("正在探测提供商连通性…", scene.ToastInfo)
+				go func() {
+					probe, err := r.client.ProbeProfile(r.appCtx, prof, key, false)
+					c.Post(func(uc *scene.Context) {
+						fm.Working = false
+						if err != nil {
+							fm.Error = err.Error()
+							return
+						}
+						uc.ShowToast(fmt.Sprintf("探测完成 · text:%v stream:%v tools:%v", probe.Text, probe.Streaming, probe.Tools), scene.ToastOK)
+					})
+				}()
+				return true
+			}
+			return false
+		},
+	}
+	ctx.PushOverlay(fd)
+}
+
+func (r *Root) openPolicy(ctx *scene.Context) {
+	go func() {
+		pol, err := r.client.ToolPolicy(r.appCtx)
+		ctx.Post(func(c *scene.Context) {
+			if err != nil {
+				c.ShowToast("读取策略失败："+err.Error(), scene.ToastError)
+				return
+			}
+			netVal := "false"
+			if pol.AllowNetwork {
+				netVal = "true"
+			}
+			fm := widget.NewForm("工具与审批策略", []*widget.FormField{
+				{Name: "disabled", Label: "禁用工具", Kind: widget.FieldText, Value: strings.Join(pol.Disabled, ", ")},
+				{Name: "require", Label: "强制审批", Kind: widget.FieldText, Value: strings.Join(pol.RequireApproval, ", ")},
+				{Name: "allow", Label: "永久放行规则", Kind: widget.FieldText, Value: strings.Join(pol.Allow, ", ")},
+				{Name: "network", Label: "允许沙箱网络", Kind: widget.FieldBool, Value: netVal},
+			})
+			fm.Subtitle = "多个条目以英文逗号分隔"
+			fm.OnCancel = func(uc *scene.Context) { uc.PopOverlay(true) }
+			fm.OnSave = func(uc *scene.Context, vals map[string]string) {
+				next := app.ToolPolicy{
+					Disabled:        parseCSVList(vals["disabled"]),
+					RequireApproval: parseCSVList(vals["require"]),
+					Allow:           parseCSVList(vals["allow"]),
+					AllowNetwork:    vals["network"] == "true",
+				}
+				go func() {
+					serr := r.client.SaveToolPolicy(r.appCtx, next)
+					uc.Post(func(cc *scene.Context) {
+						if serr != nil {
+							fm.Error = serr.Error()
+							return
+						}
+						cc.PopOverlay(false)
+						cc.ShowToast("已保存工具策略", scene.ToastOK)
+					})
+				}()
+			}
+			c.PushOverlay(&formDialog{form: fm, footer: "Ctrl+S 保存 · Space 切换开关 · Esc 取消", hitID: r.alloc.One()})
+		})
+	}()
+}
+
+func (r *Root) openSessions(ctx *scene.Context) {
+	archived := "false"
+	d := newListDialog(r.alloc, "会话列表", "Enter 切换 · n 新建 · w 新建Worktree · a 归档视图 · x 归档/恢复 · Esc 关闭", 64)
+	d.list.EmptyText = "加载中…"
+
+	reload := func() {
+		go func() {
+			items, err := r.client.Sessions(r.appCtx, "", archived)
+			ctx.Post(func(*scene.Context) {
+				if err != nil {
+					d.list.EmptyText = "加载失败：" + err.Error()
+					d.list.SetItems(nil)
+					return
+				}
+				if archived == "true" {
+					d.title = "会话列表（已归档）"
+				} else {
+					d.title = "会话列表"
+				}
+				d.list.EmptyText = "暂无会话（按 n 新建）"
+				curID := ""
+				if r.state != nil {
+					curID = r.state.Snap.Session.ID
+				}
+				listItems := make([]widget.ListItem, len(items))
+				sel := 0
+				for i, s := range items {
+					if s.ID == curID {
+						sel = i
+					}
+					tag := ModeShort(s.Mode)
+					if s.ID == curID {
+						tag = "● 当前"
+					}
+					listItems[i] = widget.ListItem{
+						ID:          s.ID,
+						Label:       CleanText(s.Title),
+						Description: filepath.Base(s.Workspace),
+						Tag:         tag,
+						Data:        s,
+					}
+				}
+				d.list.SetItems(listItems)
+				d.list.Selected = sel
+			})
+		}()
+	}
+
+	d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
+		s := it.Data.(app.Session)
+		c.PopOverlay(false)
+		r.attachSession(c, s.ID)
+	}
+	createNew := func(c *scene.Context, worktree bool) {
+		ws := r.opts.Workspace
+		if ws == "" && r.state != nil {
+			ws = r.state.Snap.Session.Workspace
+		}
+		go func() {
+			s, err := r.client.CreateSession(r.appCtx, ws, "", "", "workspace-write", worktree)
+			c.Post(func(uc *scene.Context) {
+				if err != nil {
+					uc.ShowToast("新建会话失败："+err.Error(), scene.ToastError)
+					return
+				}
+				uc.PopOverlay(false)
+				r.attachSession(uc, s.ID)
+				uc.ShowToast("已新建会话："+CleanText(s.Title), scene.ToastOK)
+			})
+		}()
+	}
+	d.onKey = func(c *scene.Context, ev input.KeyEvent) bool {
+		if ev.Code != input.KeyText || ev.Mod != 0 {
+			return false
+		}
+		switch ev.Text {
+		case "n":
+			createNew(c, false)
+			return true
+		case "w":
+			createNew(c, true)
+			return true
+		case "a":
+			if archived == "false" {
+				archived = "true"
+			} else {
+				archived = "false"
+			}
+			reload()
+			return true
+		case "x":
+			if it, ok := d.list.Current(); ok {
+				s := it.Data.(app.Session)
+				nextArch := !s.Archived
+				go func() {
+					_, err := r.client.UpdateSession(r.appCtx, s.ID, nil, &nextArch)
+					c.Post(func(uc *scene.Context) {
+						if err != nil {
+							uc.ShowToast("操作失败："+err.Error(), scene.ToastError)
+							return
+						}
+						reload()
+					})
+				}()
+			}
+			return true
+		}
+		return false
+	}
+	ctx.PushOverlay(d)
+	reload()
+}
+
+func (r *Root) openDiff(ctx *scene.Context, focusPath string) {
+	if r.state == nil || !r.state.Loaded {
+		return
+	}
+	ov := newDiffInspectorOverlay(r.alloc, nil, 0, r.splitDiff, func(sp bool) {
+		r.splitDiff = sp
+		r.savePrefs(ctx.Theme)
+	})
+	if r.client == nil {
+		var diffs []diffview.Diff
+		for _, cf := range r.state.ChangedFilesFromHistory() {
+			if cf.Diff != nil {
+				diffs = append(diffs, *cf.Diff)
+			}
+		}
+		ov.setDiffs(diffs, 0)
+		ctx.PushOverlay(ov)
+		return
+	}
+	ov.loading = true
+	ctx.PushOverlay(ov)
+
+	sid := r.state.Snap.Session.ID
+	go func() {
+		raw, err := r.client.Diff(r.appCtx, sid)
+		ctx.Post(func(*scene.Context) {
+			ov.loading = false
+			if err != nil {
+				ov.errMsg = err.Error()
+				return
+			}
+			diffs := diffview.ParseUnified(raw)
+			if len(diffs) == 0 && r.state != nil {
+				for _, cf := range r.state.ChangedFilesFromHistory() {
+					if cf.Diff != nil {
+						diffs = append(diffs, *cf.Diff)
+					}
+				}
+			}
+			active := 0
+			if focusPath != "" {
+				for i, d := range diffs {
+					if d.Path == focusPath || strings.HasSuffix(d.Path, focusPath) {
+						active = i
+						break
+					}
+				}
+			}
+			ov.setDiffs(diffs, active)
+		})
+	}()
+}
+
+func (r *Root) openLogs(ctx *scene.Context) {
+	if r.state == nil {
+		return
+	}
+	d := newListDialog(r.alloc, "工具调用日志", "↑↓ 选择 · Enter 查看完整输出 · Esc 关闭", 64)
+	d.list.EmptyText = "当前会话暂无工具调用记录"
+	callByID := make(map[string]agent.Call)
+	for _, m := range r.state.Snap.Messages {
+		for _, c := range m.Calls {
+			callByID[c.ID] = c
+		}
+	}
+	tools := r.state.Snap.Tools
+	items := make([]widget.ListItem, len(tools))
+	for i := range tools {
+		rec := tools[len(tools)-1-i]
+		info := toolrender.CallInfo{Name: rec.Name}
+		if cl, ok := callByID[rec.ID]; ok {
+			info.Args = decodeArgs(cl.Args)
+		}
+		tag := rec.State
+		if rec.Execution != nil && rec.Execution.DurationMs > 0 {
+			tag += " · " + toolrender.FormatDuration(rec.Execution.DurationMs)
+		}
+		items[i] = widget.ListItem{
+			ID:          rec.ID,
+			Label:       rec.Name,
+			Description: r.tools.Describe(info),
+			Tag:         tag,
+			Data:        rec,
+		}
+	}
+	d.list.SetItems(items)
+	d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
+		rec := it.Data.(app.ToolRecord)
+		r.openToolLog(c, rec.ID)
+	}
+	ctx.PushOverlay(d)
+}
+
+func (r *Root) openToolLog(ctx *scene.Context, callID string) {
+	if r.state == nil {
+		return
+	}
+	tv := newTextViewerOverlay(r.alloc, "工具输出 · "+callID, "", nil)
+	tv.loading = true
+	ctx.PushOverlay(tv)
+	sid := r.state.Snap.Session.ID
+	go func() {
+		logRes, err := r.client.ToolLog(r.appCtx, sid, callID)
+		ctx.Post(func(*scene.Context) {
+			tv.loading = false
+			if err != nil {
+				if r.state != nil {
+					if res, ok := r.state.ToolResultMap()[callID]; ok && strings.TrimSpace(res.Text) != "" {
+						tv.lines = strings.Split(CleanText(strings.TrimRight(res.Text, "\n")), "\n")
+						tv.meta = fmt.Sprintf("%d 行", len(tv.lines))
+						return
+					}
+				}
+				tv.lines = []string{"加载失败：" + err.Error()}
+				return
+			}
+			var sb strings.Builder
+			for _, ch := range logRes.Chunks {
+				sb.WriteString(CleanText(ch.Text))
+			}
+			body := strings.TrimRight(sb.String(), "\n")
+			if body != "" {
+				tv.lines = strings.Split(body, "\n")
+			} else if r.state != nil {
+				if res, ok := r.state.ToolResultMap()[callID]; ok && strings.TrimSpace(res.Text) != "" {
+					tv.lines = strings.Split(CleanText(strings.TrimRight(res.Text, "\n")), "\n")
+				}
+			}
+			if logRes.Truncated {
+				tv.meta = "已截断"
+			} else {
+				tv.meta = fmt.Sprintf("%d 行", len(tv.lines))
+			}
+		})
+	}()
+}
+
+func (r *Root) openSubagents(ctx *scene.Context, initialID string) {
+	ctx.PushOverlay(newSubagentsOverlay(r, initialID))
+}
+
+func (r *Root) openMCP(ctx *scene.Context) {
+	ws, sid := "", ""
+	if r.state != nil {
+		ws = r.state.Snap.Session.Workspace
+		sid = r.state.Snap.Session.ID
+	}
+	d := newListDialog(r.alloc, "MCP 服务与健康状态", "Enter/Space 启停 · r 刷新健康 · Esc 关闭", 32)
+	d.list.EmptyText = "加载中…"
+
+	var servers []app.MCPServer
+	healthMap := map[string]app.MCPServerStatus{}
+	renderList := func() {
+		d.list.EmptyText = "未配置 MCP 服务"
+		items := make([]widget.ListItem, len(servers))
+		for i, s := range servers {
+			enabled := s.Enabled == nil || *s.Enabled
+			desc := s.Command
+			if s.URL != "" {
+				desc = s.URL
+			}
+			tag := "○ 已禁用"
+			if enabled {
+				tag = "● 已启用"
+				if st, ok := healthMap[s.Name]; ok {
+					if st.Healthy {
+						tag = fmt.Sprintf("● %d tools · %dms", len(st.Tools), st.LatencyMs)
+					} else {
+						tag = "✕ 异常"
+					}
+				}
+			}
+			items[i] = widget.ListItem{ID: s.Name, Label: CleanText(s.Name), Description: CleanText(desc), Tag: tag, Data: s}
+		}
+		d.list.SetItems(items)
+	}
+	reload := func(withHealth bool) {
+		go func() {
+			srvs, err := r.client.MCPServers(r.appCtx, ws, sid)
+			ctx.Post(func(*scene.Context) {
+				if err != nil {
+					d.list.EmptyText = "读取失败：" + err.Error()
+					return
+				}
+				servers = srvs
+				for _, st := range r.mcpHealth {
+					healthMap[st.Name] = st
+				}
+				renderList()
+			})
+			if withHealth {
+				hctx, cancel := context.WithTimeout(r.appCtx, 8*time.Second)
+				defer cancel()
+				if sts, herr := r.client.MCPHealth(hctx, ws, sid); herr == nil {
+					ctx.Post(func(*scene.Context) {
+						r.mcpHealth = sts
+						clear(healthMap)
+						for _, st := range sts {
+							healthMap[st.Name] = st
+						}
+						renderList()
+					})
+				}
+			}
+		}()
+	}
+	toggle := func(c *scene.Context) {
+		it, ok := d.list.Current()
+		if !ok {
+			return
+		}
+		s := it.Data.(app.MCPServer)
+		enabled := s.Enabled == nil || *s.Enabled
+		go func() {
+			_, err := r.client.ToggleMCPServer(r.appCtx, s.Name, !enabled)
+			c.Post(func(uc *scene.Context) {
+				if err != nil {
+					uc.ShowToast("切换失败："+err.Error(), scene.ToastError)
+					return
+				}
+				reload(true)
+			})
+		}()
+	}
+	d.list.OnConfirm = func(c *scene.Context, _ int, _ widget.ListItem) { toggle(c) }
+	d.onKey = func(c *scene.Context, ev input.KeyEvent) bool {
+		if ev.Code == input.KeyText && ev.Mod == 0 {
+			if ev.Text == " " {
+				toggle(c)
+				return true
+			}
+			if ev.Text == "r" {
+				c.ShowToast("正在检查 MCP 健康状态…", scene.ToastInfo)
+				reload(true)
+				return true
+			}
+		}
+		return false
+	}
+	ctx.PushOverlay(d)
+	reload(true)
+}
+
+func (r *Root) openExtensions(ctx *scene.Context) {
+	ws, sid := "", ""
+	if r.state != nil {
+		ws = r.state.Snap.Session.Workspace
+		sid = r.state.Snap.Session.ID
+	}
+	d := newListDialog(r.alloc, "已加载本地扩展", "↑↓ 浏览 · Esc 关闭", 32)
+	d.list.EmptyText = "未加载本地扩展"
+	fill := func(exts []app.ExtensionInfo) {
+		items := make([]widget.ListItem, len(exts))
+		for i, e := range exts {
+			tag := fmt.Sprintf("%d tools · %d cmds", len(e.Tools), len(e.Commands))
+			if !e.Enabled {
+				tag = "disabled"
+			}
+			items[i] = widget.ListItem{ID: e.Name, Label: CleanText(e.Name), Description: CleanText(e.Description), Tag: tag}
+		}
+		d.list.SetItems(items)
+	}
+	fill(r.extensions)
+	ctx.PushOverlay(d)
+	go func() {
+		if exts, err := r.client.Extensions(r.appCtx, ws, sid); err == nil {
+			ctx.Post(func(*scene.Context) {
+				r.extensions = exts
+				r.extCmds = CollectExtensionCommands(exts)
+				fill(exts)
+			})
+		}
+	}()
+}
+
+func (r *Root) openUndo(ctx *scene.Context) {
+	if r.state == nil || !r.state.Loaded {
+		return
+	}
+	sid := r.state.Snap.Session.ID
+	d := newListDialog(r.alloc, "回滚检查点 (/undo)", "↑↓ 选择 · Enter 回滚该 Run · t 回滚最近一轮 · Esc 取消", 32)
+	d.list.EmptyText = "加载中…"
+	d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
+		cp := it.Data.(app.UndoCheckpoint)
+		c.PopOverlay(false)
+		r.execUndo(c, "run", cp.RunID)
+	}
+	d.onKey = func(c *scene.Context, ev input.KeyEvent) bool {
+		if ev.Code == input.KeyText && ev.Mod == 0 && ev.Text == "t" {
+			c.PopOverlay(false)
+			r.execUndo(c, "turn", "")
+			return true
+		}
+		return false
+	}
+	ctx.PushOverlay(d)
+	go func() {
+		cps, err := r.client.UndoCheckpoints(r.appCtx, sid)
+		ctx.Post(func(*scene.Context) {
+			if err != nil {
+				d.list.EmptyText = "读取失败：" + err.Error()
+				return
+			}
+			d.list.EmptyText = "当前会话无可回滚检查点"
+			items := make([]widget.ListItem, len(cps))
+			for i := range cps {
+				cp := cps[len(cps)-1-i]
+				items[i] = widget.ListItem{
+					ID:          fmt.Sprintf("%d", cp.ID),
+					Label:       fmt.Sprintf("#%d · Turn %d", cp.ID, cp.Turn),
+					Description: "run " + cp.RunID,
+					Tag:         cp.Created,
+					Data:        cp,
+				}
+			}
+			d.list.SetItems(items)
+		})
+	}()
+}

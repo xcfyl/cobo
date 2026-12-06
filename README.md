@@ -1,8 +1,8 @@
 # Cobo
 
-Cobo 是一个本机运行的个人 Agent。Go 后台持有会话、模型和任务状态，TypeScript TUI 用本机 API 显示进度。关闭终端后，只要后台进程还在，任务就能继续运行。
+Cobo 是一个本机运行的个人 Agent。Go 后台（`cobod`）持有会话、模型和任务状态，纯 Go 单二进制客户端（`cobo`）内建自研终端光学引擎 `pkg/tui/` 与无头 CLI（`exec`/`run`/`mcp`/`extensions`）。关闭终端后，只要后台进程还在，任务就能继续运行。
 
-需要 macOS、Go 1.25 或更新版本、Node.js 22 或更新版本，以及 Xcode Command Line Tools 提供的 C 编译器。SQLite 驱动需要 CGO。
+需要 macOS、Go 1.25 或更新版本，以及 Xcode Command Line Tools 提供的 C 编译器（SQLite 驱动需要 CGO）。运行 `cobo` 无需 Node.js（仅运行 `make demo` 脚本时需要 Node.js 22+）。
 
 ## 可复现演示
 
@@ -24,11 +24,13 @@ make build
 ./build/cobod
 ```
 
-在项目目录打开另一个终端，运行下面的命令启动 TUI。打开后可以直接输入。启动页会显示 Cobo 版本、默认模型与上下文窗口，以及当前工作目录。新对话默认使用启动 TUI 的目录。要选择其他工作区，按 **Esc → n**。
+在项目目录打开另一个终端，运行下面的命令即可启动纯 Go 交互 TUI（也可用 `./build/cobo-tui --demo` 离线体验引擎与 6 套光学主题）：
 
 ```sh
-node ui/tui/dist/index.js
+./build/cobo
 ```
+
+常用快捷键：`Ctrl+P` 命令面板、`Ctrl+T` 主题实时预览（按 `g` 切换透明玻璃）、`Ctrl+D` 双栏/统一 Git Diff、`Ctrl+B` 折叠右侧工作区栏、`Shift+Tab` 切换执行模式、`Ctrl+X` Leader 和弦（`s` 会话 / `a` 子 Agent / `l` 日志 / `e` 外部 `$EDITOR` / `k` 取消执行）、`?` 帮助与鼠标捕获开关。
 
 首次构建后，也可以在项目目录运行 `make install-cli`，把 `cobo` 加到 `~/.local/bin`。这个目录在 PATH 中时，进入任意仓库后运行 `cobo` 即可打开 TUI。用 `make uninstall-cli` 可以移除这个命令。
 

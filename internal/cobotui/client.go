@@ -1,0 +1,576 @@
+package cobotui
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"cobo.local/agent/internal/app"
+	"cobo.local/agent/pkg/tui/text"
+)
+
+const (
+	defaultRequestTimeout = 180 * time.Second
+	maxJSONResponseBytes  = 16 << 20
+	maxSSEBlockBytes      = 2_000_000
+)
+
+var hexToken64Re = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// APIError captures structured HTTP failures returned by cobod.
+type APIError struct {
+	Status       int
+	Message      string
+	RouteMissing bool
+}
+
+func (e *APIError) Error() string { return e.Message }
+
+// Client talks to cobod over authenticated loopback HTTP and SSE,
+// reusing internal/app protocol structs directly with zero codegen.
+type Client struct {
+	homeDir     string
+	explicitURL string
+	explicitTok string
+	http        *http.Client
+	streamHTTP  *http.Client
+}
+
+type endpointEntry struct {
+	URL   string `json:"url"`
+	Token string `json:"token"`
+}
+
+// HomeDir resolves Cobo's application support directory ($COBO_HOME or macOS default).
+func HomeDir(override string) (string, error) {
+	if d := strings.TrimSpace(override); d != "" {
+		return d, nil
+	}
+	if d := strings.TrimSpace(os.Getenv("COBO_HOME")); d != "" {
+		return d, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, "Library", "Application Support", "Cobo"), nil
+}
+
+// NewClient constructs a cobod Client. When rawURL is empty, endpoint.json under homeDir
+// is re-read lazily on each request so daemon restarts are picked up automatically.
+func NewClient(homeDir, rawURL, rawToken string) *Client {
+	return &Client{
+		homeDir:     strings.TrimSpace(homeDir),
+		explicitURL: strings.TrimRight(strings.TrimSpace(rawURL), "/"),
+		explicitTok: strings.TrimSpace(rawToken),
+		http: &http.Client{
+			Timeout: defaultRequestTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errors.New("redirects are disallowed")
+			},
+		},
+		streamHTTP: &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errors.New("redirects are disallowed")
+			},
+		},
+	}
+}
+
+func (c *Client) endpoint() (endpointEntry, error) {
+	if c.explicitURL != "" {
+		return endpointEntry{URL: c.explicitURL, Token: c.explicitTok}, nil
+	}
+	dir, err := HomeDir(c.homeDir)
+	if err != nil {
+		return endpointEntry{}, fmt.Errorf("无法解析 Cobo 数据目录：%w", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "endpoint.json"))
+	if err != nil {
+		return endpointEntry{}, errors.New("无法连接 Cobo 后台，请先启动 cobod（或使用 --demo 离线体验）。")
+	}
+	var ep endpointEntry
+	if err := json.Unmarshal(raw, &ep); err != nil {
+		return endpointEntry{}, errors.New("Cobo 的本机连接信息无效。")
+	}
+	u, err := url.Parse(ep.URL)
+	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" ||
+		u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" ||
+		!hexToken64Re.MatchString(ep.Token) {
+		return endpointEntry{}, errors.New("Cobo 的本机连接信息无效。")
+	}
+	ep.URL = strings.TrimRight(ep.URL, "/")
+	return ep, nil
+}
+
+func (c *Client) doRequest(ctx context.Context, cli *http.Client, method, path string, body any) (*http.Response, error) {
+	ep, err := c.endpoint()
+	if err != nil {
+		return nil, err
+	}
+	var rdr io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		rdr = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, ep.URL+"/v1"+path, rdr)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+ep.Token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		defer resp.Body.Close()
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+		textBody := strings.TrimSpace(string(data))
+		routeMissing := resp.StatusCode == http.StatusNotFound &&
+			textBody == "404 page not found" &&
+			strings.HasPrefix(resp.Header.Get("Content-Type"), "text/plain")
+		msg := fmt.Sprintf("后台请求失败（HTTP %d）", resp.StatusCode)
+		var problem struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(data, &problem) == nil && strings.TrimSpace(problem.Error) != "" {
+			msg = strings.TrimSpace(problem.Error)
+		}
+		return nil, &APIError{Status: resp.StatusCode, Message: msg, RouteMissing: routeMissing}
+	}
+	return resp, nil
+}
+
+func (c *Client) doJSON(ctx context.Context, method, path string, body, out any) error {
+	resp, err := c.doRequest(ctx, c.http, method, path, body)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if out == nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxJSONResponseBytes))
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil
+	}
+	return json.Unmarshal(data, out)
+}
+
+// ProfilesResponse mirrors GET /v1/providers.
+type ProfilesResponse struct {
+	Profiles  []app.Profile `json:"profiles"`
+	DefaultID string        `json:"defaultId"`
+}
+
+// Health pings GET /v1/health.
+func (c *Client) Health(ctx context.Context) error {
+	var res struct {
+		Ready bool `json:"ready"`
+	}
+	return c.doJSON(ctx, http.MethodGet, "/health", nil, &res)
+}
+
+func (c *Client) Sessions(ctx context.Context, query, archived string) ([]app.Session, error) {
+	q := url.Values{}
+	if strings.TrimSpace(query) != "" {
+		q.Set("q", strings.TrimSpace(query))
+	}
+	if archived != "" {
+		q.Set("archived", archived)
+	}
+	path := "/sessions"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out []app.Session
+	return out, c.doJSON(ctx, http.MethodGet, path, nil, &out)
+}
+
+func (c *Client) CreateSession(ctx context.Context, workspace, title, profileID, mode string, worktree bool) (app.Session, error) {
+	req := struct {
+		Workspace string `json:"workspace"`
+		Title     string `json:"title,omitempty"`
+		ProfileID string `json:"profileId,omitempty"`
+		Mode      string `json:"mode,omitempty"`
+		Worktree  bool   `json:"worktree,omitempty"`
+	}{Workspace: workspace, Title: title, ProfileID: profileID, Mode: mode, Worktree: worktree}
+	var out app.Session
+	return out, c.doJSON(ctx, http.MethodPost, "/sessions", req, &out)
+}
+
+func (c *Client) Snapshot(ctx context.Context, sessionID string) (app.Snapshot, error) {
+	var out app.Snapshot
+	return out, c.doJSON(ctx, http.MethodGet, "/sessions/"+url.PathEscape(sessionID), nil, &out)
+}
+
+func (c *Client) UpdateSession(ctx context.Context, sessionID string, title *string, archived *bool) (app.Session, error) {
+	req := struct {
+		Title    *string `json:"title,omitempty"`
+		Archived *bool   `json:"archived,omitempty"`
+	}{Title: title, Archived: archived}
+	var out app.Session
+	return out, c.doJSON(ctx, http.MethodPatch, "/sessions/"+url.PathEscape(sessionID), req, &out)
+}
+
+func (c *Client) SessionFiles(ctx context.Context, sessionID, query string, limit int) ([]string, error) {
+	q := url.Values{}
+	if query != "" {
+		q.Set("q", query)
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	path := "/sessions/" + url.PathEscape(sessionID) + "/files"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out []string
+	return out, c.doJSON(ctx, http.MethodGet, path, nil, &out)
+}
+
+func (c *Client) SelectModel(ctx context.Context, sessionID, profileID string) error {
+	return c.doJSON(ctx, http.MethodPut, "/sessions/"+url.PathEscape(sessionID)+"/model",
+		map[string]string{"profileId": profileID}, nil)
+}
+
+func (c *Client) SelectMode(ctx context.Context, sessionID, mode string) error {
+	return c.doJSON(ctx, http.MethodPut, "/sessions/"+url.PathEscape(sessionID)+"/mode",
+		map[string]string{"mode": mode}, nil)
+}
+
+func (c *Client) ForkSession(ctx context.Context, sessionID string, throughSeq int64, title string) (app.Session, error) {
+	req := struct {
+		ThroughSeq int64  `json:"throughSeq,omitempty"`
+		Title      string `json:"title,omitempty"`
+	}{ThroughSeq: throughSeq, Title: title}
+	var out app.Session
+	return out, c.doJSON(ctx, http.MethodPost, "/sessions/"+url.PathEscape(sessionID)+"/fork", req, &out)
+}
+
+func (c *Client) MergeWorktree(ctx context.Context, sessionID string) (string, error) {
+	var out struct {
+		Summary string `json:"summary"`
+	}
+	err := c.doJSON(ctx, http.MethodPost, "/sessions/"+url.PathEscape(sessionID)+"/worktree/merge", nil, &out)
+	return out.Summary, err
+}
+
+func (c *Client) CleanupWorktree(ctx context.Context, sessionID string) (app.Session, error) {
+	var out app.Session
+	return out, c.doJSON(ctx, http.MethodPost, "/sessions/"+url.PathEscape(sessionID)+"/worktree/cleanup", nil, &out)
+}
+
+func (c *Client) Compact(ctx context.Context, sessionID string) (map[string]any, error) {
+	var out map[string]any
+	return out, c.doJSON(ctx, http.MethodPost, "/sessions/"+url.PathEscape(sessionID)+"/compact", nil, &out)
+}
+
+func (c *Client) UndoCheckpoints(ctx context.Context, sessionID string) ([]app.UndoCheckpoint, error) {
+	var out []app.UndoCheckpoint
+	return out, c.doJSON(ctx, http.MethodGet, "/sessions/"+url.PathEscape(sessionID)+"/undo", nil, &out)
+}
+
+func (c *Client) Undo(ctx context.Context, sessionID, scope, runID string) (app.UndoResult, error) {
+	req := struct {
+		Scope string `json:"scope,omitempty"`
+		RunID string `json:"runId,omitempty"`
+	}{Scope: scope, RunID: runID}
+	var out app.UndoResult
+	return out, c.doJSON(ctx, http.MethodPost, "/sessions/"+url.PathEscape(sessionID)+"/undo", req, &out)
+}
+
+func (c *Client) Submit(ctx context.Context, sessionID, submissionID, input string, attachments []app.AttachmentInput) (app.Run, error) {
+	req := struct {
+		SubmissionID string                `json:"submissionId"`
+		Input        string                `json:"input"`
+		Attachments  []app.AttachmentInput `json:"attachments,omitempty"`
+	}{SubmissionID: submissionID, Input: input, Attachments: attachments}
+	var out app.Run
+	return out, c.doJSON(ctx, http.MethodPost, "/sessions/"+url.PathEscape(sessionID)+"/runs", req, &out)
+}
+
+func (c *Client) AddInput(ctx context.Context, runID, submissionID, input, kind string, attachments []app.AttachmentInput) (app.RunInput, error) {
+	req := struct {
+		SubmissionID string                `json:"submissionId"`
+		Input        string                `json:"input"`
+		Kind         string                `json:"kind,omitempty"`
+		Attachments  []app.AttachmentInput `json:"attachments,omitempty"`
+	}{SubmissionID: submissionID, Input: input, Kind: kind, Attachments: attachments}
+	var out app.RunInput
+	return out, c.doJSON(ctx, http.MethodPost, "/runs/"+url.PathEscape(runID)+"/inputs", req, &out)
+}
+
+func (c *Client) CancelRun(ctx context.Context, runID string) error {
+	return c.doJSON(ctx, http.MethodPost, "/runs/"+url.PathEscape(runID)+"/cancel", nil, nil)
+}
+
+func (c *Client) AnswerApproval(ctx context.Context, approvalID string, ans app.ApprovalAnswer) (app.Approval, error) {
+	var out app.Approval
+	return out, c.doJSON(ctx, http.MethodPost, "/approvals/"+url.PathEscape(approvalID), ans, &out)
+}
+
+func (c *Client) ToolLog(ctx context.Context, sessionID, callID string) (app.ToolLog, error) {
+	var out app.ToolLog
+	path := "/sessions/" + url.PathEscape(sessionID) + "/tools/" + url.PathEscape(callID) + "/output"
+	return out, c.doJSON(ctx, http.MethodGet, path, nil, &out)
+}
+
+func (c *Client) Diff(ctx context.Context, sessionID string) (string, error) {
+	var out struct {
+		Diff string `json:"diff"`
+	}
+	err := c.doJSON(ctx, http.MethodGet, "/sessions/"+url.PathEscape(sessionID)+"/diff", nil, &out)
+	return out.Diff, err
+}
+
+func (c *Client) SubagentSnapshot(ctx context.Context, sessionID, agentID string) (app.SubagentSnapshot, error) {
+	var out app.SubagentSnapshot
+	path := "/sessions/" + url.PathEscape(sessionID) + "/subagents/" + url.PathEscape(agentID)
+	return out, c.doJSON(ctx, http.MethodGet, path, nil, &out)
+}
+
+func (c *Client) SendSubagentInput(ctx context.Context, sessionID, agentID, submissionID, input, kind string) error {
+	req := struct {
+		SubmissionID string `json:"submissionId"`
+		Input        string `json:"input"`
+		Kind         string `json:"kind,omitempty"`
+	}{SubmissionID: submissionID, Input: input, Kind: kind}
+	path := "/sessions/" + url.PathEscape(sessionID) + "/subagents/" + url.PathEscape(agentID) + "/inputs"
+	return c.doJSON(ctx, http.MethodPost, path, req, nil)
+}
+
+func (c *Client) Profiles(ctx context.Context) (ProfilesResponse, error) {
+	var out ProfilesResponse
+	return out, c.doJSON(ctx, http.MethodGet, "/providers", nil, &out)
+}
+
+type profilePayload struct {
+	Profile  app.Profile `json:"profile"`
+	Key      string      `json:"key,omitempty"`
+	ClearKey bool        `json:"clearKey,omitempty"`
+}
+
+func (c *Client) SaveProfile(ctx context.Context, p app.Profile, key string, clearKey bool) (app.Profile, error) {
+	var out app.Profile
+	return out, c.doJSON(ctx, http.MethodPut, "/providers", profilePayload{Profile: p, Key: key, ClearKey: clearKey}, &out)
+}
+
+func (c *Client) SetDefaultProfile(ctx context.Context, profileID string) error {
+	return c.doJSON(ctx, http.MethodPut, "/providers/default", map[string]string{"profileId": profileID}, nil)
+}
+
+func (c *Client) ProbeProfile(ctx context.Context, p app.Profile, key string, clearKey bool) (app.Probe, error) {
+	var out app.Probe
+	return out, c.doJSON(ctx, http.MethodPost, "/providers/test", profilePayload{Profile: p, Key: key, ClearKey: clearKey}, &out)
+}
+
+func (c *Client) ListModels(ctx context.Context, p app.Profile, key string, clearKey bool) ([]string, error) {
+	var out []string
+	return out, c.doJSON(ctx, http.MethodPost, "/providers/models", profilePayload{Profile: p, Key: key, ClearKey: clearKey}, &out)
+}
+
+func (c *Client) MCPServers(ctx context.Context, workspace, sessionID string) ([]app.MCPServer, error) {
+	q := url.Values{}
+	if workspace != "" {
+		q.Set("workspace", workspace)
+	}
+	if sessionID != "" {
+		q.Set("session", sessionID)
+	}
+	path := "/mcp/servers"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out []app.MCPServer
+	return out, c.doJSON(ctx, http.MethodGet, path, nil, &out)
+}
+
+func (c *Client) SaveMCPServers(ctx context.Context, servers []app.MCPServer) error {
+	return c.doJSON(ctx, http.MethodPut, "/mcp/servers", map[string]any{"servers": servers}, nil)
+}
+
+func (c *Client) ToggleMCPServer(ctx context.Context, name string, enabled bool) (app.MCPServer, error) {
+	var out app.MCPServer
+	return out, c.doJSON(ctx, http.MethodPost, "/mcp/servers/"+url.PathEscape(name)+"/toggle",
+		map[string]bool{"enabled": enabled}, &out)
+}
+
+func (c *Client) MCPHealth(ctx context.Context, workspace, sessionID string) ([]app.MCPServerStatus, error) {
+	q := url.Values{}
+	if workspace != "" {
+		q.Set("workspace", workspace)
+	}
+	if sessionID != "" {
+		q.Set("session", sessionID)
+	}
+	path := "/mcp/health"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out []app.MCPServerStatus
+	return out, c.doJSON(ctx, http.MethodGet, path, nil, &out)
+}
+
+func (c *Client) Extensions(ctx context.Context, workspace, sessionID string) ([]app.ExtensionInfo, error) {
+	q := url.Values{}
+	if workspace != "" {
+		q.Set("workspace", workspace)
+	}
+	if sessionID != "" {
+		q.Set("session", sessionID)
+	}
+	path := "/extensions"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out []app.ExtensionInfo
+	return out, c.doJSON(ctx, http.MethodGet, path, nil, &out)
+}
+
+func (c *Client) ToolPolicy(ctx context.Context) (app.ToolPolicy, error) {
+	var out app.ToolPolicy
+	return out, c.doJSON(ctx, http.MethodGet, "/tools/policy", nil, &out)
+}
+
+func (c *Client) SaveToolPolicy(ctx context.Context, policy app.ToolPolicy) error {
+	return c.doJSON(ctx, http.MethodPut, "/tools/policy", policy, nil)
+}
+
+// StreamSessionEvents subscribes to GET /v1/sessions/{id}/events?after={after}.
+func (c *Client) StreamSessionEvents(ctx context.Context, sessionID string, after int64, onEvent func(app.Event), onPartial func(app.Partial)) error {
+	return c.streamEvents(ctx, "/sessions/"+url.PathEscape(sessionID), after, onEvent, onPartial)
+}
+
+// StreamSubagentEvents subscribes to GET /v1/sessions/{id}/subagents/{agent}/events?after={after}.
+func (c *Client) StreamSubagentEvents(ctx context.Context, sessionID, agentID string, after int64, onEvent func(app.Event), onPartial func(app.Partial)) error {
+	path := "/sessions/" + url.PathEscape(sessionID) + "/subagents/" + url.PathEscape(agentID)
+	return c.streamEvents(ctx, path, after, onEvent, onPartial)
+}
+
+func (c *Client) streamEvents(ctx context.Context, basePath string, after int64, onEvent func(app.Event), onPartial func(app.Partial)) error {
+	path := fmt.Sprintf("%s/events?after=%d", basePath, after)
+	resp, err := c.doRequest(ctx, c.streamHTTP, http.MethodGet, path, nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	reader := bufio.NewReaderSize(resp.Body, 16<<10)
+	var eventName string
+	var dataLines []string
+	blockBytes := 0
+
+	flush := func() error {
+		if len(dataLines) == 0 {
+			eventName = ""
+			blockBytes = 0
+			return nil
+		}
+		payload := strings.Join(dataLines, "\n")
+		kind := eventName
+		dataLines = dataLines[:0]
+		eventName = ""
+		blockBytes = 0
+
+		if kind == "partial" {
+			var p app.Partial
+			if err := json.Unmarshal([]byte(payload), &p); err != nil {
+				return fmt.Errorf("invalid partial event: %w", err)
+			}
+			if onPartial != nil {
+				onPartial(p)
+			}
+			return nil
+		}
+		var ev app.Event
+		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+			return fmt.Errorf("invalid session event: %w", err)
+		}
+		if onEvent != nil {
+			onEvent(ev)
+		}
+		return nil
+	}
+
+	for {
+		line, err := reader.ReadString('\n')
+		if len(line) > 0 {
+			blockBytes += len(line)
+			if blockBytes > maxSSEBlockBytes {
+				return errors.New("收到过大的后台事件。")
+			}
+			line = strings.TrimRight(line, "\r\n")
+			switch {
+			case line == "":
+				if ferr := flush(); ferr != nil {
+					return ferr
+				}
+			case strings.HasPrefix(line, ":"):
+				// Keepalive comment.
+			case strings.HasPrefix(line, "event:"):
+				eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			case strings.HasPrefix(line, "data:"):
+				val := strings.TrimPrefix(line, "data:")
+				if strings.HasPrefix(val, " ") {
+					val = val[1:]
+				}
+				dataLines = append(dataLines, val)
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return flush()
+			}
+			return err
+		}
+	}
+}
+
+// CleanText strips ANSI escape sequences and C0/C1 control characters from external model/tool text.
+func CleanText(s string) string {
+	stripped := strings.ReplaceAll(text.StripANSI(s), "\r\n", "\n")
+	if !strings.ContainsFunc(stripped, isUnsafeControl) {
+		return stripped
+	}
+	var sb strings.Builder
+	sb.Grow(len(stripped))
+	for _, r := range stripped {
+		if r == '\n' || r == '\t' || !isUnsafeControl(r) {
+			if utf8.ValidRune(r) {
+				sb.WriteRune(r)
+			}
+		}
+	}
+	return sb.String()
+}
+
+func isUnsafeControl(r rune) bool {
+	if r == '\n' || r == '\t' {
+		return false
+	}
+	return (r >= 0 && r < 0x20) || (r >= 0x7f && r <= 0x9f)
+}

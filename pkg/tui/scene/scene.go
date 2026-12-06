@@ -1,0 +1,640 @@
+package scene
+
+import (
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"cobo.local/agent/pkg/tui/anim"
+	"cobo.local/agent/pkg/tui/buffer"
+	"cobo.local/agent/pkg/tui/color"
+	"cobo.local/agent/pkg/tui/hitgrid"
+	"cobo.local/agent/pkg/tui/input"
+	"cobo.local/agent/pkg/tui/render"
+	"cobo.local/agent/pkg/tui/term"
+	"cobo.local/agent/pkg/tui/text"
+	"cobo.local/agent/pkg/tui/theme"
+)
+
+// HitID reserved sentinel for overlay backdrop scrim clicks.
+const HitScrim uint32 = 0xfffffff0
+
+// HitAlloc allocates non-overlapping HitGrid ID ranges for reusable widgets
+// so components never collide on hardcoded numeric constants.
+type HitAlloc struct {
+	next uint32
+}
+
+// NewHitAlloc creates an allocator starting above 0.
+func NewHitAlloc() *HitAlloc { return &HitAlloc{next: 1} }
+
+// One allocates a single unique HitGrid ID.
+func (h *HitAlloc) One() uint32 {
+	id := h.next
+	h.next++
+	return id
+}
+
+// Range allocates n contiguous HitGrid IDs and returns the base ID.
+func (h *HitAlloc) Range(n uint32) uint32 {
+	if n == 0 {
+		return 0
+	}
+	base := h.next
+	h.next += n
+	return base
+}
+
+// ToastTone selects the left semantic indicator color of a floating Toast.
+type ToastTone uint8
+
+const (
+	ToastInfo ToastTone = iota
+	ToastOK
+	ToastWarn
+	ToastError
+)
+
+type toastEntry struct {
+	text    string
+	tone    ToastTone
+	born    time.Time
+	expires time.Time
+}
+
+// Widget paints itself onto ctx.Buf within r.
+type Widget interface {
+	Paint(ctx *Context, r buffer.Rect)
+}
+
+// Interactive handles decoded keyboard and mouse events.
+type Interactive interface {
+	HandleKey(ctx *Context, ev input.KeyEvent) bool
+	HandleMouse(ctx *Context, ev input.MouseEvent, hitID uint32) bool
+}
+
+// PasteHandler optionally receives atomic Bracketed Paste payloads.
+type PasteHandler interface {
+	HandlePaste(ctx *Context, ev input.PasteEvent) bool
+}
+
+// CursorOwner optionally declares the exact hardware terminal cursor position
+// so native OS CJK IME candidate windows track focus precisely.
+type CursorOwner interface {
+	Cursor(ctx *Context) render.CursorSpec
+}
+
+// Root is the top-level application view hosted by App.
+type Root interface {
+	Widget
+	Interactive
+	Tick(ctx *Context) bool
+	NeedsTick(now time.Time) bool
+}
+
+// Overlay floats above Root inside App's OverlayStack, exclusively owning focus,
+// keyboard/wheel routing, and hardware cursor until dismissed.
+type Overlay interface {
+	Widget
+	Interactive
+	OnClose(ctx *Context, cancelled bool)
+}
+
+// Context carries per-frame rendering resources and state callbacks into widgets.
+type Context struct {
+	Buf      *buffer.Buffer
+	Hits     *hitgrid.Grid
+	Theme    theme.Theme
+	Timeline *anim.Timeline
+	Caps     term.Capabilities
+	Keymap   *input.Keymap
+	Now      time.Time
+	Stats    render.FrameStats
+	Width    int
+	Height   int
+	MouseOn  bool
+
+	app *App
+}
+
+// Invalidate marks the UI dirty so the next frame repaints.
+func (c *Context) Invalidate() {
+	if c.app != nil {
+		c.app.dirty = true
+	}
+}
+
+// ForceFull requests a full-screen repaint (e.g. after toggling transparent mode).
+func (c *Context) ForceFull() {
+	if c.app != nil {
+		c.app.renderer.ForceFull()
+		c.app.dirty = true
+	}
+}
+
+// SetTheme swaps the active theme and requests repaint.
+func (c *Context) SetTheme(t theme.Theme) {
+	c.Theme = t
+	if c.app != nil {
+		c.app.curTheme = t
+		c.app.dirty = true
+	}
+}
+
+// SetMouse dynamically toggles terminal SGR mouse tracking.
+func (c *Context) SetMouse(enabled bool) {
+	c.MouseOn = enabled
+	if c.app != nil {
+		c.app.mouseOn = enabled
+		_ = c.app.backend.SetMouse(enabled, false)
+		c.app.dirty = true
+	}
+}
+
+// Copy writes text via dual-channel clipboard (pbcopy on local macOS + OSC 52).
+func (c *Context) Copy(s string) string {
+	if c.app == nil || s == "" {
+		return ""
+	}
+	method, _ := term.CopyClipboard(c.app.backend, s, c.Caps)
+	return method
+}
+
+// ShowToast displays a non-blocking top-right toast with smooth fade-in/out.
+func (c *Context) ShowToast(msg string, tone ToastTone) {
+	if c.app == nil || msg == "" {
+		return
+	}
+	now := c.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	c.app.toasts = append(c.app.toasts, toastEntry{
+		text:    msg,
+		tone:    tone,
+		born:    now,
+		expires: now.Add(3200 * time.Millisecond),
+	})
+	if len(c.app.toasts) > 3 {
+		c.app.toasts = c.app.toasts[len(c.app.toasts)-3:]
+	}
+	c.app.dirty = true
+}
+
+// PushOverlay pushes ov onto the focus/z-index stack with a smooth fade-in tween.
+func (c *Context) PushOverlay(ov Overlay) {
+	if c.app == nil || ov == nil {
+		return
+	}
+	now := c.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	c.app.overlays = append(c.app.overlays, ov)
+	c.app.tl.Start("overlay:alpha", 0, 1, 170*time.Millisecond, anim.OutCubic, now)
+	c.app.dirty = true
+}
+
+// PopOverlay dismisses the top overlay and invokes its OnClose hook.
+func (c *Context) PopOverlay(cancelled bool) {
+	if c.app == nil || len(c.app.overlays) == 0 {
+		return
+	}
+	top := c.app.overlays[len(c.app.overlays)-1]
+	c.app.overlays = c.app.overlays[:len(c.app.overlays)-1]
+	top.OnClose(c, cancelled)
+	c.app.dirty = true
+}
+
+// HasOverlay reports whether at least one modal overlay is active.
+func (c *Context) HasOverlay() bool {
+	return c.app != nil && len(c.app.overlays) > 0
+}
+
+// Quit stops the main event loop cleanly.
+func (c *Context) Quit() {
+	if c.app != nil {
+		c.app.quit = true
+	}
+}
+
+// Post schedules a thread-safe callback onto the UI loop goroutine (e.g. from SSE streams).
+func (c *Context) Post(fn func(*Context)) {
+	if c.app != nil && fn != nil {
+		c.app.Post(fn)
+	}
+}
+
+// App drives the retained scene loop with 0% CPU idle blocking, 16ms frame/resize
+// coalescing, OverlayStack focus ownership, Toast rendering, and crash-safe Restore.
+type App struct {
+	backend  term.Backend
+	caps     term.Capabilities
+	pool     *text.GraphemePool
+	buf      *buffer.Buffer
+	hits     *hitgrid.Grid
+	renderer *render.DiffRenderer
+	parser   *input.Parser
+	keymap   *input.Keymap
+	tl       *anim.Timeline
+	curTheme theme.Theme
+
+	root     Root
+	overlays []Overlay
+	toasts   []toastEntry
+	postCh   chan func(*Context)
+
+	onAction func(ctx *Context, action string)
+
+	cols, rows int
+	mouseOn    bool
+	dirty      bool
+	quit       bool
+	lastStats  render.FrameStats
+	lastCursor render.CursorSpec
+}
+
+// NewApp constructs an App bound to backend and root view.
+func NewApp(backend term.Backend, root Root, initialTheme theme.Theme, km *input.Keymap) (*App, error) {
+	sz, err := backend.Size()
+	if err != nil {
+		sz = term.Size{Cols: 80, Rows: 24}
+	}
+	caps := backend.Capabilities()
+	pool := text.NewGraphemePool()
+	buf := buffer.New(sz.Cols, sz.Rows, pool)
+	if caps.Grapheme2027 {
+		buf.SetWidthMode(text.WidthUnicode2027)
+	} else {
+		buf.SetWidthMode(text.WidthLegacy)
+	}
+	hits := hitgrid.New(sz.Cols, sz.Rows)
+	buf.AttachHitGrid(hits)
+	if km == nil {
+		km = input.NewKeymap("", 0)
+	}
+	return &App{
+		backend:  backend,
+		caps:     caps,
+		pool:     pool,
+		buf:      buf,
+		hits:     hits,
+		renderer: render.New(caps),
+		parser:   input.NewParser(),
+		keymap:   km,
+		tl:       anim.NewTimeline(),
+		curTheme: initialTheme,
+		root:     root,
+		postCh:   make(chan func(*Context), 128),
+		cols:     sz.Cols,
+		rows:     sz.Rows,
+		mouseOn:  true,
+		dirty:    true,
+	}, nil
+}
+
+// OnAction installs a handler invoked when Keymap resolves a direct or <leader> chord action.
+func (a *App) OnAction(fn func(ctx *Context, action string)) {
+	a.onAction = fn
+}
+
+// Buffer returns the active SoA back buffer (for tests and snapshot dumps).
+func (a *App) Buffer() *buffer.Buffer { return a.buf }
+
+// LastStats returns profiling stats from the most recent non-empty frame.
+func (a *App) LastStats() render.FrameStats { return a.lastStats }
+
+// LastCursor returns the hardware cursor spec emitted on the latest frame.
+func (a *App) LastCursor() render.CursorSpec { return a.lastCursor }
+
+// Parser exposes the input Parser (e.g. to configure Esc timeout in tests).
+func (a *App) Parser() *input.Parser { return a.parser }
+
+// OpenOverlay pushes an overlay directly onto the stack (useful for tests and --dump previews).
+func (a *App) OpenOverlay(ov Overlay, now time.Time) {
+	if ov == nil {
+		return
+	}
+	a.makeCtx(now).PushOverlay(ov)
+}
+
+// Theme returns the currently active theme.
+func (a *App) Theme() theme.Theme { return a.curTheme }
+
+// HasOverlay reports whether at least one modal overlay is active.
+func (a *App) HasOverlay() bool { return len(a.overlays) > 0 }
+
+// MouseOn reports whether terminal mouse tracking is currently active.
+func (a *App) MouseOn() bool { return a.mouseOn }
+
+// Post enqueues a closure to execute safely on the UI loop thread.
+func (a *App) Post(fn func(*Context)) {
+	select {
+	case a.postCh <- fn:
+	default:
+	}
+}
+
+func (a *App) makeCtx(now time.Time) *Context {
+	return &Context{
+		Buf:      a.buf,
+		Hits:     a.hits,
+		Theme:    a.curTheme,
+		Timeline: a.tl,
+		Caps:     a.caps,
+		Keymap:   a.keymap,
+		Now:      now,
+		Stats:    a.lastStats,
+		Width:    a.cols,
+		Height:   a.rows,
+		MouseOn:  a.mouseOn,
+		app:      a,
+	}
+}
+
+// Dispatch processes a single decoded input event deterministically.
+func (a *App) Dispatch(ev input.Event, now time.Time) {
+	ctx := a.makeCtx(now)
+	switch e := ev.(type) {
+	case input.ResizeEvent:
+		if e.Cols > 0 && e.Rows > 0 && (e.Cols != a.cols || e.Rows != a.rows) {
+			a.cols, a.rows = e.Cols, e.Rows
+			a.buf.Resize(a.cols, a.rows)
+			a.renderer.ForceFull()
+			a.dirty = true
+		}
+
+	case input.PasteEvent:
+		if len(a.overlays) > 0 {
+			if ph, ok := a.overlays[len(a.overlays)-1].(PasteHandler); ok {
+				if ph.HandlePaste(ctx, e) {
+					a.dirty = true
+				}
+			}
+			return
+		}
+		if ph, ok := a.root.(PasteHandler); ok {
+			if ph.HandlePaste(ctx, e) {
+				a.dirty = true
+			}
+		}
+
+	case input.KeyEvent:
+		if e.String() == "ctrl+c" {
+			a.quit = true
+			return
+		}
+		if len(a.overlays) > 0 {
+			top := a.overlays[len(a.overlays)-1]
+			if top.HandleKey(ctx, e) {
+				a.dirty = true
+			}
+			return
+		}
+		if a.onAction != nil {
+			if act, consumed := a.keymap.Match(e, now); consumed {
+				if act != "" {
+					a.onAction(ctx, act)
+				}
+				a.dirty = true
+				return
+			}
+		}
+		if a.root.HandleKey(ctx, e) {
+			a.dirty = true
+		}
+
+	case input.MouseEvent:
+		hitID := a.hits.At(e.X, e.Y)
+		if len(a.overlays) > 0 {
+			if e.Kind == input.MousePress && e.Button == input.ButtonLeft && hitID == HitScrim {
+				ctx.PopOverlay(true)
+				return
+			}
+			top := a.overlays[len(a.overlays)-1]
+			if top.HandleMouse(ctx, e, hitID) {
+				a.dirty = true
+			}
+			return
+		}
+		if a.root.HandleMouse(ctx, e, hitID) {
+			a.dirty = true
+		}
+	}
+}
+
+// StepFrame advances animations/toasts to now and repaints if dirty (or force is true).
+func (a *App) StepFrame(now time.Time, force bool) (render.FrameStats, error) {
+	ctx := a.makeCtx(now)
+	if a.tl.Tick(now) {
+		a.dirty = true
+	}
+	if a.root.Tick(ctx) {
+		a.dirty = true
+	}
+	if len(a.toasts) > 0 {
+		a.dirty = true
+	}
+	if !a.dirty && !force {
+		return render.FrameStats{}, nil
+	}
+
+	screen := a.buf.Bounds()
+	a.buf.Clear(a.curTheme.Canvas)
+	a.root.Paint(ctx, screen)
+
+	var cursor render.CursorSpec
+	if len(a.overlays) == 0 {
+		if co, ok := a.root.(CursorOwner); ok {
+			cursor = co.Cursor(ctx)
+		}
+	} else {
+		alpha := a.tl.Value("overlay:alpha", 1)
+		for i, ov := range a.overlays {
+			isTop := i == len(a.overlays)-1
+			if isTop {
+				a.buf.PushOpacity(alpha)
+			}
+			a.buf.Scrim(screen, a.curTheme.Scrim)
+			a.buf.RegisterHit(screen, HitScrim)
+			ov.Paint(ctx, screen)
+			if isTop {
+				if co, ok := ov.(CursorOwner); ok {
+					cursor = co.Cursor(ctx)
+				}
+				a.buf.PopOpacity()
+			}
+		}
+	}
+
+	a.paintToasts(screen, now)
+
+	stats, err := a.renderer.Render(a.backend, a.buf, cursor)
+	if err != nil {
+		return render.FrameStats{}, err
+	}
+	if stats.Bytes > 0 || stats.Full {
+		a.lastStats = stats
+	}
+	a.lastCursor = cursor
+	a.dirty = false
+	return stats, nil
+}
+
+func (a *App) paintToasts(screen buffer.Rect, now time.Time) {
+	kept := a.toasts[:0]
+	for _, ts := range a.toasts {
+		if now.Before(ts.expires) {
+			kept = append(kept, ts)
+		}
+	}
+	a.toasts = kept
+	if len(a.toasts) == 0 {
+		return
+	}
+	t := a.curTheme
+	y := 1
+	for _, ts := range a.toasts {
+		if y >= screen.H-1 {
+			break
+		}
+		fade := float32(1)
+		if age := now.Sub(ts.born); age < 150*time.Millisecond {
+			fade = anim.OutCubic(float32(age) / float32(150*time.Millisecond))
+		} else if rem := ts.expires.Sub(now); rem < 260*time.Millisecond {
+			fade = anim.OutQuad(float32(rem) / float32(260*time.Millisecond))
+		}
+		tw := min(screen.W-4, text.StringWidth(ts.text, a.buf.WidthMode())+5)
+		if tw <= 4 {
+			continue
+		}
+		r := buffer.Rect{X: screen.Right() - tw - 2, Y: y, W: tw, H: 1}
+		bar := t.Accent
+		switch ts.tone {
+		case ToastOK:
+			bar = t.Success
+		case ToastWarn:
+			bar = t.Warning
+		case ToastError:
+			bar = t.Danger
+		}
+		a.buf.PushOpacity(fade)
+		a.buf.FillRect(r, t.Float)
+		a.buf.SetRune(r.X, r.Y, '▎', bar, color.None, 0)
+		a.buf.DrawTextTrunc(r.X+2, r.Y, tw-3, ts.text, t.TextPrimary, color.None, 0)
+		a.buf.PopOpacity()
+		y += 2
+	}
+}
+
+func (a *App) needsTick(now time.Time) bool {
+	return a.tl.Active() || len(a.toasts) > 0 || a.keymap.LeaderArmed(now) || a.root.NeedsTick(now)
+}
+
+// Run starts the blocking event loop until Quit(), Ctrl+C, EOF, or SIGINT/SIGTERM.
+func (a *App) Run() error {
+	inCh := make(chan []byte, 32)
+	errCh := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, err := a.backend.Read(buf)
+			if n > 0 {
+				cp := make([]byte, n)
+				copy(cp, buf[:n])
+				inCh <- cp
+			}
+			if err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	var frameTicker *time.Ticker
+	var frameCh <-chan time.Time
+	var escTimer *time.Timer
+	var escCh <-chan time.Time
+
+	syncTimers := func(now time.Time) {
+		if a.needsTick(now) {
+			if frameTicker == nil {
+				frameTicker = time.NewTicker(16 * time.Millisecond)
+				frameCh = frameTicker.C
+			}
+		} else if frameTicker != nil {
+			frameTicker.Stop()
+			frameTicker = nil
+			frameCh = nil
+		}
+		if a.parser.HasPending() {
+			if escTimer == nil {
+				escTimer = time.NewTimer(26 * time.Millisecond)
+				escCh = escTimer.C
+			}
+		} else if escTimer != nil {
+			escTimer.Stop()
+			escTimer = nil
+			escCh = nil
+		}
+	}
+	defer func() {
+		if frameTicker != nil {
+			frameTicker.Stop()
+		}
+		if escTimer != nil {
+			escTimer.Stop()
+		}
+	}()
+
+	for !a.quit {
+		now := time.Now()
+		if _, err := a.StepFrame(now, false); err != nil {
+			return err
+		}
+		syncTimers(now)
+
+		select {
+		case <-sigCh:
+			a.quit = true
+		case <-errCh:
+			a.quit = true
+		case fn := <-a.postCh:
+			fn(a.makeCtx(time.Now()))
+			a.dirty = true
+		case sz := <-a.backend.ResizeCh():
+			// Coalesce burst SIGWINCH resizes to the latest dimensions.
+			for {
+				select {
+				case next := <-a.backend.ResizeCh():
+					sz = next
+				default:
+					goto applyResize
+				}
+			}
+		applyResize:
+			a.Dispatch(input.ResizeEvent{Cols: sz.Cols, Rows: sz.Rows}, time.Now())
+		case chunk := <-inCh:
+			tNow := time.Now()
+			for _, ev := range a.parser.Feed(chunk, tNow) {
+				a.Dispatch(ev, tNow)
+			}
+		case tNow := <-escCh:
+			escTimer = nil
+			escCh = nil
+			for _, ev := range a.parser.FlushExpired(tNow) {
+				a.Dispatch(ev, tNow)
+			}
+		case tNow := <-frameCh:
+			if _, err := a.StepFrame(tNow, false); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

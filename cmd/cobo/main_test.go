@@ -18,6 +18,7 @@ import (
 	"cobo.local/agent/internal/adapters/provider"
 	"cobo.local/agent/internal/adapters/sqlite"
 	"cobo.local/agent/internal/app"
+	"cobo.local/agent/internal/cobotui"
 	"cobo.local/agent/internal/httpapi"
 )
 
@@ -175,5 +176,46 @@ func TestHeadlessCLIExecRunApprovalAndDeterministicExitCodes(t *testing.T) {
 	}, strings.NewReader(""), &stdout, &stderr)
 	if code != ExitFailed {
 		t.Fatalf("expected ExitFailed (1), got %d; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestDefaultAndTUISubcommandRouting(t *testing.T) {
+	orig := tuiRunner
+	defer func() { tuiRunner = orig }()
+
+	var got cobotui.Options
+	var calls int
+	tuiRunner = func(opts cobotui.Options) error {
+		calls++
+		got = opts
+		return nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := runCLI(context.Background(), nil, strings.NewReader(""), &stdout, &stderr); code != ExitCompleted || calls != 1 {
+		t.Fatalf("default launch code=%d calls=%d stderr=%s", code, calls, stderr.String())
+	}
+	if got.Transparent != nil {
+		t.Fatalf("expected nil Transparent override when flag omitted, got %v", *got.Transparent)
+	}
+
+	if code := runCLI(context.Background(), []string{
+		"tui", "--session", "sess_42", "-C", "/tmp/ws", "--theme", "paper-draft", "--transparent",
+	}, strings.NewReader(""), &stdout, &stderr); code != ExitCompleted || calls != 2 {
+		t.Fatalf("tui subcommand code=%d calls=%d stderr=%s", code, calls, stderr.String())
+	}
+	if got.SessionID != "sess_42" || got.Workspace != "/tmp/ws" || got.ThemeID != "paper-draft" || got.Transparent == nil || !*got.Transparent {
+		t.Fatalf("unexpected TUI options: %+v", got)
+	}
+
+	// Top-level flag shorthand routes directly to TUI.
+	if code := runCLI(context.Background(), []string{"--theme", "moss-lab"}, strings.NewReader(""), &stdout, &stderr); code != ExitCompleted || calls != 3 || got.ThemeID != "moss-lab" {
+		t.Fatalf("top-level flag shorthand code=%d calls=%d opts=%+v", code, calls, got)
+	}
+
+	// -h still prints usage and exits with ExitUsage.
+	stderr.Reset()
+	if code := runCLI(context.Background(), []string{"--help"}, strings.NewReader(""), &stdout, &stderr); code != ExitUsage || !strings.Contains(stderr.String(), "cobo [tui]") {
+		t.Fatalf("help code=%d stderr=%s", code, stderr.String())
 	}
 }
