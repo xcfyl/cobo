@@ -140,7 +140,112 @@ func TestCommandOutputBeforeExitAndAfterReconnect(t *testing.T) {
 	}
 }
 
+func TestSubagentCommandOutputIsLiveAndReplayable(t *testing.T) {
+	workspace := t.TempDir()
+	command, err := json.Marshal(map[string]any{
+		"program":        "sh",
+		"args":           []string{"-c", "printf 'child stdout\\n'; printf 'child stderr\\n' >&2; while [ ! -f release ]; do sleep 0.05; done; exit 7"},
+		"timeoutSeconds": 8,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var turns atomic.Int32
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch turns.Add(1) {
+		case 1:
+			streamCall(w, "run_subagent", `{"role":"task","task":"Run the fixture command","maxTurns":2}`)
+		case 2:
+			streamCall(w, "run_command", string(command))
+		case 3:
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Child report\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+		case 4:
+			if strings.Contains(string(body), "child stdout") || strings.Contains(string(body), "child stderr") {
+				t.Error("child command output reached the parent model")
+			}
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Parent report\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+		default:
+			t.Error("unexpected provider request")
+		}
+	}))
+	defer cloud.Close()
+	_, api, stop := startBackend(t, filepath.Join(t.TempDir(), "state.sqlite"), nil)
+	defer stop()
+	var profile app.Profile
+	call(t, api.URL, "PUT", "/providers", map[string]any{"profile": app.Profile{
+		Name: "child tool output", Protocol: "chat-completions", URL: cloud.URL, Model: "test",
+	}}, &profile)
+	var session app.Session
+	call(t, api.URL, "POST", "/sessions", map[string]string{"workspace": workspace, "profileId": profile.ID}, &session)
+	base := "/sessions/" + session.ID
+	call(t, api.URL, "POST", base+"/runs", map[string]string{"submissionId": "once", "input": "Start child fixture"}, nil)
+
+	var child app.SubagentEvent
+	readEvents(t, api.URL, base, 0, func(event app.Event) bool {
+		if event.Type != "subagent.updated" {
+			return false
+		}
+		if err := json.Unmarshal(event.Data, &child); err != nil {
+			t.Fatal(err)
+		}
+		return child.ID != ""
+	})
+	route := base + "/subagents/" + child.ID
+	var stdout, stderr bool
+	readEvents(t, api.URL, route, 0, func(event app.Event) bool {
+		if event.Type != "tool.output" {
+			return false
+		}
+		var output app.ToolOutput
+		if err := json.Unmarshal(event.Data, &output); err != nil {
+			t.Fatal(err)
+		}
+		for _, chunk := range output.Chunks {
+			stdout = stdout || (chunk.Stream == "stdout" && strings.Contains(chunk.Text, "child stdout"))
+			stderr = stderr || (chunk.Stream == "stderr" && strings.Contains(chunk.Text, "child stderr"))
+		}
+		return stdout && stderr
+	})
+	if err := os.WriteFile(filepath.Join(workspace, "release"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, api.URL, base)
+
+	var replay app.SubagentSnapshot
+	call(t, api.URL, "GET", route, nil, &replay)
+	var savedOutput string
+	var commandResult app.ToolRecord
+	for _, e := range replay.Events {
+		switch e.Type {
+		case "tool.output":
+			savedOutput += string(e.Data)
+		case "tool.finished":
+			if err := json.Unmarshal(e.Data, &commandResult); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if !strings.Contains(savedOutput, "child stdout") || !strings.Contains(savedOutput, "child stderr") ||
+		commandResult.State != "failed" || commandResult.Execution == nil ||
+		commandResult.Execution.ExitCode == nil || *commandResult.Execution.ExitCode != 7 {
+		t.Fatalf("child snapshot lost command output or exit status: %+v", commandResult)
+	}
+}
+
 func readEvents(t *testing.T, base, route string, after int64, done func(app.Event) bool) {
+	t.Helper()
+	readEventFrames(t, base, route, after, func(payload []byte) bool {
+		var event app.Event
+		if err := json.Unmarshal(payload, &event); err != nil {
+			t.Fatal(err)
+		}
+		return event.ID > 0 && done(event)
+	})
+}
+
+func readEventFrames(t *testing.T, base, route string, after int64, done func([]byte) bool) {
 	t.Helper()
 	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/v1%s/events?after=%d", base, route, after), nil)
 	if err != nil {
@@ -162,11 +267,7 @@ func readEvents(t *testing.T, base, route string, after int64, done func(app.Eve
 		if !ok {
 			continue
 		}
-		var event app.Event
-		if err := json.Unmarshal([]byte(payload), &event); err != nil {
-			t.Fatal(err)
-		}
-		if event.ID > 0 && done(event) {
+		if done([]byte(payload)) {
 			return
 		}
 	}

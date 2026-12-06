@@ -40,6 +40,7 @@ var canonicalSchemas = []schemaEntry{
 	{"UndoResult", reflect.TypeOf(app.UndoResult{})},
 	{"RunInput", reflect.TypeOf(app.RunInput{})},
 	{"SubagentEvent", reflect.TypeOf(app.SubagentEvent{})},
+	{"SubagentSnapshot", reflect.TypeOf(app.SubagentSnapshot{})},
 	{"Partial", reflect.TypeOf(app.Partial{})},
 	{"CompactStats", reflect.TypeOf(agent.CompactStats{})},
 	{"Compaction", reflect.TypeOf(app.Compaction{})},
@@ -205,6 +206,22 @@ func jsonArrayResp(schemaRef string) map[string]any {
 	}
 }
 
+func eventStreamOperation(summary string) map[string]any {
+	return map[string]any{
+		"summary": summary,
+		"responses": map[string]any{
+			"200": map[string]any{
+				"description": "Server-Sent Events stream (Event and Partial payloads)",
+				"content": map[string]any{
+					"text/event-stream": map[string]any{
+						"schema": map[string]any{"$ref": "#/components/schemas/Event"},
+					},
+				},
+			},
+		},
+	}
+}
+
 func okResp() map[string]any {
 	return map[string]any{
 		"200": map[string]any{
@@ -278,19 +295,16 @@ func BuildOpenAPI() ([]byte, error) {
 				"post": map[string]any{"summary": "Submit a run", "responses": jsonResp("Run")},
 			},
 			"/v1/sessions/{session}/events": map[string]any{
-				"get": map[string]any{
-					"summary": "Stream durable Event records and live Partial updates over SSE",
-					"responses": map[string]any{
-						"200": map[string]any{
-							"description": "Server-Sent Events stream (Event and Partial payloads)",
-							"content": map[string]any{
-								"text/event-stream": map[string]any{
-									"schema": map[string]any{"$ref": "#/components/schemas/Event"},
-								},
-							},
-						},
-					},
-				},
+				"get": eventStreamOperation("Stream durable Event records and live Partial updates over SSE"),
+			},
+			"/v1/sessions/{session}/subagents/{agent}": map[string]any{
+				"get": map[string]any{"summary": "Get a subagent's transcript snapshot", "responses": jsonResp("SubagentSnapshot")},
+			},
+			"/v1/sessions/{session}/subagents/{agent}/events": map[string]any{
+				"get": eventStreamOperation("Stream subagent events and live replies"),
+			},
+			"/v1/sessions/{session}/subagents/{agent}/inputs": map[string]any{
+				"post": map[string]any{"summary": "Send a follow-up instruction to a subagent", "responses": okResp()},
 			},
 			"/v1/sessions/{session}/tools/{call}/output": map[string]any{
 				"get": map[string]any{"summary": "Read full captured output log for a tool call", "responses": jsonResp("ToolLog")},

@@ -19,13 +19,14 @@ Never assume an interrupted tool completed, and inspect state before repeating a
 
 type Config struct {
 	Instructions  string
-	Window        int // model context window in tokens
-	Output        int // tokens reserved for the reply
-	MaxTurns      int // model replies per run, counted across resumes
-	MaxCalls      int // calls accepted in one reply
-	MaxParallel   int // max concurrent ReadOnly tool calls per batch
-	ResultBytes   int // tool result size shown to the model
-	ModelAttempts int // requests per turn, including the first
+	Window        int  // model context window in tokens
+	Output        int  // tokens reserved for the reply
+	MaxTurns      int  // model replies per run, counted across resumes
+	FinalSummary  bool // reserve the last model reply for a report without tools
+	MaxCalls      int  // calls accepted in one reply
+	MaxParallel   int  // max concurrent ReadOnly tool calls per batch
+	ResultBytes   int  // tool result size shown to the model
+	ModelAttempts int  // requests per turn, including the first
 	RetryBase     time.Duration
 }
 
@@ -107,9 +108,13 @@ func (l *Loop) Run(ctx context.Context, s State) (Outcome, error) {
 		}
 		r.turns++
 		r.observe(TurnStarted{Turn: r.turns})
-		reply, err := r.generate(ctx)
+		summaryTurn := r.cfg.FinalSummary && r.turns == r.cfg.MaxTurns
+		reply, err := r.generate(ctx, summaryTurn)
 		if err != nil {
 			return Outcome{}, err
+		}
+		if summaryTurn && len(reply.Calls) > 0 {
+			return Outcome{}, ErrTurns
 		}
 		var usage *Usage
 		if !reply.Usage.Empty() {
@@ -157,6 +162,10 @@ func (l *Loop) Run(ctx context.Context, s State) (Outcome, error) {
 			return Outcome{}, err
 		}
 		if len(reply.Calls) == 0 {
+			if summaryTurn {
+				// A follow-up that arrived during the final report belongs to the next run.
+				return Outcome{Kind: Finished}, nil
+			}
 			// Instructions that arrived during the reply get another turn.
 			n, err := r.takeInputs()
 			if err != nil || n == 0 {
@@ -214,14 +223,19 @@ func (r *runner) budget() int {
 
 // generate requests one reply. Nothing is committed for failed attempts, so a
 // retry cannot repeat a tool call.
-func (r *runner) generate(ctx context.Context) (Reply, error) {
+func (r *runner) generate(ctx context.Context, summaryTurn bool) (Reply, error) {
+	instructions, specs := r.instructions, r.specs
+	if summaryTurn {
+		instructions += "\n\nThis is your final turn. Give a concise report of verified findings and explicitly identify any unfinished work. Base the report on the results already in this conversation. Do not request more tools."
+		specs = nil
+	}
 	forced := 0
 	for attempt := 1; ; attempt++ {
 		budget, reason := r.budget(), "budget"
 		if forced > 0 {
 			budget, reason = forced, "overflow"
 		}
-		messages, next, estimate, err := prepare(ctx, r.Model, r.instructions, r.specs, r.history, r.cp, budget, func(estimate int) {
+		messages, next, estimate, err := prepare(ctx, r.Model, instructions, specs, r.history, r.cp, budget, func(estimate int) {
 			r.observe(Compacting{Estimate: estimate, Budget: budget})
 		})
 		if err != nil {
@@ -236,9 +250,9 @@ func (r *runner) generate(ctx context.Context) (Reply, error) {
 			}
 			r.cp = next
 		}
-		request := headSize(r.instructions, r.specs) + size(messages)
+		request := headSize(instructions, specs) + size(messages)
 		r.observe(ModelRequest{Turn: r.turns, Attempt: attempt, Estimate: request})
-		reply, err := r.Model.Generate(ctx, r.instructions, messages, r.specs, func(f Fragment) {
+		reply, err := r.Model.Generate(ctx, instructions, messages, specs, func(f Fragment) {
 			if f.Text != "" {
 				r.observe(ModelDelta{Reasoning: f.Reasoning, Text: f.Text})
 			}

@@ -855,6 +855,9 @@
           "summary": {
             "type": "string"
           },
+          "task": {
+            "type": "string"
+          },
           "turn": {
             "type": "integer"
           },
@@ -869,6 +872,42 @@
           "phase",
           "role",
           "runId"
+        ]
+      },
+      "SubagentSnapshot": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "after": {
+            "type": "integer"
+          },
+          "agent": {
+            "$ref": "#/components/schemas/SubagentEvent"
+          },
+          "canSend": {
+            "type": "boolean"
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Event"
+            }
+          },
+          "legacy": {
+            "type": "boolean"
+          },
+          "partial": {
+            "$ref": "#/components/schemas/Partial"
+          },
+          "report": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "after",
+          "agent",
+          "events",
+          "partial"
         ]
       },
       "ToolLog": {
@@ -1543,6 +1582,62 @@
           }
         },
         "summary": "Submit a run"
+      }
+    },
+    "/v1/sessions/{session}/subagents/{agent}": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubagentSnapshot"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Get a subagent's transcript snapshot"
+      }
+    },
+    "/v1/sessions/{session}/subagents/{agent}/events": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/Event"
+                }
+              }
+            },
+            "description": "Server-Sent Events stream (Event and Partial payloads)"
+          }
+        },
+        "summary": "Stream subagent events and live replies"
+      }
+    },
+    "/v1/sessions/{session}/subagents/{agent}/inputs": {
+      "post": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Send a follow-up instruction to a subagent"
       }
     },
     "/v1/sessions/{session}/tools/{call}/output": {

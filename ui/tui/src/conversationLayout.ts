@@ -44,15 +44,16 @@ export function conversationLayout(request: {
   const unsentRows = reserve(request.unsentRows);
 
   const transcript: RowRange = {start: 1 + headerRows + setupRows + connectionRows, height: remaining};
+  const subagents: RowRange = {start: transcript.start + transcript.height + approvalRows, height: subagentRows};
   const menu: RowRange = {
-    start: transcript.start + transcript.height + approvalRows + subagentRows + noticeRows + unsentRows + attachmentRows,
+    start: subagents.start + subagents.height + noticeRows + unsentRows + attachmentRows,
     height: menuRows,
   };
   const composer: RowRange = {start: menu.start + menu.height, height: composerRows};
   const dividerRow = !welcome && headerRows >= 2 ? headerRows : undefined;
 
   return {expandedHeader, welcome, headerRows, dividerRow, setupRows, connectionRows, transcript,
-    approvalRows, subagentRows, noticeRows, unsentRows, attachmentRows, menu, composer, footerRows};
+    approvalRows, subagents, noticeRows, unsentRows, attachmentRows, menu, composer, footerRows};
 }
 
 export function containsRow(range: RowRange, row: number) {

@@ -79,3 +79,13 @@ type Snapshot struct {
 	After       int64            `json:"after"`
 	Partial     Partial          `json:"partial"`
 }
+
+type SubagentSnapshot struct {
+	Agent   SubagentEvent `json:"agent"`
+	Events  []Event       `json:"events"`
+	After   int64         `json:"after"`
+	Partial Partial       `json:"partial"`
+	Legacy  bool          `json:"legacy,omitempty"`
+	Report  string        `json:"report,omitempty"`
+	CanSend bool          `json:"canSend,omitempty"`
+}

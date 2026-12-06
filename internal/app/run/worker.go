@@ -86,6 +86,9 @@ func (s *Service) Worker(ctx context.Context) {
 				exclude = append(exclude, ws)
 			}
 			job, err := s.runs.Claim(exclude)
+			if errors.Is(err, model.ErrNotFound) {
+				job, err = s.records.ClaimSubagent(exclude)
+			}
 			if err != nil {
 				s.gate.Unlock()
 				if !errors.Is(err, model.ErrNotFound) {
@@ -110,7 +113,14 @@ func (s *Service) Worker(ctx context.Context) {
 			go func(job Job, runCtx context.Context, cancel context.CancelCauseFunc, stopBridge func() bool, wsKey string) {
 				defer wg.Done()
 				defer s.wakeWorker()
-				outcome, hooks, runErr := s.execute(runCtx, job)
+				var outcome agent.Outcome
+				var hooks LifecycleHooks
+				var runErr error
+				if job.Subagent == nil {
+					outcome, hooks, runErr = s.execute(runCtx, job)
+				} else {
+					s.resumeSubagent(runCtx, job)
+				}
 				stopBridge()
 
 				s.gate.Lock()
@@ -119,10 +129,11 @@ func (s *Service) Worker(ctx context.Context) {
 				delete(s.active, job.ID)
 				s.gate.Unlock()
 
-				finalState, finalDetail := s.finalizeRun(ctx, job, outcome, runErr, wasCancelled)
-
-				if hooks != nil && finalState != "" {
-					hooks.OnRunFinish(context.Background(), job.SessionID, job.ID, finalState, finalDetail)
+				if job.Subagent == nil {
+					finalState, finalDetail := s.finalizeRun(ctx, job, outcome, runErr, wasCancelled)
+					if hooks != nil && finalState != "" {
+						hooks.OnRunFinish(context.Background(), job.SessionID, job.ID, finalState, finalDetail)
+					}
 				}
 
 				s.gate.Lock()

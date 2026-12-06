@@ -240,13 +240,16 @@ func TestM4SubagentExploreCompactSummaryAndCascadeCancel(t *testing.T) {
 		raw, _ := io.ReadAll(r.Body)
 		body := string(raw)
 		var req struct {
-			Model string `json:"model"`
+			Model string            `json:"model"`
+			Tools []json.RawMessage `json:"tools"`
 		}
 		_ = json.Unmarshal(raw, &req)
 		w.Header().Set("Content-Type", "text/event-stream")
 
 		if strings.Contains(body, "CANCEL_SUBAGENT_TEST") {
 			if req.Model == "mini-model" {
+				fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Review in progress\"}}]}\n\n")
+				w.(http.Flusher).Flush()
 				select {
 				case cancelSubStart <- struct{}{}:
 				default:
@@ -268,6 +271,9 @@ func TestM4SubagentExploreCompactSummaryAndCascadeCancel(t *testing.T) {
 			case 1:
 				streamCall(w, "read_file", `{"path":"auth/oauth.go"}`)
 			case 2:
+				if len(req.Tools) != 0 || !strings.Contains(body, "This is your final turn") {
+					t.Error("the final budgeted reply should summarize the work without tools")
+				}
 				if !strings.Contains(body, "VERBOSE_SECRET_NOISE") {
 					t.Errorf("subagent did not read full file in its isolated context")
 				}
@@ -281,10 +287,13 @@ func TestM4SubagentExploreCompactSummaryAndCascadeCancel(t *testing.T) {
 		// Parent turns.
 		switch parentTurn.Add(1) {
 		case 1:
-			streamCall(w, "run_subagent", `{"role":"explore","task":"Find HandleOAuthCallback","profileId":"mini"}`)
+			streamCall(w, "run_subagent", `{"role":"explore","task":"Find HandleOAuthCallback","profileId":"mini","maxTurns":2}`)
 		case 2:
 			if !strings.Contains(body, "HandleOAuthCallback is defined at auth/oauth.go:2.") {
 				t.Errorf("parent did not receive subagent concise summary: %s", body)
+			}
+			if !strings.Contains(body, "The final report may be incomplete.") {
+				t.Error("parent did not receive the budget notice with the report")
 			}
 			if strings.Contains(body, "VERBOSE_SECRET_NOISE") {
 				t.Errorf("subagent raw file read leaked into parent context!")
@@ -296,7 +305,9 @@ func TestM4SubagentExploreCompactSummaryAndCascadeCancel(t *testing.T) {
 	}))
 	defer cloud.Close()
 
-	_, api, stop := startBackend(t, filepath.Join(t.TempDir(), "state.sqlite"), nil)
+	dbPath := filepath.Join(t.TempDir(), "state.sqlite")
+	_, api, stop := startBackend(t, dbPath, nil)
+	stop = sync.OnceFunc(stop)
 	defer stop()
 
 	var mainProfile, miniProfile app.Profile
@@ -324,6 +335,47 @@ func TestM4SubagentExploreCompactSummaryAndCascadeCancel(t *testing.T) {
 			t.Fatalf("parent history should not contain raw verbose reads from subagent")
 		}
 	}
+	historyPath := base + "/subagents/" + snap.Subagents[0].ID
+	var history app.SubagentSnapshot
+	call(t, api.URL, "GET", historyPath, nil, &history)
+	if history.Agent.ID != snap.Subagents[0].ID || history.Agent.Task != "Find HandleOAuthCallback" ||
+		history.Agent.Phase != "completed" || history.Agent.Turn != 2 || history.Agent.Detail == "" ||
+		history.After == 0 || history.Partial.Text != "" {
+		t.Fatalf("unexpected child history metadata: %+v", history.Agent)
+	}
+	var seenTask, seenTool, seenReply bool
+	for _, event := range history.Events {
+		if event.Type != "message.added" {
+			continue
+		}
+		var entry agent.Entry
+		if err := json.Unmarshal(event.Data, &entry); err != nil {
+			t.Fatal(err)
+		}
+		seenTask = seenTask || (entry.Role == "user" && entry.Text == history.Agent.Task)
+		seenTool = seenTool || (entry.Role == "tool" && strings.Contains(entry.Text, "VERBOSE_SECRET_NOISE"))
+		seenReply = seenReply || (entry.Role == "assistant" && entry.Text == history.Agent.Summary)
+	}
+	if !seenTask || !seenTool || !seenReply {
+		t.Fatal("child history did not contain the delegated task, tool result and final reply")
+	}
+	var other app.Session
+	call(t, api.URL, "POST", "/sessions", map[string]any{"workspace": ws, "profileId": mainProfile.ID}, &other)
+	for _, suffix := range []string{"", "/events"} {
+		req, err := http.NewRequest("GET", api.URL+"/v1/sessions/"+other.ID+"/subagents/"+history.Agent.ID+suffix, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer test-token")
+		res, err := (&http.Client{Timeout: time.Second}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusNotFound {
+			t.Fatalf("child record escaped its session: %d", res.StatusCode)
+		}
+	}
 
 	// Part B: Cancel parent run while subagent is running -> subagent stops in < 1s.
 	var cancelRun app.Run
@@ -333,6 +385,24 @@ func TestM4SubagentExploreCompactSummaryAndCascadeCancel(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("subagent did not start")
 	}
+	var during app.Snapshot
+	call(t, api.URL, "GET", base, nil, &during)
+	if len(during.Subagents) != 2 || during.Partial.Text != "" {
+		t.Fatal("child stream appeared in the parent partial")
+	}
+	livePath := base + "/subagents/" + during.Subagents[1].ID
+	var live app.SubagentSnapshot
+	call(t, api.URL, "GET", livePath, nil, &live)
+	if live.Agent.Phase != "running" || live.After == 0 {
+		t.Fatalf("child unavailable while running: %+v", live.Agent)
+	}
+	readEventFrames(t, api.URL, livePath, live.After, func(payload []byte) bool {
+		var p app.Partial
+		if err := json.Unmarshal(payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		return p.RunID == live.Agent.ID && p.Text == "Review in progress" && p.Phase == "streaming"
+	})
 	start := time.Now()
 	call(t, api.URL, "POST", "/runs/"+cancelRun.ID+"/cancel", nil, nil)
 	select {
@@ -358,6 +428,25 @@ func TestM4SubagentExploreCompactSummaryAndCascadeCancel(t *testing.T) {
 	}
 	if len(cancelSnap.Subagents) < 2 || cancelSnap.Subagents[1].Phase != "cancelled" {
 		t.Fatalf("expected cancelled subagent event, got %+v", cancelSnap.Subagents)
+	}
+	readEvents(t, api.URL, livePath, live.After, func(event app.Event) bool {
+		var status app.SubagentEvent
+		if event.Type != "subagent.updated" || event.ID <= live.After {
+			t.Fatalf("unexpected resumed child event: %+v", event)
+		}
+		if err := json.Unmarshal(event.Data, &status); err != nil || status.Phase != "cancelled" {
+			t.Fatalf("child terminal event: %+v (%v)", status, err)
+		}
+		return true
+	})
+
+	stop()
+	_, reopened, stopReopened := startBackend(t, dbPath, nil)
+	defer stopReopened()
+	var replay app.SubagentSnapshot
+	call(t, reopened.URL, "GET", historyPath, nil, &replay)
+	if replay.After != history.After || len(replay.Events) != len(history.Events) || replay.Agent.Summary != history.Agent.Summary {
+		t.Fatal("child history changed after restarting the daemon")
 	}
 }
 

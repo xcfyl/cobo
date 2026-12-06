@@ -113,12 +113,6 @@ func (s *Store) HasSteering(r app.Run) (bool, error) {
 	return count > 0, err
 }
 
-func (s *Store) SubagentEvent(r app.Run, ev app.SubagentEvent) error {
-	return s.tx(func(tx *sql.Tx) error {
-		return event(tx, r, "subagent.updated", ev)
-	})
-}
-
 func (s *Store) HasActiveRun(sessionID string) (bool, error) {
 	var count int
 	err := s.db.QueryRow("SELECT count(*) FROM runs WHERE session=? AND state IN ('queued','running','waiting')", sessionID).Scan(&count)
@@ -389,6 +383,9 @@ func (s *Store) LoadState(runID, sessionID string) (agent.State, error) {
 
 func (s *Store) Recover() error {
 	return s.tx(func(tx *sql.Tx) error {
+		if err := interruptSubagents(tx); err != nil {
+			return err
+		}
 		type runningRow struct {
 			run       app.Run
 			snapshot  string

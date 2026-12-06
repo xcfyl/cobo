@@ -249,6 +249,7 @@ type Job struct {
 	Mode      string
 	Profile   model.Profile
 	Tools     *ToolSnapshot
+	Subagent  *SubagentJob
 }
 
 type Store interface {
@@ -277,7 +278,17 @@ type JournalStore interface {
 	FinishCall(Run, agent.Call, agent.Result) (int64, error)
 	Await(Run, agent.Call, agent.ApprovalRequest) (string, error)
 	Compact(Run, agent.Checkpoint, agent.CompactStats) error
+	StartSubagent(Run, SubagentEvent, agent.Entry, SubagentConfig) error
 	SubagentEvent(Run, SubagentEvent) error
+	EndSubagent(Run, SubagentEvent) error
+	RecordSubagentEvent(r Run, id, kind string, data any) error
+	FinishSubagentCall(r Run, id string, entry agent.Entry, tool ToolRecord) error
+	QueueSubagentInput(session, id, submission, text, kind string) error
+	TakeSubagentInputs(r Run, id string, seq int64) ([]agent.Entry, error)
+	HasSubagentSteering(id string) (bool, error)
+	ClaimSubagent(excludeWorkspaces []string) (Job, error)
+	LoadSubagentState(session, id string) (agent.State, error)
+	SaveSubagentCheckpoint(r Run, id string, cp agent.Checkpoint, stats agent.CompactStats) error
 }
 
 type ModelOpener interface {

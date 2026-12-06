@@ -139,9 +139,19 @@ func Open(path string) (*Store, error) {
 			}
 			fallthrough
 		case 6:
-			_, err := tx.Exec(m4Migration)
-			return err
+			if _, err := tx.Exec(m4Migration); err != nil {
+				return err
+			}
+			fallthrough
 		case 7:
+			if _, err := tx.Exec(subagentHistoryMigration); err != nil {
+				return err
+			}
+			fallthrough
+		case 8:
+			_, err := tx.Exec(subagentInputMigration)
+			return err
+		case 9:
 			return nil
 		default:
 			return fmt.Errorf("unsupported database version %d", version)

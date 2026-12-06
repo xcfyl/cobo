@@ -17,7 +17,8 @@ test('slash matching discovers commands without intercepting paths or ordinary p
   assert.deepEqual(matchCommands('/st').map(item=>item.name), ['/steer']);
   assert.deepEqual(matchCommands('/wo').map(item=>item.name), ['/worktree']);
   assert.deepEqual(matchCommands('/ex').map(item=>item.name), ['/extensions']);
-  assert.equal(matchCommands('/').length, 15);
+  assert.deepEqual(matchCommands('/ag').map(item=>item.name), ['/agents']);
+  assert.equal(matchCommands('/').length, 16);
   const extCmds = [{name: '/notes', description: '检索本地笔记', prompt: 'Search notes for: {{args}}'}];
   assert.deepEqual(matchCommands('/no', extCmds).map(item => item.name), ['/notes']);
   assert.equal(expandExtensionCommand('/notes auth flow', extCmds), 'Search notes for: auth flow');

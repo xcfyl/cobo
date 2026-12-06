@@ -242,8 +242,19 @@ export type SubagentEvent = {
   role: string;
   runId: string;
   summary?: string;
+  task?: string;
   turn?: number;
   usage?: Usage;
+};
+
+export type SubagentSnapshot = {
+  after: number;
+  agent: SubagentEvent;
+  canSend?: boolean;
+  events: Event[];
+  legacy?: boolean;
+  partial: Partial;
+  report?: string;
 };
 
 export type ToolLog = {

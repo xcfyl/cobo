@@ -21,6 +21,9 @@ type Store interface {
 type sessionHistoryStore interface {
 	Snapshot(string) (Snapshot, error)
 	Events(string, int64) ([]Event, error)
+	SubagentStatus(session, id string) (SubagentEvent, error)
+	SubagentSnapshot(session, id string) (SubagentSnapshot, error)
+	SubagentEvents(session, id string, after int64) ([]Event, error)
 	ToolLog(sessionID, callID string) (ToolLog, error)
 	CompactionState(sessionID string) (Run, agent.Checkpoint, []agent.Entry, error)
 	CompactSession(sessionID string, r Run, cp agent.Checkpoint, stats agent.CompactStats) (Compaction, error)

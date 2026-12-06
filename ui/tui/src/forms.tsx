@@ -165,6 +165,7 @@ export function Composer({
   submit, shortcuts, unsent, draft, change, menu, menuIndex, onMenuIndex, dismiss,
   fileMenu = [], fileMenuIndex = 0, onFileMenuIndex, onPickFile, dismissFileMenu,
   width, height, startRow, hasFooter, menuRows, focused,
+  placeholderText = '输入任务，@ 引用文件或图片，/ 查看命令…',
 }: {
   submit(input: string): Promise<boolean>;
   shortcuts(input: string, key: Key): boolean;
@@ -186,6 +187,7 @@ export function Composer({
   hasFooter: boolean;
   menuRows: number;
   focused: boolean;
+  placeholderText?: string;
 }) {
   const [waiting, setWaiting] = useState(false);
   const {setCursorPosition} = useCursor();
@@ -286,7 +288,7 @@ export function Composer({
               {row.before}
               {row.cursor}
               {row.after}
-              {placeholder && <Text color={palette.muted}>输入任务，@ 引用文件或图片，/ 查看命令…</Text>}
+              {placeholder && <Text color={palette.muted}>{placeholderText}</Text>}
             </Text>
           : <Text wrap="truncate-end">{row.before || ' '}</Text>}
       </Box>)}

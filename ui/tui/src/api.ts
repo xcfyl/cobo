@@ -21,7 +21,7 @@ async function endpoint(): Promise<Endpoint> {
 }
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(message: string, readonly status: number, readonly routeMissing = false) {
     super(message);
   }
 }
@@ -39,8 +39,18 @@ async function request(path: string, method: string, signal?: AbortSignal, data?
     body: data === undefined ? undefined : JSON.stringify(data),
   });
   if (!response.ok) {
-    const problem = await response.json().catch(() => null) as {error?: string} | null;
-    throw new ApiError(problem?.error ?? '后台请求失败（HTTP ' + response.status + '）', response.status);
+    const body = await response.text();
+    // Go's router returns this plain-text response for an unregistered path.
+    const routeMissing = response.status === 404 && body.trim() === '404 page not found' &&
+      response.headers.get('content-type')?.startsWith('text/plain') === true;
+    let message = '后台请求失败（HTTP ' + response.status + '）';
+    try {
+      const problem = JSON.parse(body) as {error?: unknown} | null;
+      if (typeof problem?.error === 'string') message = problem.error;
+    } catch {
+      // The router and other non-JSON errors keep the HTTP status message.
+    }
+    throw new ApiError(message, response.status, routeMissing);
   }
   return response;
 }
@@ -91,6 +101,7 @@ import type {
   Partial as WirePartial,
   Profile,
   Snapshot as WireSnapshot,
+  SubagentSnapshot as WireSubagentSnapshot,
   SubagentEvent,
   UndoCheckpoint,
   UndoResult,
@@ -108,12 +119,27 @@ export type Snapshot = Omit<WireSnapshot, 'approvals' | 'compactions' | 'undo' |
   subagents?: SubagentEvent[] | null;
   partial: Partial;
 };
+export type SubagentSnapshot = Omit<WireSubagentSnapshot, 'partial' | 'events'> & {
+  events: Event[] | null;
+  partial: Partial;
+};
 
-export async function stream(
+export function stream(
   id: string, after: number, signal: AbortSignal,
   onEvent: (event: Event) => void | Promise<void>, onPartial: (partial: Partial) => void,
 ) {
-  const response = await request('/sessions/' + id + '/events?after=' + after, 'GET', signal);
+  return streamEvents('/sessions/' + id, after, signal, onEvent, onPartial);
+}
+
+export function subagentPath(sessionId: string, id: string) {
+  return '/sessions/' + encodeURIComponent(sessionId) + '/subagents/' + encodeURIComponent(id);
+}
+
+export async function streamEvents(
+  path: string, after: number, signal: AbortSignal,
+  onEvent: (event: Event) => void | Promise<void>, onPartial: (partial: Partial) => void,
+) {
+  const response = await request(path + '/events?after=' + after, 'GET', signal);
   if (!response.body) throw new Error('后台事件流不可用。');
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   try {

@@ -11,14 +11,15 @@ import {styleDiffLine} from './diff.js';
 import {Composer, Form, commandMenuLimit, composerBoxRows, type Draft, type Field} from './forms.js';
 import {enableMouseTracking, useMouse, useSafeInput} from './mouse.js';
 import {blankProvider, providerPresets} from './providerPresets.js';
-import {activeRun, activeSubagent, executionModes, formatApprovalPreview, formatUndoSummary, formatUsageBadge, hydrateOpenLog, modeLabel, nextMode, pendingApproval} from './sessionEvents.js';
+import {activeRun, executionModes, formatApprovalPreview, formatUndoSummary, formatUsageBadge, hydrateOpenLog, isSubagentRunning, modeLabel, nextMode, pendingApproval} from './sessionEvents.js';
+import {SubagentStatusLine, Subagents} from './subagents.js';
 import {palette, spinnerFrame} from './theme.js';
 import {anchorAt, blockAtViewportRow, buildTranscript, renderLiveReply, renderTranscript, renderTranscriptLine, transcriptTop, type ReasoningBlock, type ToolBlock, type ToolCall, type TranscriptAnchor} from './transcript.js';
 import {ConversationHeading, markRows, showMark, Welcome, welcomeRows} from './welcome.js';
 import {shortenPath} from './welcomeInfo.js';
 import {useSessionStream} from './useSessionStream.js';
 
-type Screen = 'home' | 'create' | 'rename' | 'task' | 'providers' | 'presets' | 'profile' | 'choose' | 'mcp' | 'mcpList' | 'extensions' | 'policy' | 'mode' | 'diff';
+type Screen = 'home' | 'create' | 'rename' | 'task' | 'providers' | 'presets' | 'profile' | 'choose' | 'mcp' | 'mcpList' | 'extensions' | 'policy' | 'mode' | 'diff' | 'agents';
 type ModelScreen = 'providers' | 'choose';
 type ProfileMode = 'edit' | 'preset' | 'custom';
 const states: Record<string, string> = {
@@ -278,7 +279,8 @@ function App() {
   }, [blocks]);
   const hasRunningTool = useMemo(() => toolBlocks.some(block =>
     block.entries.some(entry => entry.kind === 'call' && entry.state === 'running')), [toolBlocks]);
-  const animating = screen === 'task' && (busy || hasRunningTool || !!(snapshot?.partial.text || snapshot?.partial.reasoning));
+  const animating = (screen === 'task' || screen === 'agents') &&
+    (busy || hasRunningTool || snapshot?.subagents?.some(isSubagentRunning) || !!(snapshot?.partial.text || snapshot?.partial.reasoning));
 
   useEffect(() => {
     if (!animating) return;
@@ -368,7 +370,7 @@ function App() {
 
   const approval = useMemo(() => pendingApproval(snapshot), [snapshot]);
   const approvalPreview = useMemo(() => approval ? formatApprovalPreview(approval, width) : [], [approval, width]);
-  const runningSubagent = useMemo(() => activeSubagent(snapshot), [snapshot]);
+  const subagents = snapshot?.session.id === sessionId ? snapshot?.subagents ?? [] : [];
   const composerRows = useMemo(() => composerBoxRows(draft.text, width), [draft.text, width]);
   const layout = conversationLayout({
     rows: size.rows,
@@ -377,7 +379,7 @@ function App() {
     setupRequired,
     connectionRows: connection ? 1 : 0,
     approvalRows: approval ? 2 + approvalPreview.length : 0,
-    subagentRows: runningSubagent ? 1 : 0,
+    subagentRows: subagents.length ? 1 : 0,
     menuRows: Math.min(menu.length || fileMenu.length, commandMenuLimit),
     noticeRows: notice ? 1 : 0,
     unsentRows: unsent ? 1 : 0,
@@ -592,6 +594,10 @@ function App() {
     onClick(click) {
       if (click.button !== 'left') return;
       if (screen === 'task') {
+        if (containsRow(layout.subagents, click.row)) {
+          setScreen('agents');
+          return;
+        }
         if (containsRow(layout.transcript, click.row)) {
           const hit = blockAtViewportRow(transcript, top, click.row - layout.transcript.start);
           if (hit) toggleBlock(hit, Boolean(focused));
@@ -663,6 +669,7 @@ function App() {
     const command = input.trim();
     if (command === '/model') return openProviders('choose');
     if (command === '/logs') {openTools(); return true;}
+    if (command === '/agents') {setScreen('agents'); return true;}
     if (command === '/sessions') {await openHome(); return true;}
     if (command === '/mcp') return openMcp('task');
     if (command === '/extensions') return openExtensions();
@@ -955,6 +962,9 @@ function App() {
   </Box>;
   const rule = <Box height={1}><Text color={palette.divider}>{'─'.repeat(width)}</Text></Box>;
   const warning = notice ? <Box height={1}><Text color={palette.warning} wrap="truncate-end">{notice}</Text></Box> : null;
+
+  if (screen === 'agents') return <Subagents sessionId={sessionId} agents={subagents} rows={size.rows}
+    width={width} tick={tick} close={() => setScreen('task')}/>;
 
   if (screen === 'home') {
     const first = Math.max(0, selected - rows + 1);
@@ -1294,13 +1304,7 @@ function App() {
         Ctrl+Y 仅本次 · Ctrl+S 本会话允许{approval.suggestedRule ? ' (' + clean(approval.suggestedRule) + ')' : ''} · Ctrl+A 永久允许 · Ctrl+N 拒绝
       </Text>}
     </Box>}
-    {runningSubagent && layout.subagentRows > 0 && <Box height={1}>
-      <Text color={palette.accentBright} wrap="truncate-end">
-        {spinnerFrame(tick)} 子 Agent [{clean(runningSubagent.role)}] · {clean(runningSubagent.model)}
-        {runningSubagent.turn ? ` · Turn ${runningSubagent.turn}` : ''}
-        {runningSubagent.detail ? ' · ' + clean(runningSubagent.detail) : ''}
-      </Text>
-    </Box>}
+    {layout.subagents.height > 0 && <SubagentStatusLine agents={subagents} tick={tick}/>}
     {layout.noticeRows > 0 && <Box height={1}><Text color={palette.warning} wrap="truncate-end">{notice}</Text></Box>}
     {layout.unsentRows > 0 && <Box height={1}><Text color={palette.muted} wrap="truncate-end">↑ 取回未发送的消息</Text></Box>}
     {layout.attachmentRows > 0 && <Box height={1}>

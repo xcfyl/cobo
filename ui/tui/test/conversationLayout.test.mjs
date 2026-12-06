@@ -33,3 +33,12 @@ test('short layouts reserve rows for approvals, input and the selected menu item
   assert.equal(menuWindowStart(4, short.menu.height), 4);
   assert.equal(short.composer.start + short.composer.height + short.footerRows - 1, 9);
 });
+
+test('the subagent status line has its own hit target below approvals', () => {
+  const layout = conversationLayout({...conversation, approvalRows: 4, subagentRows: 1, menuRows: 2});
+  const row = layout.transcript.start + layout.transcript.height + layout.approvalRows;
+  assert.equal(containsRow(layout.subagents, row), true);
+  assert.equal(containsRow(layout.transcript, row), false);
+  assert.equal(containsRow(layout.menu, row), false);
+  assert.equal(layout.menu.start, row + 1);
+});

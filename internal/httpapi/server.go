@@ -49,6 +49,12 @@ func New(s *app.Service, token string) http.Handler {
 	mux.HandleFunc("POST /v1/sessions/{session}/undo", api.undo)
 	mux.HandleFunc("POST /v1/sessions/{session}/runs", api.submit)
 	mux.HandleFunc("GET /v1/sessions/{session}/events", api.events)
+	mux.HandleFunc("GET /v1/sessions/{session}/subagents/{agent}", func(w http.ResponseWriter, r *http.Request) {
+		snap, err := s.SubagentSnapshot(r.PathValue("session"), r.PathValue("agent"))
+		respond(w, snap, err)
+	})
+	mux.HandleFunc("GET /v1/sessions/{session}/subagents/{agent}/events", api.subagentEvents)
+	mux.HandleFunc("POST /v1/sessions/{session}/subagents/{agent}/inputs", api.addSubagentInput)
 	mux.HandleFunc("GET /v1/sessions/{session}/tools/{call}/output", func(w http.ResponseWriter, r *http.Request) {
 		log, err := s.ToolLog(r.PathValue("session"), r.PathValue("call"))
 		respond(w, log, err)
@@ -304,6 +310,17 @@ func (a server) addInput(w http.ResponseWriter, r *http.Request) {
 	result, err := a.s.AddInput(r.PathValue("run"), req.SubmissionID, req.Input, req.Kind, req.Attachments)
 	respond(w, result, err)
 }
+func (a server) addSubagentInput(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SubmissionID string `json:"submissionId"`
+		Input        string `json:"input"`
+		Kind         string `json:"kind"`
+	}
+	if parse(w, r, &req) {
+		err := a.s.SendSubagentInput(r.PathValue("session"), r.PathValue("agent"), req.SubmissionID, req.Input, req.Kind)
+		respond(w, map[string]bool{"ok": true}, err)
+	}
+}
 func (a server) answerApproval(w http.ResponseWriter, r *http.Request) {
 	var req app.ApprovalAnswer
 	if !parse(w, r, &req) {
@@ -351,6 +368,20 @@ func (a server) probe(w http.ResponseWriter, r *http.Request) {
 }
 func (a server) events(w http.ResponseWriter, r *http.Request) {
 	sid := r.PathValue("session")
+	serveEvents(w, r, func() error { return a.s.CheckSession(sid) }, func(after int64) ([]app.Event, app.Partial, error) {
+		events, err := a.s.Events(sid, after)
+		return events, a.s.Partial(sid), err
+	})
+}
+
+func (a server) subagentEvents(w http.ResponseWriter, r *http.Request) {
+	sid, id := r.PathValue("session"), r.PathValue("agent")
+	serveEvents(w, r, func() error { return a.s.CheckSubagent(sid, id) }, func(after int64) ([]app.Event, app.Partial, error) {
+		return a.s.SubagentEvents(sid, id, after)
+	})
+}
+
+func serveEvents(w http.ResponseWriter, r *http.Request, check func() error, read func(int64) ([]app.Event, app.Partial, error)) {
 	raw := r.Header.Get("Last-Event-ID")
 	if raw == "" {
 		raw = r.URL.Query().Get("after")
@@ -364,7 +395,7 @@ func (a server) events(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := a.s.CheckSession(sid); err != nil {
+	if err := check(); err != nil {
 		respond(w, nil, err)
 		return
 	}
@@ -383,7 +414,7 @@ func (a server) events(w http.ResponseWriter, r *http.Request) {
 	var partial uint64
 	for {
 		_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		events, err := a.s.Events(sid, after)
+		events, latest, err := read(after)
 		if err != nil {
 			return
 		}
@@ -397,8 +428,7 @@ func (a server) events(w http.ResponseWriter, r *http.Request) {
 			}
 			after = event.ID
 		}
-		latest := a.s.Partial(sid)
-		changed := latest.Revision != partial
+		changed := len(events) < 128 && latest.Revision != partial
 		if changed {
 			raw, err := json.Marshal(latest)
 			if err != nil {

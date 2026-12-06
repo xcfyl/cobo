@@ -1,8 +1,10 @@
 package run
 
 import (
-	"cobo.local/agent/internal/agent"
 	"context"
+	"slices"
+
+	"cobo.local/agent/internal/agent"
 )
 
 type interruptError struct{ err error }
@@ -52,15 +54,8 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 	if env.Cleanup != nil {
 		defer env.Cleanup()
 	}
-	subDisabled := false
-	for _, name := range policy.Disabled {
-		if name == "run_subagent" {
-			subDisabled = true
-			break
-		}
-	}
-	if !subDisabled {
-		allTools := make([]agent.Tool, 0, len(env.Tools.Specs())+1)
+	if !slices.Contains(policy.Disabled, "run_subagent") {
+		allTools := make([]agent.Tool, 0, len(env.Tools.Specs())+2)
 		for _, spec := range env.Tools.Specs() {
 			if t, ok := env.Tools.Lookup(spec.Name); ok {
 				allTools = append(allTools, t)
@@ -73,6 +68,9 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 			mcpServers: mcpServers,
 			policy:     policy,
 		})
+		if !slices.Contains(policy.Disabled, "send_subagent_message") {
+			allTools = append(allTools, subagentMessageTool{s: s, sessionID: j.SessionID})
+		}
 		merged, err := agent.NewToolset(allTools)
 		if err != nil {
 			return agent.Outcome{}, env.Hooks, err

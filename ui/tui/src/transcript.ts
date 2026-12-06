@@ -406,7 +406,8 @@ function renderCaptured(
   open?: OpenLog,
 ): {rows: string[]; lineCount: number} | undefined {
   if (!tool.record || tool.call.name !== 'run_command' ||
-      !(tool.record.execution || tool.record.preview?.length || tool.state === 'running')) return undefined;
+      !(tool.record.execution || tool.record.preview?.length || tool.state === 'running' ||
+        (open?.state === 'ready' && open.log.chunks.length))) return undefined;
   const chunks = open?.state === 'ready' ? open.log.chunks : tool.record.preview ?? [];
   const output = commandOutputLines(chunks);
   const rows = output.flatMap(line => line.stream === 'stderr'

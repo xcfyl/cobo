@@ -38,13 +38,8 @@ export function pendingApproval(snapshot: Snapshot | undefined): Approval | unde
   return snapshot?.approvals?.find(item => item.runId === last.id && item.approve === undefined);
 }
 
-export function activeSubagent(snapshot: Snapshot | undefined): SubagentEvent | undefined {
-  const list = snapshot?.subagents ?? [];
-  for (let i = list.length - 1; i >= 0; i--) {
-    const item = list[i];
-    if (item.phase === 'started' || item.phase === 'running') return item;
-  }
-  return undefined;
+export function isSubagentRunning(agent: SubagentEvent): boolean {
+  return agent.phase === 'queued' || agent.phase === 'started' || agent.phase === 'running';
 }
 
 function formatCompactTokens(tokens: number): string {

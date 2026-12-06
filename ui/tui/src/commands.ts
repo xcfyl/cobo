@@ -14,6 +14,7 @@ export const commands: readonly SlashCommand[] = [
   {name: '/worktree', description: '合并或清理当前 Git Worktree（/worktree merge|cleanup）'},
   {name: '/compact', description: '手动压缩当前会话上下文'},
   {name: '/logs', description: '浏览和展开会话里的工具结果'},
+  {name: '/agents', description: '查看子 Agent 的运行状态与会话记录'},
   {name: '/diff', description: '查看工作区的 Git diff'},
   {name: '/sessions', description: '打开会话列表'},
   {name: '/mcp', description: '管理多 MCP 服务与健康状态'},

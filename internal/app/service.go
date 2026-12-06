@@ -194,6 +194,36 @@ func (s *Service) Events(id string, after int64) ([]Event, error) {
 	return s.sessionHistory.Events(id, after)
 }
 
+func (s *Service) CheckSubagent(session, id string) error {
+	_, err := s.sessionHistory.SubagentStatus(session, id)
+	return err
+}
+
+func (s *Service) SendSubagentInput(session, id, submission, input, kind string) error {
+	return s.runs.SendSubagentInput(session, id, submission, input, kind)
+}
+
+func (s *Service) SubagentSnapshot(session, id string) (SubagentSnapshot, error) {
+	var snapshot SubagentSnapshot
+	var err error
+	s.runs.WithSessionProgressRLock(id, func(partial Partial) {
+		snapshot, err = s.sessionHistory.SubagentSnapshot(session, id)
+		snapshot.Partial = partial
+	})
+	return snapshot, err
+}
+
+func (s *Service) SubagentEvents(session, id string, after int64) ([]Event, Partial, error) {
+	var events []Event
+	var partial Partial
+	var err error
+	s.runs.WithSessionProgressRLock(id, func(current Partial) {
+		events, err = s.sessionHistory.SubagentEvents(session, id, after)
+		partial = current
+	})
+	return events, partial, err
+}
+
 func (s *Service) ToolLog(sessionID, callID string) (ToolLog, error) {
 	return s.sessionHistory.ToolLog(sessionID, callID)
 }

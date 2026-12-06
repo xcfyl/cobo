@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import stripAnsi from 'strip-ansi';
-import {activeSubagent, applyOpenLog, applySessionEvent, formatApprovalPreview, formatUndoSummary, formatUsageBadge, hydrateOpenLog, modeLabel, nextMode} from '../dist/sessionEvents.js';
+import {applyOpenLog, applySessionEvent, formatApprovalPreview, formatUndoSummary, formatUsageBadge, hydrateOpenLog, isSubagentRunning, modeLabel, nextMode} from '../dist/sessionEvents.js';
+import {readSubagentHistory} from '../dist/useSubagentHistory.js';
 import {matchCommands} from '../dist/commands.js';
 import {anchorAt, buildTranscript, commandOutputLines, renderTranscript, transcriptTop} from '../dist/transcript.js';
 
@@ -216,17 +217,57 @@ test('subagent.updated events track live subagent progress and completion', () =
     id: 1, runId: 'run', type: 'subagent.updated',
     data: {id: 'sub_1', callId: 'c1', runId: 'run', role: 'explore', model: 'mini', phase: 'started', detail: 'Find auth routes'},
   });
-  assert.equal(activeSubagent(snapshot)?.id, 'sub_1');
+  assert.equal(snapshot.subagents?.find(isSubagentRunning)?.id, 'sub_1');
   snapshot = applySessionEvent(snapshot, {
     id: 2, runId: 'run', type: 'subagent.updated',
     data: {id: 'sub_1', callId: 'c1', runId: 'run', role: 'explore', model: 'mini', phase: 'running', turn: 2, detail: 'Turn 2'},
   });
-  assert.equal(activeSubagent(snapshot)?.turn, 2);
+  assert.equal(snapshot.subagents?.find(isSubagentRunning)?.turn, 2);
   snapshot = applySessionEvent(snapshot, {
     id: 3, runId: 'run', type: 'subagent.updated',
     data: {id: 'sub_1', callId: 'c1', runId: 'run', role: 'explore', model: 'mini', phase: 'completed', turn: 2, summary: 'Found 3 routes'},
   });
-  assert.equal(activeSubagent(snapshot), undefined);
+  assert.equal(snapshot.subagents?.find(isSubagentRunning), undefined);
   assert.equal(snapshot.subagents?.length, 1);
   assert.equal(snapshot.subagents?.[0].summary, 'Found 3 routes');
+});
+
+test('child history shows committed tool results and clears stale running badges', () => {
+  const call = {id: 'read', name: 'read_file', args: {path:'example.txt'}};
+  const events = [
+    {id:1, type:'message.added', data:{seq:1, role:'assistant', text:'Looking at the file', calls:[call]}},
+    {id:2, type:'tool.started', data:{id:call.id, name:call.name, runId:'child', state:'running'}},
+  ];
+  assert.equal(readSubagentHistory(events, 'running').tools[0].state, 'running');
+  assert.equal(readSubagentHistory(events, 'interrupted').tools[0].state, 'unknown');
+  assert.equal(readSubagentHistory(events, 'cancelled').tools[0].state, 'cancelled');
+  const {messages, tools} = readSubagentHistory([
+    ...events, {id:3, type:'message.added', data:{seq:2, role:'tool', callId:call.id, text:'contents'}},
+  ], 'completed');
+  const tool = buildTranscript(messages, tools).find(block => block.kind === 'tool').entries[0];
+  assert.equal(tool.state, 'completed');
+  assert.equal(tool.result, 'contents');
+});
+
+test('child command output and status survive reopening an expanded call', () => {
+  const events = [
+    {id:1, type:'message.added', data:{seq:1, role:'assistant', text:'', calls:[command]}},
+    {id:2, type:'tool.started', data:{id:'call', name:'run_command', state:'running'}},
+    {id:3, type:'tool.output', data:{callId:'call', chunks:[{stream:'stdout', text:'inside child\n'}], truncated:false}},
+  ];
+  const render = (history, phase) => {
+    const {messages, tools, logs} = readSubagentHistory(history, phase);
+    return renderTranscript(buildTranscript(messages, tools), 120, new Set(['tool:call','call:call']),
+      undefined, logs).map(row => stripAnsi(row.text)).join('\n');
+  };
+  assert.match(render(events, 'running'), /inside child/);
+  const finished = [
+    ...events,
+    {id:4, type:'message.added', data:{seq:2, role:'tool', callId:'call', text:'failed', failed:true}},
+    {id:5, type:'tool.finished', data:{id:'call', name:'run_command', state:'failed',
+      execution:{outcome:'exited', exitCode:7, durationMs:250}}},
+  ];
+  const replay = render(finished, 'completed');
+  assert.match(replay, /inside child/);
+  assert.match(replay, /退出码 7/);
 });

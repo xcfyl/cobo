@@ -84,13 +84,17 @@ func (j *journal) Compact(cp agent.Checkpoint, stats agent.CompactStats) error {
 }
 
 func (j *journal) observe(ev agent.Event) {
-	j.s.progress.Lock()
-	defer j.s.progress.Unlock()
-	p := j.s.partials[j.r.SessionID]
+	j.s.observeProgress(j.r.SessionID, j.r.ID, ev)
+}
+
+func (s *Service) observeProgress(key, runID string, ev agent.Event) {
+	s.progress.Lock()
+	defer s.progress.Unlock()
+	p := s.partials[key]
 	switch e := ev.(type) {
 	case agent.ModelRequest:
 		p = Partial{
-			RunID:    j.r.ID,
+			RunID:    runID,
 			Phase:    "requesting",
 			Attempt:  e.Attempt,
 			Revision: p.Revision + 1,
@@ -110,13 +114,13 @@ func (j *journal) observe(ev agent.Event) {
 			}
 			p.Text += e.Text
 		}
-		p.RunID = j.r.ID
+		p.RunID = runID
 		p.Phase = "streaming"
 		p.RetryAt = ""
 		p.Revision++
 	case agent.ModelRetry:
 		p = Partial{
-			RunID:    j.r.ID,
+			RunID:    runID,
 			Phase:    "retrying",
 			Attempt:  e.Attempt,
 			RetryAt:  time.Now().Add(e.Delay).UTC().Format(time.RFC3339),
@@ -124,12 +128,12 @@ func (j *journal) observe(ev agent.Event) {
 		}
 	case agent.Compacting:
 		p = Partial{
-			RunID:    j.r.ID,
+			RunID:    runID,
 			Phase:    "compacting",
 			Revision: p.Revision + 1,
 		}
 	default:
 		return
 	}
-	j.s.partials[j.r.SessionID] = p
+	s.partials[key] = p
 }
