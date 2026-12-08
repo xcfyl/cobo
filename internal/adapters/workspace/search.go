@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
@@ -959,8 +960,8 @@ func ListWorkspaceFiles(ctx context.Context, dir, query string, limit int) ([]st
 	if limit <= 0 {
 		limit = 50
 	}
-	if limit > 500 {
-		limit = 500
+	if limit > 2000 {
+		limit = 2000
 	}
 	ws, err := Open(dir)
 	if err != nil {
@@ -976,6 +977,9 @@ func ListWorkspaceFiles(ctx context.Context, dir, query string, limit int) ([]st
 	}
 	var hits []scored
 	visited := 0
+	homeDir, _ := os.UserHomeDir()
+	isHomeRoot := homeDir != "" && filepath.Clean(dir) == filepath.Clean(homeDir)
+	includeHidden := strings.Contains(q, ".")
 	err = fs.WalkDir(ws.Root().FS(), ".", func(name string, e fs.DirEntry, walkErr error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -992,8 +996,15 @@ func ListWorkspaceFiles(ctx context.Context, dir, query string, limit int) ([]st
 		}
 		if e.IsDir() {
 			if name != "." {
-				switch e.Name() {
-				case ".git", "node_modules", ".venv", "vendor", "dist", "target":
+				base := e.Name()
+				switch base {
+				case ".git", "node_modules", ".venv", "vendor", "dist", "target", ".Trash":
+					return fs.SkipDir
+				}
+				if isHomeRoot && (base == "Library" || base == "Applications" || base == "Movies" || base == "Music" || base == "Pictures") {
+					return fs.SkipDir
+				}
+				if !includeHidden && strings.HasPrefix(base, ".") {
 					return fs.SkipDir
 				}
 				if isIgnored(rules, name, true) {
@@ -1003,6 +1014,9 @@ func ListWorkspaceFiles(ctx context.Context, dir, query string, limit int) ([]st
 			return nil
 		}
 		if !e.Type().IsRegular() || isIgnored(rules, name, false) {
+			return nil
+		}
+		if !includeHidden && strings.HasPrefix(e.Name(), ".") {
 			return nil
 		}
 		score, ok := fuzzyScore(name, q)

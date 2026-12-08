@@ -131,3 +131,82 @@ func TestS3DualModeForkReloadAndTriggersSlashCommands(t *testing.T) {
 		t.Fatalf("expected 0 token skipped toast:\n%s", h.PlainText())
 	}
 }
+
+func TestS4SetupProviderPresetsAndBracketedPasteAPIKey(t *testing.T) {
+	var mu sync.Mutex
+	var savedProf app.Profile
+	var savedKey string
+	var setDefaultCalls, selectModelCalls int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/providers":
+			var req struct {
+				Profile app.Profile `json:"profile"`
+				Key     string      `json:"key"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			savedProf = req.Profile
+			savedKey = req.Key
+			mu.Unlock()
+			req.Profile.ID = "prof_ds"
+			_ = json.NewEncoder(w).Encode(req.Profile)
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/providers/default":
+			mu.Lock()
+			setDefaultCalls++
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/model"):
+			mu.Lock()
+			selectModelCalls++
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/providers":
+			_ = json.NewEncoder(w).Encode(map[string]any{"profiles": []app.Profile{{ID: "prof_ds", Name: "deepseek", Model: "deepseek-chat"}}, "defaultId": "prof_ds"})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		}
+	}))
+	defer srv.Close()
+
+	home := t.TempDir()
+	root := NewRoot(NewClient(home, srv.URL, "tok"), Options{HomeDir: home})
+	defer root.Close()
+	root.SetSnapshot(app.Snapshot{
+		Session: app.Session{ID: "s_new", Title: "cobo", Workspace: "/tmp/proj", Mode: "workspace-write"},
+	})
+	h := testkit.New(100, 26, root, theme.Default(false), BuildKeymap())
+
+	// /setup opens built-in provider preset picker with DeepSeek first.
+	h.Type("/setup")
+	h.Press(input.KeyEvent{Code: input.KeyEnter})
+	h.Advance(200 * time.Millisecond)
+	plain := h.PlainText()
+	if !strings.Contains(plain, "DeepSeek Chat") || !strings.Contains(plain, "Anthropic Claude") || !strings.Contains(plain, "Ollama") {
+		t.Fatalf("expected built-in provider presets in /setup picker:\n%s", plain)
+	}
+
+	// Enter selects DeepSeek Chat -> pre-fills URL/protocol/model & focuses API Key.
+	h.Press(input.KeyEvent{Code: input.KeyEnter})
+	h.Advance(200 * time.Millisecond)
+	formPlain := h.PlainText()
+	if !strings.Contains(formPlain, "https://api.deepseek.com/v1") || !strings.Contains(formPlain, "deepseek-chat") {
+		t.Fatalf("expected pre-filled DeepSeek form:\n%s", formPlain)
+	}
+
+	// Bracketed paste (Cmd+V) inserts API key (stripping accidental newline), Enter saves & auto-selects!
+	h.Paste("sk-deepseek-demo-key\n")
+	h.Press(input.KeyEvent{Code: input.KeyEnter})
+	waitForPost(t, h, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return savedKey == "sk-deepseek-demo-key" && setDefaultCalls == 1 && selectModelCalls == 1
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if savedProf.Protocol != "chat-completions" || savedProf.URL != "https://api.deepseek.com/v1" || savedProf.Model != "deepseek-chat" || savedProf.Context != 128000 {
+		t.Fatalf("unexpected saved preset profile: %+v", savedProf)
+	}
+}

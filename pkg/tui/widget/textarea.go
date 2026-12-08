@@ -559,9 +559,31 @@ func (ta *TextArea) PaintMenu(ctx *scene.Context, menuRect buffer.Rect) {
 	}
 	t := ctx.Theme
 	b := ctx.Buf
+	mode := b.WidthMode()
 	b.FillRect(menuRect, t.Float)
 	b.DrawVLine(menuRect.X, menuRect.Y, menuRect.H, '▎', t.Accent, color.None)
 	inner := buffer.Rect{X: menuRect.X + 1, Y: menuRect.Y, W: max(0, menuRect.W-1), H: menuRect.H}
+	// Size the label column dynamically so long filenames aren't crushed to 15 cols,
+	// and use full natural width (LabelWidth=0) when rows have no Description column.
+	maxLabel := 0
+	hasDesc := false
+	for _, it := range ta.menu.Items {
+		if w := text.StringWidth(it.Label, mode); w > maxLabel {
+			maxLabel = w
+		}
+		if it.Description != "" {
+			hasDesc = true
+		}
+	}
+	if !hasDesc {
+		ta.menu.LabelWidth = 0
+	} else {
+		capW := max(16, inner.W*52/100)
+		if strings.HasPrefix(ta.activeMatch.TokenKey, "slash:") {
+			capW = min(capW, 24)
+		}
+		ta.menu.LabelWidth = min(max(12, maxLabel), capW)
+	}
 	ta.menu.Paint(ctx, inner)
 }
 

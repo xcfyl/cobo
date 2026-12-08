@@ -44,15 +44,8 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := ensurePrivateDir(dir); err != nil {
 		return err
-	}
-	info, err := os.Lstat(dir)
-	if err != nil {
-		return err
-	}
-	if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
-		return fmt.Errorf("Cobo data directory must be a private directory (0700): %s", dir)
 	}
 	lock, err := os.OpenFile(filepath.Join(dir, "daemon.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -148,6 +141,38 @@ func run() error {
 	}
 	return err
 }
+// ensurePrivateDir creates dir with 0700 permissions and rejects symlinks or
+// directories owned by another user. If an existing real directory owned by the
+// current user has looser permissions (e.g. 0755), it tightens them to 0700.
+func ensurePrivateDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("Cobo data directory must be a real directory (not a symlink): %s", dir)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || int(st.Uid) != os.Getuid() {
+			return fmt.Errorf("Cobo data directory must be a private directory (0700) owned by current user: %s", dir)
+		}
+		prev := info.Mode().Perm()
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return fmt.Errorf("failed to tighten Cobo data directory to 0700 (%s): %w", dir, err)
+		}
+		info, err = os.Lstat(dir)
+		if err != nil || info.Mode().Perm()&0o077 != 0 {
+			return fmt.Errorf("Cobo data directory must be a private directory (0700): %s", dir)
+		}
+		slog.Warn("tightened Cobo data directory permissions to 0700", "dir", dir, "previous", fmt.Sprintf("%04o", prev))
+	}
+	return nil
+}
+
 func publish(dir, path string, data map[string]string) error {
 	tmp, err := os.CreateTemp(dir, "endpoint-*")
 	if err != nil {

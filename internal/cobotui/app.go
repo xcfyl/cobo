@@ -201,9 +201,19 @@ func NewRoot(client *Client, opts Options) *Root {
 		}
 	}
 
+	r.composer.MenuLimit = 10
 	r.composer.Providers = edit.ChainProvider{
 		&edit.SlashProvider{Commands: func() []edit.SlashCommand { return MergedSlashCommandsWithSkills(r.extCmds, r.skills) }},
-		&edit.AtFileProvider{Files: func() []string { return r.filesCache }, Limit: 8},
+		&edit.AtFileProvider{
+			Files: func() []string { return r.filesCache },
+			RootDir: func() string {
+				if r.state != nil && r.state.Loaded && strings.TrimSpace(r.state.Snap.Session.Workspace) != "" {
+					return r.state.Snap.Session.Workspace
+				}
+				return r.opts.Workspace
+			},
+			Limit: 60,
+		},
 	}
 	r.composer.OnSubmit = r.handleSubmit
 	r.composer.OnToggleSteer = func(ctx *scene.Context) {
@@ -504,7 +514,7 @@ func (r *Root) attachSession(ctx *scene.Context, sessionID string) {
 }
 
 func (r *Root) refreshSessionMeta(sctx context.Context, ui *scene.Context, sessionID, workspace string) {
-	if files, err := r.client.SessionFiles(sctx, sessionID, "", 300); err == nil {
+	if files, err := r.client.SessionFiles(sctx, sessionID, "", 1000); err == nil {
 		ui.Post(func(*scene.Context) { r.filesCache = files })
 	}
 	if exts, err := r.client.Extensions(sctx, workspace, sessionID); err == nil {
@@ -1108,8 +1118,8 @@ func (r *Root) Paint(ctx *scene.Context, screen buffer.Rect) {
 	}
 
 	// Inline floating autocomplete popup directly above the graduated dock rule, locked to padX.
-	if mRows := r.composer.MenuRows(); mRows > 0 && topArea.H >= mRows+1 {
-		menuR := buffer.Rect{X: g.padX, Y: dockArea.Y - mRows, W: min(g.frameW, 74), H: mRows}
+	if mRows := min(r.composer.MenuRows(), max(0, topArea.H-1)); mRows > 0 {
+		menuR := buffer.Rect{X: g.padX, Y: dockArea.Y - mRows, W: min(g.frameW, 92), H: mRows}
 		r.composer.PaintMenu(ctx, menuR)
 	}
 

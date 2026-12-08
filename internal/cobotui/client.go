@@ -81,6 +81,35 @@ func NewClient(homeDir, rawURL, rawToken string) *Client {
 	}
 }
 
+func lastDaemonLogLine(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return ""
+	}
+	const tailBytes = 2048
+	off := info.Size() - tailBytes
+	if off < 0 {
+		off = 0
+	}
+	buf := make([]byte, info.Size()-off)
+	n, _ := f.ReadAt(buf, off)
+	lines := strings.Split(strings.TrimSpace(string(buf[:n])), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if s := strings.TrimSpace(lines[i]); s != "" {
+			if len(s) > 160 {
+				return strings.ToValidUTF8(s[:160], "") + "…"
+			}
+			return s
+		}
+	}
+	return ""
+}
+
 func (c *Client) endpoint() (endpointEntry, error) {
 	if c.explicitURL != "" {
 		return endpointEntry{URL: c.explicitURL, Token: c.explicitTok}, nil
@@ -91,7 +120,11 @@ func (c *Client) endpoint() (endpointEntry, error) {
 	}
 	raw, err := os.ReadFile(filepath.Join(dir, "endpoint.json"))
 	if err != nil {
-		return endpointEntry{}, errors.New("无法连接 Cobo 后台，请先启动 cobod（或使用 --demo 离线体验）。")
+		msg := "无法连接 Cobo 后台，请先启动 cobod（或使用 --demo 离线体验）。"
+		if detail := lastDaemonLogLine(filepath.Join(dir, "cobod.log")); detail != "" {
+			msg += " 最近日志：" + detail
+		}
+		return endpointEntry{}, errors.New(msg)
 	}
 	var ep endpointEntry
 	if err := json.Unmarshal(raw, &ep); err != nil {

@@ -1,7 +1,9 @@
 package edit
 
 import (
+	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -129,14 +131,16 @@ func (p *SlashProvider) Apply(buf *Buffer, match *CompletionMatch, item Completi
 	return ApplyResult{Handled: true}
 }
 
-// AtFileProvider provides fuzzy @file workspace completion while ignoring email addresses.
+// AtFileProvider provides interactive @file and @folder/ path completion
+// (with instant directory drill-down and fuzzy fallback) while ignoring emails.
 type AtFileProvider struct {
-	Files func() []string
-	Limit int
+	Files   func() []string
+	RootDir func() string // optional local workspace directory for live ReadDir folder browsing
+	Limit   int
 }
 
 func (p *AtFileProvider) Match(buf *Buffer) *CompletionMatch {
-	if p == nil || p.Files == nil {
+	if p == nil || (p.Files == nil && p.RootDir == nil) {
 		return nil
 	}
 	cur := buf.Cursor()
@@ -152,22 +156,161 @@ func (p *AtFileProvider) Match(buf *Buffer) *CompletionMatch {
 		return nil
 	}
 	// Do not trigger inside email-like tokens (non-space before @ already excluded above).
-	query := strings.ToLower(buf.Slice(start+1, cur))
-	files := p.Files()
-	if len(files) == 0 {
-		return nil
-	}
+	rawQuery := buf.Slice(start+1, cur)
+	query := strings.ToLower(rawQuery)
+
 	type scored struct {
 		path  string
+		isDir bool
 		score int
 	}
+	seen := make(map[string]int, 64) // path -> index in hits
 	var hits []scored
-	for _, f := range files {
-		sc := fuzzyFileScore(f, query)
-		if sc >= 0 {
-			hits = append(hits, scored{path: f, score: sc})
+	addHit := func(entry string, isDir bool, score int) {
+		if idx, exists := seen[entry]; exists {
+			if score < hits[idx].score {
+				hits[idx].score = score
+			}
+			return
+		}
+		seen[entry] = len(hits)
+		hits = append(hits, scored{path: entry, isDir: isDir, score: score})
+	}
+
+	// Split dir prefix and active name token for hierarchical directory browsing.
+	dirPrefix := ""
+	nameFilter := rawQuery
+	if slash := strings.LastIndexByte(rawQuery, '/'); slash >= 0 {
+		dirPrefix = rawQuery[:slash+1]
+		nameFilter = rawQuery[slash+1:]
+	}
+	showHidden := strings.HasPrefix(nameFilter, ".")
+	nameLower := strings.ToLower(nameFilter)
+	isExternalPath := strings.HasPrefix(rawQuery, "~/") || strings.HasPrefix(rawQuery, "/") || strings.HasPrefix(rawQuery, "../") || rawQuery == "~" || rawQuery == ".."
+
+	// 1. Live local ReadDir for instant folder + file browsing (works even in huge dirs like ~).
+	rootDir := ""
+	if p.RootDir != nil {
+		rootDir = strings.TrimSpace(p.RootDir())
+	}
+	if rootDir != "" || isExternalPath {
+		if rawQuery == "~" {
+			addHit("~/", true, 0)
+		} else if rawQuery == ".." {
+			addHit("../", true, 0)
+		} else if targetDir, ok := resolveBrowseDir(rootDir, dirPrefix); ok {
+			if entries, err := os.ReadDir(targetDir); err == nil {
+				for _, de := range entries {
+					name := de.Name()
+					if name == ".DS_Store" || strings.HasPrefix(name, "._") {
+						if !strings.HasPrefix(nameLower, ".ds") && !strings.HasPrefix(nameLower, "._") {
+							continue
+						}
+					}
+					hidden := strings.HasPrefix(name, ".")
+					if hidden && !showHidden {
+						continue
+					}
+					if nameLower == "." && !hidden {
+						continue
+					}
+					isDir := de.IsDir()
+					if !isDir && de.Type()&os.ModeSymlink != 0 {
+						if st, statErr := os.Stat(filepath.Join(targetDir, name)); statErr == nil && st.IsDir() {
+							isDir = true
+						}
+					}
+					display := dirPrefix + name
+					if isDir {
+						display += "/"
+					}
+					var sc int
+					if nameLower == "" {
+						// Direct children: directories first, then files.
+						if isDir {
+							sc = 1
+						} else {
+							sc = 5
+						}
+					} else {
+						bsc := fuzzyBaseScore(strings.ToLower(name), nameLower)
+						if bsc < 0 {
+							continue
+						}
+						sc = bsc
+						if isDir {
+							sc++ // on exact tie with a file basename, keep file slightly above
+						}
+					}
+					addHit(display, isDir, sc)
+				}
+			}
 		}
 	}
+
+	// 2. Recursive cached workspace files + synthesized parent directories (skip for external paths like /tmp or ~/ or ../).
+	if p.Files != nil && !isExternalPath {
+		files := p.Files()
+		dirSet := make(map[string]struct{}, 32)
+		for _, f := range files {
+			if f == "" {
+				continue
+			}
+			clean := strings.TrimPrefix(f, "./")
+			// Synthesize parent directories so folder completion works even without RootDir.
+			for d := path.Dir(clean); d != "." && d != "/" && d != ""; d = path.Dir(d) {
+				if _, ok := dirSet[d]; ok {
+					break
+				}
+				dirSet[d] = struct{}{}
+			}
+			if !showHidden && hasHiddenSegment(clean) && !strings.Contains(query, ".") {
+				continue
+			}
+			if nameLower == "." && !strings.HasPrefix(path.Base(clean), ".") {
+				continue
+			}
+			if query == "" {
+				// Avoid crowding root-level ReadDir view with deep nested files when live browsing is available.
+				if rootDir != "" && strings.Contains(clean, "/") {
+					continue
+				}
+				addHit(clean, false, 100)
+				continue
+			}
+			sc := fuzzyFileScore(clean, query)
+			if sc >= 0 {
+				if dirPrefix != "" && !strings.HasPrefix(strings.ToLower(clean), strings.ToLower(dirPrefix)) {
+					sc += 40
+				}
+				addHit(clean, false, sc)
+			}
+		}
+		for d := range dirSet {
+			if !showHidden && hasHiddenSegment(d) && !strings.Contains(query, ".") {
+				continue
+			}
+			if nameLower == "." && !strings.HasPrefix(path.Base(d), ".") {
+				continue
+			}
+			withSlash := d + "/"
+			if query == "" {
+				if rootDir != "" && strings.Contains(d, "/") {
+					continue
+				}
+				addHit(withSlash, true, 90)
+				continue
+			}
+			sc := fuzzyFileScore(d, strings.TrimSuffix(query, "/"))
+			if sc >= 0 {
+				if strings.HasSuffix(query, "/") && strings.HasPrefix(strings.ToLower(withSlash), query) && strings.ToLower(withSlash) == query {
+					continue
+				}
+				addHit(withSlash, true, sc+2)
+			}
+		}
+	}
+
 	if len(hits) == 0 {
 		return nil
 	}
@@ -175,36 +318,75 @@ func (p *AtFileProvider) Match(buf *Buffer) *CompletionMatch {
 		if hits[i].score != hits[j].score {
 			return hits[i].score < hits[j].score
 		}
-		if len(hits[i].path) != len(hits[j].path) {
+		if hits[i].isDir != hits[j].isDir && nameLower == "" {
+			return hits[i].isDir
+		}
+		if len(hits[i].path) != len(hits[j].path) && query != "" {
 			return len(hits[i].path) < len(hits[j].path)
 		}
-		return hits[i].path < hits[j].path
+		return strings.ToLower(hits[i].path) < strings.ToLower(hits[j].path)
 	})
 	limit := p.Limit
 	if limit <= 0 {
-		limit = 8
+		limit = 60
 	}
 	if len(hits) > limit {
 		hits = hits[:limit]
 	}
 	items := make([]CompletionItem, len(hits))
+	normPrefix := strings.ToLower(strings.TrimSuffix(dirPrefix, "/"))
 	for i, h := range hits {
+		label := h.path
+		desc := ""
+		hint := ""
+		trimmed := strings.TrimSuffix(h.path, "/")
+		if h.isDir {
+			hint = "dir ▸"
+			if h.path == "~/" || h.path == "../" || h.path == "/" {
+				label = h.path
+			} else {
+				label = path.Base(trimmed) + "/"
+				desc = formatRelativeParent(path.Dir(trimmed), dirPrefix, normPrefix)
+			}
+		} else {
+			label = path.Base(h.path)
+			desc = formatRelativeParent(path.Dir(h.path), dirPrefix, normPrefix)
+		}
 		items[i] = CompletionItem{
 			ID:          h.path,
-			Label:       "@" + h.path,
-			Description: path.Dir(h.path),
+			Label:       label,
+			Description: desc,
+			RightHint:   hint,
 			Value:       h.path,
-		}
-		if items[i].Description == "." {
-			items[i].Description = ""
 		}
 	}
 	return &CompletionMatch{
-		TokenKey: "at:" + strconv.Itoa(start) + ":" + query,
+		TokenKey: "at:" + strconv.Itoa(start) + ":" + rawQuery,
 		Start:    start,
 		End:      cur,
 		Items:    items,
 	}
+}
+
+// formatRelativeParent omits the directory prefix already visible in the user's
+// @dir/ input so left and right columns never duplicate the same path segments.
+func formatRelativeParent(parent, dirPrefix, normPrefix string) string {
+	if parent == "." || parent == "" {
+		return ""
+	}
+	if dirPrefix == "" {
+		if parent == "/" {
+			return "/"
+		}
+		return parent
+	}
+	if strings.ToLower(parent) == normPrefix {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(parent+"/"), strings.ToLower(dirPrefix)) {
+		return strings.TrimPrefix(parent[len(dirPrefix):], "/")
+	}
+	return parent
 }
 
 func (p *AtFileProvider) Apply(buf *Buffer, match *CompletionMatch, item CompletionItem, _ ApplyMode) ApplyResult {
@@ -212,8 +394,64 @@ func (p *AtFileProvider) Apply(buf *Buffer, match *CompletionMatch, item Complet
 	if pathVal == "" {
 		pathVal = strings.TrimPrefix(item.Label, "@")
 	}
-	buf.ReplaceRange(match.Start, match.End, "@"+pathVal+" ", time.Now())
+	// Directories omit the trailing space so syncCompletion immediately drills into the folder.
+	// Users can press Space at any @dir/ to reference the folder itself.
+	suffix := " "
+	if strings.HasSuffix(pathVal, "/") {
+		suffix = ""
+	}
+	buf.ReplaceRange(match.Start, match.End, "@"+pathVal+suffix, time.Now())
 	return ApplyResult{Handled: true}
+}
+
+func resolveBrowseDir(rootDir, dirPrefix string) (string, bool) {
+	switch {
+	case strings.HasPrefix(dirPrefix, "~/"):
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return "", false
+		}
+		return filepath.Join(home, filepath.FromSlash(strings.TrimPrefix(dirPrefix, "~/"))), true
+	case strings.HasPrefix(dirPrefix, "/"):
+		return filepath.FromSlash(dirPrefix), true
+	case rootDir == "":
+		return "", false
+	case dirPrefix == "":
+		return rootDir, true
+	default:
+		return filepath.Join(rootDir, filepath.FromSlash(dirPrefix)), true
+	}
+}
+
+func hasHiddenSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if len(seg) > 1 && seg[0] == '.' && seg != ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func fuzzyBaseScore(baseLower, queryLower string) int {
+	if baseLower == queryLower {
+		return 0
+	}
+	if strings.HasPrefix(baseLower, queryLower) {
+		return 8
+	}
+	if idx := strings.Index(baseLower, queryLower); idx >= 0 {
+		return 18 + idx
+	}
+	qi := 0
+	for i := 0; i < len(baseLower) && qi < len(queryLower); i++ {
+		if baseLower[i] == queryLower[qi] {
+			qi++
+		}
+	}
+	if qi == len(queryLower) {
+		return 120
+	}
+	return -1
 }
 
 func fuzzyFileScore(filePath, query string) int {
@@ -230,6 +468,9 @@ func fuzzyFileScore(filePath, query string) int {
 	}
 	if idx := strings.Index(base, query); idx >= 0 {
 		return 20 + idx
+	}
+	if strings.HasPrefix(lower, query) {
+		return 35
 	}
 	if idx := strings.Index(lower, query); idx >= 0 {
 		return 50 + idx

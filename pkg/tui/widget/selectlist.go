@@ -269,9 +269,13 @@ func (l *SelectList) Paint(ctx *scene.Context, r buffer.Rect) {
 		if rightColor.IsNone() {
 			rightColor = t.TextSecondary
 		}
-		if i == 0 && counter != "" && rightStr == "" {
-			rightStr = counter
-			rightColor = t.TextMuted
+		if i == 0 && counter != "" {
+			if rightStr == "" {
+				rightStr = counter
+				rightColor = t.TextMuted
+			} else {
+				rightStr = rightStr + "  " + counter
+			}
 		}
 		rightW := 0
 		if rightStr != "" {

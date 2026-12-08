@@ -543,6 +543,24 @@ func (fm *Form) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
 	return false
 }
 
+// HandlePaste inserts single-line clipboard text into the focused text/secret field
+// (essential for pasting API keys and base URLs under bracketed paste mode).
+func (fm *Form) HandlePaste(ctx *scene.Context, ev input.PasteEvent) bool {
+	if fm.Working || len(fm.Fields) == 0 || fm.Selected < 0 || fm.Selected >= len(fm.Fields) {
+		return false
+	}
+	f := fm.Fields[fm.Selected]
+	if f.buf == nil || (f.Kind != FieldText && f.Kind != FieldSecret) {
+		return false
+	}
+	clean := strings.TrimSpace(strings.NewReplacer("\r\n", "", "\n", "", "\r", "").Replace(ev.Text))
+	if clean == "" {
+		return true
+	}
+	f.buf.Insert(clean, ctx.Now)
+	return true
+}
+
 func (fm *Form) cycleEnum(f *FormField, delta int) {
 	idx := 0
 	for i, opt := range f.Options {

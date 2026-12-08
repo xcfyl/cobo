@@ -109,7 +109,10 @@ func (fd *formDialog) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
 	return fd.form.HandleKey(ctx, ev)
 }
 func (fd *formDialog) HandleMouse(_ *scene.Context, _ input.MouseEvent, _ uint32) bool { return false }
-func (fd *formDialog) OnClose(_ *scene.Context, _ bool)                                {}
+func (fd *formDialog) HandlePaste(ctx *scene.Context, ev input.PasteEvent) bool {
+	return fd.form.HandlePaste(ctx, ev)
+}
+func (fd *formDialog) OnClose(_ *scene.Context, _ bool) {}
 func (fd *formDialog) Cursor(ctx *scene.Context) render.CursorSpec                     { return fd.form.Cursor(ctx) }
 func (fd *formDialog) Paint(ctx *scene.Context, screen buffer.Rect) {
 	t := ctx.Theme

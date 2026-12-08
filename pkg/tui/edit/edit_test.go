@@ -1,6 +1,8 @@
 package edit
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -159,11 +161,77 @@ func TestSlashAndAtFileProviders(t *testing.T) {
 	if m == nil || p != fp || len(m.Items) < 2 {
 		t.Fatalf("expected >=2 @file matches, got %+v", m)
 	}
-	if m.Items[0].Label != "@pkg/tui/render/diff.go" {
-		t.Fatalf("expected basename-first @pkg/tui/render/diff.go, got %q", m.Items[0].Label)
+	if m.Items[0].Label != "diff.go" || m.Items[0].Description != "pkg/tui/render" || m.Items[0].ID != "pkg/tui/render/diff.go" {
+		t.Fatalf("expected basename label diff.go with parent dir description, got %+v", m.Items[0])
 	}
 	fp.Apply(b, m, m.Items[0], ApplyTab)
 	if got := b.Text(); got != "check @pkg/tui/render/diff.go " {
 		t.Fatalf("expected trailing space after @file apply, got %q", got)
+	}
+}
+
+func TestAtFileLiveDirectoryBrowseAndDrillDown(t *testing.T) {
+	ws := t.TempDir()
+	for _, d := range []string{"alpha/nested", "beta", ".hidden_dir"} {
+		if err := os.MkdirAll(filepath.Join(ws, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{".DS_Store", ".env", "README.md", "alpha/main.go", "alpha/.secret", "alpha/nested/deep.go"} {
+		if err := os.WriteFile(filepath.Join(ws, f), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fp := &AtFileProvider{
+		RootDir: func() string { return ws },
+		Files:   func() []string { return []string{"README.md", "alpha/main.go", "alpha/nested/deep.go"} },
+		Limit:   60,
+	}
+	b := NewBuffer()
+
+	// 1. Bare "@" hides dotfiles/dotdirs, sorts folders before files, shows clean basenames.
+	b.SetText("@")
+	m := fp.Match(b)
+	if m == nil || len(m.Items) != 3 {
+		t.Fatalf("expected 3 visible root entries (alpha/, beta/, README.md), got %+v", m)
+	}
+	if m.Items[0].Label != "alpha/" || m.Items[0].RightHint != "dir ▸" || m.Items[0].Description != "" ||
+		m.Items[1].Label != "beta/" || m.Items[2].Label != "README.md" {
+		t.Fatalf("unexpected ordering/hints: %+v", m.Items)
+	}
+
+	// 2. Applying a directory inserts "@alpha/" WITHOUT trailing space so menu immediately drills in,
+	//    and direct children omit redundant "alpha" Description!
+	fp.Apply(b, m, m.Items[0], ApplyTab)
+	if got := b.Text(); got != "@alpha/" {
+		t.Fatalf("expected @alpha/ without trailing space for drill-down, got %q", got)
+	}
+	m2 := fp.Match(b)
+	if m2 == nil || len(m2.Items) < 2 || m2.Items[0].Label != "nested/" || m2.Items[0].Description != "" ||
+		m2.Items[1].Label != "main.go" || m2.Items[1].Description != "" {
+		t.Fatalf("expected clean basename children of alpha/ with empty Description, got %+v", m2)
+	}
+
+	// 3. Explicit leading dot reveals hidden entries only.
+	b.SetText("@alpha/.")
+	m3 := fp.Match(b)
+	if m3 == nil || len(m3.Items) != 1 || m3.Items[0].Label != ".secret" || m3.Items[0].ID != "alpha/.secret" {
+		t.Fatalf("expected .secret when query starts with dot, got %+v", m3)
+	}
+	b.SetText("@.")
+	m4 := fp.Match(b)
+	if m4 == nil || len(m4.Items) < 2 {
+		t.Fatalf("expected hidden root entries on @., got %+v", m4)
+	}
+
+	// 4. Applying a file still inserts full path with trailing space.
+	b.SetText("@alpha/ma")
+	m5 := fp.Match(b)
+	if m5 == nil || m5.Items[0].Label != "main.go" || m5.Items[0].ID != "alpha/main.go" {
+		t.Fatalf("expected main.go (id alpha/main.go) match, got %+v", m5)
+	}
+	fp.Apply(b, m5, m5.Items[0], ApplyEnter)
+	if got := b.Text(); got != "@alpha/main.go " {
+		t.Fatalf("expected trailing space for file, got %q", got)
 	}
 }

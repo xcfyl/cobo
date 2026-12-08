@@ -45,7 +45,7 @@ func (r *Root) handleSubmit(ctx *scene.Context, value string) {
 			r.openModels(ctx)
 			return
 		case "/setup":
-			r.openSetup(ctx, nil)
+			r.openSetupWithArg(ctx, arg)
 			return
 		case "/mode":
 			if arg == "read-only" || arg == "workspace-write" || arg == "full-access" {
@@ -858,12 +858,132 @@ func (r *Root) openModels(ctx *scene.Context) {
 	}()
 }
 
+type providerPreset struct {
+	ID       string
+	Label    string
+	Desc     string
+	Tag      string
+	Profile  app.Profile
+	EnvVar   string
+	FocusIdx int // 6 = API Key, 3 = Model ID, 0 = Name
+}
+
+var builtinProviderPresets = []providerPreset{
+	{
+		ID: "deepseek", Label: "DeepSeek Chat (V3)", Desc: "官方 API · deepseek-chat · 128K 上下文（性价比首选）", Tag: "chat-completions",
+		Profile:  app.Profile{Name: "deepseek", Protocol: "chat-completions", URL: "https://api.deepseek.com/v1", Model: "deepseek-chat", Context: 128000, Output: 8192},
+		EnvVar:   "DEEPSEEK_API_KEY",
+		FocusIdx: 6,
+	},
+	{
+		ID: "deepseek-reasoner", Label: "DeepSeek Reasoner (R1)", Desc: "官方 API · deepseek-reasoner · 深度推理", Tag: "chat-completions",
+		Profile:  app.Profile{Name: "deepseek-reasoner", Protocol: "chat-completions", URL: "https://api.deepseek.com/v1", Model: "deepseek-reasoner", Context: 128000, Output: 8192},
+		EnvVar:   "DEEPSEEK_API_KEY",
+		FocusIdx: 6,
+	},
+	{
+		ID: "anthropic", Label: "Anthropic Claude", Desc: "官方 Messages API · claude-sonnet-4-5 · 原生缓存断点", Tag: "anthropic",
+		Profile:  app.Profile{Name: "claude", Protocol: "anthropic", URL: "https://api.anthropic.com", Model: "claude-sonnet-4-5", Context: 200000, Output: 8192},
+		EnvVar:   "ANTHROPIC_API_KEY",
+		FocusIdx: 6,
+	},
+	{
+		ID: "openai", Label: "OpenAI (Responses API)", Desc: "官方 Responses API · gpt-5 · 原生 reasoning", Tag: "responses",
+		Profile:  app.Profile{Name: "openai", Protocol: "responses", URL: "https://api.openai.com/v1", Model: "gpt-5", Context: 200000, Output: 16384},
+		EnvVar:   "OPENAI_API_KEY",
+		FocusIdx: 6,
+	},
+	{
+		ID: "gemini", Label: "Google Gemini", Desc: "OpenAI 兼容端点 · gemini-2.5-pro · 1M 上下文", Tag: "chat-completions",
+		Profile:  app.Profile{Name: "gemini", Protocol: "chat-completions", URL: "https://generativelanguage.googleapis.com/v1beta/openai", Model: "gemini-2.5-pro", Context: 1000000, Output: 8192},
+		EnvVar:   "GEMINI_API_KEY",
+		FocusIdx: 6,
+	},
+	{
+		ID: "openrouter", Label: "OpenRouter", Desc: "聚合网关 · 支持多家主流模型", Tag: "chat-completions",
+		Profile:  app.Profile{Name: "openrouter", Protocol: "chat-completions", URL: "https://openrouter.ai/api/v1", Model: "anthropic/claude-sonnet-4", Context: 200000, Output: 8192},
+		EnvVar:   "OPENROUTER_API_KEY",
+		FocusIdx: 6,
+	},
+	{
+		ID: "minimax", Label: "MiniMax", Desc: "Anthropic 兼容端点 · MiniMax-M2.5", Tag: "anthropic",
+		Profile:  app.Profile{Name: "minimax", Protocol: "anthropic", URL: "https://api.minimaxi.com/anthropic", Model: "MiniMax-M2.5", Context: 200000, Output: 8192},
+		EnvVar:   "MINIMAX_API_KEY",
+		FocusIdx: 6,
+	},
+	{
+		ID: "ollama", Label: "Ollama（本机免 Key）", Desc: "本机 OpenAI 兼容端点 · http://127.0.0.1:11434/v1", Tag: "local",
+		Profile:  app.Profile{Name: "ollama", Protocol: "chat-completions", URL: "http://127.0.0.1:11434/v1", Model: "qwen2.5-coder:14b", Context: 65536, Output: 8192},
+		FocusIdx: 3,
+	},
+	{
+		ID: "custom", Label: "自定义提供商…", Desc: "手动填写中转站 / 私有网关 / 任意兼容端点", Tag: "custom",
+		Profile:  app.Profile{Protocol: "chat-completions", Context: 128000, Output: 8192},
+		FocusIdx: 0,
+	},
+}
+
+func (r *Root) openSetupWithArg(ctx *scene.Context, arg string) {
+	q := strings.ToLower(strings.TrimSpace(arg))
+	if q != "" {
+		for i := range builtinProviderPresets {
+			pr := &builtinProviderPresets[i]
+			if pr.ID == q || strings.ToLower(pr.Profile.Name) == q || strings.Contains(strings.ToLower(pr.Label), q) {
+				r.openProviderForm(ctx, nil, pr)
+				return
+			}
+		}
+	}
+	r.openSetup(ctx, nil)
+}
+
 func (r *Root) openSetup(ctx *scene.Context, existing *app.Profile) {
-	p := app.Profile{Protocol: "anthropic", Context: 200000, Output: 8192}
+	if existing != nil {
+		r.openProviderForm(ctx, existing, nil)
+		return
+	}
+	d := newListDialog(r.alloc, "选择模型提供商 (/setup)", "选预设自动预填地址与模型，粘贴 API Key 回车即保存", 26)
+	items := make([]widget.ListItem, 0, len(builtinProviderPresets))
+	for i := range builtinProviderPresets {
+		pr := builtinProviderPresets[i]
+		items = append(items, widget.ListItem{
+			ID:          pr.ID,
+			Label:       pr.Label,
+			Description: pr.Desc,
+			Tag:         pr.Tag,
+			Data:        pr,
+		})
+	}
+	d.list.SetItems(items)
+	d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
+		pr := it.Data.(providerPreset)
+		c.PopOverlay(false)
+		r.openProviderForm(c, nil, &pr)
+	}
+	ctx.PushOverlay(d)
+}
+
+func (r *Root) openProviderForm(ctx *scene.Context, existing *app.Profile, preset *providerPreset) {
+	p := app.Profile{Protocol: "chat-completions", Context: 128000, Output: 8192}
 	title := "新增模型提供商"
+	subtitle := "留空 API Key 保留已存密钥 · 支持 Cmd+V 粘贴 · Ctrl+T 测试连通性"
+	focusIdx := 0
+	if preset != nil {
+		p = preset.Profile
+		focusIdx = preset.FocusIdx
+		if preset.ID != "custom" {
+			title = "配置 " + preset.Label
+			if preset.EnvVar != "" {
+				subtitle = "已预填参数 · 直接粘贴 API Key 按 Enter 保存（或 Ctrl+T 测通）"
+			} else {
+				subtitle = "已预填本机地址 · 确认模型 ID 后按 Ctrl+S 保存"
+			}
+		}
+	}
 	if existing != nil {
 		p = *existing
 		title = "编辑提供商 · " + CleanText(p.Name)
+		focusIdx = 0
 	}
 	fm := widget.NewForm(title, []*widget.FormField{
 		{Name: "name", Label: "名称", Kind: widget.FieldText, Value: p.Name},
@@ -874,6 +994,7 @@ func (r *Root) openSetup(ctx *scene.Context, existing *app.Profile) {
 		{Name: "output", Label: "最大输出", Kind: widget.FieldText, Value: strconv.Itoa(p.Output)},
 		{Name: "key", Label: "API Key", Kind: widget.FieldSecret, Value: ""},
 	})
+	fm.Selected = focusIdx
 	buildProfile := func(vals map[string]string) (app.Profile, string) {
 		out := p
 		out.Name = strings.TrimSpace(vals["name"])
@@ -884,14 +1005,27 @@ func (r *Root) openSetup(ctx *scene.Context, existing *app.Profile) {
 		out.Output = parsePositiveInt(vals["output"], 4096)
 		return out, strings.TrimSpace(vals["key"])
 	}
-	fm.Subtitle = "留空 API Key 保留已存密钥 · Ctrl+T 测试连通性"
+	fm.Subtitle = subtitle
 	fm.OnCancel = func(c *scene.Context) { c.PopOverlay(true) }
 	fm.OnSave = func(c *scene.Context, vals map[string]string) {
 		prof, key := buildProfile(vals)
 		fm.Working = true
 		fm.Error = ""
+		wasEmpty := existing == nil && r.defaultProfID == ""
+		curSessID := ""
+		curSessHasProf := false
+		if r.state != nil && r.state.Loaded {
+			curSessID = r.state.Snap.Session.ID
+			curSessHasProf = strings.TrimSpace(r.state.Snap.Session.ProfileID) != ""
+		}
 		go func() {
 			saved, err := r.client.SaveProfile(r.appCtx, prof, key, false)
+			if err == nil && wasEmpty {
+				_ = r.client.SetDefaultProfile(r.appCtx, saved.ID)
+			}
+			if err == nil && existing == nil && curSessID != "" && !curSessHasProf {
+				_ = r.client.SelectModel(r.appCtx, curSessID, saved.ID)
+			}
 			c.Post(func(uc *scene.Context) {
 				fm.Working = false
 				if err != nil {
@@ -899,7 +1033,15 @@ func (r *Root) openSetup(ctx *scene.Context, existing *app.Profile) {
 					return
 				}
 				uc.PopOverlay(false)
-				uc.ShowToast("已保存提供商："+CleanText(saved.Name), scene.ToastOK)
+				if existing == nil && curSessID != "" && !curSessHasProf && r.state != nil && r.state.Snap.Session.ID == curSessID {
+					r.state.Snap.Session.ProfileID = saved.ID
+					r.state.Version++
+				}
+				msg := "已保存提供商：" + CleanText(saved.Name)
+				if wasEmpty {
+					msg += "（已设为默认）"
+				}
+				uc.ShowToast(msg, scene.ToastOK)
 				go func() {
 					if resp, err := r.client.Profiles(r.appCtx); err == nil {
 						uc.Post(func(*scene.Context) {
