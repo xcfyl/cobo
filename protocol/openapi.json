@@ -662,6 +662,57 @@
           "url"
         ]
       },
+      "ReloadResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "customAgents": {
+            "type": "integer"
+          },
+          "extensions": {
+            "type": "integer"
+          },
+          "ignoredUntrusted": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "mcpServers": {
+            "type": "integer"
+          },
+          "skills": {
+            "type": "integer"
+          },
+          "triggers": {
+            "type": "integer"
+          },
+          "trusted": {
+            "type": "boolean"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "workers": {
+            "type": "integer"
+          },
+          "workspace": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "customAgents",
+          "extensions",
+          "mcpServers",
+          "skills",
+          "triggers",
+          "trusted",
+          "workers"
+        ]
+      },
       "Run": {
         "type": "object",
         "additionalProperties": false,
@@ -1165,6 +1216,146 @@
           "state"
         ]
       },
+      "Trigger": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "created": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "fireCount": {
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "lastChecked": {
+            "type": "string"
+          },
+          "lastError": {
+            "type": "string"
+          },
+          "lastFired": {
+            "type": "string"
+          },
+          "lastRunId": {
+            "type": "string"
+          },
+          "lastStatus": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "nextRun": {
+            "type": "string"
+          },
+          "preflightCmd": {
+            "type": "string"
+          },
+          "profileId": {
+            "type": "string"
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "schedule": {
+            "type": "string"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "skipCount": {
+            "type": "integer"
+          },
+          "workspace": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "enabled",
+          "fireCount",
+          "id",
+          "name",
+          "prompt",
+          "schedule",
+          "skipCount",
+          "workspace"
+        ]
+      },
+      "TriggerInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "preflightCmd": {
+            "type": "string"
+          },
+          "profileId": {
+            "type": "string"
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "schedule": {
+            "type": "string"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "workspace": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "prompt",
+          "schedule",
+          "workspace"
+        ]
+      },
+      "TriggerRunResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "output": {
+            "type": "string"
+          },
+          "runId": {
+            "type": "string"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "trigger": {
+            "$ref": "#/components/schemas/Trigger"
+          }
+        },
+        "required": [
+          "status",
+          "trigger"
+        ]
+      },
       "UndoCheckpoint": {
         "type": "object",
         "additionalProperties": false,
@@ -1298,6 +1489,16 @@
           }
         },
         "summary": "Answer a pending tool approval request"
+      }
+    },
+    "/v1/budget": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "summary": "Get current UTC daily estimated USD cost and active budget limits"
       }
     },
     "/v1/extensions": {
@@ -1516,6 +1717,23 @@
           }
         },
         "summary": "Probe provider text, streaming, and tool calling"
+      }
+    },
+    "/v1/reload": {
+      "post": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReloadResult"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Hot-reload config, skills, extensions, custom subagent roles, and idle MCP sessions"
       }
     },
     "/v1/runs/{run}/cancel": {
@@ -1943,6 +2161,97 @@
           }
         },
         "summary": "Save tool \u0026 sandbox policy"
+      }
+    },
+    "/v1/triggers": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Trigger"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "List configured scheduled triggers"
+      },
+      "post": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Trigger"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Create a scheduled trigger with optional zero-token preflight command"
+      }
+    },
+    "/v1/triggers/{id}": {
+      "delete": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Delete a scheduled trigger"
+      }
+    },
+    "/v1/triggers/{id}/run": {
+      "post": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TriggerRunResult"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Run a trigger preflight check immediately (0 LLM tokens when skipped)"
+      }
+    },
+    "/v1/triggers/{id}/toggle": {
+      "post": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Trigger"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Enable or disable a scheduled trigger"
       }
     }
   }

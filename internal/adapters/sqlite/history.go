@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 )
 
 func (s *Store) CompactionState(sessionID string) (app.Run, agent.Checkpoint, []agent.Entry, error) {
@@ -101,6 +102,10 @@ func (s *Store) CompactSession(sessionID string, r app.Run, cp agent.Checkpoint,
 }
 
 func (s *Store) ForkSession(sourceSessionID string, throughSeq int64, title string) (app.Session, error) {
+	return s.ForkSessionWithMeta(sourceSessionID, throughSeq, title, "", "", "")
+}
+
+func (s *Store) ForkSessionWithMeta(sourceSessionID string, throughSeq int64, title, workspace, wtRepo, wtBranch string) (app.Session, error) {
 	var forked app.Session
 	err := s.tx(func(tx *sql.Tx) error {
 		source, err := readSession(tx.QueryRow("SELECT "+sessionColumns+" FROM sessions WHERE id=?", sourceSessionID))
@@ -147,10 +152,14 @@ func (s *Store) ForkSession(sourceSessionID string, throughSeq int64, title stri
 				title = title[:200]
 			}
 		}
+		targetWS := source.Workspace
+		if strings.TrimSpace(workspace) != "" {
+			targetWS = strings.TrimSpace(workspace)
+		}
 		newID := agent.ID()
 		if _, err := tx.Exec(
-			"INSERT INTO sessions(id,title,workspace,profile,mode,archived,parent_id,fork_seq,worktree_repo,worktree_branch) VALUES(?,?,?,?,?,0,?,?,'','')",
-			newID, title, source.Workspace, source.ProfileID, source.Mode, source.ID, effectiveThrough,
+			"INSERT INTO sessions(id,title,workspace,profile,mode,archived,parent_id,fork_seq,worktree_repo,worktree_branch) VALUES(?,?,?,?,?,0,?,?,?,?)",
+			newID, title, targetWS, source.ProfileID, source.Mode, source.ID, effectiveThrough, strings.TrimSpace(wtRepo), strings.TrimSpace(wtBranch),
 		); err != nil {
 			return err
 		}

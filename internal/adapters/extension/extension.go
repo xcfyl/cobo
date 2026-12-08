@@ -75,6 +75,7 @@ type HooksSpec struct {
 	Stop             *HookSpec `json:"stop,omitempty"`
 	UserPromptSubmit *HookSpec `json:"userPromptSubmit,omitempty"`
 	SessionStart     *HookSpec `json:"sessionStart,omitempty"`
+	ContextTransform *HookSpec `json:"contextTransform,omitempty"`
 }
 
 type Manifest struct {
@@ -201,6 +202,15 @@ type SessionStartEvent struct {
 	Workspace string `json:"workspace"`
 }
 
+type ContextTransformEvent struct {
+	Event        string          `json:"event"`
+	SessionID    string          `json:"sessionId"`
+	RunID        string          `json:"runId"`
+	Workspace    string          `json:"workspace"`
+	Instructions string          `json:"instructions"`
+	Messages     []agent.Message `json:"messages"`
+}
+
 type Hooks struct {
 	workspace        string
 	env              []string
@@ -211,6 +221,7 @@ type Hooks struct {
 	stop             []boundHook
 	userPromptSubmit []boundHook
 	sessionStart     []boundHook
+	contextTransform []boundHook
 }
 
 type Bundle struct {
@@ -346,6 +357,9 @@ func LoadWithOptions(workspace, homeDir string, env []string, trustProject bool)
 		if m.Hooks.SessionStart != nil && strings.TrimSpace(m.Hooks.SessionStart.Command) != "" {
 			info.Hooks = append(info.Hooks, "sessionStart")
 		}
+		if m.Hooks.ContextTransform != nil && strings.TrimSpace(m.Hooks.ContextTransform.Command) != "" {
+			info.Hooks = append(info.Hooks, "contextTransform")
+		}
 		for _, ts := range m.Tools {
 			if strings.TrimSpace(ts.Name) == "" || strings.TrimSpace(ts.Command) == "" {
 				continue
@@ -377,6 +391,9 @@ func LoadWithOptions(workspace, homeDir string, env []string, trustProject bool)
 			}
 			if m.Hooks.SessionStart != nil && strings.TrimSpace(m.Hooks.SessionStart.Command) != "" {
 				bundle.Hooks.sessionStart = append(bundle.Hooks.sessionStart, makeBoundHook(m.Name, ext.dir, *m.Hooks.SessionStart))
+			}
+			if m.Hooks.ContextTransform != nil && strings.TrimSpace(m.Hooks.ContextTransform.Command) != "" {
+				bundle.Hooks.contextTransform = append(bundle.Hooks.contextTransform, makeBoundHook(m.Name, ext.dir, *m.Hooks.ContextTransform))
 			}
 		}
 		bundle.Info = append(bundle.Info, info)
@@ -539,7 +556,8 @@ func (h *Hooks) HasAny() bool {
 		return false
 	}
 	return len(h.beforeCall) > 0 || len(h.afterCall) > 0 || len(h.compaction) > 0 ||
-		len(h.runFinish) > 0 || len(h.stop) > 0 || len(h.userPromptSubmit) > 0 || len(h.sessionStart) > 0
+		len(h.runFinish) > 0 || len(h.stop) > 0 || len(h.userPromptSubmit) > 0 ||
+		len(h.sessionStart) > 0 || len(h.contextTransform) > 0
 }
 
 func (h *Hooks) BeforeToolCall(ctx context.Context, ev BeforeToolCallEvent) (agent.Decision, error) {
@@ -732,6 +750,63 @@ func (h *Hooks) SessionStart(ctx context.Context, ev SessionStartEvent) {
 		ev.Workspace = h.workspace
 	}
 	h.fireNotification(ctx, h.sessionStart, "session_start", ev)
+}
+
+// ContextTransform runs pi-style non-destructive contextTransform hooks in sequence
+// before each model request. Each hook receives {"instructions","messages",...} and
+// may return JSON with optional "instructions", "appendInstructions", and/or "messages".
+// Invalid output or subprocess failure logs a warning and fails open so the run continues.
+func (h *Hooks) ContextTransform(ctx context.Context, ev ContextTransformEvent) (string, []agent.Message) {
+	curInst := ev.Instructions
+	curMsgs := ev.Messages
+	if h == nil || len(h.contextTransform) == 0 {
+		return curInst, curMsgs
+	}
+	ev.Event = "context_transform"
+	if ev.Workspace == "" {
+		ev.Workspace = h.workspace
+	}
+	for _, hook := range h.contextTransform {
+		ev.Instructions = curInst
+		ev.Messages = curMsgs
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			continue
+		}
+		timeout := time.Duration(hook.spec.TimeoutSec) * time.Second
+		if timeout <= 0 {
+			timeout = 10 * time.Second
+		}
+		out, errOut, runErr := runSubprocess(ctx, h.workspace, hook.extDir, h.env, hook.spec.Command, hook.spec.Args, raw, timeout,
+			"COBO_EXTENSION_NAME="+hook.extName, "COBO_HOOK_EVENT=context_transform")
+		if runErr != nil {
+			slog.Warn("extension contextTransform hook failed", "extension", hook.extName, "stderr", strings.TrimSpace(errOut), "error", runErr)
+			continue
+		}
+		trimmed := strings.TrimSpace(out)
+		if !strings.HasPrefix(trimmed, "{") {
+			continue
+		}
+		var resp struct {
+			Instructions       *string         `json:"instructions"`
+			AppendInstructions string          `json:"appendInstructions"`
+			Messages           []agent.Message `json:"messages"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &resp); err != nil {
+			slog.Warn("invalid contextTransform hook JSON", "extension", hook.extName, "error", err)
+			continue
+		}
+		if resp.Instructions != nil && strings.TrimSpace(*resp.Instructions) != "" {
+			curInst = *resp.Instructions
+		}
+		if extra := strings.TrimSpace(resp.AppendInstructions); extra != "" {
+			curInst += "\n\n" + extra
+		}
+		if resp.Messages != nil {
+			curMsgs = resp.Messages
+		}
+	}
+	return curInst, curMsgs
 }
 
 func (h *Hooks) OnCompaction(ctx context.Context, ev CompactionEvent) {

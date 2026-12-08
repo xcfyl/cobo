@@ -283,6 +283,27 @@ func (t subagentTool) Run(ctx context.Context, inv agent.Invocation) (agent.Resu
 		}
 		profile = resolved
 	}
+	eff := t.wsCfg.Resolved.Effective
+	// Per-role reasoningEffort precedence: custom agent frontmatter > config.roleReasoning > profile > global config.
+	roleEffort := ""
+	if isCustom && strings.TrimSpace(customDef.ReasoningEffort) != "" {
+		roleEffort = strings.ToLower(strings.TrimSpace(customDef.ReasoningEffort))
+	} else if len(eff.RoleReasoning) > 0 {
+		if v := strings.ToLower(strings.TrimSpace(eff.RoleReasoning[strings.ToLower(args.Role)])); v != "" {
+			roleEffort = v
+		}
+	}
+	if roleEffort != "" {
+		switch roleEffort {
+		case "off", "low", "medium", "high", "max":
+			profile.ReasoningEffort = roleEffort
+			if roleEffort == "off" {
+				profile.ThinkingBudget = 0
+			}
+		}
+	} else if profile.ReasoningEffort == "" && eff.ReasoningEffort != "" {
+		profile.ReasoningEffort = eff.ReasoningEffort
+	}
 	mode := t.mode
 	if roleReadOnly {
 		mode = "read-only"
@@ -322,7 +343,6 @@ func (t subagentTool) Run(ctx context.Context, inv agent.Invocation) (agent.Resu
 	if err := t.s.records.StartSubagent(t.job.Run, status, task, cfg); err != nil {
 		return agent.Result{Status: agent.Failed}, err
 	}
-	eff := t.wsCfg.Resolved.Effective
 	buildOpts := BuildOptions{
 		RunID:             t.job.ID,
 		MCPServers:        t.mcpServers,
@@ -336,6 +356,8 @@ func (t subagentTool) Run(ctx context.Context, inv agent.Invocation) (agent.Resu
 		IncludeUserSkills: t.wsCfg.HomeDir != "",
 		MemoryEnabled:     false,
 		RequireReadBefore: true,
+		DeferBuiltinTools: eff.DeferBuiltinTools == nil || *eff.DeferBuiltinTools,
+		LSP:               eff.LSP,
 	}
 	if t.wsCfg.HomeDir != "" {
 		buildOpts.SpillDir = filepath.Join(t.wsCfg.HomeDir, "tmp", "outputs", t.job.ID+"_"+status.ID)
@@ -524,6 +546,25 @@ func (s *Service) executeSubagent(ctx context.Context, workspace string, child S
 			return res, nil
 		}
 	}
+	wsEff := s.workspaceConfig(workspace).Resolved.Effective
+	doomThreshold := 3
+	if wsEff.DoomLoopThreshold != nil {
+		doomThreshold = *wsEff.DoomLoopThreshold
+	}
+	var transformFn agent.ContextTransform
+	if env.Hooks != nil {
+		transformFn = func(tctx context.Context, instructions string, messages []agent.Message) (string, []agent.Message, error) {
+			ni, nm := env.Hooks.ContextTransform(tctx, child.Parent.SessionID, child.Parent.ID, instructions, messages)
+			return ni, nm, nil
+		}
+	}
+	pendingSubCost := func() float64 {
+		usageMu.Lock()
+		u := totalUsage
+		usageMu.Unlock()
+		cost, _, _ := model.EstimateCost(profile.Model, u, wsEff.Pricing)
+		return cost
+	}
 	loop := &agent.Loop{
 		Model:    subModel,
 		Tools:    subToolset,
@@ -563,15 +604,18 @@ func (s *Service) executeSubagent(ctx context.Context, workspace string, child S
 			}
 			return dec, nil
 		},
-		After: afterFn,
+		After:            afterFn,
+		TransformContext: transformFn,
+		CheckBudget:      s.budgetChecker(child.Parent.ID, wsEff, pendingSubCost),
 		Config: agent.Config{
-			Instructions:     rolePrompt + "\n\n" + env.Instructions,
-			OutputSpillDir:   opts.SpillDir,
-			MaxContinuations: 1,
-			Window:           profile.Context,
-			Output:           profile.Output,
-			MaxTurns:         maxTurns,
-			FinalSummary:     true,
+			Instructions:      rolePrompt + "\n\n" + env.Instructions,
+			OutputSpillDir:    opts.SpillDir,
+			MaxContinuations:  1,
+			Window:            profile.Context,
+			Output:            profile.Output,
+			MaxTurns:          maxTurns,
+			DoomLoopThreshold: doomThreshold,
+			FinalSummary:      true,
 		},
 	}
 

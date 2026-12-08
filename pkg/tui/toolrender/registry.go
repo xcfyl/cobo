@@ -68,7 +68,8 @@ func NewDefaultRegistry() *Registry {
 	r.Register("ask_user", simpleRenderer{CatOther, "向用户提问", "请回答问题"})
 	r.Register("memory", simpleRenderer{CatOther, "读写本地记忆", "确认修改记忆"})
 	r.Register("session_search", simpleRenderer{CatSearch, "检索历史会话", "确认检索历史会话"})
-	r.Register("search_tools", simpleRenderer{CatSearch, "按需检索 MCP 工具", "确认检索工具"})
+	r.Register("search_tools", simpleRenderer{CatSearch, "按需激活工具", "确认激活工具"})
+	r.Register("lsp", simpleRenderer{CatSearch, "LSP 代码分析", "确认执行 LSP 查询"})
 	return r
 }
 

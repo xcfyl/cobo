@@ -186,6 +186,7 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 	}
 	state.History = completeHistory(state.History, state.Open)
 
+	deferBuiltins := eff.DeferBuiltinTools == nil || *eff.DeferBuiltinTools
 	buildOpts := BuildOptions{
 		RunID:               j.ID,
 		MCPServers:          mcpServers,
@@ -206,6 +207,8 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 		IncludeUserSkills:   wsCfg.HomeDir != "",
 		RequireReadBefore:   true,
 		PreReadPaths:        collectReadPaths(state.History),
+		DeferBuiltinTools:   deferBuiltins,
+		LSP:                 eff.LSP,
 	}
 	if eff.Web != nil {
 		buildOpts.WebSearch = eff.Web.Search
@@ -235,10 +238,10 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 			customAgents: customAgents,
 		})
 		if !slices.Contains(policy.Disabled, "send_subagent_message") {
-			extraTools = append(extraTools, subagentMessageTool{s: s, sessionID: j.SessionID})
+			extraTools = append(extraTools, maybeDeferTool(subagentMessageTool{s: s, sessionID: j.SessionID}, deferBuiltins))
 		}
 		if !slices.Contains(policy.Disabled, "wait_subagent") {
-			extraTools = append(extraTools, waitSubagentTool{s: s, sessionID: j.SessionID})
+			extraTools = append(extraTools, maybeDeferTool(waitSubagentTool{s: s, sessionID: j.SessionID}, deferBuiltins))
 		}
 	}
 	if !slices.Contains(policy.Disabled, "todo") {
@@ -248,10 +251,21 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 		extraTools = append(extraTools, askUserTool{})
 	}
 	if !slices.Contains(policy.Disabled, "session_search") {
-		extraTools = append(extraTools, sessionSearchTool{s: s, workspace: j.Workspace})
+		extraTools = append(extraTools, maybeDeferTool(sessionSearchTool{s: s, workspace: j.Workspace}, deferBuiltins))
 	}
 	if err := env.Tools.Add(extraTools...); err != nil {
 		return agent.Outcome{}, env.Hooks, err
+	}
+	if deferBuiltins {
+		var extraDef []string
+		for _, t := range extraTools {
+			if sp := t.Spec(); sp.Deferred {
+				extraDef = append(extraDef, sp.Name)
+			}
+		}
+		if len(extraDef) > 0 {
+			env.Instructions += "\n- Deferred session tools (call search_tools to activate): " + strings.Join(extraDef, ", ")
+		}
 	}
 
 	if !resumed {
@@ -295,6 +309,10 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 	if eff.MaxParallel != nil && *eff.MaxParallel > 0 {
 		maxParallel = *eff.MaxParallel
 	}
+	doomThreshold := 3
+	if eff.DoomLoopThreshold != nil {
+		doomThreshold = *eff.DoomLoopThreshold
+	}
 
 	rec := &journal{
 		s:         s,
@@ -308,6 +326,7 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 	}
 	var afterFn agent.AfterToolCall
 	var stopFn agent.StopHook
+	var transformFn agent.ContextTransform
 	if env.Hooks != nil {
 		afterFn = func(actx context.Context, c agent.Call, res agent.Result) (agent.Result, error) {
 			extra := env.Hooks.AfterToolCall(actx, j.SessionID, j.ID, c, res)
@@ -323,27 +342,34 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 		stopFn = func(sctx context.Context, st agent.State, rep agent.Reply) (string, error) {
 			return env.Hooks.Stop(sctx, j.SessionID, j.ID, st.Turns, rep.Text), nil
 		}
+		transformFn = func(tctx context.Context, instructions string, messages []agent.Message) (string, []agent.Message, error) {
+			ni, nm := env.Hooks.ContextTransform(tctx, j.SessionID, j.ID, instructions, messages)
+			return ni, nm, nil
+		}
 	}
 
 	runCtx := provider.WithSessionCacheKey(ctx, j.SessionID)
 	loop := &agent.Loop{
-		Model:    m,
-		Tools:    env.Tools,
-		Recorder: rec,
-		Observe:  rec.observe,
-		Before:   s.beforeHook(j.SessionID, j.ID, mode, policy, env.Hooks),
-		After:    afterFn,
-		OnStop:   stopFn,
+		Model:            m,
+		Tools:            env.Tools,
+		Recorder:         rec,
+		Observe:          rec.observe,
+		Before:           s.beforeHook(j.SessionID, j.ID, mode, policy, env.Hooks),
+		After:            afterFn,
+		OnStop:           stopFn,
+		TransformContext: transformFn,
+		CheckBudget:      s.budgetChecker(j.ID, eff, nil),
 		Config: agent.Config{
-			Instructions:     env.Instructions,
-			CompactModel:     compactModel,
-			OutputSpillDir:   spillDir,
-			InitialRatio:     initRatio,
-			MaxContinuations: 2,
-			Window:           profile.Context,
-			Output:           profile.Output,
-			MaxTurns:         maxTurns,
-			MaxParallel:      maxParallel,
+			Instructions:      env.Instructions,
+			CompactModel:      compactModel,
+			OutputSpillDir:    spillDir,
+			InitialRatio:      initRatio,
+			MaxContinuations:  2,
+			Window:            profile.Context,
+			Output:            profile.Output,
+			MaxTurns:          maxTurns,
+			MaxParallel:       maxParallel,
+			DoomLoopThreshold: doomThreshold,
 			DynamicContext: func() string {
 				todos, tErr := s.runs.Todos(j.SessionID)
 				if tErr != nil || len(todos) == 0 {
@@ -355,6 +381,25 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 	}
 	outcome, runErr := loop.Run(runCtx, state)
 	return outcome, env.Hooks, runErr
+}
+
+type deferredRunTool struct {
+	inner agent.Tool
+	spec  agent.Spec
+}
+
+func (d deferredRunTool) Spec() agent.Spec { return d.spec }
+func (d deferredRunTool) Run(ctx context.Context, inv agent.Invocation) (agent.Result, error) {
+	return d.inner.Run(ctx, inv)
+}
+
+func maybeDeferTool(t agent.Tool, enabled bool) agent.Tool {
+	if !enabled {
+		return t
+	}
+	sp := t.Spec()
+	sp.Deferred = true
+	return deferredRunTool{inner: t, spec: sp}
 }
 
 func completeHistory(entries []agent.Entry, open []agent.CallState) []agent.Entry {

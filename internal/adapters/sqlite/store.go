@@ -202,8 +202,13 @@ func Open(path string) (*Store, error) {
 			}
 			fallthrough
 		case 9:
-			return migrateM65(tx)
+			if err := migrateM65(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case 10:
+			return migrateS3(tx)
+		case 11:
 			return nil
 		default:
 			return fmt.Errorf("unsupported database version %d", version)

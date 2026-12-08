@@ -25,7 +25,7 @@ var BuiltinCommands = []edit.SlashCommand{
 	{Name: "/policy", Description: "配置禁用工具、审批规则与沙箱网络"},
 	{Name: "/undo", Description: "回滚最近一轮或指定 Run 的文件改动"},
 	{Name: "/attach", Description: "附带本地图片/截图进入上下文（/attach 路径）"},
-	{Name: "/fork", Description: "从当前或指定消息序号分叉新会话（/fork [seq]）"},
+	{Name: "/fork", Description: "分叉对话或对话+独立 Worktree（/fork [seq] [--worktree]）"},
 	{Name: "/steer", Description: "运行中立即转向，跳过本轮剩余工具调用（/steer 指令）", Hint: "Tab"},
 	{Name: "/worktree", Description: "合并或清理当前 Git Worktree（/worktree merge|cleanup）"},
 	{Name: "/compact", Description: "手动压缩当前会话上下文（/compact [保留重点]）"},
@@ -39,6 +39,8 @@ var BuiltinCommands = []edit.SlashCommand{
 	{Name: "/mcp", Description: "管理多 MCP 服务与健康状态"},
 	{Name: "/extensions", Description: "查看已加载的本地扩展与自定义命令"},
 	{Name: "/config", Description: "查看分层生效配置与 ~/.cobo/config.json 路径"},
+	{Name: "/reload", Description: "热重载配置、Skills、扩展、自定义角色与空闲 MCP 连接"},
+	{Name: "/triggers", Description: "查看、启停或立即执行零 token 预检定时触发器"},
 	{Name: "/trust", Description: "查看或信任当前仓库的 .cobo/ 配置与扩展"},
 	// Native Go TUI ergonomic utilities:
 	{Name: "/copy", Description: "复制最新 AI 回复或代码块（/copy [code [N]]）", Hint: "Ctrl+X y"},

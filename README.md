@@ -36,9 +36,14 @@ make build
 cobo exec --workspace . --auto-approve --trust "修复测试并总结改动"
 cobo exec --output-schema ./schema.json --max-budget-usd 0.50 --image ./bug.png --json "分析截图并输出 JSON"
 cobo run --session last "继续补充边界测试"
+cobo reload --workspace .
+cobo trigger add --name watch-ci --schedule '*/10 * * * *' --preflight 'git status -s' --prompt '检查变更：{{output}}'
+cobo trigger run <trigger-id>
 ```
 
 在 `--auto-approve` 无头模式下遇到 `ask_user` 澄清提问时，CLI 不会盲目批准，而是返回非交互提示让 Agent 基于合理假设继续执行并显式说明假设。
+
+内置通用运行时护栏与高级能力（provider 无关）：死循环检测（`doomLoopThreshold`，默认 3）、服务端单次/每日费用硬上限（`maxRunCostUSD` / `maxDailyCostUSD`）、低频内置工具延迟加载（`deferBuiltinTools` + `search_tools`）、按子 Agent 角色覆写推理深度（`roleReasoning`，默认 `explore: "off"`，支持自定义 Agent frontmatter）、按需拉起的纯 Go `lsp` 工具（`diagnostics`/`definition`/`references`）、非破坏性 `contextTransform` 扩展钩子与 `/reload` 热重载、零 token 本地预检的 Trigger/Cron，以及双模式 `/fork [seq] [--worktree]`。
 
 ## 统一配置系统（`~/.cobo/`）
 

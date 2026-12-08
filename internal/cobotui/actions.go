@@ -117,6 +117,12 @@ func (r *Root) handleSubmit(ctx *scene.Context, value string) {
 		case "/config":
 			r.openConfig(ctx)
 			return
+		case "/reload":
+			r.execReload(ctx)
+			return
+		case "/triggers":
+			r.openTriggers(ctx, arg)
+			return
 		case "/trust":
 			r.openTrust(ctx, arg)
 			return
@@ -336,25 +342,181 @@ func (r *Root) execFork(ctx *scene.Context, arg string) {
 	if r.state == nil || !r.state.Loaded {
 		return
 	}
-	var seq int64
-	if arg != "" {
-		n, err := strconv.ParseInt(arg, 10, 64)
-		if err != nil || n < 0 {
-			ctx.ShowToast("用法：/fork [消息序号]", scene.ToastWarn)
-			return
+	trimmed := strings.TrimSpace(arg)
+	if trimmed == "" {
+		d := newListDialog(r.alloc, "分叉会话 (/fork)", "选择纯对话分叉或同时隔离 Git Worktree · Enter 确认", 18)
+		d.list.SetItems([]widget.ListItem{
+			{ID: "conv", Label: "仅分叉对话", Description: "共享当前工作区目录，立即开启新对话分支", Tag: "/fork"},
+			{ID: "wt", Label: "分叉对话 + 独立 Git Worktree", Description: "同时创建隔离分支与工作树，文件改动互不污染", Tag: "--worktree"},
+		})
+		d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
+			c.PopOverlay(false)
+			r.runFork(c, 0, it.ID == "wt", "")
 		}
-		seq = n
+		ctx.PushOverlay(d)
+		return
+	}
+	var seq int64
+	worktree := false
+	branch := ""
+	fields := strings.Fields(trimmed)
+	for i := 0; i < len(fields); i++ {
+		f := fields[i]
+		switch {
+		case f == "--worktree" || f == "-w" || f == "worktree":
+			worktree = true
+		case f == "--branch" || f == "-b":
+			if i+1 >= len(fields) {
+				ctx.ShowToast("用法：/fork [消息序号] [--worktree] [--branch 名称]", scene.ToastWarn)
+				return
+			}
+			i++
+			branch = fields[i]
+			worktree = true
+		case strings.HasPrefix(f, "--branch="):
+			branch = strings.TrimPrefix(f, "--branch=")
+			worktree = true
+		default:
+			n, err := strconv.ParseInt(f, 10, 64)
+			if err != nil || n < 0 {
+				ctx.ShowToast("用法：/fork [消息序号] [--worktree] [--branch 名称]", scene.ToastWarn)
+				return
+			}
+			seq = n
+		}
+	}
+	r.runFork(ctx, seq, worktree, branch)
+}
+
+func (r *Root) runFork(ctx *scene.Context, seq int64, worktree bool, branch string) {
+	if r.state == nil || !r.state.Loaded || r.client == nil {
+		return
 	}
 	sid := r.state.Snap.Session.ID
+	if worktree {
+		ctx.ShowToast("正在创建独立 Worktree 并分叉会话…", scene.ToastInfo)
+	}
 	go func() {
-		forked, err := r.client.ForkSession(r.appCtx, sid, seq, "")
+		forked, err := r.client.ForkSessionWithOptions(r.appCtx, sid, seq, "", worktree, branch)
 		ctx.Post(func(c *scene.Context) {
 			if err != nil {
 				c.ShowToast("分叉失败："+err.Error(), scene.ToastError)
 				return
 			}
-			c.ShowToast("已分叉新会话："+CleanText(forked.Title), scene.ToastOK)
+			if forked.WorktreeBranch != "" {
+				c.ShowToast("已分叉到 Worktree："+CleanText(forked.WorktreeBranch), scene.ToastOK)
+			} else {
+				c.ShowToast("已分叉新会话："+CleanText(forked.Title), scene.ToastOK)
+			}
 			r.attachSession(c, forked.ID)
+		})
+	}()
+}
+
+func (r *Root) execReload(ctx *scene.Context) {
+	if r.client == nil {
+		ctx.ShowToast("离线模式无法热重载", scene.ToastWarn)
+		return
+	}
+	ws, sid := "", ""
+	if r.state != nil && r.state.Loaded {
+		ws = r.state.Snap.Session.Workspace
+		sid = r.state.Snap.Session.ID
+	}
+	ctx.ShowToast("正在热重载配置、Skills、扩展与角色…", scene.ToastInfo)
+	go func() {
+		res, err := r.client.Reload(r.appCtx, ws, sid)
+		ctx.Post(func(c *scene.Context) {
+			if err != nil {
+				c.ShowToast("热重载失败："+err.Error(), scene.ToastError)
+				return
+			}
+			go r.refreshSessionMeta(r.appCtx, c, sid, ws)
+			msg := fmt.Sprintf("已热重载：%d skills · %d ext · %d roles · %d MCP", res.Skills, res.Extensions, res.CustomAgents, res.MCPServers)
+			c.ShowToast(msg, scene.ToastOK)
+		})
+	}()
+}
+
+func (r *Root) openTriggers(ctx *scene.Context, arg string) {
+	if r.client == nil {
+		ctx.ShowToast("离线模式无法管理触发器", scene.ToastWarn)
+		return
+	}
+	fields := strings.Fields(strings.TrimSpace(arg))
+	if len(fields) >= 2 && fields[0] == "run" {
+		id := fields[1]
+		ctx.ShowToast("正在执行零 token 预检…", scene.ToastInfo)
+		go func() {
+			res, err := r.client.RunTriggerNow(r.appCtx, id)
+			ctx.Post(func(c *scene.Context) {
+				if err != nil {
+					c.ShowToast("执行失败："+err.Error(), scene.ToastError)
+					return
+				}
+				switch res.Status {
+				case "skipped":
+					c.ShowToast("预检无变化，已跳过（0 token）", scene.ToastInfo)
+				case "fired":
+					c.ShowToast("预检命中，已启动 Run "+res.RunID, scene.ToastOK)
+				case "budget_blocked":
+					c.ShowToast("已达每日费用上限，跳过触发", scene.ToastWarn)
+				default:
+					c.ShowToast("预检异常："+CleanText(res.Error), scene.ToastError)
+				}
+			})
+		}()
+		return
+	}
+	go func() {
+		items, err := r.client.Triggers(r.appCtx)
+		ctx.Post(func(c *scene.Context) {
+			if err != nil {
+				c.ShowToast("读取触发器失败："+err.Error(), scene.ToastError)
+				return
+			}
+			d := newListDialog(r.alloc, "定时触发器 (/triggers)", "Enter 立即执行零 token 预检 · 用 `cobo trigger add` 新建 · Esc 关闭", 26)
+			if len(items) == 0 {
+				d.list.SetItems([]widget.ListItem{{
+					ID:          "empty",
+					Label:       "暂无定时触发器",
+					Description: "示例：cobo trigger add --name ci --schedule '*/10 * * * *' --preflight 'git status -s' --prompt '检查变更'",
+					Tag:         "0 token preflight",
+				}})
+				c.PushOverlay(d)
+				return
+			}
+			rows := make([]widget.ListItem, 0, len(items))
+			for _, tr := range items {
+				dot := "● "
+				if !tr.Enabled {
+					dot = "○ "
+				}
+				desc := fmt.Sprintf("%s · fired %d / skipped %d", tr.Schedule, tr.FireCount, tr.SkipCount)
+				if tr.LastStatus != "" {
+					desc += " · last: " + tr.LastStatus
+				}
+				if tr.PreflightCmd != "" {
+					desc += " · preflight: " + singleLineSnippet(CleanText(tr.PreflightCmd), 32)
+				}
+				rows = append(rows, widget.ListItem{
+					ID:          tr.ID,
+					Label:       dot + CleanText(tr.Name),
+					Description: desc,
+					Tag:         tr.ID,
+					Data:        tr,
+				})
+			}
+			d.list.SetItems(rows)
+			d.list.OnConfirm = func(cc *scene.Context, _ int, it widget.ListItem) {
+				tr, ok := it.Data.(app.Trigger)
+				if !ok {
+					return
+				}
+				cc.PopOverlay(false)
+				r.openTriggers(cc, "run "+tr.ID)
+			}
+			c.PushOverlay(d)
 		})
 	}()
 }
@@ -519,6 +681,9 @@ func (r *Root) openPalette(ctx *scene.Context) {
 		{ID: "todos", Name: "展开/折叠任务清单", Description: "在输入框上方就地切换 Todo 清单", Shortcut: "Ctrl+X u", Run: r.toggleTodosInline},
 		{ID: "withdraw", Name: "撤回排队消息", Description: "撤回最近一条未消费追问/转向并放回草稿", Shortcut: "Ctrl+X w", Run: r.withdrawLatestQueuedInput},
 		{ID: "trust", Name: "工作区信任设置 (/trust)", Description: "查看或信任 .cobo/ 配置、MCP 与扩展", Shortcut: "/trust", Run: func(c *scene.Context) { r.openTrust(c, "") }},
+		{ID: "reload", Name: "热重载运行时 (/reload)", Description: "重读配置、Skills、扩展、自定义角色与空闲 MCP", Shortcut: "/reload", Run: r.execReload},
+		{ID: "triggers", Name: "定时触发器 (/triggers)", Description: "管理与手动预检零 token Cron 触发器", Shortcut: "/triggers", Run: func(c *scene.Context) { r.openTriggers(c, "") }},
+		{ID: "fork", Name: "分叉会话 (/fork)", Description: "仅分叉对话或同时创建独立 Git Worktree", Shortcut: "/fork", Run: func(c *scene.Context) { r.execFork(c, "") }},
 		{ID: "diff", Name: "工作区 Git Diff (/diff)", Description: "双栏 Split / 统一 Unified 视图", Shortcut: "Ctrl+D", Run: func(c *scene.Context) { r.openDiff(c, "") }},
 		{ID: "agents", Name: "子 Agent (/agents)", Description: "查看状态、实时钻取与发送消息", Shortcut: "Ctrl+X a", Run: func(c *scene.Context) { r.openSubagents(c, "") }},
 		{ID: "logs", Name: "工具输出日志 (/logs)", Description: "懒加载完整 stdout/stderr", Shortcut: "Ctrl+L", Run: r.openLogs},

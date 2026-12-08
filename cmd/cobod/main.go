@@ -93,13 +93,6 @@ func run() error {
 		SkillsDir: filepath.Join(dir, "skills"),
 		MCPPool:   mcpPool,
 	})
-	storage.SetPricingProvider(func() map[string]config.Price {
-		cfg, ok, cfgErr := config.ReadFile(config.GlobalPath(dir))
-		if cfgErr != nil || !ok {
-			return nil
-		}
-		return cfg.Pricing
-	})
 	service.SetHomeDir(dir)
 	effectiveWorkers := config.DefaultWorkers
 	if resolved, cfgErr := config.Load(config.LoadOptions{HomeDir: dir}); cfgErr == nil && resolved.Effective.Workers != nil {
@@ -128,6 +121,8 @@ func run() error {
 	}
 	done := make(chan struct{})
 	go func() { defer close(done); service.Worker(ctx) }()
+	schedDone := make(chan struct{})
+	go func() { defer close(schedDone); service.RunTriggerScheduler(ctx) }()
 	failure := make(chan error, 1)
 	go func() { failure <- httpServer.Serve(listener) }()
 	slog.Info("Cobo backend ready", "address", listener.Addr().String())
@@ -143,6 +138,10 @@ func run() error {
 	case <-done:
 	case <-shutdown.Done():
 		return errors.New("worker did not stop before the shutdown deadline")
+	}
+	select {
+	case <-schedDone:
+	case <-shutdown.Done():
 	}
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil

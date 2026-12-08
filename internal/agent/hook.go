@@ -77,3 +77,12 @@ type AfterToolCall func(context.Context, Call, Result) (Result, error)
 // StopHook runs when the model finishes a turn with no tool calls. Returning a
 // non-empty continuation prompt appends a user follow-up and continues the loop.
 type StopHook func(context.Context, State, Reply) (string, error)
+
+// ContextTransform inspects or rewrites the effective instructions and message
+// list immediately before a model request without mutating persisted history.
+type ContextTransform func(ctx context.Context, instructions string, messages []Message) (string, []Message, error)
+
+// BudgetChecker runs before each model turn to enforce external run/daily cost
+// caps. Returning a non-nil error (typically wrapping ErrCostLimit) aborts the
+// run before issuing another provider request.
+type BudgetChecker func(ctx context.Context) error

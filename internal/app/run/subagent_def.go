@@ -20,6 +20,7 @@ type CustomAgentDef struct {
 	Tools           []string `yaml:"tools,omitempty"`
 	DisallowedTools []string `yaml:"disallowedTools,omitempty"`
 	Model           string   `yaml:"model,omitempty"`
+	ReasoningEffort string   `yaml:"reasoningEffort,omitempty"`
 	MaxTurns        int      `yaml:"maxTurns,omitempty"`
 	Prompt          string   `yaml:"-"`
 	Source          string   `yaml:"-"`

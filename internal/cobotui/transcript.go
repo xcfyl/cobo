@@ -1084,7 +1084,7 @@ func toolVerbTag(name string) string {
 	switch name {
 	case "shell", "start_terminal":
 		return "exec"
-	case "glob", "web_search", "session_search", "search_tools":
+	case "glob", "web_search", "session_search", "search_tools", "lsp":
 		return "find"
 	case "web_fetch":
 		return "fetch"

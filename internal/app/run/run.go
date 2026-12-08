@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app/model"
@@ -219,6 +221,7 @@ type LifecycleHooks interface {
 	Stop(ctx context.Context, sessionID, runID string, turns int, replyText string) string
 	UserPromptSubmit(ctx context.Context, sessionID, runID, prompt string)
 	SessionStart(ctx context.Context, sessionID, runID string)
+	ContextTransform(ctx context.Context, sessionID, runID, instructions string, messages []agent.Message) (string, []agent.Message)
 }
 
 func EffectiveMCPServers(legacy MCPConfig, list []MCPServer) []MCPServer {
@@ -282,6 +285,8 @@ type BuildOptions struct {
 	IncludeUserSkills   bool
 	RequireReadBefore   bool
 	PreReadPaths        []string
+	DeferBuiltinTools   bool
+	LSP                 *config.LSPConfig
 }
 
 type BlobStore interface {
@@ -335,6 +340,8 @@ type Store interface {
 	SaveTodos(r Run, items []TodoItem) error
 	SearchMessages(query, workspace string, limit int) ([]MessageHit, error)
 	AddRunUsage(r Run, delta agent.Usage) error
+	RunCostUSD(runID string) (float64, error)
+	DailyCostUSD(dayStartUTC string) (float64, error)
 }
 
 type JournalStore interface {
@@ -445,6 +452,45 @@ func (s *Service) workspaceConfig(workspace string) WorkspaceConfig {
 		return WorkspaceConfig{Resolved: config.Resolved{Effective: config.Defaults()}, Trusted: false}
 	}
 	return fn(workspace)
+}
+
+func (s *Service) budgetChecker(runID string, eff config.Config, pendingCost func() float64) agent.BudgetChecker {
+	var maxRun, maxDaily float64
+	if eff.MaxRunCostUSD != nil && *eff.MaxRunCostUSD > 0 {
+		maxRun = *eff.MaxRunCostUSD
+	}
+	if eff.MaxDailyCostUSD != nil && *eff.MaxDailyCostUSD > 0 {
+		maxDaily = *eff.MaxDailyCostUSD
+	}
+	if maxRun <= 0 && maxDaily <= 0 {
+		return nil
+	}
+	return func(context.Context) error {
+		extra := 0.0
+		if pendingCost != nil {
+			extra = pendingCost()
+		}
+		if maxRun > 0 {
+			spent, err := s.runs.RunCostUSD(runID)
+			if err != nil {
+				return err
+			}
+			if spent+extra >= maxRun {
+				return fmt.Errorf("%w: run estimated cost $%.4f reached maxRunCostUSD limit $%.4f", agent.ErrCostLimit, spent+extra, maxRun)
+			}
+		}
+		if maxDaily > 0 {
+			dayStart := time.Now().UTC().Format("2006-01-02") + " 00:00:00"
+			spent, err := s.runs.DailyCostUSD(dayStart)
+			if err != nil {
+				return err
+			}
+			if spent+extra >= maxDaily {
+				return fmt.Errorf("%w: daily estimated cost $%.4f reached maxDailyCostUSD limit $%.4f (UTC day)", agent.ErrCostLimit, spent+extra, maxDaily)
+			}
+		}
+		return nil
+	}
 }
 
 func (s *Service) beforeHook(sessionID, runID, mode string, policy ToolPolicy, hooks LifecycleHooks) agent.BeforeToolCall {
@@ -589,6 +635,10 @@ func (s *Service) WithdrawInput(runID string, inputID int64) (Input, error) {
 
 func (s *Service) Run(id string) (Run, error) {
 	return s.runs.Run(id)
+}
+
+func (s *Service) DailyCostUSD(dayStartUTC string) (float64, error) {
+	return s.runs.DailyCostUSD(dayStartUTC)
 }
 
 func (s *Service) AnswerApproval(id string, ans ApprovalAnswer) (Approval, error) {

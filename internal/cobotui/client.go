@@ -254,12 +254,51 @@ func (c *Client) SelectMode(ctx context.Context, sessionID, mode string) error {
 }
 
 func (c *Client) ForkSession(ctx context.Context, sessionID string, throughSeq int64, title string) (app.Session, error) {
+	return c.ForkSessionWithOptions(ctx, sessionID, throughSeq, title, false, "")
+}
+
+func (c *Client) ForkSessionWithOptions(ctx context.Context, sessionID string, throughSeq int64, title string, worktree bool, branch string) (app.Session, error) {
 	req := struct {
 		ThroughSeq int64  `json:"throughSeq,omitempty"`
 		Title      string `json:"title,omitempty"`
-	}{ThroughSeq: throughSeq, Title: title}
+		Worktree   bool   `json:"worktree,omitempty"`
+		Branch     string `json:"branch,omitempty"`
+	}{ThroughSeq: throughSeq, Title: title, Worktree: worktree, Branch: branch}
 	var out app.Session
 	return out, c.doJSON(ctx, http.MethodPost, "/sessions/"+url.PathEscape(sessionID)+"/fork", req, &out)
+}
+
+func (c *Client) Reload(ctx context.Context, workspace, sessionID string) (app.ReloadResult, error) {
+	req := struct {
+		Workspace string `json:"workspace,omitempty"`
+		SessionID string `json:"sessionId,omitempty"`
+	}{Workspace: workspace, SessionID: sessionID}
+	var out app.ReloadResult
+	return out, c.doJSON(ctx, http.MethodPost, "/reload", req, &out)
+}
+
+func (c *Client) Triggers(ctx context.Context) ([]app.Trigger, error) {
+	var out []app.Trigger
+	return out, c.doJSON(ctx, http.MethodGet, "/triggers", nil, &out)
+}
+
+func (c *Client) CreateTrigger(ctx context.Context, in app.TriggerInput) (app.Trigger, error) {
+	var out app.Trigger
+	return out, c.doJSON(ctx, http.MethodPost, "/triggers", in, &out)
+}
+
+func (c *Client) ToggleTrigger(ctx context.Context, id string, enabled bool) (app.Trigger, error) {
+	var out app.Trigger
+	return out, c.doJSON(ctx, http.MethodPost, "/triggers/"+url.PathEscape(id)+"/toggle", map[string]bool{"enabled": enabled}, &out)
+}
+
+func (c *Client) RunTriggerNow(ctx context.Context, id string) (app.TriggerRunResult, error) {
+	var out app.TriggerRunResult
+	return out, c.doJSON(ctx, http.MethodPost, "/triggers/"+url.PathEscape(id)+"/run", nil, &out)
+}
+
+func (c *Client) DeleteTrigger(ctx context.Context, id string) error {
+	return c.doJSON(ctx, http.MethodDelete, "/triggers/"+url.PathEscape(id), nil, nil)
 }
 
 func (c *Client) MergeWorktree(ctx context.Context, sessionID string) (string, error) {

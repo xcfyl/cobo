@@ -210,6 +210,28 @@ func ConnectAllBestEffort(ctx context.Context, dir string, env []string, servers
 	return allTools, warnings, cleanup
 }
 
+// ResetIdle closes and evicts pooled MCP client sessions that are not currently
+// leased by an active run, so /reload picks up fresh server code/configuration.
+func (p *Pool) ResetIdle() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	var sessions []interface{ Close() error }
+	for k, e := range p.entries {
+		if e.refs == 0 {
+			if e.session != nil {
+				sessions = append(sessions, e.session)
+			}
+			delete(p.entries, k)
+		}
+	}
+	p.mu.Unlock()
+	for _, s := range sessions {
+		_ = s.Close()
+	}
+}
+
 // Close terminates all pooled MCP client sessions.
 func (p *Pool) Close() {
 	if p == nil {

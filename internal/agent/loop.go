@@ -3,6 +3,8 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,10 +30,11 @@ type Config struct {
 	MaxTurns         int                    // model replies per run, counted across resumes
 	FinalSummary     bool                   // reserve the last model reply for a report without tools
 	MaxCalls         int                    // calls accepted in one reply
-	MaxParallel      int                    // max concurrent ReadOnly/Parallelizable tool calls per batch
-	ResultBytes      int                    // tool result size shown to the model
-	ModelAttempts    int                    // requests per turn, including the first
-	RetryBase        time.Duration
+	MaxParallel       int // max concurrent ReadOnly/Parallelizable tool calls per batch
+	ResultBytes       int // tool result size shown to the model
+	ModelAttempts     int // requests per turn, including the first
+	DoomLoopThreshold int // warn at N identical stagnant/failing tool calls, halt at N+2 (0 disables)
+	RetryBase         time.Duration
 }
 
 func (c Config) withDefaults() Config {
@@ -74,10 +77,110 @@ type Loop struct {
 	Tools    *Toolset
 	Recorder Recorder
 	Observe  func(Event)    // optional
-	Before   BeforeToolCall // optional; nil allows every call
-	After    AfterToolCall  // optional; runs before Recorder.Finish
-	OnStop   StopHook       // optional; runs when model tries to finish with no calls
-	Config   Config
+	Before           BeforeToolCall   // optional; nil allows every call
+	After            AfterToolCall    // optional; runs before Recorder.Finish
+	OnStop           StopHook         // optional; runs when model tries to finish with no calls
+	TransformContext ContextTransform // optional; non-destructive pre-request context transform
+	CheckBudget      BudgetChecker    // optional; enforced before each model request
+	Config           Config
+}
+
+type doomTracker struct {
+	lastKey     string
+	lastOutHash string
+	sameCount   int
+	failTool    string
+	consecFails int
+}
+
+func canonicalArgs(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return "{}"
+	}
+	var v any
+	if json.Unmarshal(trimmed, &v) != nil {
+		return string(trimmed)
+	}
+	b, err := json.Marshal(v) // Go sorts map keys deterministically
+	if err != nil {
+		return string(trimmed)
+	}
+	return string(b)
+}
+
+func hashText(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:8])
+}
+
+func (d *doomTracker) observe(threshold int, c Call, res Result) (warn string, halt error) {
+	if threshold <= 0 {
+		return "", nil
+	}
+	key := c.Name + ":" + canonicalArgs(c.Args)
+	outHash := hashText(res.Text)
+	failed := res.Status == Failed || res.Status == Denied
+
+	if key == d.lastKey && (failed || outHash == d.lastOutHash) {
+		d.sameCount++
+	} else {
+		d.lastKey = key
+		d.lastOutHash = outHash
+		d.sameCount = 1
+	}
+	if failed {
+		if c.Name == d.failTool {
+			d.consecFails++
+		} else {
+			d.failTool = c.Name
+			d.consecFails = 1
+		}
+	} else {
+		d.failTool = ""
+		d.consecFails = 0
+	}
+
+	haltAt := threshold + 2
+	if failed {
+		haltAt = threshold + 1
+	}
+	if d.sameCount >= haltAt {
+		return "", fmt.Errorf("%w: tool %q repeated %d times with identical arguments and no progress", ErrDoomLoop, c.Name, d.sameCount)
+	}
+	if d.consecFails >= threshold*2 {
+		return "", fmt.Errorf("%w: tool %q failed %d consecutive times", ErrDoomLoop, c.Name, d.consecFails)
+	}
+	if d.sameCount >= threshold {
+		return fmt.Sprintf("\n\n[doom-loop warning] You have called %q with identical arguments %d times without progress. Change your approach, inspect different state, or ask the user instead of repeating this call (further repeats will abort the run).", c.Name, d.sameCount), nil
+	}
+	if d.consecFails >= threshold+1 {
+		return fmt.Sprintf("\n\n[doom-loop warning] Tool %q has failed %d consecutive times. Re-read relevant files/errors and reconsider your strategy before retrying.", c.Name, d.consecFails), nil
+	}
+	return "", nil
+}
+
+func seedDoomTracker(threshold int, history []Entry) doomTracker {
+	var dt doomTracker
+	if threshold <= 0 || len(history) == 0 {
+		return dt
+	}
+	callByID := make(map[string]Call, 16)
+	for _, e := range history {
+		for _, c := range e.Calls {
+			callByID[c.ID] = c
+		}
+		if e.Role == "tool" {
+			if c, ok := callByID[e.CallID]; ok {
+				st := Completed
+				if e.Failed {
+					st = Failed
+				}
+				_, _ = dt.observe(threshold, c, Result{Status: st, Text: e.Text})
+			}
+		}
+	}
+	return dt
 }
 
 type runner struct {
@@ -90,6 +193,7 @@ type runner struct {
 	ratio         float64 // reported input tokens per estimated unit
 	continuations int
 	stopBlocks    int
+	doom          doomTracker
 }
 
 // Run advances the run described by s until it finishes, pauses for approval
@@ -100,7 +204,14 @@ func (l *Loop) Run(ctx context.Context, s State) (Outcome, error) {
 	if ratio < 0.5 || ratio > 2.0 {
 		ratio = 1
 	}
-	r := &runner{Loop: l, cfg: l.Config.withDefaults(), cp: s.Checkpoint, turns: s.Turns, ratio: ratio}
+	r := &runner{
+		Loop:  l,
+		cfg:   l.Config.withDefaults(),
+		cp:    s.Checkpoint,
+		turns: s.Turns,
+		ratio: ratio,
+		doom:  seedDoomTracker(l.Config.DoomLoopThreshold, s.History),
+	}
 	if strings.TrimSpace(r.cfg.Instructions) != "" {
 		r.instructions = system + "\n\n" + r.cfg.Instructions
 	} else {
@@ -119,6 +230,11 @@ func (l *Loop) Run(ctx context.Context, s State) (Outcome, error) {
 		}
 		if r.turns >= r.cfg.MaxTurns {
 			return Outcome{}, ErrTurns
+		}
+		if r.CheckBudget != nil {
+			if err := r.CheckBudget(ctx); err != nil {
+				return Outcome{}, err
+			}
 		}
 		r.turns++
 		r.observe(TurnStarted{Turn: r.turns})
@@ -306,9 +422,25 @@ func (r *runner) generate(ctx context.Context, summaryTurn bool) (Reply, error) 
 			}
 			r.cp = next
 		}
-		request := headSize(instructions, specs) + size(messages)
+		reqInstructions := instructions
+		reqMessages := messages
+		if r.TransformContext != nil {
+			cloned := make([]Message, len(messages))
+			copy(cloned, messages)
+			txInst, txMsgs, txErr := r.TransformContext(ctx, instructions, cloned)
+			if txErr != nil {
+				return Reply{}, txErr
+			}
+			if txInst != "" {
+				reqInstructions = txInst
+			}
+			if txMsgs != nil {
+				reqMessages = txMsgs
+			}
+		}
+		request := headSize(reqInstructions, specs) + size(reqMessages)
 		r.observe(ModelRequest{Turn: r.turns, Attempt: attempt, Estimate: request})
-		reply, err := r.Model.Generate(ctx, instructions, messages, specs, func(f Fragment) {
+		reply, err := r.Model.Generate(ctx, reqInstructions, reqMessages, specs, func(f Fragment) {
 			if f.Text != "" {
 				r.observe(ModelDelta{Reasoning: f.Reasoning, Text: f.Text})
 			}
@@ -719,9 +851,20 @@ func (r *runner) finish(ctx context.Context, c Call, res Result, runAfter bool) 
 		}
 	}
 	res.Text = limitWithSpill(res.Text, r.cfg.ResultBytes, r.cfg.OutputSpillDir, c.ID)
+	var doomErr error
+	if runAfter && r.cfg.DoomLoopThreshold > 0 && ctx.Err() == nil {
+		warn, halt := r.doom.observe(r.cfg.DoomLoopThreshold, c, res)
+		if warn != "" {
+			res.Text += warn
+		}
+		doomErr = halt
+	}
 	seq, err := r.Recorder.Finish(c, res)
 	if err == nil {
 		r.history = append(r.history, Entry{Seq: seq, Message: res.Message(c.ID)})
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	return doomErr
 }

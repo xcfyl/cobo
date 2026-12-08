@@ -20,12 +20,13 @@ type PromptContext struct {
 	HasProjectConfig bool
 	IgnoredUntrusted []string
 	MCPWarnings      []string
+	DeferredBuiltins []string
 	DeferredMCPCount int
 }
 
 const stableGuidance = `## Tool & Engineering Discipline
 - **Read before edit**: Always inspect target files with read_file before calling edit_file or apply_patch. Check the [lines X-Y of Z | truncated] header when reading long files; use start/end or tail for large logs.
-- **Prefer dedicated tools**: Use glob to locate files, search (ripgrep, with outputMode="files_with_matches" when scanning broadly) for text lookup, read_file for reading, and edit_file/apply_patch for edits. Reserve shell for builds, tests, git operations, and pipelines.
+- **Prefer dedicated tools**: Use glob to locate files, search (ripgrep, with outputMode="files_with_matches" when scanning broadly) for text lookup, lsp (diagnostics/definition/references when a language server is available) for symbol checks, read_file for reading, and edit_file/apply_patch for edits. Reserve shell for builds, tests, git operations, and pipelines.
 - **Batch independent reads**: Issue multiple read-only calls (read_file, search, glob, git_diff, read-only run_subagent) in the same turn so they execute in parallel.
 - **Edit precision**: Make the smallest clean change matching surrounding style and naming. Prefer apply_patch for coordinated multi-hunk or multi-file changes (supports JSON files[] or Codex unified diff patch text, plus file renames).
 - **Truncated outputs**: Oversized outputs show head+tail and may reference @spill/<id>.log; call read_file on that @spill/ path if you need omitted lines.
@@ -112,6 +113,9 @@ func BuildSystemInstructions(ctx context.Context, pc PromptContext) string {
 	}
 	if len(pc.IgnoredUntrusted) > 0 {
 		fmt.Fprintf(&env, "- Ignored untrusted config fields: %s\n", strings.Join(pc.IgnoredUntrusted, ", "))
+	}
+	if len(pc.DeferredBuiltins) > 0 {
+		fmt.Fprintf(&env, "- Deferred built-in tools (call search_tools to activate full schemas): %s\n", strings.Join(pc.DeferredBuiltins, ", "))
 	}
 	if pc.DeferredMCPCount > 0 {
 		fmt.Fprintf(&env, "- Deferred MCP tools: %d additional MCP tools are registered; call search_tools(query=...) to discover and activate relevant ones.\n", pc.DeferredMCPCount)

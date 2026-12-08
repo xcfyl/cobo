@@ -95,3 +95,65 @@ type SubagentSnapshot struct {
 	Report  string        `json:"report,omitempty"`
 	CanSend bool          `json:"canSend,omitempty"`
 }
+
+// ReloadResult summarizes the runtime resources refreshed by POST /v1/reload.
+type ReloadResult struct {
+	Workspace        string   `json:"workspace,omitempty"`
+	Trusted          bool     `json:"trusted"`
+	Workers          int      `json:"workers"`
+	Skills           int      `json:"skills"`
+	Extensions       int      `json:"extensions"`
+	CustomAgents     int      `json:"customAgents"`
+	MCPServers       int      `json:"mcpServers"`
+	Triggers         int      `json:"triggers"`
+	IgnoredUntrusted []string `json:"ignoredUntrusted,omitempty"`
+	Warnings         []string `json:"warnings,omitempty"`
+}
+
+// Trigger defines a scheduled automation with an optional zero-token local
+// preflight command. When PreflightCmd is set and exits non-zero or produces
+// empty trimmed stdout, the tick is skipped with zero LLM tokens spent.
+type Trigger struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Workspace    string `json:"workspace"`
+	SessionID    string `json:"sessionId,omitempty"`
+	ProfileID    string `json:"profileId,omitempty"`
+	Mode         string `json:"mode,omitempty"`
+	Schedule     string `json:"schedule"`
+	PreflightCmd string `json:"preflightCmd,omitempty"`
+	Prompt       string `json:"prompt"`
+	Enabled      bool   `json:"enabled"`
+	LastChecked  string `json:"lastChecked,omitempty"`
+	LastFired    string `json:"lastFired,omitempty"`
+	LastStatus   string `json:"lastStatus,omitempty"` // "skipped" | "fired" | "error" | "budget_blocked"
+	LastError    string `json:"lastError,omitempty"`
+	LastRunID    string `json:"lastRunId,omitempty"`
+	NextRun      string `json:"nextRun,omitempty"`
+	SkipCount    int64  `json:"skipCount"`
+	FireCount    int64  `json:"fireCount"`
+	Created      string `json:"created,omitempty"`
+}
+
+// TriggerInput specifies fields for creating a scheduled trigger.
+type TriggerInput struct {
+	Name         string `json:"name"`
+	Workspace    string `json:"workspace"`
+	SessionID    string `json:"sessionId,omitempty"`
+	ProfileID    string `json:"profileId,omitempty"`
+	Mode         string `json:"mode,omitempty"`
+	Schedule     string `json:"schedule"`
+	PreflightCmd string `json:"preflightCmd,omitempty"`
+	Prompt       string `json:"prompt"`
+	Enabled      *bool  `json:"enabled,omitempty"`
+}
+
+// TriggerRunResult reports the outcome of one trigger evaluation cycle.
+type TriggerRunResult struct {
+	Trigger   Trigger `json:"trigger"`
+	Status    string  `json:"status"` // "skipped" | "fired" | "error" | "budget_blocked"
+	Output    string  `json:"output,omitempty"`
+	SessionID string  `json:"sessionId,omitempty"`
+	RunID     string  `json:"runId,omitempty"`
+	Error     string  `json:"error,omitempty"`
+}

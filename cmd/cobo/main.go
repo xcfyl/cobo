@@ -257,6 +257,10 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		return runExtensions(ctx, args[1:], stdout, stderr)
 	case "config":
 		return runConfig(args[1:], stdout, stderr)
+	case "reload":
+		return runReload(ctx, args[1:], stdout, stderr)
+	case "trigger", "triggers":
+		return runTrigger(ctx, args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n\n", args[0])
 		printUsage(stderr)
@@ -316,6 +320,8 @@ func printUsage(w io.Writer) {
   cobo mcp health [flags]              Check health of global + project MCP servers
   cobo extensions [flags]              List discovered global + project extensions
   cobo config <subcommand> [flags]     Inspect, edit, or validate ~/.cobo/config.json and .cobo/config.json
+  cobo reload [flags]                  Hot-reload config, skills, extensions, roles, and idle MCP sessions
+  cobo trigger <subcommand> [flags]    Manage zero-token preflight scheduled triggers (list|add|run|enable|disable|delete)
 
 Headless exec/run highlights:
   --trust                 Trust workspace .cobo/ config, MCP servers, and extensions

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"cobo.local/agent/internal/adapters/extension"
+	"cobo.local/agent/internal/adapters/lsp"
 	"cobo.local/agent/internal/adapters/mcpclient"
 	"cobo.local/agent/internal/adapters/memory"
 	"cobo.local/agent/internal/adapters/skill"
@@ -329,8 +330,51 @@ func (d deferredTool) Run(ctx context.Context, inv agent.Invocation) (agent.Resu
 	return d.inner.Run(ctx, inv)
 }
 
+var lowFreqBuiltinTools = map[string]bool{
+	"start_terminal": true,
+	"read_terminal":  true,
+	"write_terminal": true,
+	"close_terminal": true,
+	"skill_manage":   true,
+	"web_fetch":      true,
+	"web_search":     true,
+	"memory":         true,
+}
+
+func newLSPTool(mgr *lsp.Manager) agent.Tool {
+	return define("lsp", agent.ReadOnly,
+		"Query a local language server (gopls, typescript-language-server, pyright-langserver, rust-analyzer, or lsp.servers overrides) for file diagnostics, go-to-definition, or symbol references. Line and col are 1-based.",
+		`{"action":{"type":"string","enum":["diagnostics","definition","references"]},"path":{"type":"string","description":"Workspace-relative file path"},"line":{"type":"integer","minimum":1,"description":"1-based line (for definition/references)"},"col":{"type":"integer","minimum":1,"description":"1-based column (for definition/references)"},"includeDeclaration":{"type":"boolean","description":"Include declaration in references (default true)"}}`,
+		`["action","path"]`,
+		func(ctx context.Context, a struct {
+			Action             string `json:"action"`
+			Path               string `json:"path"`
+			Line               int    `json:"line"`
+			Col                int    `json:"col"`
+			IncludeDeclaration *bool  `json:"includeDeclaration"`
+		}) (string, error) {
+			switch a.Action {
+			case "diagnostics":
+				return mgr.Diagnostics(ctx, a.Path)
+			case "definition":
+				if a.Line < 1 || a.Col < 1 {
+					return "", errors.New("definition requires 1-based line and col >= 1")
+				}
+				return mgr.Definition(ctx, a.Path, a.Line, a.Col)
+			case "references":
+				if a.Line < 1 || a.Col < 1 {
+					return "", errors.New("references requires 1-based line and col >= 1")
+				}
+				inc := a.IncludeDeclaration == nil || *a.IncludeDeclaration
+				return mgr.References(ctx, a.Path, a.Line, a.Col, inc)
+			default:
+				return "", fmt.Errorf("unsupported lsp action %q (want diagnostics, definition, or references)", a.Action)
+			}
+		})
+}
+
 func newSearchToolsTool(setPtr **agent.Toolset) agent.Tool {
-	return define("search_tools", agent.ReadOnly, "Search and activate deferred MCP tools by keyword or server name so their schemas become available on the next turn.", `{"query":{"type":"string","description":"Space-separated keywords to match tool names/descriptions (or * to list top matches)"},"limit":{"type":"integer","minimum":1,"maximum":20}}`, `["query"]`,
+	return define("search_tools", agent.ReadOnly, "Activate deferred built-in or MCP tools by keyword so their schemas appear on the next turn.", `{"query":{"type":"string","description":"Keywords matching tool names/descriptions, or *"},"limit":{"type":"integer","minimum":1,"maximum":20}}`, `["query"]`,
 		func(_ context.Context, a struct {
 			Query string `json:"query"`
 			Limit int    `json:"limit"`
@@ -535,6 +579,22 @@ func (a extHooksAdapter) SessionStart(ctx context.Context, sessionID, runID stri
 	})
 }
 
+func (a extHooksAdapter) ContextTransform(ctx context.Context, sessionID, runID, instructions string, messages []agent.Message) (string, []agent.Message) {
+	return a.hooks.ContextTransform(ctx, extension.ContextTransformEvent{
+		SessionID:    sessionID,
+		RunID:        runID,
+		Instructions: instructions,
+		Messages:     messages,
+	})
+}
+
+// ResetCaches closes idle pooled MCP sessions on /reload.
+func (f Factory) ResetCaches() {
+	if f.MCPPool != nil {
+		f.MCPPool.ResetIdle()
+	}
+}
+
 func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (app.Environment, error) {
 	ws, err := workspace.Open(dir)
 	if err != nil {
@@ -597,12 +657,30 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 		all = append(all, skill.NewManageTool(dir, skillsDir))
 	}
 
+	// Lightweight lazy-started LSP tool (diagnostics / definition / references).
+	var lspMgr *lsp.Manager
+	lspEnabled := opts.LSP == nil || opts.LSP.Enabled == nil || *opts.LSP.Enabled
+	if lspEnabled {
+		var overrides map[string]lsp.ServerConfig
+		if opts.LSP != nil && len(opts.LSP.Servers) > 0 {
+			overrides = make(map[string]lsp.ServerConfig, len(opts.LSP.Servers))
+			for k, v := range opts.LSP.Servers {
+				overrides[k] = lsp.ServerConfig{Command: v.Command, Args: append([]string(nil), v.Args...)}
+			}
+		}
+		lspMgr = lsp.NewManager(dir, workspace.Environment(), overrides)
+		all = append(all, newLSPTool(lspMgr))
+	}
+
 	// Project MCP servers load ONLY when workspace is explicitly trusted!
 	var projMCP []mcpclient.Server
 	if opts.TrustProject {
 		projMCP, err = mcpclient.LoadProjectConfig(dir)
 		if err != nil {
 			terms.CloseAll()
+			if lspMgr != nil {
+				_ = lspMgr.Close()
+			}
 			skillBundle.Cleanup()
 			_ = ws.Close()
 			return app.Environment{}, err
@@ -620,6 +698,9 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 		external, mcpWarnings, closeMCP = mcpclient.ConnectAllBestEffort(ctx, dir, workspace.Environment(), mergedMCP)
 	}
 	cleanup := func() {
+		if lspMgr != nil {
+			_ = lspMgr.Close()
+		}
 		terms.CloseAll()
 		if closeMCP != nil {
 			closeMCP()
@@ -639,8 +720,20 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 		hooks = extHooksAdapter{hooks: extBundle.Hooks}
 	}
 
-	// Deferred MCP Tool Search when external tool count exceeds threshold.
+	// Defer low-frequency built-in tools and >20 MCP tools behind search_tools to save prompt tokens.
 	var setRef *agent.Toolset
+	var deferredBuiltins []string
+	if opts.DeferBuiltinTools {
+		for i, t := range all {
+			sp := t.Spec()
+			if lowFreqBuiltinTools[sp.Name] {
+				sp.Deferred = true
+				all[i] = deferredTool{inner: t, spec: sp}
+				deferredBuiltins = append(deferredBuiltins, sp.Name)
+			}
+		}
+		sort.Strings(deferredBuiltins)
+	}
 	deferredCount := 0
 	if len(external) > deferredMCPThreshold {
 		wrapped := make([]agent.Tool, len(external))
@@ -651,6 +744,8 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 		}
 		external = wrapped
 		deferredCount = len(external)
+	}
+	if opts.DeferBuiltinTools || deferredCount > 0 {
 		all = append(all, newSearchToolsTool(&setRef))
 	}
 
@@ -692,6 +787,7 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 			HasProjectConfig: opts.HasProjectConfig,
 			IgnoredUntrusted: opts.IgnoredUntrusted,
 			MCPWarnings:      mcpWarnings,
+			DeferredBuiltins: deferredBuiltins,
 			DeferredMCPCount: deferredCount,
 		}),
 	}

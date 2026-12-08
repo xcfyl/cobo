@@ -32,4 +32,11 @@ type sessionHistoryStore interface {
 	CompleteUndo(sessionID, targetRunID string, checkpointID int64, scope string, restored, removed []string) (UndoResult, error)
 	HasActiveRun(sessionID string) (bool, error)
 	ForkSession(sourceSessionID string, throughSeq int64, title string) (Session, error)
+	ForkSessionWithMeta(sourceSessionID string, throughSeq int64, title, workspace, wtRepo, wtBranch string) (Session, error)
+	ListTriggers() ([]Trigger, error)
+	GetTrigger(id string) (Trigger, error)
+	CreateTrigger(tr Trigger) (Trigger, error)
+	UpdateTrigger(tr Trigger) (Trigger, error)
+	DeleteTrigger(id string) error
+	DueTriggers(nowRFC3339 string) ([]Trigger, error)
 }

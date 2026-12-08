@@ -120,11 +120,45 @@ func (s *Service) NewSession(ctx context.Context, dir, title, profile, mode stri
 	return entry, nil
 }
 func (s *Service) ForkSession(sessionID string, throughSeq int64, title string) (Session, error) {
+	return s.ForkSessionWithOptions(context.Background(), sessionID, throughSeq, title, false, "")
+}
+
+// ForkSessionWithOptions forks a session at throughSeq (0 = latest).
+// When worktree is true, an isolated Git worktree is provisioned from the source
+// workspace (or its worktreeRepo root) so both conversation and files diverge safely.
+func (s *Service) ForkSessionWithOptions(ctx context.Context, sessionID string, throughSeq int64, title string, worktree bool, branchLabel string) (Session, error) {
 	title = strings.TrimSpace(title)
 	if len(title) > 200 {
 		return Session{}, InputError("session title must be at most 200 characters")
 	}
-	return s.sessionHistory.ForkSession(sessionID, throughSeq, title)
+	if !worktree {
+		return s.sessionHistory.ForkSessionWithMeta(sessionID, throughSeq, title, "", "", "")
+	}
+	source, err := s.sessions.Get(sessionID)
+	if err != nil {
+		return Session{}, err
+	}
+	repoBase := source.Workspace
+	if source.WorktreeRepo != "" {
+		repoBase = source.WorktreeRepo
+	}
+	label := strings.TrimSpace(branchLabel)
+	if label == "" {
+		label = title
+	}
+	if label == "" {
+		label = source.Title + "-fork"
+	}
+	wtPath, repoRoot, branch, err := s.tools.CreateWorktree(ctx, repoBase, label)
+	if err != nil {
+		return Session{}, InputError(err.Error())
+	}
+	forked, err := s.sessionHistory.ForkSessionWithMeta(sessionID, throughSeq, title, wtPath, repoRoot, branch)
+	if err != nil {
+		_ = s.tools.RemoveWorktree(ctx, repoRoot, wtPath, branch)
+		return Session{}, err
+	}
+	return forked, nil
 }
 func (s *Service) MergeWorktree(ctx context.Context, sessionID string) (string, error) {
 	entry, err := s.sessions.Get(sessionID)

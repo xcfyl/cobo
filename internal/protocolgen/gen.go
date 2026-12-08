@@ -58,6 +58,10 @@ var canonicalSchemas = []schemaEntry{
 	{"SkillInfo", reflect.TypeOf(app.SkillInfo{})},
 	{"ExpandedSkill", reflect.TypeOf(app.ExpandedSkill{})},
 	{"ToolPolicy", reflect.TypeOf(app.ToolPolicy{})},
+	{"ReloadResult", reflect.TypeOf(app.ReloadResult{})},
+	{"Trigger", reflect.TypeOf(app.Trigger{})},
+	{"TriggerInput", reflect.TypeOf(app.TriggerInput{})},
+	{"TriggerRunResult", reflect.TypeOf(app.TriggerRunResult{})},
 }
 
 var (
@@ -362,6 +366,25 @@ func BuildOpenAPI() ([]byte, error) {
 			"/v1/tools/policy": map[string]any{
 				"get": map[string]any{"summary": "Get tool & sandbox policy", "responses": jsonResp("ToolPolicy")},
 				"put": map[string]any{"summary": "Save tool & sandbox policy", "responses": okResp()},
+			},
+			"/v1/reload": map[string]any{
+				"post": map[string]any{"summary": "Hot-reload config, skills, extensions, custom subagent roles, and idle MCP sessions", "responses": jsonResp("ReloadResult")},
+			},
+			"/v1/budget": map[string]any{
+				"get": map[string]any{"summary": "Get current UTC daily estimated USD cost and active budget limits", "responses": map[string]any{"200": map[string]any{"description": "OK"}}},
+			},
+			"/v1/triggers": map[string]any{
+				"get":  map[string]any{"summary": "List configured scheduled triggers", "responses": jsonArrayResp("Trigger")},
+				"post": map[string]any{"summary": "Create a scheduled trigger with optional zero-token preflight command", "responses": jsonResp("Trigger")},
+			},
+			"/v1/triggers/{id}/toggle": map[string]any{
+				"post": map[string]any{"summary": "Enable or disable a scheduled trigger", "responses": jsonResp("Trigger")},
+			},
+			"/v1/triggers/{id}/run": map[string]any{
+				"post": map[string]any{"summary": "Run a trigger preflight check immediately (0 LLM tokens when skipped)", "responses": jsonResp("TriggerRunResult")},
+			},
+			"/v1/triggers/{id}": map[string]any{
+				"delete": map[string]any{"summary": "Delete a scheduled trigger", "responses": okResp()},
 			},
 		},
 		"components": map[string]any{

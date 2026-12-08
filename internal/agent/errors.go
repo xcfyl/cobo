@@ -11,6 +11,8 @@ var (
 	ErrTurns            = errors.New("turn limit reached")
 	ErrOutputLimit      = errors.New("model hit its output limit")
 	ErrNothingToCompact = errors.New("no new history to compact")
+	ErrCostLimit        = errors.New("cost budget limit reached")
+	ErrDoomLoop         = errors.New("repeated tool call loop detected")
 	// ErrShutdown may be passed as a context cancel cause when the daemon is
 	// stopping. The loop aborts in-flight work without marking pending or
 	// interrupted calls terminal so the next startup can resume cleanly.

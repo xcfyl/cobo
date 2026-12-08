@@ -138,6 +138,16 @@ type UIConfig struct {
 	SplitDiff   *bool  `json:"splitDiff,omitempty"`
 }
 
+type LSPServerConfig struct {
+	Command string   `json:"command"`
+	Args    []string `json:"args,omitempty"`
+}
+
+type LSPConfig struct {
+	Enabled *bool                      `json:"enabled,omitempty"`
+	Servers map[string]LSPServerConfig `json:"servers,omitempty"`
+}
+
 type Price struct {
 	InputPerMillion      float64 `json:"inputPerMillion"`
 	OutputPerMillion     float64 `json:"outputPerMillion"`
@@ -173,19 +183,25 @@ type Config struct {
 	DefaultModel    string            `json:"defaultModel,omitempty"`
 	CompactModel    string            `json:"compactModel,omitempty"`
 	Mode            string            `json:"mode,omitempty"`
-	ReasoningEffort string            `json:"reasoningEffort,omitempty"`
-	ThinkingBudget  *int              `json:"thinkingBudget,omitempty"`
-	MaxTurns        *int              `json:"maxTurns,omitempty"`
-	MaxParallel     *int              `json:"maxParallel,omitempty"`
-	Workers         *int              `json:"workers,omitempty"`
-	AutoStartDaemon *bool             `json:"autoStartDaemon,omitempty"`
-	Policy          *PolicyConfig     `json:"policy,omitempty"`
-	Sandbox         *SandboxConfig    `json:"sandbox,omitempty"`
-	Web             *WebConfig        `json:"web,omitempty"`
-	Memory          *MemoryConfig     `json:"memory,omitempty"`
-	MCPServers      []MCPServerConfig `json:"mcpServers,omitempty"`
-	UI              *UIConfig         `json:"ui,omitempty"`
-	Pricing         map[string]Price  `json:"pricing,omitempty"`
+	ReasoningEffort   string            `json:"reasoningEffort,omitempty"`
+	RoleReasoning     map[string]string `json:"roleReasoning,omitempty"`
+	ThinkingBudget    *int              `json:"thinkingBudget,omitempty"`
+	MaxTurns          *int              `json:"maxTurns,omitempty"`
+	MaxParallel       *int              `json:"maxParallel,omitempty"`
+	MaxRunCostUSD     *float64          `json:"maxRunCostUSD,omitempty"`
+	MaxDailyCostUSD   *float64          `json:"maxDailyCostUSD,omitempty"`
+	DoomLoopThreshold *int              `json:"doomLoopThreshold,omitempty"`
+	DeferBuiltinTools *bool             `json:"deferBuiltinTools,omitempty"`
+	Workers           *int              `json:"workers,omitempty"`
+	AutoStartDaemon   *bool             `json:"autoStartDaemon,omitempty"`
+	Policy            *PolicyConfig     `json:"policy,omitempty"`
+	Sandbox           *SandboxConfig    `json:"sandbox,omitempty"`
+	Web               *WebConfig        `json:"web,omitempty"`
+	Memory            *MemoryConfig     `json:"memory,omitempty"`
+	LSP               *LSPConfig        `json:"lsp,omitempty"`
+	MCPServers        []MCPServerConfig `json:"mcpServers,omitempty"`
+	UI                *UIConfig         `json:"ui,omitempty"`
+	Pricing           map[string]Price  `json:"pricing,omitempty"`
 }
 
 type LoadOptions struct {
@@ -208,11 +224,14 @@ func intPtr(v int) *int    { return &v }
 // Defaults returns built-in baseline configuration values.
 func Defaults() Config {
 	return Config{
-		Mode:            DefaultMode,
-		MaxTurns:        intPtr(DefaultMaxTurns),
-		MaxParallel:     intPtr(DefaultMaxPar),
-		Workers:         intPtr(DefaultWorkers),
-		AutoStartDaemon: boolPtr(true),
+		Mode:              DefaultMode,
+		RoleReasoning:     map[string]string{"explore": "off"},
+		MaxTurns:          intPtr(DefaultMaxTurns),
+		MaxParallel:       intPtr(DefaultMaxPar),
+		DoomLoopThreshold: intPtr(3),
+		DeferBuiltinTools: boolPtr(true),
+		Workers:           intPtr(DefaultWorkers),
+		AutoStartDaemon:   boolPtr(true),
 		Policy: &PolicyConfig{
 			RequireApproval: []string{"skill_manage"},
 			AllowNetwork:    boolPtr(false),
@@ -230,6 +249,9 @@ func Defaults() Config {
 		Memory: &MemoryConfig{
 			Enabled:       boolPtr(true),
 			MaxIndexBytes: intPtr(DefaultMemMaxByte),
+		},
+		LSP: &LSPConfig{
+			Enabled: boolPtr(true),
 		},
 		UI: &UIConfig{
 			Transparent: boolPtr(false),
@@ -399,6 +421,15 @@ func Validate(cfg Config) error {
 		e != "off" && e != "low" && e != "medium" && e != "high" && e != "max" {
 		return fmt.Errorf("invalid reasoningEffort %q (want off, low, medium, high, or max)", e)
 	}
+	for role, rawEff := range cfg.RoleReasoning {
+		if strings.TrimSpace(role) == "" {
+			return fmt.Errorf("roleReasoning role name cannot be empty")
+		}
+		if e := strings.ToLower(strings.TrimSpace(rawEff)); e != "" &&
+			e != "off" && e != "low" && e != "medium" && e != "high" && e != "max" {
+			return fmt.Errorf("invalid roleReasoning[%q]=%q (want off, low, medium, high, or max)", role, rawEff)
+		}
+	}
 	if cfg.ThinkingBudget != nil && (*cfg.ThinkingBudget < 0 || *cfg.ThinkingBudget > 200000) {
 		return fmt.Errorf("thinkingBudget must be 0..200000")
 	}
@@ -407,6 +438,15 @@ func Validate(cfg Config) error {
 	}
 	if cfg.MaxParallel != nil && (*cfg.MaxParallel < 1 || *cfg.MaxParallel > 32) {
 		return fmt.Errorf("maxParallel must be 1..32")
+	}
+	if cfg.MaxRunCostUSD != nil && (*cfg.MaxRunCostUSD < 0 || *cfg.MaxRunCostUSD > 10000) {
+		return fmt.Errorf("maxRunCostUSD must be 0..10000")
+	}
+	if cfg.MaxDailyCostUSD != nil && (*cfg.MaxDailyCostUSD < 0 || *cfg.MaxDailyCostUSD > 100000) {
+		return fmt.Errorf("maxDailyCostUSD must be 0..100000")
+	}
+	if cfg.DoomLoopThreshold != nil && *cfg.DoomLoopThreshold != 0 && (*cfg.DoomLoopThreshold < 2 || *cfg.DoomLoopThreshold > 20) {
+		return fmt.Errorf("doomLoopThreshold must be 0 (disabled) or 2..20")
 	}
 	if cfg.Workers != nil && (*cfg.Workers < 1 || *cfg.Workers > 32) {
 		return fmt.Errorf("workers must be 1..32")
@@ -467,9 +507,27 @@ func sanitizeUntrustedProject(in Config) (Config, []string) {
 		}
 		out.Sandbox = &sb
 	}
-	if len(out.MCPServers) > 0 {
+	if out.MCPServers != nil && len(out.MCPServers) > 0 {
 		out.MCPServers = nil
 		ignored = append(ignored, "mcpServers")
+	}
+	if out.LSP != nil && len(out.LSP.Servers) > 0 {
+		l := *out.LSP
+		l.Servers = nil
+		out.LSP = &l
+		ignored = append(ignored, "lsp.servers")
+	}
+	if out.MaxRunCostUSD != nil {
+		out.MaxRunCostUSD = nil
+		ignored = append(ignored, "maxRunCostUSD")
+	}
+	if out.MaxDailyCostUSD != nil {
+		out.MaxDailyCostUSD = nil
+		ignored = append(ignored, "maxDailyCostUSD")
+	}
+	if out.DoomLoopThreshold != nil {
+		out.DoomLoopThreshold = nil
+		ignored = append(ignored, "doomLoopThreshold")
 	}
 	if out.Web != nil && out.Web.Search != nil && out.Web.Search.Endpoint != "" {
 		w := *out.Web
@@ -539,6 +597,19 @@ func applyLayer(dst *Config, src Config, layer string, sources map[string]string
 		dst.ReasoningEffort = v
 		sources["reasoningEffort"] = layer
 	}
+	if len(src.RoleReasoning) > 0 {
+		if dst.RoleReasoning == nil {
+			dst.RoleReasoning = make(map[string]string, len(src.RoleReasoning))
+		}
+		for role, eff := range src.RoleReasoning {
+			rk := strings.ToLower(strings.TrimSpace(role))
+			ev := strings.ToLower(strings.TrimSpace(eff))
+			if rk != "" && ev != "" {
+				dst.RoleReasoning[rk] = ev
+			}
+		}
+		sources["roleReasoning"] = layer
+	}
 	if src.ThinkingBudget != nil {
 		v := *src.ThinkingBudget
 		dst.ThinkingBudget = &v
@@ -553,6 +624,26 @@ func applyLayer(dst *Config, src Config, layer string, sources map[string]string
 		v := *src.MaxParallel
 		dst.MaxParallel = &v
 		sources["maxParallel"] = layer
+	}
+	if src.MaxRunCostUSD != nil {
+		v := *src.MaxRunCostUSD
+		dst.MaxRunCostUSD = &v
+		sources["maxRunCostUSD"] = layer
+	}
+	if src.MaxDailyCostUSD != nil {
+		v := *src.MaxDailyCostUSD
+		dst.MaxDailyCostUSD = &v
+		sources["maxDailyCostUSD"] = layer
+	}
+	if src.DoomLoopThreshold != nil {
+		v := *src.DoomLoopThreshold
+		dst.DoomLoopThreshold = &v
+		sources["doomLoopThreshold"] = layer
+	}
+	if src.DeferBuiltinTools != nil {
+		v := *src.DeferBuiltinTools
+		dst.DeferBuiltinTools = &v
+		sources["deferBuiltinTools"] = layer
 	}
 	if src.Workers != nil {
 		v := *src.Workers
@@ -665,6 +756,25 @@ func applyLayer(dst *Config, src Config, layer string, sources map[string]string
 			sources["memory.maxIndexBytes"] = layer
 		}
 	}
+	if src.LSP != nil {
+		if dst.LSP == nil {
+			dst.LSP = &LSPConfig{}
+		}
+		if src.LSP.Enabled != nil {
+			v := *src.LSP.Enabled
+			dst.LSP.Enabled = &v
+			sources["lsp.enabled"] = layer
+		}
+		if len(src.LSP.Servers) > 0 {
+			if dst.LSP.Servers == nil {
+				dst.LSP.Servers = make(map[string]LSPServerConfig, len(src.LSP.Servers))
+			}
+			for k, v := range src.LSP.Servers {
+				dst.LSP.Servers[k] = v
+			}
+			sources["lsp.servers"] = layer
+		}
+	}
 	if len(src.MCPServers) > 0 {
 		dst.MCPServers = mergeMCP(dst.MCPServers, src.MCPServers, layer)
 		sources["mcpServers"] = layer
@@ -717,6 +827,20 @@ func fromEnv() (Config, error) {
 	}
 	if v := strings.TrimSpace(os.Getenv("COBO_REASONING_EFFORT")); v != "" {
 		c.ReasoningEffort = v
+	}
+	if v := strings.TrimSpace(os.Getenv("COBO_MAX_RUN_COST_USD")); v != "" {
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			return c, fmt.Errorf("COBO_MAX_RUN_COST_USD: %w", err)
+		}
+		c.MaxRunCostUSD = &f
+	}
+	if v := strings.TrimSpace(os.Getenv("COBO_MAX_DAILY_COST_USD")); v != "" {
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			return c, fmt.Errorf("COBO_MAX_DAILY_COST_USD: %w", err)
+		}
+		c.MaxDailyCostUSD = &f
 	}
 	if v := strings.TrimSpace(os.Getenv("COBO_WORKERS")); v != "" {
 		n, err := strconv.Atoi(v)

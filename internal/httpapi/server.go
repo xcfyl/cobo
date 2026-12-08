@@ -169,6 +169,35 @@ func New(s *app.Service, token string) http.Handler {
 			respond(w, st, err)
 		}
 	})
+	mux.HandleFunc("POST /v1/reload", api.reload)
+	mux.HandleFunc("GET /v1/budget", api.budget)
+	mux.HandleFunc("GET /v1/triggers", func(w http.ResponseWriter, _ *http.Request) {
+		items, err := s.ListTriggers()
+		respond(w, items, err)
+	})
+	mux.HandleFunc("POST /v1/triggers", func(w http.ResponseWriter, r *http.Request) {
+		var in app.TriggerInput
+		if parse(w, r, &in) {
+			tr, err := s.CreateTrigger(in)
+			respond(w, tr, err)
+		}
+	})
+	mux.HandleFunc("POST /v1/triggers/{id}/toggle", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Enabled bool `json:"enabled"`
+		}
+		if parse(w, r, &req) {
+			tr, err := s.ToggleTrigger(r.PathValue("id"), req.Enabled)
+			respond(w, tr, err)
+		}
+	})
+	mux.HandleFunc("POST /v1/triggers/{id}/run", func(w http.ResponseWriter, r *http.Request) {
+		res, err := s.RunTriggerNow(r.Context(), r.PathValue("id"))
+		respond(w, res, err)
+	})
+	mux.HandleFunc("DELETE /v1/triggers/{id}", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, map[string]bool{"ok": true}, s.DeleteTrigger(r.PathValue("id")))
+	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
@@ -284,10 +313,60 @@ func (a server) compact(w http.ResponseWriter, r *http.Request) {
 	result, err := a.s.CompactWithInstructions(r.Context(), r.PathValue("session"), req.Instructions)
 	respond(w, result, err)
 }
+func (a server) reload(w http.ResponseWriter, r *http.Request) {
+	req := struct {
+		Workspace string `json:"workspace"`
+		SessionID string `json:"sessionId"`
+	}{
+		Workspace: r.URL.Query().Get("workspace"),
+		SessionID: r.URL.Query().Get("session"),
+	}
+	if r.Body != nil {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+		if err != nil {
+			respond(w, nil, app.InputError("invalid request: "+err.Error()))
+			return
+		}
+		if len(bytes.TrimSpace(raw)) > 0 {
+			d := json.NewDecoder(bytes.NewReader(raw))
+			d.DisallowUnknownFields()
+			if err := d.Decode(&req); err != nil {
+				respond(w, nil, app.InputError("invalid request: "+err.Error()))
+				return
+			}
+		}
+	}
+	res, err := a.s.Reload(r.Context(), req.Workspace, req.SessionID)
+	respond(w, res, err)
+}
+func (a server) budget(w http.ResponseWriter, r *http.Request) {
+	daily, err := a.s.DailyCostUSD()
+	if err != nil {
+		respond(w, nil, err)
+		return
+	}
+	cfgRes, err := a.s.Config(r.URL.Query().Get("workspace"), r.URL.Query().Get("session"))
+	if err != nil {
+		respond(w, nil, err)
+		return
+	}
+	out := map[string]any{
+		"dailyCostUSD": daily,
+	}
+	if cfgRes.Effective.MaxRunCostUSD != nil {
+		out["maxRunCostUSD"] = *cfgRes.Effective.MaxRunCostUSD
+	}
+	if cfgRes.Effective.MaxDailyCostUSD != nil {
+		out["maxDailyCostUSD"] = *cfgRes.Effective.MaxDailyCostUSD
+	}
+	respond(w, out, nil)
+}
 func (a server) fork(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ThroughSeq int64  `json:"throughSeq"`
 		Title      string `json:"title"`
+		Worktree   bool   `json:"worktree"`
+		Branch     string `json:"branch"`
 	}
 	if r.Body != nil {
 		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
@@ -309,7 +388,7 @@ func (a server) fork(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	result, err := a.s.ForkSession(r.PathValue("session"), req.ThroughSeq, req.Title)
+	result, err := a.s.ForkSessionWithOptions(r.Context(), r.PathValue("session"), req.ThroughSeq, req.Title, req.Worktree, req.Branch)
 	respond(w, result, err)
 }
 func (a server) mergeWorktree(w http.ResponseWriter, r *http.Request) {
