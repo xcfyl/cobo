@@ -36,16 +36,20 @@ func TestDetectLightTheme(t *testing.T) {
 	env := func(m map[string]string) func(string) string {
 		return func(k string) string { return m[k] }
 	}
-	if !DetectLightTheme(env(map[string]string{"COBO_THEME": "light"})) {
-		t.Fatal("explicit light override failed")
-	}
-	if DetectLightTheme(env(map[string]string{"COBO_THEME": "dark", "COLORFGBG": "0;15"})) {
-		t.Fatal("explicit dark override should beat COLORFGBG")
+	// pkg/tui/term stays brand-agnostic and ignores host-specific env variables.
+	if DetectLightTheme(env(map[string]string{"COBO_THEME": "light", "COLORFGBG": "15;0"})) {
+		t.Fatal("pkg/tui/term must not inspect COBO_THEME directly")
 	}
 	if !DetectLightTheme(env(map[string]string{"COLORFGBG": "0;15"})) {
 		t.Fatal("COLORFGBG 0;15 should detect light")
 	}
+	if !DetectLightTheme(env(map[string]string{"COLORFGBG": "0;7"})) {
+		t.Fatal("COLORFGBG 0;7 should detect light")
+	}
 	if DetectLightTheme(env(map[string]string{"COLORFGBG": "15;0"})) {
 		t.Fatal("COLORFGBG 15;0 should detect dark")
+	}
+	if DetectLightTheme(env(map[string]string{})) {
+		t.Fatal("empty env should default to dark")
 	}
 }

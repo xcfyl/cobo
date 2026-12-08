@@ -37,7 +37,7 @@ func DefaultOptions() Options {
 		Paste:         true,
 		Focus:         true,
 		Probe:         true,
-		KittyKeyboard: false, // Enabled conservatively when probed + COBO_KITTY_KEYS != "0"
+		KittyKeyboard: false, // Opt-in via Options.KittyKeyboard after probing
 	}
 }
 
@@ -50,7 +50,7 @@ type Capabilities struct {
 	TrueColor        bool // 24-bit RGB SGR support
 	InTmux           bool // Running inside tmux multiplexer
 	InSSH            bool // Running over remote SSH session
-	LightTheme       bool // Terminal reports light background via COBO_THEME / COLORFGBG
+	LightTheme       bool // Terminal reports light background via COLORFGBG
 	TermProgram      string
 }
 
@@ -100,16 +100,10 @@ func DetectEnvCapabilities(lookup func(string) string) Capabilities {
 	}
 }
 
-// DetectLightTheme inspects COBO_THEME and COLORFGBG for light terminal backgrounds.
+// DetectLightTheme inspects standard COLORFGBG for light terminal backgrounds.
 func DetectLightTheme(lookup func(string) string) bool {
 	if lookup == nil {
 		lookup = os.Getenv
-	}
-	switch strings.ToLower(strings.TrimSpace(lookup("COBO_THEME"))) {
-	case "light":
-		return true
-	case "dark":
-		return false
 	}
 	fgbg := strings.TrimSpace(lookup("COLORFGBG"))
 	if fgbg == "" {

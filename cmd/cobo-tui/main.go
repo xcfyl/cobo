@@ -174,7 +174,14 @@ func resolveDemoTheme(id string, transparent bool) theme.Theme {
 			return th.WithTransparent(transparent)
 		}
 	}
-	return theme.Default(term.DetectLightTheme(os.Getenv)).WithTransparent(transparent)
+	light := term.DetectLightTheme(os.Getenv)
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("COBO_THEME"))) {
+	case "light":
+		light = true
+	case "dark":
+		light = false
+	}
+	return theme.Default(light).WithTransparent(transparent)
 }
 
 func main() {

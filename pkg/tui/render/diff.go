@@ -72,6 +72,15 @@ func (r *DiffRenderer) ForceFull() {
 	r.forceFull = true
 }
 
+// Release frees pooled glyph and hyperlink references retained by the internal front buffer.
+func (r *DiffRenderer) Release() {
+	if r.front != nil {
+		r.front.Release()
+		r.front = nil
+		r.forceFull = true
+	}
+}
+
 // Render computes the minimal delta from the previous frame to back, writes it to w,
 // positions the hardware cursor, and updates the internal front buffer.
 func (r *DiffRenderer) Render(w io.Writer, back *buffer.Buffer, cursor CursorSpec) (FrameStats, error) {
@@ -82,8 +91,13 @@ func (r *DiffRenderer) Render(w io.Writer, back *buffer.Buffer, cursor CursorSpe
 	}
 
 	full := r.forceFull || r.front == nil || r.front.Width() != bw || r.front.Height() != bh
+	if r.front != nil && (r.front.Pool() != back.Pool() || r.front.Links() != back.Links()) {
+		r.front.Release()
+		r.front = nil
+		full = true
+	}
 	if r.front == nil {
-		r.front = buffer.New(bw, bh, back.Pool())
+		r.front = buffer.NewWithPools(bw, bh, back.Pool(), back.Links())
 	} else if r.front.Width() != bw || r.front.Height() != bh {
 		r.front.Resize(bw, bh)
 		full = true
@@ -97,6 +111,7 @@ func (r *DiffRenderer) Render(w io.Writer, back *buffer.Buffer, cursor CursorSpe
 	bBG := back.BGs()
 	bAttrs := back.Attrs()
 	bLinks := back.LinkIDs()
+	bUL := back.UnderlineColors()
 
 	fGlyphs := r.front.Glyphs()
 	fWidths := r.front.Widths()
@@ -104,24 +119,41 @@ func (r *DiffRenderer) Render(w io.Writer, back *buffer.Buffer, cursor CursorSpe
 	fBG := r.front.BGs()
 	fAttrs := r.front.Attrs()
 	fLinks := r.front.LinkIDs()
+	fUL := r.front.UnderlineColors()
+	checkUL := bUL != nil || fUL != nil
 
 	pool := back.Pool()
 	links := back.Links()
-	frontLinks := r.front.Links()
 
-	// Fast check: count whether anything actually changed before emitting sync markers.
+	// Fast check: because front and back share the ref-counted LinkPool, bLinks[i] == fLinks[i]
+	// guarantees exact OSC 8 URL equality in O(1).
 	changed := 0
 	if !full {
 		total := bw * bh
-		for i := range total {
-			if bGlyphs[i] != fGlyphs[i] ||
-				bWidths[i] != fWidths[i] ||
-				bFG[i] != fFG[i] ||
-				bBG[i] != fBG[i] ||
-				bAttrs[i] != fAttrs[i] ||
-				bLinks[i] != fLinks[i] {
-				changed = 1
-				break
+		if !checkUL {
+			for i := range total {
+				if bGlyphs[i] != fGlyphs[i] ||
+					bWidths[i] != fWidths[i] ||
+					bFG[i] != fFG[i] ||
+					bBG[i] != fBG[i] ||
+					bAttrs[i] != fAttrs[i] ||
+					bLinks[i] != fLinks[i] {
+					changed = 1
+					break
+				}
+			}
+		} else {
+			for i := range total {
+				if bGlyphs[i] != fGlyphs[i] ||
+					bWidths[i] != fWidths[i] ||
+					bFG[i] != fFG[i] ||
+					bBG[i] != fBG[i] ||
+					bAttrs[i] != fAttrs[i] ||
+					bLinks[i] != fLinks[i] ||
+					colorAt(bUL, i) != colorAt(fUL, i) {
+					changed = 1
+					break
+				}
 			}
 		}
 		if changed == 0 && r.hasCursor && r.lastCursor == cursor {
@@ -152,7 +184,7 @@ func (r *DiffRenderer) Render(w io.Writer, back *buffer.Buffer, cursor CursorSpe
 
 	curX, curY := -1, -1
 	styleValid := full
-	var curFG, curBG color.RGBA
+	var curFG, curBG, curUL color.RGBA
 	var curAttr buffer.Attr
 	var curLink uint32
 	if full {
@@ -168,16 +200,26 @@ func (r *DiffRenderer) Render(w io.Writer, back *buffer.Buffer, cursor CursorSpe
 				// Continuation half of a 2-column glyph is painted by its lead cell.
 				continue
 			}
+			var ul color.RGBA
+			if bUL != nil {
+				ul = bUL[idx]
+			}
 			if !full {
 				same := bGlyphs[idx] == fGlyphs[idx] &&
 					wCell == fWidths[idx] &&
 					bFG[idx] == fFG[idx] &&
 					bBG[idx] == fBG[idx] &&
 					bAttrs[idx] == fAttrs[idx] &&
-					linksEqual(bLinks[idx], fLinks[idx], links, frontLinks)
+					bLinks[idx] == fLinks[idx]
+				if same && checkUL {
+					same = ul == colorAt(fUL, idx)
+				}
 				if same && wCell == 2 && x+1 < bw {
 					n := idx + 1
 					same = bWidths[n] == fWidths[n] && bBG[n] == fBG[n] && bFG[n] == fFG[n]
+					if same && checkUL {
+						same = colorAt(bUL, n) == colorAt(fUL, n)
+					}
 				}
 				if same {
 					continue
@@ -195,9 +237,9 @@ func (r *DiffRenderer) Render(w io.Writer, back *buffer.Buffer, cursor CursorSpe
 			attr := bAttrs[idx]
 			link := bLinks[idx]
 
-			if !styleValid || attr != curAttr || fg != curFG || bg != curBG {
-				out = appendSGRDelta(out, styleValid, curAttr, curFG, curBG, attr, fg, bg, r.caps.TrueColor)
-				curAttr, curFG, curBG = attr, fg, bg
+			if !styleValid || attr != curAttr || fg != curFG || bg != curBG || ul != curUL {
+				out = appendSGRDelta(out, styleValid, curAttr, curFG, curBG, curUL, attr, fg, bg, ul, r.caps.TrueColor)
+				curAttr, curFG, curBG, curUL = attr, fg, bg, ul
 				styleValid = true
 			}
 			if link != curLink {
@@ -268,40 +310,36 @@ func (r *DiffRenderer) syncFront(back *buffer.Buffer) {
 	copy(r.front.FGs(), back.FGs())
 	copy(r.front.BGs(), back.BGs())
 	copy(r.front.Attrs(), back.Attrs())
-	copy(r.front.LinkIDs(), back.LinkIDs())
 
-	// Copy link table entries only when links exist to guarantee 0 allocs in normal frames.
-	bLinks := back.Links()
-	fLinks := r.front.Links()
-	hasAny := false
-	for _, id := range back.LinkIDs() {
-		if id != 0 {
-			hasAny = true
-			break
-		}
-	}
-	if hasAny {
-		fLinks.Reset()
-		for id := uint32(1); ; id++ {
-			u := bLinks.URL(id)
-			if u == "" {
-				break
+	if back.HasLinks() || r.front.HasLinks() {
+		links := back.Links()
+		bL := back.LinkIDs()
+		fL := r.front.LinkIDs()
+		anyLink := false
+		for i := range bL {
+			if fL[i] != bL[i] {
+				if fL[i] != 0 {
+					links.Release(fL[i])
+				}
+				if bL[i] != 0 {
+					links.Retain(bL[i])
+				}
+				fL[i] = bL[i]
 			}
-			fLinks.Intern(u)
+			if fL[i] != 0 {
+				anyLink = true
+			}
 		}
-	} else {
-		fLinks.Reset()
+		r.front.SetHasLinks(anyLink)
 	}
+	r.front.SyncUnderlineColors(back)
 }
 
-func linksEqual(a, b uint32, la, lb *buffer.LinkPool) bool {
-	if a == 0 && b == 0 {
-		return true
+func colorAt(s []color.RGBA, idx int) color.RGBA {
+	if s == nil {
+		return color.None
 	}
-	if a == 0 || b == 0 {
-		return false
-	}
-	return la.URL(a) == lb.URL(b)
+	return s[idx]
 }
 
 func appendCUP(dst []byte, row, col int) []byte {
@@ -339,8 +377,8 @@ func appendCursor(dst []byte, c CursorSpec, w, h int, prev CursorSpec, prevValid
 func appendSGRDelta(
 	dst []byte,
 	valid bool,
-	curAttr buffer.Attr, curFG, curBG color.RGBA,
-	attr buffer.Attr, fg, bg color.RGBA,
+	curAttr buffer.Attr, curFG, curBG, curUL color.RGBA,
+	attr buffer.Attr, fg, bg, ul color.RGBA,
 	trueColor bool,
 ) []byte {
 	needReset := !valid || (curAttr&^attr != 0)
@@ -359,6 +397,7 @@ func appendSGRDelta(
 		curAttr = 0
 		curFG = color.None
 		curBG = color.None
+		curUL = color.None
 	}
 
 	added := attr &^ curAttr
@@ -374,7 +413,10 @@ func appendSGRDelta(
 		sep()
 		dst = append(dst, '3')
 	}
-	if added&buffer.AttrUnderline != 0 {
+	if added&buffer.AttrCurlUnderline != 0 {
+		sep()
+		dst = append(dst, "4:3"...)
+	} else if added&buffer.AttrUnderline != 0 {
 		sep()
 		dst = append(dst, '4')
 	}
@@ -422,6 +464,25 @@ func appendSGRDelta(
 		} else {
 			dst = append(dst, "48;5;"...)
 			dst = strconv.AppendInt(dst, int64(bg.ToANSI256()), 10)
+		}
+	}
+
+	if ul != curUL {
+		sep()
+		if ul.IsNone() {
+			dst = append(dst, "59"...)
+		} else if trueColor {
+			// Use ITU T.416 colon subparameters so terminals without SGR 58 ignore
+			// it safely instead of misinterpreting ";2;" as dim or ";0" as reset.
+			dst = append(dst, "58:2::"...)
+			dst = strconv.AppendInt(dst, int64(ul.R), 10)
+			dst = append(dst, ':')
+			dst = strconv.AppendInt(dst, int64(ul.G), 10)
+			dst = append(dst, ':')
+			dst = strconv.AppendInt(dst, int64(ul.B), 10)
+		} else {
+			dst = append(dst, "58:5:"...)
+			dst = strconv.AppendInt(dst, int64(ul.ToANSI256()), 10)
 		}
 	}
 

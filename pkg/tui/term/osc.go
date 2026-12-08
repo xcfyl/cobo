@@ -57,7 +57,7 @@ func FormatDesktopNotification(title, body string, caps Capabilities) []byte {
 	switch {
 	case strings.Contains(prog, "ghostty"), strings.Contains(prog, "wezterm"), strings.Contains(prog, "rxvt"):
 		if t == "" {
-			t = "cobo"
+			t = "Notification"
 		}
 		seq = fmt.Sprintf("\x1b]777;notify;%s;%s\x07", t, b)
 	case strings.Contains(prog, "apple_terminal"):

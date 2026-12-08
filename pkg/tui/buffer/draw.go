@@ -49,7 +49,10 @@ func (b *Buffer) FillRect(r Rect, bg color.RGBA) {
 				b.bg[idx] = scaled.Over(b.bg[idx])
 			}
 			b.attrs[idx] = 0
-			b.links[idx] = 0
+			b.replaceLink(idx, 0)
+			if b.hasULColor {
+				b.ulColor[idx] = color.None
+			}
 		}
 	}
 }
@@ -235,6 +238,9 @@ func (b *Buffer) DrawLinkedText(x, y, maxW int, s string, fg, bg color.RGBA, att
 			b.pool.Release(g)
 		}
 		used += info.Width
+	}
+	if linkID != 0 {
+		b.linkPool.Release(linkID)
 	}
 	return used
 }

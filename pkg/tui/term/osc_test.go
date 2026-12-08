@@ -24,6 +24,10 @@ func TestFormatDesktopNotificationPerTerminal(t *testing.T) {
 	if !strings.HasPrefix(ghostty, "\x1b]777;notify;cobo;done·ok") || !strings.HasSuffix(ghostty, "\x07") {
 		t.Fatalf("unexpected ghostty OSC 777: %q", ghostty)
 	}
+	ghosttyDefault := string(FormatDesktopNotification("", "build ok", Capabilities{TermProgram: "ghostty"}))
+	if ghosttyDefault != "\x1b]777;notify;Notification;build ok\x07" {
+		t.Fatalf("expected neutral fallback title on OSC 777, got %q", ghosttyDefault)
+	}
 	iterm := string(FormatDesktopNotification("cobo", "need approval", Capabilities{TermProgram: "iTerm.app"}))
 	if iterm != "\x1b]9;cobo: need approval\x07" {
 		t.Fatalf("unexpected iTerm2 OSC 9: %q", iterm)

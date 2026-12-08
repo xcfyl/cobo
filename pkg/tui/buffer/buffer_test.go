@@ -105,3 +105,91 @@ func TestPooledGlyphRefCountAcrossCopyAndClear(t *testing.T) {
 		t.Fatalf("expected 0 pooled clusters after both released, got %d", pool.LiveCount())
 	}
 }
+
+func TestLinkPoolRefCountSlotReuseAndCopyFrom(t *testing.T) {
+	lp := NewLinkPool()
+	src := NewWithPools(16, 2, nil, lp)
+	dst := NewWithPools(16, 2, nil, lp)
+
+	src.DrawLinkedText(0, 0, 10, "docs", color.RGB(120, 200, 255), color.None, AttrUnderline, "https://example.com/a")
+	if lp.ActiveCount() != 1 {
+		t.Fatalf("expected 1 active link, got %d", lp.ActiveCount())
+	}
+	idA := src.LinkIDs()[0]
+
+	dst.CopyFrom(src)
+	// Clearing src must preserve the shared pool slot while dst still references it.
+	src.Clear(color.None)
+	if lp.ActiveCount() != 1 || lp.URL(idA) != "https://example.com/a" {
+		t.Fatalf("shared link lost after src.Clear: active=%d url=%q", lp.ActiveCount(), lp.URL(idA))
+	}
+
+	// Drawing a different URL into src must allocate a distinct ID rather than colliding with dst.
+	src.DrawLinkedText(0, 0, 10, "docs", color.RGB(120, 200, 255), color.None, AttrUnderline, "https://example.com/b")
+	idB := src.LinkIDs()[0]
+	if idB == idA {
+		t.Fatalf("expected distinct link ID while old link retained by dst, both got %d", idA)
+	}
+	if lp.ActiveCount() != 2 {
+		t.Fatalf("expected 2 active links, got %d", lp.ActiveCount())
+	}
+
+	// Cross-pool CopyFrom must intern URLs independently without sharing IDs across pools.
+	other := New(16, 2, nil)
+	other.CopyFrom(src)
+	if got := other.CellAt(0, 0).Link; got != "https://example.com/b" {
+		t.Fatalf("cross-pool CopyFrom lost link URL, got %q", got)
+	}
+	other.Release()
+	if other.Links().ActiveCount() != 0 {
+		t.Fatalf("expected other pool drained, got %d", other.Links().ActiveCount())
+	}
+
+	// FillRect must release overwritten hyperlink references.
+	src.FillRect(Rect{X: 0, Y: 0, W: 16, H: 1}, color.None)
+	if lp.ActiveCount() != 1 {
+		t.Fatalf("expected FillRect to release link b, active=%d", lp.ActiveCount())
+	}
+
+	dst.Release()
+	if lp.ActiveCount() != 0 {
+		t.Fatalf("expected 0 active links after release, got %d", lp.ActiveCount())
+	}
+
+	// Releasing all links enables slot reuse.
+	reused := lp.Intern("https://example.com/c")
+	if reused != idA && reused != idB {
+		t.Fatalf("expected freed slot reuse (%d or %d), got %d", idA, idB, reused)
+	}
+	lp.Release(reused)
+	if lp.ActiveCount() != 0 {
+		t.Fatalf("expected 0 active links after final release, got %d", lp.ActiveCount())
+	}
+}
+
+func TestUnderlineColorLazyAllocWideGlyphAndClear(t *testing.T) {
+	b := New(10, 2, nil)
+	if b.UnderlineColors() != nil {
+		t.Fatal("expected nil underline color plane before SetUnderlineColor")
+	}
+	// Passing color.None when plane is absent must remain unallocated.
+	b.SetUnderlineColor(0, 0, color.None)
+	if b.UnderlineColors() != nil {
+		t.Fatal("expected nil underline color plane for color.None no-op")
+	}
+
+	b.DrawText(0, 0, 10, "错误", color.RGB(230, 230, 230), color.None, AttrCurlUnderline)
+	red := color.RGB(240, 80, 80)
+	b.SetUnderlineColor(0, 0, red)
+	if got := b.CellAt(0, 0).ULColor; got != red {
+		t.Fatalf("lead wide cell ULColor = %+v, want %+v", got, red)
+	}
+	if got := b.CellAt(1, 0).ULColor; got != red {
+		t.Fatalf("continuation wide cell ULColor = %+v, want %+v", got, red)
+	}
+
+	b.Clear(color.None)
+	if b.UnderlineColors() != nil {
+		t.Fatal("expected underline color plane inactive after Clear")
+	}
+}

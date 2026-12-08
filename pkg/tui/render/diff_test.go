@@ -61,6 +61,112 @@ func TestDiffRendererMinimalDeltaSyncOutputAndEmojiGuardrail(t *testing.T) {
 	}
 }
 
+func TestDiffRendererHyperlinkURLChangeSameText(t *testing.T) {
+	caps := term.Capabilities{SyncOutput2026: true, TrueColor: true}
+	r := New(caps)
+	b := buffer.New(20, 2, nil)
+	fg := color.RGB(100, 180, 255)
+	bg := color.RGB(10, 12, 16)
+
+	b.Clear(bg)
+	b.DrawLinkedText(0, 0, 10, "open", fg, color.None, buffer.AttrUnderline, "https://example.com/old")
+	var out bytes.Buffer
+	if _, err := r.Render(&out, b, CursorSpec{}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "\x1b]8;;https://example.com/old\x07") {
+		t.Fatalf("missing initial OSC 8 URL: %q", out.String())
+	}
+
+	// Same visible text, only hyperlink URL changes after Clear (regression test for LinkID collision).
+	b.Clear(bg)
+	b.DrawLinkedText(0, 0, 10, "open", fg, color.None, buffer.AttrUnderline, "https://example.com/new")
+	out.Reset()
+	st, err := r.Render(&out, b, CursorSpec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ChangedCells != 4 {
+		t.Fatalf("expected 4 changed hyperlink cells, got %+v (%q)", st, out.String())
+	}
+	if !strings.Contains(out.String(), "\x1b]8;;https://example.com/new\x07") {
+		t.Fatalf("missing updated OSC 8 URL: %q", out.String())
+	}
+	if got := b.Links().ActiveCount(); got != 1 {
+		t.Fatalf("expected old URL reclaimed after syncFront, active=%d", got)
+	}
+
+	// Switching to a distinct Buffer/LinkPool must seamlessly re-sync.
+	other := buffer.New(20, 2, nil)
+	other.Clear(bg)
+	other.DrawLinkedText(0, 0, 10, "open", fg, color.None, buffer.AttrUnderline, "https://example.com/other")
+	out.Reset()
+	stOther, err := r.Render(&out, other, CursorSpec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !stOther.Full || !strings.Contains(out.String(), "\x1b]8;;https://example.com/other\x07") {
+		t.Fatalf("expected full resync on LinkPool swap: %+v (%q)", stOther, out.String())
+	}
+
+	b.Release()
+	other.Release()
+	r.Release()
+	if b.Links().ActiveCount() != 0 || other.Links().ActiveCount() != 0 {
+		t.Fatalf("expected all links released: b=%d other=%d", b.Links().ActiveCount(), other.Links().ActiveCount())
+	}
+}
+
+func TestDiffRendererCurlyUnderlineAndColorSGR(t *testing.T) {
+	caps := term.Capabilities{TrueColor: true}
+	r := New(caps)
+	b := buffer.New(16, 1, nil)
+	fg := color.RGB(230, 230, 230)
+	errCol := color.RGB(255, 80, 90)
+	b.DrawText(0, 0, 4, "err", fg, color.None, buffer.AttrCurlUnderline)
+	for x := range 3 {
+		b.SetUnderlineColor(x, 0, errCol)
+	}
+	b.DrawText(3, 0, 4, "ok", fg, color.None, buffer.AttrCurlUnderline)
+
+	var out bytes.Buffer
+	if _, err := r.Render(&out, b, CursorSpec{}); err != nil {
+		t.Fatal(err)
+	}
+	s := out.String()
+	if !strings.Contains(s, "4:3") {
+		t.Fatalf("expected curly underline SGR 4:3, got %q", s)
+	}
+	if !strings.Contains(s, "58:2::255:80:90") {
+		t.Fatalf("expected ITU colon underline color SGR 58:2::255:80:90, got %q", s)
+	}
+	if !strings.Contains(s, "\x1b[59m") {
+		t.Fatalf("expected underline color reset SGR 59, got %q", s)
+	}
+
+	// Updating only the underline color must be detected on incremental diff.
+	warnCol := color.RGB(240, 200, 60)
+	b.SetUnderlineColor(0, 0, warnCol)
+	out.Reset()
+	st, err := r.Render(&out, b, CursorSpec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ChangedCells != 1 || !strings.Contains(out.String(), "58:2::240:200:60") {
+		t.Fatalf("expected 1-cell underline color delta, got %+v (%q)", st, out.String())
+	}
+
+	// ANSI256 fallback uses 58:5:<idx>.
+	r256 := New(term.Capabilities{TrueColor: false})
+	out.Reset()
+	if _, err := r256.Render(&out, b, CursorSpec{}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "58:5:") {
+		t.Fatalf("expected 256-color underline SGR 58:5:, got %q", out.String())
+	}
+}
+
 func BenchmarkDiff200x60SteadySingleSpinner(b *testing.B) {
 	caps := term.Capabilities{SyncOutput2026: true, Grapheme2027: true, TrueColor: true}
 	r := New(caps)

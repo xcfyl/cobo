@@ -300,6 +300,16 @@ func BuildKeymap() *input.Keymap {
 	return km
 }
 
+func detectHostLightTheme() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("COBO_THEME"))) {
+	case "light":
+		return true
+	case "dark":
+		return false
+	}
+	return term.DetectLightTheme(os.Getenv)
+}
+
 // ResolveInitialTheme applies CLI override > saved tui_prefs.json > terminal light/dark polarity.
 func ResolveInitialTheme(opts Options) theme.Theme {
 	prefs := LoadPrefs(opts.HomeDir)
@@ -316,7 +326,7 @@ func ResolveInitialTheme(opts Options) theme.Theme {
 			return th.WithTransparent(transparent)
 		}
 	}
-	return theme.Default(term.DetectLightTheme(os.Getenv)).WithTransparent(transparent)
+	return theme.Default(detectHostLightTheme()).WithTransparent(transparent)
 }
 
 func (r *Root) savePrefs(th theme.Theme) {
@@ -1739,7 +1749,13 @@ func Run(opts Options) error {
 		if err != nil {
 			return fmt.Errorf("cobo-tui 需要交互式终端：%w", err)
 		}
-		if _, err := tty.Enter(term.DefaultOptions()); err != nil {
+		termOpts := term.DefaultOptions()
+		if v := strings.TrimSpace(os.Getenv("COBO_KITTY_KEYS")); v == "1" || strings.EqualFold(v, "true") {
+			termOpts.KittyKeyboard = true
+		} else if v == "0" || strings.EqualFold(v, "false") {
+			termOpts.KittyKeyboard = false
+		}
+		if _, err := tty.Enter(termOpts); err != nil {
 			return fmt.Errorf("初始化终端失败：%w", err)
 		}
 		var runErr error

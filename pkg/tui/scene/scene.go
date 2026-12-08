@@ -3,6 +3,7 @@ package scene
 import (
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -19,6 +20,12 @@ import (
 
 // HitID reserved sentinel for overlay backdrop scrim clicks.
 const HitScrim uint32 = 0xfffffff0
+
+const (
+	defaultMinFrameInterval = 16 * time.Millisecond
+	maxPostBatch            = 2048
+	maxPostDuration         = 8 * time.Millisecond
+)
 
 // HitAlloc allocates non-overlapping HitGrid ID ranges for reusable widgets
 // so components never collide on hardcoded numeric constants.
@@ -286,9 +293,14 @@ type App struct {
 	root     Root
 	overlays []Overlay
 	toasts   []toastEntry
-	postCh   chan func(*Context)
 
-	onAction func(ctx *Context, action string)
+	postMu      sync.Mutex
+	postPending []func(*Context)
+	postDrain   []func(*Context)
+	postWake    chan struct{}
+
+	minFrameInterval time.Duration
+	onAction         func(ctx *Context, action string)
 
 	cols, rows int
 	mouseOn    bool
@@ -330,10 +342,11 @@ func NewApp(backend term.Backend, root Root, initialTheme theme.Theme, km *input
 		parser:   input.NewParser(),
 		keymap:   km,
 		tl:       anim.NewTimeline(),
-		curTheme: initialTheme,
-		root:     root,
-		postCh:   make(chan func(*Context), 128),
-		cols:     sz.Cols,
+		curTheme:         initialTheme,
+		root:             root,
+		postWake:         make(chan struct{}, 1),
+		minFrameInterval: defaultMinFrameInterval,
+		cols:             sz.Cols,
 		rows:     sz.Rows,
 		mouseOn:  true,
 		focused:  true,
@@ -344,6 +357,16 @@ func NewApp(backend term.Backend, root Root, initialTheme theme.Theme, km *input
 // OnAction installs a handler invoked when Keymap resolves a direct or <leader> chord action.
 func (a *App) OnAction(fn func(ctx *Context, action string)) {
 	a.onAction = fn
+}
+
+// SetMinFrameInterval sets the coalescing window applied to burst background Post
+// callbacks (default 16ms / ~60 FPS; 0 disables coalescing). Interactive input
+// events always flush immediately with zero added latency.
+func (a *App) SetMinFrameInterval(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	a.minFrameInterval = d
 }
 
 // Buffer returns the active SoA back buffer (for tests and snapshot dumps).
@@ -379,27 +402,105 @@ func (a *App) HasOverlay() bool { return len(a.overlays) > 0 }
 func (a *App) MouseOn() bool { return a.mouseOn }
 
 // Post enqueues a closure to execute safely on the UI loop thread.
+// It never blocks and never drops callbacks under burst producer load.
 func (a *App) Post(fn func(*Context)) {
+	if a == nil || fn == nil {
+		return
+	}
+	a.postMu.Lock()
+	wasEmpty := len(a.postPending) == 0
+	a.postPending = append(a.postPending, fn)
+	a.postMu.Unlock()
+	if wasEmpty {
+		select {
+		case a.postWake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (a *App) signalPostWake() {
 	select {
-	case a.postCh <- fn:
+	case a.postWake <- struct{}{}:
 	default:
 	}
 }
 
-// DrainPosts executes all currently queued Post callbacks synchronously.
-// Primarily used by deterministic headless tests running outside App.Run.
-func (a *App) DrainPosts(now time.Time) int {
-	n := 0
-	for {
-		select {
-		case fn := <-a.postCh:
-			fn(a.makeCtx(now))
-			a.dirty = true
-			n++
-		default:
-			return n
+func (a *App) drainPostBatch(now time.Time, maxItems int, maxDur time.Duration) int {
+	a.postMu.Lock()
+	n := len(a.postPending)
+	if n == 0 {
+		a.postMu.Unlock()
+		return 0
+	}
+	hasMore := false
+	var batch []func(*Context)
+	if maxItems > 0 && n > maxItems {
+		batch = append(a.postDrain[:0], a.postPending[:maxItems]...)
+		rem := n - maxItems
+		copy(a.postPending, a.postPending[maxItems:])
+		clear(a.postPending[rem:])
+		a.postPending = a.postPending[:rem]
+		a.postDrain = batch
+		hasMore = true
+	} else {
+		a.postDrain, a.postPending = a.postPending, a.postDrain[:0]
+		batch = a.postDrain
+	}
+	a.postMu.Unlock()
+
+	ctx := a.makeCtx(now)
+	var start time.Time
+	if maxDur > 0 {
+		start = time.Now()
+	}
+	ran := 0
+	for i, fn := range batch {
+		batch[i] = nil
+		if fn != nil {
+			fn(ctx)
+			ran++
+		}
+		if a.quit {
+			clear(batch[i+1:])
+			break
+		}
+		if maxDur > 0 && i+1 < len(batch) && (i+1)&63 == 0 && time.Since(start) >= maxDur {
+			left := batch[i+1:]
+			a.postMu.Lock()
+			merged := make([]func(*Context), len(left)+len(a.postPending))
+			copy(merged, left)
+			copy(merged[len(left):], a.postPending)
+			a.postPending = merged
+			a.postMu.Unlock()
+			clear(left)
+			hasMore = true
+			break
 		}
 	}
+	a.postDrain = batch[:0]
+	if ran > 0 {
+		a.dirty = true
+	}
+	if hasMore && !a.quit {
+		a.signalPostWake()
+	}
+	return ran
+}
+
+// DrainPosts executes all currently queued Post callbacks synchronously (including
+// callbacks posted re-entrantly during draining). Primarily used by deterministic
+// headless tests running outside App.Run.
+func (a *App) DrainPosts(now time.Time) int {
+	total := 0
+	for !a.quit {
+		ran := a.drainPostBatch(now, 0, 0)
+		if ran == 0 {
+			break
+		}
+		total += ran
+	}
+	return total
 }
 
 func (a *App) makeCtx(now time.Time) *Context {
@@ -673,6 +774,18 @@ func (a *App) Run() error {
 	var frameInterval time.Duration
 	var escTimer *time.Timer
 	var escCh <-chan time.Time
+	var coalesceTimer *time.Timer
+	var coalesceCh <-chan time.Time
+	var lastRender time.Time
+	urgent := true
+
+	stopCoalesce := func() {
+		if coalesceTimer != nil {
+			coalesceTimer.Stop()
+			coalesceTimer = nil
+			coalesceCh = nil
+		}
+	}
 
 	syncTimers := func(now time.Time) {
 		want := a.tickInterval(now)
@@ -709,6 +822,7 @@ func (a *App) Run() error {
 		if escTimer != nil {
 			escTimer.Stop()
 		}
+		stopCoalesce()
 		if a.titleSet {
 			term.WriteTitle(a.backend, "", a.caps)
 		}
@@ -716,8 +830,18 @@ func (a *App) Run() error {
 
 	for !a.quit {
 		now := time.Now()
-		if _, err := a.StepFrame(now, false); err != nil {
-			return err
+		canRender := urgent || a.minFrameInterval <= 0 || lastRender.IsZero() || now.Sub(lastRender) >= a.minFrameInterval
+		if canRender {
+			stopCoalesce()
+			if _, err := a.StepFrame(now, false); err != nil {
+				return err
+			}
+			lastRender = now
+			urgent = false
+		} else if a.dirty && coalesceTimer == nil {
+			wait := a.minFrameInterval - now.Sub(lastRender)
+			coalesceTimer = time.NewTimer(wait)
+			coalesceCh = coalesceTimer.C
 		}
 		syncTimers(now)
 
@@ -726,9 +850,13 @@ func (a *App) Run() error {
 			a.quit = true
 		case <-errCh:
 			a.quit = true
-		case fn := <-a.postCh:
-			fn(a.makeCtx(time.Now()))
-			a.dirty = true
+		case <-a.postWake:
+			a.drainPostBatch(time.Now(), maxPostBatch, maxPostDuration)
+		case <-coalesceCh:
+			coalesceTimer = nil
+			coalesceCh = nil
+			a.drainPostBatch(time.Now(), maxPostBatch, maxPostDuration)
+			urgent = true
 		case sz := <-a.backend.ResizeCh():
 			// Coalesce burst SIGWINCH resizes to the latest dimensions.
 			for {
@@ -741,21 +869,26 @@ func (a *App) Run() error {
 			}
 		applyResize:
 			a.Dispatch(input.ResizeEvent{Cols: sz.Cols, Rows: sz.Rows}, time.Now())
+			urgent = true
 		case chunk := <-inCh:
 			tNow := time.Now()
 			for _, ev := range a.parser.Feed(chunk, tNow) {
 				a.Dispatch(ev, tNow)
 			}
+			urgent = true
 		case tNow := <-escCh:
 			escTimer = nil
 			escCh = nil
 			for _, ev := range a.parser.FlushExpired(tNow) {
 				a.Dispatch(ev, tNow)
 			}
+			urgent = true
 		case tNow := <-frameCh:
+			stopCoalesce()
 			if _, err := a.StepFrame(tNow, false); err != nil {
 				return err
 			}
+			lastRender = tNow
 		}
 	}
 	return nil

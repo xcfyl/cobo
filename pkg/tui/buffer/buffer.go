@@ -1,6 +1,8 @@
 package buffer
 
 import (
+	"strings"
+
 	"cobo.local/agent/pkg/tui/color"
 	"cobo.local/agent/pkg/tui/hitgrid"
 	"cobo.local/agent/pkg/tui/text"
@@ -66,49 +68,99 @@ const (
 	AttrCurlUnderline Attr = text.StyleCurlUnderline
 )
 
-// LinkPool interns OSC 8 hyperlink URLs per frame into compact uint32 IDs (0 = none).
-type LinkPool struct {
-	urls  []string
-	index map[string]uint32
+type linkSlot struct {
+	url  string
+	refs uint32
 }
 
-// NewLinkPool constructs a LinkPool with reserved ID 0.
+// LinkPool stores unique OSC 8 hyperlink URLs with reference counting and slot
+// reuse, symmetric with text.GraphemePool. When shared between front and back
+// framebuffers, uint32 link IDs compare equal iff their underlying URLs match.
+type LinkPool struct {
+	slots []linkSlot
+	index map[string]uint32
+	free  []uint32
+}
+
+// NewLinkPool constructs a LinkPool with reserved slot 0 (no hyperlink).
 func NewLinkPool() *LinkPool {
 	return &LinkPool{
-		urls:  []string{""},
+		slots: make([]linkSlot, 1, 16),
 		index: make(map[string]uint32, 16),
 	}
 }
 
-// Intern returns the numeric ID for url (0 for empty string).
+// Intern returns a retained numeric ID for url (0 for empty string).
+// Callers transferring ownership into Buffer via SetCell should Release their
+// temporary reference once drawing completes.
 func (lp *LinkPool) Intern(url string) uint32 {
 	if lp == nil || url == "" {
 		return 0
 	}
 	if id, ok := lp.index[url]; ok {
+		lp.slots[id].refs++
 		return id
 	}
-	id := uint32(len(lp.urls))
-	lp.urls = append(lp.urls, url)
-	lp.index[url] = id
+	owned := strings.Clone(url)
+	var id uint32
+	if n := len(lp.free); n > 0 {
+		id = lp.free[n-1]
+		lp.free = lp.free[:n-1]
+		lp.slots[id] = linkSlot{url: owned, refs: 1}
+	} else {
+		id = uint32(len(lp.slots))
+		lp.slots = append(lp.slots, linkSlot{url: owned, refs: 1})
+	}
+	lp.index[owned] = id
 	return id
 }
 
-// URL returns the hyperlink string associated with id.
-func (lp *LinkPool) URL(id uint32) string {
-	if lp == nil || id == 0 || int(id) >= len(lp.urls) {
-		return ""
+// Retain increments the reference count of a pooled hyperlink ID.
+func (lp *LinkPool) Retain(id uint32) {
+	if lp == nil || id == 0 || int(id) >= len(lp.slots) || lp.slots[id].refs == 0 {
+		return
 	}
-	return lp.urls[id]
+	lp.slots[id].refs++
 }
 
-// Reset clears pooled URLs for reuse.
+// Release decrements the reference count of id and reclaims its slot at zero.
+func (lp *LinkPool) Release(id uint32) {
+	if lp == nil || id == 0 || int(id) >= len(lp.slots) || lp.slots[id].refs == 0 {
+		return
+	}
+	lp.slots[id].refs--
+	if lp.slots[id].refs == 0 {
+		delete(lp.index, lp.slots[id].url)
+		lp.slots[id].url = ""
+		lp.free = append(lp.free, id)
+	}
+}
+
+// URL returns the active hyperlink string associated with id.
+func (lp *LinkPool) URL(id uint32) string {
+	if lp == nil || id == 0 || int(id) >= len(lp.slots) || lp.slots[id].refs == 0 {
+		return ""
+	}
+	return lp.slots[id].url
+}
+
+// ActiveCount reports the number of live unique URLs currently retained in lp.
+func (lp *LinkPool) ActiveCount() int {
+	if lp == nil {
+		return 0
+	}
+	return len(lp.index)
+}
+
+// Reset drops all entries unconditionally. Only call when no live Buffer holds
+// references into lp.
 func (lp *LinkPool) Reset() {
 	if lp == nil {
 		return
 	}
-	lp.urls = lp.urls[:1]
+	lp.slots = lp.slots[:1]
 	clear(lp.index)
+	lp.free = lp.free[:0]
 }
 
 // Buffer is a Struct-of-Arrays (SoA) 2D terminal framebuffer with:
@@ -123,11 +175,14 @@ type Buffer struct {
 	glyphs    []text.Glyph
 	widths    []uint8 // 0 = continuation of wide cell, 1 = narrow, 2 = wide lead
 	uncertain []bool  // true when terminal cursor advance may disagree (VS16/ZWJ)
-	fg        []color.RGBA
-	bg        []color.RGBA
-	attrs     []Attr
-	links     []uint32
-	wrapped   []bool
+	fg         []color.RGBA
+	bg         []color.RGBA
+	attrs      []Attr
+	links      []uint32
+	ulColor    []color.RGBA // lazily allocated when SetUnderlineColor is used
+	hasLinks   bool
+	hasULColor bool
+	wrapped    []bool
 
 	pool      *text.GraphemePool
 	linkPool  *LinkPool
@@ -138,14 +193,22 @@ type Buffer struct {
 	opacities []float32
 }
 
-// New creates a Buffer backed by pool (allocating one if nil).
+// New creates a Buffer backed by pool (allocating one if nil) and a fresh LinkPool.
 func New(w, h int, pool *text.GraphemePool) *Buffer {
+	return NewWithPools(w, h, pool, nil)
+}
+
+// NewWithPools creates a Buffer sharing pool and linkPool (allocating either if nil).
+func NewWithPools(w, h int, pool *text.GraphemePool, linkPool *LinkPool) *Buffer {
 	if pool == nil {
 		pool = text.NewGraphemePool()
 	}
+	if linkPool == nil {
+		linkPool = NewLinkPool()
+	}
 	b := &Buffer{
 		pool:      pool,
-		linkPool:  NewLinkPool(),
+		linkPool:  linkPool,
 		widthMode: text.WidthUnicode2027,
 		scissors:  make([]Rect, 0, 8),
 		opacities: make([]float32, 0, 8),
@@ -202,6 +265,46 @@ func (b *Buffer) BGs() []color.RGBA    { return b.bg }
 func (b *Buffer) Attrs() []Attr        { return b.attrs }
 func (b *Buffer) LinkIDs() []uint32    { return b.links }
 
+// HasLinks reports whether any cell in b may currently hold a non-zero hyperlink ID.
+func (b *Buffer) HasLinks() bool { return b.hasLinks }
+
+// SetHasLinks updates the fast-path hyperlink hint (used by DiffRenderer during front sync).
+func (b *Buffer) SetHasLinks(v bool) { b.hasLinks = v }
+
+// UnderlineColors returns the optional per-cell underline color slice, or nil when
+// no cell in b has a custom underline color.
+func (b *Buffer) UnderlineColors() []color.RGBA {
+	if !b.hasULColor {
+		return nil
+	}
+	return b.ulColor
+}
+
+// SyncUnderlineColors mirrors src's underline color plane into b without allocating
+// when neither buffer uses custom underline colors.
+func (b *Buffer) SyncUnderlineColors(src *Buffer) {
+	if !src.hasULColor {
+		if b.hasULColor {
+			clear(b.ulColor)
+			b.hasULColor = false
+		}
+		return
+	}
+	b.ensureULColor()
+	copy(b.ulColor, src.ulColor)
+	b.hasULColor = true
+}
+
+func (b *Buffer) ensureULColor() {
+	n := b.w * b.h
+	if cap(b.ulColor) < n {
+		b.ulColor = make([]color.RGBA, n)
+	} else if len(b.ulColor) != n {
+		b.ulColor = b.ulColor[:n]
+		clear(b.ulColor)
+	}
+}
+
 // SetRowWrapped records whether row y ended due to an automatic soft wrap.
 func (b *Buffer) SetRowWrapped(y int, wrapped bool) {
 	if y >= 0 && y < b.h {
@@ -223,6 +326,7 @@ func (b *Buffer) Resize(w, h int) {
 		h = 0
 	}
 	b.releaseAllGlyphs()
+	b.releaseAllLinks()
 	b.w, b.h = w, h
 	n := w * h
 	if cap(b.glyphs) < n {
@@ -233,6 +337,7 @@ func (b *Buffer) Resize(w, h int) {
 		b.bg = make([]color.RGBA, n)
 		b.attrs = make([]Attr, n)
 		b.links = make([]uint32, n)
+		b.ulColor = nil
 	} else {
 		b.glyphs = b.glyphs[:n]
 		b.widths = b.widths[:n]
@@ -241,7 +346,14 @@ func (b *Buffer) Resize(w, h int) {
 		b.bg = b.bg[:n]
 		b.attrs = b.attrs[:n]
 		b.links = b.links[:n]
+		if b.hasULColor && cap(b.ulColor) >= n {
+			b.ulColor = b.ulColor[:n]
+			clear(b.ulColor)
+		} else if cap(b.ulColor) < n {
+			b.ulColor = nil
+		}
 	}
+	b.hasULColor = false
 	if cap(b.wrapped) < h {
 		b.wrapped = make([]bool, h)
 	} else {
@@ -265,12 +377,13 @@ func (b *Buffer) Resize(w, h int) {
 }
 
 // Clear fills every cell with a space glyph, default fg, and the provided background.
-// It resets scissor/opacity stacks, soft-wrap flags, hyperlink pool, and attached HitGrid.
+// It resets scissor/opacity stacks, soft-wrap flags, pooled references held by this
+// buffer (without resetting shared pools), and attached HitGrid.
 func (b *Buffer) Clear(bg color.RGBA) {
 	b.releaseAllGlyphs()
+	b.releaseAllLinks()
 	b.scissors = b.scissors[:0]
 	b.opacities = b.opacities[:0]
-	b.linkPool.Reset()
 	n := b.w * b.h
 	for i := range n {
 		b.glyphs[i] = text.SpaceGlyph
@@ -281,15 +394,34 @@ func (b *Buffer) Clear(bg color.RGBA) {
 		b.attrs[i] = 0
 		b.links[i] = 0
 	}
+	if b.hasULColor {
+		clear(b.ulColor)
+		b.hasULColor = false
+	}
 	clear(b.wrapped)
 	if b.hit != nil {
 		b.hit.Clear()
 	}
 }
 
-// Release releases all pooled grapheme references held by this buffer.
+// Release releases all pooled grapheme and hyperlink references held by this buffer.
 func (b *Buffer) Release() {
 	b.releaseAllGlyphs()
+	b.releaseAllLinks()
+}
+
+func (b *Buffer) releaseAllLinks() {
+	if !b.hasLinks || b.linkPool == nil {
+		b.hasLinks = false
+		return
+	}
+	for i, id := range b.links {
+		if id != 0 {
+			b.linkPool.Release(id)
+			b.links[i] = 0
+		}
+	}
+	b.hasLinks = false
 }
 
 func (b *Buffer) releaseAllGlyphs() {
@@ -304,7 +436,7 @@ func (b *Buffer) releaseAllGlyphs() {
 	}
 }
 
-// CopyFrom clones src into b, properly retaining/releasing shared pooled glyphs.
+// CopyFrom clones src into b, properly retaining/releasing pooled glyphs and links.
 func (b *Buffer) CopyFrom(src *Buffer) {
 	if b == src {
 		return
@@ -313,12 +445,23 @@ func (b *Buffer) CopyFrom(src *Buffer) {
 		b.Resize(src.w, src.h)
 	} else {
 		b.releaseAllGlyphs()
+		b.releaseAllLinks()
 	}
-	copy(b.glyphs, src.glyphs)
-	if b.pool != nil {
-		for _, g := range b.glyphs {
+	if b.pool == src.pool {
+		copy(b.glyphs, src.glyphs)
+		if b.pool != nil {
+			for _, g := range b.glyphs {
+				if g.IsPooled() {
+					b.pool.Retain(g)
+				}
+			}
+		}
+	} else {
+		for i, g := range src.glyphs {
 			if g.IsPooled() {
-				b.pool.Retain(g)
+				b.glyphs[i] = b.pool.Intern(src.pool.String(g))
+			} else {
+				b.glyphs[i] = g
 			}
 		}
 	}
@@ -327,12 +470,38 @@ func (b *Buffer) CopyFrom(src *Buffer) {
 	copy(b.fg, src.fg)
 	copy(b.bg, src.bg)
 	copy(b.attrs, src.attrs)
-	copy(b.links, src.links)
-	copy(b.wrapped, src.wrapped)
-	b.linkPool.Reset()
-	for i := 1; i < len(src.linkPool.urls); i++ {
-		b.linkPool.Intern(src.linkPool.urls[i])
+	if src.hasLinks {
+		if b.linkPool == src.linkPool {
+			copy(b.links, src.links)
+			anyLink := false
+			for _, id := range b.links {
+				if id != 0 {
+					b.linkPool.Retain(id)
+					anyLink = true
+				}
+			}
+			b.hasLinks = anyLink
+		} else {
+			anyLink := false
+			for i, id := range src.links {
+				if id != 0 {
+					nid := b.linkPool.Intern(src.linkPool.URL(id))
+					b.links[i] = nid
+					if nid != 0 {
+						anyLink = true
+					}
+				} else {
+					b.links[i] = 0
+				}
+			}
+			b.hasLinks = anyLink
+		}
+	} else {
+		clear(b.links)
+		b.hasLinks = false
 	}
+	b.SyncUnderlineColors(src)
+	copy(b.wrapped, src.wrapped)
 }
 
 // PushScissor intersects r with the active clipping rectangle and pushes it.
@@ -380,13 +549,14 @@ func (b *Buffer) Opacity() float32 {
 	return b.opacities[len(b.opacities)-1]
 }
 
-// CellAt returns a decoded snapshot of cell (x, y) for inspection and testing.
+// CellSnapshot returns a decoded snapshot of cell (x, y) for inspection and testing.
 type CellSnapshot struct {
 	Text      string
 	Width     uint8
 	Uncertain bool
 	FG        color.RGBA
 	BG        color.RGBA
+	ULColor   color.RGBA
 	Attr      Attr
 	Link      string
 }
@@ -397,12 +567,17 @@ func (b *Buffer) CellAt(x, y int) CellSnapshot {
 		return CellSnapshot{}
 	}
 	idx := y*b.w + x
+	var ul color.RGBA
+	if b.hasULColor {
+		ul = b.ulColor[idx]
+	}
 	return CellSnapshot{
 		Text:      b.pool.String(b.glyphs[idx]),
 		Width:     b.widths[idx],
 		Uncertain: b.uncertain[idx],
 		FG:        b.fg[idx],
 		BG:        b.bg[idx],
+		ULColor:   ul,
 		Attr:      b.attrs[idx],
 		Link:      b.linkPool.URL(b.links[idx]),
 	}
@@ -422,6 +597,21 @@ func (b *Buffer) replaceGlyph(idx int, g text.Glyph) {
 	b.glyphs[idx] = g
 }
 
+func (b *Buffer) replaceLink(idx int, id uint32) {
+	old := b.links[idx]
+	if old == id {
+		return
+	}
+	if old != 0 {
+		b.linkPool.Release(old)
+	}
+	if id != 0 {
+		b.linkPool.Retain(id)
+		b.hasLinks = true
+	}
+	b.links[idx] = id
+}
+
 // clearOrphan fixes the surviving half of a 2-column wide character whenever one
 // of its cells is about to be overwritten or clipped.
 func (b *Buffer) clearOrphan(x, y int) {
@@ -430,12 +620,20 @@ func (b *Buffer) clearOrphan(x, y int) {
 	case 0: // overwriting the right half -> erase left half
 		if x > 0 && b.widths[idx-1] == 2 {
 			b.replaceGlyph(idx-1, text.SpaceGlyph)
+			b.replaceLink(idx-1, 0)
+			if b.hasULColor {
+				b.ulColor[idx-1] = color.None
+			}
 			b.widths[idx-1] = 1
 			b.uncertain[idx-1] = false
 		}
 	case 2: // overwriting the left half -> erase right half
 		if x+1 < b.w && b.widths[idx+1] == 0 {
 			b.replaceGlyph(idx+1, text.SpaceGlyph)
+			b.replaceLink(idx+1, 0)
+			if b.hasULColor {
+				b.ulColor[idx+1] = color.None
+			}
 			b.widths[idx+1] = 1
 			b.uncertain[idx+1] = false
 		}
@@ -491,7 +689,10 @@ func (b *Buffer) SetCell(x, y int, g text.Glyph, width uint8, uncertain bool, fg
 	b.fg[idx] = effFG
 	b.bg[idx] = effBG
 	b.attrs[idx] = attr
-	b.links[idx] = linkID
+	b.replaceLink(idx, linkID)
+	if b.hasULColor {
+		b.ulColor[idx] = color.None
+	}
 
 	if width == 2 {
 		next := idx + 1
@@ -501,7 +702,43 @@ func (b *Buffer) SetCell(x, y int, g text.Glyph, width uint8, uncertain bool, fg
 		b.fg[next] = effFG
 		b.bg[next] = effBG
 		b.attrs[next] = attr
-		b.links[next] = linkID
+		b.replaceLink(next, linkID)
+		if b.hasULColor {
+			b.ulColor[next] = color.None
+		}
+	}
+}
+
+// SetUnderlineColor assigns an optional SGR 58 underline color to cell (x, y),
+// lazily allocating the underline color plane on first use. Passing color.None
+// reverts the cell to its foreground underline color without allocating.
+func (b *Buffer) SetUnderlineColor(x, y int, c color.RGBA) {
+	clip := b.Clip()
+	if !clip.Contains(x, y) {
+		return
+	}
+	op := b.Opacity()
+	if op <= 0 {
+		return
+	}
+	if c.IsNone() && !b.hasULColor {
+		return
+	}
+	idx := y*b.w + x
+	eff := c
+	if !c.IsNone() {
+		scaled := c.ScaleAlpha(op)
+		if !b.bg[idx].IsNone() && scaled.A < 255 {
+			eff = scaled.Over(b.bg[idx])
+		} else {
+			eff = scaled
+		}
+		b.ensureULColor()
+		b.hasULColor = true
+	}
+	b.ulColor[idx] = eff
+	if b.widths[idx] == 2 && x+1 < b.w {
+		b.ulColor[idx+1] = eff
 	}
 }
 

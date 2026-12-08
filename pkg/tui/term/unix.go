@@ -108,8 +108,7 @@ func (t *UnixTerminal) Enter(opts Options) (Capabilities, error) {
 	}
 	// Conservative Kitty keyboard disambiguation (flag 1 only — keeps CJK IME composition
 	// and normal text commits flowing cleanly across Ghostty, Kitty, and WezTerm).
-	kittyEnv := os.Getenv("COBO_KITTY_KEYS")
-	if opts.KittyKeyboard && caps.KittyKeyboard && kittyEnv != "0" {
+	if opts.KittyKeyboard && caps.KittyKeyboard {
 		seq.WriteString("\x1b[>1u")
 		t.enabledKitty = true
 	}
