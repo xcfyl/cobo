@@ -2,12 +2,34 @@ package layout
 
 import "cobo.local/agent/pkg/tui/buffer"
 
-// Direction specifies the primary axis of a Flex container.
+// Direction specifies the primary axis and ordering of a Flex container.
 type Direction uint8
 
 const (
 	Column Direction = iota
 	Row
+	ColumnReverse
+	RowReverse
+)
+
+func (d Direction) isRow() bool     { return d == Row || d == RowReverse }
+func (d Direction) isReverse() bool { return d == ColumnReverse || d == RowReverse }
+
+// WrapMode controls whether flex children wrap onto multiple cross-axis lines.
+type WrapMode uint8
+
+const (
+	NoWrap WrapMode = iota
+	Wrap
+)
+
+// Overflow controls whether children visually clip or scroll inside a container.
+type Overflow uint8
+
+const (
+	OverflowVisible Overflow = iota
+	OverflowHidden
+	OverflowScroll
 )
 
 // SizeKind classifies a layout dimension specification.
@@ -41,6 +63,44 @@ const (
 	AlignEnd
 )
 
+// AlignSelf overrides the parent's cross-axis Align for an individual child.
+type AlignSelf uint8
+
+const (
+	SelfAuto AlignSelf = iota
+	SelfStretch
+	SelfStart
+	SelfCenter
+	SelfEnd
+)
+
+func resolveAlign(parent Align, self AlignSelf) Align {
+	switch self {
+	case SelfStretch:
+		return AlignStretch
+	case SelfStart:
+		return AlignStart
+	case SelfCenter:
+		return AlignCenter
+	case SelfEnd:
+		return AlignEnd
+	default:
+		return parent
+	}
+}
+
+// ContentAlign distributes multiple wrapped flex lines along the cross axis.
+// Its zero value (ContentStart) packs wrapped rows consecutively instead of
+// stretching single-line chips across tall terminal panes.
+type ContentAlign uint8
+
+const (
+	ContentStart ContentAlign = iota
+	ContentCenter
+	ContentEnd
+	ContentStretch
+)
+
 // Justify distributes spare main-axis space across children.
 type Justify uint8
 
@@ -49,14 +109,17 @@ const (
 	JustifyCenter
 	JustifyEnd
 	JustifySpaceBetween
+	JustifySpaceAround
+	JustifySpaceEvenly
 )
 
-// Position controls whether a node participates in flow or floats over its parent.
+// Position controls whether a node participates in flow, stays sticky, or floats.
 type Position uint8
 
 const (
 	PosRelative Position = iota
 	PosAbsolute
+	PosSticky
 )
 
 // Insets defines top/right/bottom/left cell spacing.
@@ -67,54 +130,173 @@ type Insets struct {
 func PadAll(n int) Insets   { return Insets{n, n, n, n} }
 func PadXY(x, y int) Insets { return Insets{y, x, y, x} }
 
-// Style describes a layout node's pure-Go Flex + Absolute constraint rules.
+func (in Insets) Horizontal() int { return in.Left + in.Right }
+func (in Insets) Vertical() int   { return in.Top + in.Bottom }
+
+// Breakpoint classifies terminal width into responsive layout tiers.
+type Breakpoint uint8
+
+const (
+	BreakpointXS Breakpoint = iota // < 52 cols
+	BreakpointSM                   // 52..79 cols
+	BreakpointMD                   // 80..119 cols
+	BreakpointLG                   // >= 120 cols
+)
+
+// BreakpointFor maps a terminal width in columns to its responsive Breakpoint.
+func BreakpointFor(cols int) Breakpoint {
+	switch {
+	case cols < 52:
+		return BreakpointXS
+	case cols < 80:
+		return BreakpointSM
+	case cols < 120:
+		return BreakpointMD
+	default:
+		return BreakpointLG
+	}
+}
+
+// Style describes a layout node's pure-Go Flexbox + Absolute constraint rules.
 type Style struct {
-	Direction Direction
-	Position  Position
-	Width     SizeSpec
-	Height    SizeSpec
-	MinW      int
-	MaxW      int // 0 = unbounded
-	MinH      int
-	MaxH      int // 0 = unbounded
-	Padding   Insets
-	Gap       int
-	Align     Align
-	Justify   Justify
-	Top       int
-	Left      int
-	ZIndex    int
-	Hidden    bool
+	Direction    Direction
+	Wrap         WrapMode
+	Overflow     Overflow
+	Position     Position
+	Width        SizeSpec
+	Height       SizeSpec
+	FlexGrow     float32
+	FlexShrink   float32 // 0 uses default weight 1 when overflowing (unless NoShrink is true)
+	NoShrink     bool
+	FlexBasis    SizeSpec
+	MinW         int
+	MaxW         int // 0 = unbounded
+	MinH         int
+	MaxH         int // 0 = unbounded
+	Margin       Insets
+	Border       Insets
+	Padding      Insets
+	Gap          int // fallback when RowGap / ColGap is 0
+	RowGap       int
+	ColGap       int
+	Align        Align
+	AlignSelf    AlignSelf
+	AlignContent ContentAlign
+	Justify      Justify
+	Top          int
+	Left         int
+	Right        int
+	Bottom       int
+	HasRight     bool
+	HasBottom    bool
+	ZIndex       int
+	Hidden       bool
 }
 
-// Node participates in hierarchical constraint layout solving.
+func (s Style) mainGap(isRow bool) int {
+	if isRow && s.ColGap > 0 {
+		return s.ColGap
+	}
+	if !isRow && s.RowGap > 0 {
+		return s.RowGap
+	}
+	return max(0, s.Gap)
+}
+
+func (s Style) crossGap(isRow bool) int {
+	if isRow && s.RowGap > 0 {
+		return s.RowGap
+	}
+	if !isRow && s.ColGap > 0 {
+		return s.ColGap
+	}
+	return max(0, s.Gap)
+}
+
+func (s Style) innerBox(outer buffer.Rect) buffer.Rect {
+	return outer.Inset(
+		s.Border.Top+s.Padding.Top,
+		s.Border.Right+s.Padding.Right,
+		s.Border.Bottom+s.Padding.Bottom,
+		s.Border.Left+s.Padding.Left,
+	)
+}
+
+type measureEntry struct {
+	valid          bool
+	availW, availH int
+	w, h           int
+}
+
+// Node participates in hierarchical constraint layout solving with an embedded
+// 2-slot intrinsic measure cache that prevents exponential re-measurement of
+// nested wrapped content.
 type Node struct {
-	ID        string
-	Style     Style
-	Intrinsic func(availW, availH int) (w, h int)
-	Children  []*Node
-	Rect      buffer.Rect // Computed 0-based screen rectangle after Solve.
+	ID          string
+	Style       Style
+	Intrinsic   func(availW, availH int) (w, h int)
+	Children    []*Node
+	Rect        buffer.Rect // Computed 0-based border-box screen rectangle after Solve.
+	ContentRect buffer.Rect // Computed inner content rectangle (Rect minus Border & Padding).
+
+	mCache [2]measureEntry
+	mNext  uint8
 }
 
-// Solve computes screen-space rectangles for root and all visible descendants.
-func Solve(root *Node, viewport buffer.Rect) {
-	if root == nil || root.Style.Hidden {
+// InvalidateMeasure clears the 2-slot intrinsic measure cache for n.
+func (n *Node) InvalidateMeasure() {
+	if n == nil {
 		return
 	}
-	root.Rect = clampRect(viewport, root.Style)
+	n.mCache[0].valid = false
+	n.mCache[1].valid = false
+}
+
+// Measure returns the cached or freshly computed intrinsic size for (availW, availH).
+func (n *Node) Measure(availW, availH int) (int, int) {
+	if n == nil || n.Intrinsic == nil {
+		return 0, 0
+	}
+	if n.mCache[0].valid && n.mCache[0].availW == availW && n.mCache[0].availH == availH {
+		return n.mCache[0].w, n.mCache[0].h
+	}
+	if n.mCache[1].valid && n.mCache[1].availW == availW && n.mCache[1].availH == availH {
+		return n.mCache[1].w, n.mCache[1].h
+	}
+	w, h := n.Intrinsic(availW, availH)
+	if w < 0 {
+		w = 0
+	}
+	if h < 0 {
+		h = 0
+	}
+	n.mCache[n.mNext&1] = measureEntry{valid: true, availW: availW, availH: availH, w: w, h: h}
+	n.mNext++
+	return w, h
+}
+
+// Solve computes screen-space border-box Rect and inner ContentRect for root and
+// all visible descendants.
+func Solve(root *Node, viewport buffer.Rect) {
+	if root == nil || root.Style.Hidden {
+		if root != nil {
+			root.Rect = buffer.Rect{}
+			root.ContentRect = buffer.Rect{}
+		}
+		return
+	}
+	r := viewport.Inset(root.Style.Margin.Top, root.Style.Margin.Right, root.Style.Margin.Bottom, root.Style.Margin.Left)
+	root.Rect = clampRect(r, root.Style)
+	root.ContentRect = root.Style.innerBox(root.Rect)
 	solveChildren(root)
 }
 
 func solveChildren(parent *Node) {
-	inner := parent.Rect.Inset(
-		parent.Style.Padding.Top,
-		parent.Style.Padding.Right,
-		parent.Style.Padding.Bottom,
-		parent.Style.Padding.Left,
-	)
+	inner := parent.ContentRect
 	if inner.Empty() || len(parent.Children) == 0 {
 		for _, c := range parent.Children {
 			c.Rect = buffer.Rect{}
+			c.ContentRect = buffer.Rect{}
 		}
 		return
 	}
@@ -123,13 +305,11 @@ func solveChildren(parent *Node) {
 	for _, c := range parent.Children {
 		if c.Style.Hidden {
 			c.Rect = buffer.Rect{}
+			c.ContentRect = buffer.Rect{}
 			continue
 		}
 		if c.Style.Position == PosAbsolute {
-			w := resolveDim(c.Style.Width, inner.W, c, true, inner.W, inner.H)
-			h := resolveDim(c.Style.Height, inner.H, c, false, inner.W, inner.H)
-			c.Rect = clampRect(buffer.Rect{X: inner.X + c.Style.Left, Y: inner.Y + c.Style.Top, W: w, H: h}, c.Style)
-			solveChildren(c)
+			solveAbsolute(c, inner)
 			continue
 		}
 		flow = append(flow, c)
@@ -137,85 +317,181 @@ func solveChildren(parent *Node) {
 	if len(flow) == 0 {
 		return
 	}
+	if parent.Style.Direction.isReverse() {
+		for l, r := 0, len(flow)-1; l < r; l, r = l+1, r-1 {
+			flow[l], flow[r] = flow[r], flow[l]
+		}
+	}
 
-	isRow := parent.Style.Direction == Row
+	isRow := parent.Style.Direction.isRow()
 	mainAvail := inner.H
 	crossAvail := inner.W
 	if isRow {
 		mainAvail = inner.W
 		crossAvail = inner.H
 	}
-	totalGap := parent.Style.Gap * max(0, len(flow)-1)
-	budget := max(0, mainAvail-totalGap)
+	mGap := parent.Style.mainGap(isRow)
+	cGap := parent.Style.crossGap(isRow)
 
-	sizes := make([]int, len(flow))
-	var flexTotal float32
+	// Partition flow items into 1 line (NoWrap) or multiple wrapped lines (Wrap).
+	var lines [][]*Node
+	if parent.Style.Wrap == Wrap {
+		var cur []*Node
+		curMain := 0
+		for _, c := range flow {
+			itemMain := estimateBaseMain(c, mainAvail, inner.W, inner.H, isRow) + marginMain(c.Style, isRow)
+			add := itemMain
+			if len(cur) > 0 {
+				add += mGap
+			}
+			if len(cur) > 0 && curMain+add > mainAvail {
+				lines = append(lines, cur)
+				cur = []*Node{c}
+				curMain = itemMain
+			} else {
+				cur = append(cur, c)
+				curMain += add
+			}
+		}
+		if len(cur) > 0 {
+			lines = append(lines, cur)
+		}
+	} else {
+		lines = [][]*Node{flow}
+	}
+
+	if len(lines) == 1 {
+		solveFlexLine(parent, lines[0], inner, isRow, mGap, 0, crossAvail)
+		return
+	}
+
+	// Multi-line flex wrapping: measure cross height of each line, then distribute.
+	lineCross := make([]int, len(lines))
+	totalCross := cGap * max(0, len(lines)-1)
+	for li, line := range lines {
+		maxC := 0
+		for _, c := range line {
+			cs := resolveCrossHint(c, crossAvail, inner.W, inner.H, isRow) + marginCross(c.Style, isRow)
+			if cs > maxC {
+				maxC = cs
+			}
+		}
+		lineCross[li] = maxC
+		totalCross += maxC
+	}
+	spareCross := max(0, crossAvail-totalCross)
+	crossCursor := 0
+	switch parent.Style.AlignContent {
+	case ContentCenter:
+		crossCursor = spareCross / 2
+	case ContentEnd:
+		crossCursor = spareCross
+	case ContentStretch:
+		if spareCross > 0 && len(lines) > 0 {
+			extra := distributeErrorDiffusion(spareCross, uniformWeights(len(lines)))
+			for li := range lines {
+				lineCross[li] += extra[li]
+			}
+		}
+	}
+	for li, line := range lines {
+		band := max(0, min(lineCross[li], crossAvail-crossCursor))
+		solveFlexLine(parent, line, inner, isRow, mGap, crossCursor, band)
+		crossCursor += band + cGap
+	}
+}
+
+func solveAbsolute(c *Node, inner buffer.Rect) {
+	wSpec := c.Style.Width
+	hSpec := c.Style.Height
+	availW := max(0, inner.W-c.Style.Margin.Horizontal())
+	availH := max(0, inner.H-c.Style.Margin.Vertical())
+
+	var w, h int
+	if wSpec.Kind == SizeAuto && c.Style.HasRight && c.Intrinsic == nil {
+		w = max(0, inner.W-c.Style.Left-c.Style.Right-c.Style.Margin.Horizontal())
+	} else {
+		w = resolveDim(wSpec, availW, c, true, availW, availH)
+	}
+	if hSpec.Kind == SizeAuto && c.Style.HasBottom && c.Intrinsic == nil {
+		h = max(0, inner.H-c.Style.Top-c.Style.Bottom-c.Style.Margin.Vertical())
+	} else {
+		h = resolveDim(hSpec, availH, c, false, availW, availH)
+	}
+	w = clampAxis(w, c.Style, true)
+	h = clampAxis(h, c.Style, false)
+
+	x := inner.X + c.Style.Left + c.Style.Margin.Left
+	if c.Style.HasRight && c.Style.Left == 0 {
+		x = inner.Right() - c.Style.Right - c.Style.Margin.Right - w
+	}
+	y := inner.Y + c.Style.Top + c.Style.Margin.Top
+	if c.Style.HasBottom && c.Style.Top == 0 {
+		y = inner.Bottom() - c.Style.Bottom - c.Style.Margin.Bottom - h
+	}
+	c.Rect = buffer.Rect{X: x, Y: y, W: w, H: h}
+	c.ContentRect = c.Style.innerBox(c.Rect)
+	solveChildren(c)
+}
+
+func solveFlexLine(parent *Node, line []*Node, inner buffer.Rect, isRow bool, baseGap, crossOrigin, crossBand int) {
+	mainAvail := inner.H
+	if isRow {
+		mainAvail = inner.W
+	}
+	totalGap := baseGap * max(0, len(line)-1)
+	totalMargins := 0
+	for _, c := range line {
+		totalMargins += marginMain(c.Style, isRow)
+	}
+	budget := max(0, mainAvail-totalGap-totalMargins)
+
+	sizes := make([]int, len(line))
+	growWeights := make([]float32, len(line))
+	hasGrow := false
 	used := 0
 
-	for i, c := range flow {
-		spec := c.Style.Height
-		if isRow {
-			spec = c.Style.Width
-		}
+	for i, c := range line {
+		spec := mainSpec(c.Style, isRow)
 		if spec.Kind == SizeFlex {
 			w := spec.Value
 			if w <= 0 {
 				w = 1
 			}
-			flexTotal += w
+			growWeights[i] = w
+			hasGrow = true
 			continue
 		}
-		sz := resolveDim(spec, budget, c, isRow, inner.W, inner.H)
+		if c.Style.FlexGrow > 0 {
+			growWeights[i] = c.Style.FlexGrow
+			hasGrow = true
+		}
+		basis := spec
+		if c.Style.FlexBasis.Kind != SizeAuto {
+			basis = c.Style.FlexBasis
+		}
+		sz := resolveDim(basis, budget, c, isRow, inner.W, inner.H)
 		sz = clampAxis(sz, c.Style, isRow)
 		sizes[i] = sz
 		used += sz
 	}
 
+	// Distribute spare space using iterative clamping + error-diffusion rounding so
+	// shares sum to rem accurately without uneven trailing slack.
 	rem := max(0, budget-used)
-	if flexTotal > 0 && rem > 0 {
-		assigned := 0
-		lastFlex := -1
-		for i, c := range flow {
-			spec := c.Style.Height
-			if isRow {
-				spec = c.Style.Width
-			}
-			if spec.Kind != SizeFlex {
-				continue
-			}
-			weight := spec.Value
-			if weight <= 0 {
-				weight = 1
-			}
-			share := int(float32(rem) * (weight / flexTotal))
-			share = clampAxis(share, c.Style, isRow)
-			sizes[i] = share
-			assigned += share
-			lastFlex = i
-		}
-		if lastFlex >= 0 && rem > assigned {
-			sizes[lastFlex] = clampAxis(sizes[lastFlex]+(rem-assigned), flow[lastFlex].Style, isRow)
-		}
+	if hasGrow && rem > 0 {
+		distributeGrow(line, sizes, growWeights, rem, isRow)
 	}
 
-	// Shrink gracefully if fixed items exceeded available main axis.
-	totalUsed := totalGap
+	// Weighted shrink when fixed items overflow mainAvail.
+	totalUsed := totalGap + totalMargins
 	for _, s := range sizes {
 		totalUsed += s
 	}
 	if totalUsed > mainAvail {
 		overflow := totalUsed - mainAvail
-		for i := len(sizes) - 1; i >= 0 && overflow > 0; i-- {
-			minS := flow[i].Style.MinH
-			if isRow {
-				minS = flow[i].Style.MinW
-			}
-			canTake := max(0, sizes[i]-minS)
-			take := min(canTake, overflow)
-			sizes[i] -= take
-			overflow -= take
-		}
-		totalUsed = totalGap
+		shrinkLine(line, sizes, overflow, isRow)
+		totalUsed = totalGap + totalMargins
 		for _, s := range sizes {
 			totalUsed += s
 		}
@@ -223,46 +499,272 @@ func solveChildren(parent *Node) {
 
 	spare := max(0, mainAvail-totalUsed)
 	cursor := 0
-	gap := parent.Style.Gap
+	leadGap := 0
+	extraGaps := make([]int, max(0, len(line)-1))
 	switch parent.Style.Justify {
 	case JustifyCenter:
 		cursor = spare / 2
 	case JustifyEnd:
 		cursor = spare
 	case JustifySpaceBetween:
-		if len(flow) > 1 {
-			gap += spare / (len(flow) - 1)
+		if len(line) > 1 {
+			extraGaps = distributeErrorDiffusion(spare, uniformWeights(len(line)-1))
+		}
+	case JustifySpaceAround:
+		if len(line) > 0 {
+			slots := distributeErrorDiffusion(spare, uniformWeights(len(line)*2))
+			leadGap = slots[0]
+			for i := 0; i < len(line)-1; i++ {
+				extraGaps[i] = slots[i*2+1] + slots[i*2+2]
+			}
+		}
+	case JustifySpaceEvenly:
+		if len(line) > 0 {
+			slots := distributeErrorDiffusion(spare, uniformWeights(len(line)+1))
+			leadGap = slots[0]
+			for i := 0; i < len(line)-1; i++ {
+				extraGaps[i] = slots[i+1]
+			}
 		}
 	}
+	cursor += leadGap
 
-	for i, c := range flow {
+	for i, c := range line {
 		mainSz := sizes[i]
+		mStart, mEnd := marginMainPair(c.Style, isRow)
+		cStart, cEnd := marginCrossPair(c.Style, isRow)
+		availC := max(0, crossBand-cStart-cEnd)
+		align := resolveAlign(parent.Style.Align, c.Style.AlignSelf)
+
 		crossSpec := c.Style.Width
 		if isRow {
 			crossSpec = c.Style.Height
 		}
-		crossSz := crossAvail
-		if crossSpec.Kind != SizeAuto || parent.Style.Align != AlignStretch {
-			crossSz = resolveDim(crossSpec, crossAvail, c, !isRow, inner.W, inner.H)
+		crossSz := availC
+		if crossSpec.Kind != SizeAuto || align != AlignStretch {
+			aw, ah := availC, mainSz
+			if isRow {
+				aw, ah = mainSz, availC
+			}
+			crossSz = resolveDim(crossSpec, availC, c, !isRow, aw, ah)
 		}
-		crossSz = min(crossAvail, clampAxis(crossSz, c.Style, !isRow))
+		crossSz = min(availC, clampAxis(crossSz, c.Style, !isRow))
 
-		crossOff := 0
-		switch parent.Style.Align {
+		crossOff := crossOrigin + cStart
+		switch align {
 		case AlignCenter:
-			crossOff = max(0, (crossAvail-crossSz)/2)
+			crossOff += max(0, (availC-crossSz)/2)
 		case AlignEnd:
-			crossOff = max(0, crossAvail-crossSz)
+			crossOff += max(0, availC-crossSz)
 		}
 
+		mainPos := cursor + mStart
 		if isRow {
-			c.Rect = buffer.Rect{X: inner.X + cursor, Y: inner.Y + crossOff, W: mainSz, H: crossSz}
+			c.Rect = buffer.Rect{X: inner.X + mainPos, Y: inner.Y + crossOff, W: mainSz, H: crossSz}
 		} else {
-			c.Rect = buffer.Rect{X: inner.X + crossOff, Y: inner.Y + cursor, W: crossSz, H: mainSz}
+			c.Rect = buffer.Rect{X: inner.X + crossOff, Y: inner.Y + mainPos, W: crossSz, H: mainSz}
 		}
-		cursor += mainSz + gap
+		c.ContentRect = c.Style.innerBox(c.Rect)
+		cursor += mStart + mainSz + mEnd + baseGap
+		if i < len(extraGaps) {
+			cursor += extraGaps[i]
+		}
 		solveChildren(c)
 	}
+}
+
+func distributeGrow(line []*Node, sizes []int, weights []float32, rem int, isRow bool) {
+	active := make([]float32, len(line))
+	copy(active, weights)
+	for rem > 0 {
+		sumW := float32(0)
+		for _, w := range active {
+			sumW += w
+		}
+		if sumW <= 0 {
+			break
+		}
+		shares := distributeErrorDiffusion(rem, active)
+		clampedAny := false
+		spent := 0
+		for i, c := range line {
+			if active[i] <= 0 {
+				continue
+			}
+			want := sizes[i] + shares[i]
+			clamped := clampAxis(want, c.Style, isRow)
+			if clamped != want {
+				delta := clamped - sizes[i]
+				sizes[i] = clamped
+				spent += delta
+				active[i] = 0
+				clampedAny = true
+			}
+		}
+		if !clampedAny {
+			for i := range line {
+				if active[i] > 0 {
+					sizes[i] += shares[i]
+				}
+			}
+			return
+		}
+		rem -= spent
+		if spent == 0 {
+			break
+		}
+	}
+}
+
+func shrinkLine(line []*Node, sizes []int, overflow int, isRow bool) {
+	weights := make([]float32, len(line))
+	for i, c := range line {
+		if c.Style.NoShrink {
+			continue
+		}
+		w := c.Style.FlexShrink
+		if w <= 0 {
+			w = 1
+		}
+		minS := minAxis(c.Style, isRow)
+		if sizes[i] > minS {
+			weights[i] = w
+		}
+	}
+	for overflow > 0 {
+		sumW := float32(0)
+		for _, w := range weights {
+			sumW += w
+		}
+		if sumW <= 0 {
+			break
+		}
+		cuts := distributeErrorDiffusion(overflow, weights)
+		took := 0
+		for i, c := range line {
+			if weights[i] <= 0 || cuts[i] <= 0 {
+				continue
+			}
+			minS := minAxis(c.Style, isRow)
+			canTake := max(0, sizes[i]-minS)
+			t := min(canTake, cuts[i])
+			sizes[i] -= t
+			took += t
+			if sizes[i] <= minS {
+				weights[i] = 0
+			}
+		}
+		overflow -= took
+		if took == 0 {
+			break
+		}
+	}
+}
+
+// distributeErrorDiffusion splits total into integer buckets proportional to
+// weights with exact sum conservation and balanced remainder distribution
+// (e.g. 100 / [1,1,1] -> [33, 34, 33]).
+func distributeErrorDiffusion(total int, weights []float32) []int {
+	out := make([]int, len(weights))
+	if total <= 0 {
+		return out
+	}
+	var sum float64
+	lastIdx := -1
+	for i, w := range weights {
+		if w > 0 {
+			sum += float64(w)
+			lastIdx = i
+		}
+	}
+	if sum <= 0 {
+		return out
+	}
+	assigned := 0
+	var acc float64
+	for i, w := range weights {
+		if w <= 0 {
+			continue
+		}
+		exact := float64(total) * (float64(w) / sum)
+		acc += exact
+		// Round accumulated position to nearest integer for balanced spread.
+		nextAssigned := int(acc + 0.5)
+		if nextAssigned > total {
+			nextAssigned = total
+		}
+		out[i] = max(0, nextAssigned-assigned)
+		assigned = nextAssigned
+	}
+	if assigned < total && lastIdx >= 0 {
+		out[lastIdx] += total - assigned
+	}
+	return out
+}
+
+func uniformWeights(n int) []float32 {
+	w := make([]float32, n)
+	for i := range n {
+		w[i] = 1
+	}
+	return w
+}
+
+func mainSpec(s Style, isRow bool) SizeSpec {
+	if isRow {
+		return s.Width
+	}
+	return s.Height
+}
+
+func marginMain(s Style, isRow bool) int {
+	if isRow {
+		return s.Margin.Horizontal()
+	}
+	return s.Margin.Vertical()
+}
+
+func marginCross(s Style, isRow bool) int {
+	if isRow {
+		return s.Margin.Vertical()
+	}
+	return s.Margin.Horizontal()
+}
+
+func marginMainPair(s Style, isRow bool) (int, int) {
+	if isRow {
+		return s.Margin.Left, s.Margin.Right
+	}
+	return s.Margin.Top, s.Margin.Bottom
+}
+
+func marginCrossPair(s Style, isRow bool) (int, int) {
+	if isRow {
+		return s.Margin.Top, s.Margin.Bottom
+	}
+	return s.Margin.Left, s.Margin.Right
+}
+
+func estimateBaseMain(c *Node, mainAvail, availW, availH int, isRow bool) int {
+	spec := mainSpec(c.Style, isRow)
+	if c.Style.FlexBasis.Kind != SizeAuto {
+		spec = c.Style.FlexBasis
+	}
+	if spec.Kind == SizeFlex {
+		return minAxis(c.Style, isRow)
+	}
+	return clampAxis(resolveDim(spec, mainAvail, c, isRow, availW, availH), c.Style, isRow)
+}
+
+func resolveCrossHint(c *Node, crossAvail, availW, availH int, isRow bool) int {
+	spec := c.Style.Width
+	if isRow {
+		spec = c.Style.Height
+	}
+	if spec.Kind == SizeAuto && c.Intrinsic == nil {
+		return max(1, minAxis(c.Style, !isRow))
+	}
+	return clampAxis(resolveDim(spec, crossAvail, c, !isRow, availW, availH), c.Style, !isRow)
 }
 
 func resolveDim(spec SizeSpec, avail int, n *Node, horizontal bool, availW, availH int) int {
@@ -273,7 +775,7 @@ func resolveDim(spec SizeSpec, avail int, n *Node, horizontal bool, availW, avai
 		return max(0, int(float32(avail)*(spec.Value/100)+0.5))
 	case SizeAuto:
 		if n.Intrinsic != nil {
-			iw, ih := n.Intrinsic(availW, availH)
+			iw, ih := n.Measure(availW, availH)
 			if horizontal {
 				return max(0, iw)
 			}
@@ -283,6 +785,13 @@ func resolveDim(spec SizeSpec, avail int, n *Node, horizontal bool, availW, avai
 	default:
 		return 0
 	}
+}
+
+func minAxis(st Style, horizontal bool) int {
+	if horizontal {
+		return max(0, st.MinW)
+	}
+	return max(0, st.MinH)
 }
 
 func clampAxis(v int, st Style, horizontal bool) int {
@@ -357,7 +866,7 @@ func Center(outer buffer.Rect, w, h int) buffer.Rect {
 	}
 }
 
-// ColumnMeasure centers an editorial reading column (Cobo Swiss spine) inside outer.
+// ColumnMeasure centers an editorial reading column inside outer.
 func ColumnMeasure(outer buffer.Rect, maxWidth int) buffer.Rect {
 	if outer.W <= 52 {
 		return outer.Inset(0, 1, 0, 1)

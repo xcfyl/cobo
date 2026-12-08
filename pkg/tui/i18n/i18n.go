@@ -1,0 +1,223 @@
+// Package i18n provides lightweight, zero-dependency localization bundles for
+// reusable TUI widgets and agent components. English (EnUS) is the default;
+// ZhCN is bundled out of the box and any host can supply or extend custom locales.
+package i18n
+
+import (
+	"fmt"
+	"strings"
+)
+
+// Key identifies a localized UI string.
+type Key string
+
+const (
+	KeyOK              Key = "common.ok"
+	KeyCancel          Key = "common.cancel"
+	KeyClose           Key = "common.close"
+	KeySave            Key = "common.save"
+	KeyConfirm         Key = "common.confirm"
+	KeyRetry           Key = "common.retry"
+	KeySkip            Key = "common.skip"
+	KeySubmit          Key = "common.submit"
+	KeyOn              Key = "common.on"
+	KeyOff             Key = "common.off"
+	KeyLoading         Key = "common.loading"
+	KeySearch          Key = "common.search"
+	KeyNoMatches       Key = "common.no_matches"
+	KeyEmptyList       Key = "common.empty_list"
+	KeyEscClose        Key = "common.esc_close"
+	KeyCopy            Key = "common.copy"
+	KeyCopiedToast     Key = "common.copied_toast"
+	KeyScrollBottom    Key = "scroll.to_bottom"
+	KeyNewOutput       Key = "scroll.new_output"
+	KeyPaletteSearch   Key = "palette.placeholder"
+	KeyPaletteEmpty    Key = "palette.empty"
+	KeyThemeTitle      Key = "theme.title"
+	KeyThemeOpaque     Key = "theme.opaque"
+	KeyThemeGlass      Key = "theme.transparent"
+	KeyThemeHints      Key = "theme.hints"
+	KeyHelpTitle       Key = "help.title"
+	KeyMouseOnToast    Key = "mouse.on_toast"
+	KeyMouseOffToast   Key = "mouse.off_toast"
+	KeyMouseOnStatus   Key = "mouse.on_status"
+	KeyMouseOffStatus  Key = "mouse.off_status"
+	KeyPasteFolded     Key = "editor.paste_folded"
+	KeyAllowOnce       Key = "agent.allow_once"
+	KeyAllowAlways     Key = "agent.allow_always"
+	KeyDeny            Key = "agent.deny"
+	KeySteer           Key = "agent.steer"
+	KeyFollowUp        Key = "agent.follow_up"
+	KeyWithdraw        Key = "agent.withdraw"
+	KeyCustomOption    Key = "agent.custom_option"
+	KeySummaryTab      Key = "agent.summary_tab"
+	KeyTrustBanner     Key = "agent.trust_banner"
+	KeyTrustAction     Key = "agent.trust_action"
+	KeyDevToolsTitle   Key = "devtools.title"
+	KeyDevToolsDamage  Key = "devtools.damage"
+	KeyDevToolsBox     Key = "devtools.box"
+)
+
+// Bundle holds localized templates mapped by Key with an optional Fallback chain.
+type Bundle struct {
+	ID       string
+	Messages map[Key]string
+	Fallback *Bundle
+}
+
+// T resolves key and substitutes optional ("name", value) pairs into {name} tokens.
+func (b Bundle) T(key Key, kv ...any) string {
+	tmpl, ok := b.lookup(key)
+	if !ok {
+		tmpl = string(key)
+	}
+	if len(kv) < 2 {
+		return tmpl
+	}
+	var pairs []string
+	for i := 0; i+1 < len(kv); i += 2 {
+		name, ok := kv[i].(string)
+		if !ok {
+			continue
+		}
+		pairs = append(pairs, "{"+name+"}", fmt.Sprint(kv[i+1]))
+	}
+	if len(pairs) == 0 {
+		return tmpl
+	}
+	return strings.NewReplacer(pairs...).Replace(tmpl)
+}
+
+func (b Bundle) lookup(key Key) (string, bool) {
+	if b.Messages != nil {
+		if v, ok := b.Messages[key]; ok {
+			return v, true
+		}
+	}
+	if b.Fallback != nil {
+		return b.Fallback.lookup(key)
+	}
+	if b.ID != EnUS.ID {
+		if v, ok := EnUS.Messages[key]; ok {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+// Extend creates a derived Bundle inheriting from base with selective overrides.
+func Extend(base Bundle, id string, overrides map[Key]string) Bundle {
+	cp := make(map[Key]string, len(overrides))
+	for k, v := range overrides {
+		cp[k] = v
+	}
+	parent := base
+	return Bundle{
+		ID:       id,
+		Messages: cp,
+		Fallback: &parent,
+	}
+}
+
+// EnUS is the default English locale bundle.
+var EnUS = Bundle{
+	ID: "en-US",
+	Messages: map[Key]string{
+		KeyOK:             "OK",
+		KeyCancel:         "Cancel",
+		KeyClose:          "Close",
+		KeySave:           "Save",
+		KeyConfirm:        "Confirm",
+		KeyRetry:          "Retry",
+		KeySkip:           "Skip",
+		KeySubmit:         "Submit",
+		KeyOn:             "● On",
+		KeyOff:            "○ Off",
+		KeyLoading:        "Loading…",
+		KeySearch:         "Search…",
+		KeyNoMatches:      "No matches",
+		KeyEmptyList:      "No items",
+		KeyEscClose:       "Esc close",
+		KeyCopy:           "Copy",
+		KeyCopiedToast:    "Copied {count} chars · {method}",
+		KeyScrollBottom:   " ↓ Bottom · End ",
+		KeyNewOutput:      " ↓ New +{count} · End ",
+		KeyPaletteSearch:  "Search commands or actions…",
+		KeyPaletteEmpty:   "No matching commands",
+		KeyThemeTitle:     "Select Theme (Live Preview)",
+		KeyThemeOpaque:    "g: Solid ○",
+		KeyThemeGlass:     "g: Glass ●",
+		KeyThemeHints:     " ↑↓ preview · g glass · Enter apply · Esc cancel ",
+		KeyHelpTitle:      "Keyboard Shortcuts",
+		KeyMouseOnToast:   "Mouse capture enabled (pane drag-select active)",
+		KeyMouseOffToast:  "Mouse capture paused (native terminal select)",
+		KeyMouseOnStatus:  "Mouse capture: ON (press m to pause for native terminal select)",
+		KeyMouseOffStatus: "Mouse capture: PAUSED (press m to restore)",
+		KeyPasteFolded:    "Folded paste {label} (expands on send)",
+		KeyAllowOnce:      "Allow once",
+		KeyAllowAlways:    "Always allow",
+		KeyDeny:           "Deny",
+		KeySteer:          "Steer",
+		KeyFollowUp:       "Follow-up",
+		KeyWithdraw:       "Withdraw",
+		KeyCustomOption:   "Type custom answer…",
+		KeySummaryTab:     "Confirm",
+		KeyTrustBanner:    "Untrusted workspace config detected",
+		KeyTrustAction:    "Trust",
+		KeyDevToolsTitle:  "DevTools",
+		KeyDevToolsDamage: "d: damage",
+		KeyDevToolsBox:    "b: box",
+	},
+}
+
+// ZhCN is the built-in Simplified Chinese locale bundle.
+var ZhCN = Bundle{
+	ID:       "zh-CN",
+	Fallback: &EnUS,
+	Messages: map[Key]string{
+		KeyOK:             "确定",
+		KeyCancel:         "取消",
+		KeyClose:          "关闭",
+		KeySave:           "保存",
+		KeyConfirm:        "确认",
+		KeyRetry:          "重试",
+		KeySkip:           "跳过",
+		KeySubmit:         "提交",
+		KeyOn:             "● 开启",
+		KeyOff:            "○ 关闭",
+		KeyLoading:        "加载中…",
+		KeySearch:         "搜索…",
+		KeyNoMatches:      "无匹配结果",
+		KeyEmptyList:      "暂无可选项",
+		KeyEscClose:       "Esc 关闭",
+		KeyCopy:           "复制",
+		KeyCopiedToast:    "已复制 {count} 字 · {method}",
+		KeyScrollBottom:   " ↓ 回到底部 · End ",
+		KeyNewOutput:      " ↓ 新输出 +{count} · End ",
+		KeyPaletteSearch:  "搜索命令或动作…",
+		KeyPaletteEmpty:   "无匹配命令",
+		KeyThemeTitle:     "选择主题（实时预览）",
+		KeyThemeOpaque:    "g: 实色 ○",
+		KeyThemeGlass:     "g: 透明 ●",
+		KeyThemeHints:     " ↑↓ 预览 · g 透明 · Enter 应用 · Esc 取消 ",
+		KeyHelpTitle:      "快捷键",
+		KeyMouseOnToast:   "鼠标捕获已开启（支持分栏划词）",
+		KeyMouseOffToast:  "鼠标捕获已暂停（原生拖选复制）",
+		KeyMouseOnStatus:  "鼠标捕获：已开启（按 m 暂停以原生拖选，或直接分栏划词复制）",
+		KeyMouseOffStatus: "鼠标捕获：已暂停（可直接拖选，按 m 恢复）",
+		KeyPasteFolded:    "已折叠粘贴内容 {label}（发送时自动展开）",
+		KeyAllowOnce:      "允许一次",
+		KeyAllowAlways:    "始终允许",
+		KeyDeny:           "拒绝",
+		KeySteer:          "转向",
+		KeyFollowUp:       "追问",
+		KeyWithdraw:       "撤回",
+		KeyCustomOption:   "输入自定义回答…",
+		KeySummaryTab:     "确认提交",
+		KeyTrustBanner:    "检测到未信任的工作区配置",
+		KeyTrustAction:    "信任",
+		KeyDevToolsTitle:  "调试面板",
+		KeyDevToolsDamage: "d: 脏区",
+		KeyDevToolsBox:    "b: 盒模型",
+	},
+}

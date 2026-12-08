@@ -219,6 +219,9 @@ func (r *DiffRenderer) renderInternal(w io.Writer, backPtr **buffer.Buffer, curs
 		}
 		if !anyDiff {
 			back.ClearDamage()
+			if swap {
+				r.prevDamage.Clear()
+			}
 			if r.hasCursor && r.lastCursor == cursor {
 				return FrameStats{Duration: time.Since(start)}, nil
 			}

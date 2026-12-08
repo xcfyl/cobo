@@ -1,0 +1,174 @@
+package ui
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"cobo.local/agent/pkg/tui/buffer"
+	"cobo.local/agent/pkg/tui/color"
+	"cobo.local/agent/pkg/tui/i18n"
+	"cobo.local/agent/pkg/tui/input"
+	"cobo.local/agent/pkg/tui/render"
+	"cobo.local/agent/pkg/tui/theme"
+)
+
+var sparkGlyphs = [8]rune{'▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'}
+
+// DevTools renders an integrated F12 diagnostic HUD on LayerDebug showing frame
+// timing sparkline, changed cells/bytes, live mounted node counts, focus path,
+// optional damage-row tinting ('d'), and hovered box-model inspection ('b').
+type DevTools struct {
+	Enabled    bool
+	Visible    bool
+	ShowDamage bool
+	ShowBox    bool
+
+	samples [48]time.Duration
+	sampleN int
+	head    int
+}
+
+// Toggle flips HUD visibility when DevTools.Enabled is true.
+func (dt *DevTools) Toggle() bool {
+	if !dt.Enabled {
+		return false
+	}
+	dt.Visible = !dt.Visible
+	return true
+}
+
+// Record appends a frame duration sample into the rolling 48-frame ring buffer.
+func (dt *DevTools) Record(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	dt.samples[dt.head] = d
+	dt.head = (dt.head + 1) % len(dt.samples)
+	if dt.sampleN < len(dt.samples) {
+		dt.sampleN++
+	}
+}
+
+func (dt *DevTools) handleKey(ev input.KeyEvent) bool {
+	if !dt.Enabled {
+		return false
+	}
+	if ev.Code == input.KeyF12 {
+		dt.Visible = !dt.Visible
+		return true
+	}
+	if !dt.Visible {
+		return false
+	}
+	if ev.Code == input.KeyText && ev.Mod == input.ModAlt {
+		switch strings.ToLower(ev.Text) {
+		case "d":
+			dt.ShowDamage = !dt.ShowDamage
+			return true
+		case "b":
+			dt.ShowBox = !dt.ShowBox
+			return true
+		}
+	}
+	return false
+}
+
+func (dt *DevTools) paint(buf *buffer.Buffer, th theme.Theme, loc i18n.Bundle, stats render.FrameStats, rt *Runtime, dmg *buffer.Damage) {
+	if !dt.Visible || buf == nil {
+		return
+	}
+	screen := buf.Bounds()
+	if screen.W < 28 || screen.H < 6 {
+		return
+	}
+
+	// 1. Optional damage-row overlay tint.
+	if dt.ShowDamage && dmg != nil && !dmg.Empty() {
+		tint := th.Accent.WithAlpha(44)
+		for y := dmg.NextDirtyRow(0); y >= 0; y = dmg.NextDirtyRow(y + 1) {
+			x0, x1, _ := dmg.RowSpan(y)
+			buf.TintBackground(buffer.Rect{X: x0, Y: y, W: x1 - x0, H: 1}, tint)
+		}
+	}
+
+	// 2. Optional hovered node box-model visualization (margin -> border -> content).
+	if dt.ShowBox && rt.hoverNode != nil && !rt.hoverNode.bounds.Empty() {
+		hn := rt.hoverNode
+		m := hn.style.Margin
+		outer := buffer.Rect{
+			X: hn.bounds.X - m.Left,
+			Y: hn.bounds.Y - m.Top,
+			W: hn.bounds.W + m.Horizontal(),
+			H: hn.bounds.H + m.Vertical(),
+		}
+		if outer != hn.bounds {
+			buf.TintBackground(outer, th.Warning.WithAlpha(36))
+		}
+		buf.TintBackground(hn.bounds, th.Accent.WithAlpha(48))
+		if !hn.content.Empty() {
+			buf.TintBackground(hn.content, th.Success.WithAlpha(48))
+		}
+	}
+
+	// 3. Compact translucent floating telemetry HUD anchored top-right.
+	w := min(48, screen.W-2)
+	h := 6
+	box := buffer.Rect{X: screen.Right() - w - 1, Y: 1, W: w, H: h}
+	if box.Bottom() > screen.H {
+		box.Y = max(0, screen.H-h)
+	}
+	buf.DrawDropShadow(box, th.Shadow)
+	buf.FillRect(box, th.Float.WithAlpha(235))
+	buf.DrawBorder(box, buffer.BorderLeftRail, th.Accent, color.None)
+
+	title := loc.T(i18n.KeyDevToolsTitle)
+	flags := fmt.Sprintf("Alt+%s  Alt+%s  F12", loc.T(i18n.KeyDevToolsDamage), loc.T(i18n.KeyDevToolsBox))
+	buf.DrawTextTrunc(box.X+2, box.Y, w-3, title+" · "+flags, th.Accent, color.None, buffer.AttrBold)
+
+	us := float64(stats.Duration.Nanoseconds()) / 1000.0
+	fps := 0
+	if stats.Duration > 0 {
+		fps = min(9999, int(time.Second/stats.Duration))
+	}
+	line1 := fmt.Sprintf("%.1fµs (~%d fps) · %d cells · %dB", us, fps, stats.ChangedCells, stats.Bytes)
+	buf.DrawTextTrunc(box.X+2, box.Y+1, w-3, line1, th.TextPrimary, color.None, 0)
+
+	// Rolling frame-time sparkline.
+	sparkW := min(w-3, dt.sampleN)
+	if sparkW > 0 {
+		var maxD time.Duration = time.Microsecond
+		for i := range dt.sampleN {
+			if dt.samples[i] > maxD {
+				maxD = dt.samples[i]
+			}
+		}
+		start := (dt.head - sparkW + len(dt.samples)) % len(dt.samples)
+		for i := range sparkW {
+			d := dt.samples[(start+i)%len(dt.samples)]
+			idx := int((float64(d) / float64(maxD)) * 7.0)
+			idx = max(0, min(7, idx))
+			buf.SetRune(box.X+2+i, box.Y+2, sparkGlyphs[idx], th.AccentSoft, color.None, 0)
+		}
+	}
+
+	line3 := fmt.Sprintf("nodes=%d overlays=%d", len(rt.byID), rt.overlays.Len())
+	buf.DrawTextTrunc(box.X+2, box.Y+3, w-3, line3, th.TextSecondary, color.None, 0)
+
+	focusStr := "focus: (none)"
+	if fp := rt.focus.FocusPath(); len(fp) > 0 {
+		names := make([]string, len(fp))
+		for i, n := range fp {
+			names[i] = fmt.Sprintf("%s#%d", n.DebugName(), n.id)
+		}
+		focusStr = "focus: " + strings.Join(names, " › ")
+	}
+	buf.DrawTextTrunc(box.X+2, box.Y+4, w-3, focusStr, th.TextMuted, color.None, 0)
+
+	hoverStr := "hover: (none)"
+	if hn := rt.hoverNode; hn != nil {
+		hoverStr = fmt.Sprintf("hover: %s#%d (%d,%d %dx%d)",
+			hn.DebugName(), hn.id, hn.bounds.X, hn.bounds.Y, hn.bounds.W, hn.bounds.H)
+	}
+	buf.DrawTextTrunc(box.X+2, box.Y+5, w-3, hoverStr, th.TextMuted, color.None, 0)
+}
