@@ -140,10 +140,14 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	suite := fs.String("suite", "offline", "Suite: offline or benchmark")
 	tasksDir := fs.String("tasks", "evals/tasks", "Benchmark tasks directory")
-	filter := fs.String("filter", "", "Optional substring filter on case ID/category/language")
+	filter := fs.String("filter", "", "Optional comma-separated substring filter on case ID/category/language/title")
 	label := fs.String("label", "", "Optional experiment label")
 	concurrency := fs.Int("concurrency", 4, "Concurrent benchmark workers")
 	timeout := fs.Duration("timeout", 3*time.Minute, "Per-task execution timeout")
+	maxBudgetUSD := fs.Float64("max-budget-usd", 0, "Hard estimated USD budget cap across the whole benchmark run (0 disables)")
+	reasoningEffort := fs.String("reasoning-effort", "", "Optional reasoningEffort override (off, low, medium, high, max)")
+	deferBuiltins := fs.Bool("defer-builtins", true, "Defer low-frequency built-in tools behind search_tools to save input tokens")
+	doomLoop := fs.Int("doom-loop", 3, "Doom-loop detection threshold (0 disables)")
 	useOracle := fs.Bool("oracle", false, "Run benchmark suite with built-in mock-oracle steps")
 	profileRef := fs.String("profile", "", "Saved Cobo profile ID or name from COBO_HOME")
 	home := fs.String("home", "", "Override COBO_HOME directory")
@@ -174,14 +178,18 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "offline":
 		report = eval.RunOfflineSuite(ctx, *filter, *label, commit)
 	case "benchmark":
+		dl := *doomLoop
 		opts := eval.BenchmarkOptions{
-			TasksDir:    *tasksDir,
-			Filter:      *filter,
-			Label:       *label,
-			GitCommit:   commit,
-			Concurrency: *concurrency,
-			Timeout:     *timeout,
-			UseOracle:   *useOracle,
+			TasksDir:             *tasksDir,
+			Filter:               *filter,
+			Label:                *label,
+			GitCommit:            commit,
+			Concurrency:          *concurrency,
+			Timeout:              *timeout,
+			UseOracle:            *useOracle,
+			MaxBudgetUSD:         *maxBudgetUSD,
+			DisableDeferBuiltins: !*deferBuiltins,
+			DoomLoopThreshold:    &dl,
 		}
 		if *priceIn >= 0 || *priceOut >= 0 || *priceCacheRead >= 0 || *priceCacheWrite >= 0 {
 			p := eval.DefaultPricing(*modelID)
@@ -226,6 +234,9 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				}
 				opts.Profile = p
 				opts.APIKey = key
+			}
+			if eff := strings.ToLower(strings.TrimSpace(*reasoningEffort)); eff != "" {
+				opts.Profile.ReasoningEffort = eff
 			}
 		}
 		report, err = eval.RunBenchmarkSuite(ctx, opts)

@@ -26,12 +26,20 @@ func DefaultPricing(model string) Pricing {
 		return Pricing{InputPer1M: 3.0, OutputPer1M: 15.0, CacheReadPer1M: 0.30, CacheWritePer1M: 3.75}
 	case strings.Contains(m, "haiku"):
 		return Pricing{InputPer1M: 0.80, OutputPer1M: 4.0, CacheReadPer1M: 0.08, CacheWritePer1M: 1.0}
+	case strings.Contains(m, "deepseek-reasoner") || strings.Contains(m, "deepseek-r1"):
+		return Pricing{InputPer1M: 0.55, OutputPer1M: 2.19, CacheReadPer1M: 0.14, CacheWritePer1M: 0.55}
+	case strings.Contains(m, "deepseek-flash"):
+		return Pricing{InputPer1M: 0.14, OutputPer1M: 0.56, CacheReadPer1M: 0.035, CacheWritePer1M: 0.14}
+	case strings.Contains(m, "deepseek"):
+		return Pricing{InputPer1M: 0.27, OutputPer1M: 1.10, CacheReadPer1M: 0.07, CacheWritePer1M: 0.27}
+	case strings.Contains(m, "gemini") && strings.Contains(m, "pro"):
+		return Pricing{InputPer1M: 1.25, OutputPer1M: 10.0, CacheReadPer1M: 0.3125, CacheWritePer1M: 1.25}
+	case strings.Contains(m, "gemini") && strings.Contains(m, "flash"):
+		return Pricing{InputPer1M: 0.15, OutputPer1M: 0.60, CacheReadPer1M: 0.0375, CacheWritePer1M: 0.15}
 	case strings.Contains(m, "mini") || strings.Contains(m, "flash"):
 		return Pricing{InputPer1M: 0.40, OutputPer1M: 1.60, CacheReadPer1M: 0.10, CacheWritePer1M: 0.40}
 	case strings.Contains(m, "gpt-5") || strings.Contains(m, "codex") || strings.Contains(m, "gpt-4"):
 		return Pricing{InputPer1M: 2.50, OutputPer1M: 10.0, CacheReadPer1M: 0.625, CacheWritePer1M: 2.50}
-	case strings.Contains(m, "deepseek"):
-		return Pricing{InputPer1M: 0.27, OutputPer1M: 1.10, CacheReadPer1M: 0.07, CacheWritePer1M: 0.27}
 	default:
 		return Pricing{InputPer1M: 2.0, OutputPer1M: 8.0, CacheReadPer1M: 0.25, CacheWritePer1M: 2.5}
 	}

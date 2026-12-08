@@ -36,11 +36,16 @@ const stableGuidance = `## Tool & Engineering Discipline
 - **Memory & skills**: Use read_skill when a skill matches the task. Use memory and session_search to recall or persist durable cross-session conventions; never store secrets in memory.
 - **Verification**: Run the relevant build/test/lint checks after editing. Report exact command results honestly; do not claim tests passed without running them.`
 
-func protocolHint(protocol string) string {
-	switch protocol {
-	case "responses":
+func modelFamilyHint(protocol, modelName string) string {
+	m := strings.ToLower(strings.TrimSpace(modelName))
+	switch {
+	case strings.Contains(m, "deepseek"):
+		return "Emit strictly valid single-object JSON for every tool call (no prose or markdown inside arguments). Copy `old` text verbatim from `read_file` when editing, batch independent read-only calls together in one turn, keep tool calls minimal, and verify once with `shell` before answering."
+	case strings.Contains(m, "gemini"):
+		return "Issue parallel read-only tool calls when inspecting multiple files; keep patches small and verify with targeted commands before reporting completion."
+	case protocol == "responses" || strings.Contains(m, "gpt-5") || strings.Contains(m, "codex"):
 		return "Prefer concise, direct updates. For multi-file edits, apply_patch accepts either `patch` (unified `*** Begin Patch` format) or structured `files`."
-	case "anthropic":
+	case protocol == "anthropic" || strings.Contains(m, "claude"):
 		return "Think concisely before acting; emit parallel read-only tool calls together when exploring unrelated files."
 	default:
 		return "Keep tool arguments strictly valid JSON matching each tool schema; keep changes minimal and verify with shell."
@@ -84,7 +89,7 @@ func gitSnapshot(ctx context.Context, dir string) string {
 // followed by per-run environment metadata (date truncated to YYYY-MM-DD for prompt caching).
 func BuildSystemInstructions(ctx context.Context, pc PromptContext) string {
 	var parts []string
-	parts = append(parts, stableGuidance+"\n- "+protocolHint(pc.Protocol))
+	parts = append(parts, stableGuidance+"\n- "+modelFamilyHint(pc.Protocol, pc.ModelName))
 
 	var env strings.Builder
 	env.WriteString("## Runtime Environment\n")

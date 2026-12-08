@@ -127,3 +127,40 @@ func TestCompareDetectsRegressionsAndImprovements(t *testing.T) {
 		t.Fatalf("unexpected regression markdown:\n%s", mdBad)
 	}
 }
+
+func TestDefaultPricingDeepSeekAndSuiteBudgetCap(t *testing.T) {
+	chat := DefaultPricing("deepseek-chat")
+	reasoner := DefaultPricing("deepseek-reasoner")
+	flash := DefaultPricing("deepseek-flash")
+	if chat.InputPer1M != 0.27 || reasoner.InputPer1M != 0.55 || flash.InputPer1M != 0.14 {
+		t.Fatalf("unexpected deepseek pricing split: chat=%+v reasoner=%+v flash=%+v", chat, reasoner, flash)
+	}
+
+	tasksDir := filepath.Join("..", "..", "evals", "tasks")
+	sub, err := RunBenchmarkSuite(context.Background(), BenchmarkOptions{
+		TasksDir:    tasksDir,
+		Filter:      "bench-01,bench-19",
+		Concurrency: 1,
+		UseOracle:   true,
+	})
+	if err != nil {
+		t.Fatalf("RunBenchmarkSuite filter: %v", err)
+	}
+	if sub.Metrics.Total != 2 || sub.Metrics.Passed != 2 {
+		t.Fatalf("expected 2 matched & passed tasks, got %+v", sub.Metrics)
+	}
+
+	capped, err := RunBenchmarkSuite(context.Background(), BenchmarkOptions{
+		TasksDir:     tasksDir,
+		Filter:       "bench-01,bench-02,bench-03",
+		Concurrency:  1,
+		UseOracle:    true,
+		MaxBudgetUSD: 0.005, // smaller than 1 full oracle task (~$0.0093)
+	})
+	if err != nil {
+		t.Fatalf("RunBenchmarkSuite budget cap: %v", err)
+	}
+	if capped.Metrics.Skipped < 2 {
+		t.Fatalf("expected at least 2 tasks skipped after suite budget exhausted, got %+v", capped.Metrics)
+	}
+}

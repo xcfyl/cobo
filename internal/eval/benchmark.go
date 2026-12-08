@@ -94,17 +94,59 @@ func LoadBenchmarkTasks(rootDir string) ([]BenchmarkTask, error) {
 }
 
 type BenchmarkOptions struct {
-	TasksDir    string
-	Filter      string
-	Label       string
-	GitCommit   string
-	Concurrency int
-	Timeout     time.Duration
-	UseOracle   bool
-	Profile     app.Profile
-	APIKey      string
-	Pricing     *Pricing
-	AllowNet    bool
+	TasksDir             string
+	Filter               string // optional comma-separated substring filters matched against ID/category/language/title
+	Label                string
+	GitCommit            string
+	Concurrency          int
+	Timeout              time.Duration
+	UseOracle            bool
+	Profile              app.Profile
+	APIKey               string
+	Pricing              *Pricing
+	AllowNet             bool
+	MaxBudgetUSD         float64 // optional suite-wide hard USD cap (0 disables)
+	DisableDeferBuiltins bool    // false (default) defers low-frequency built-in tools like cobod
+	DoomLoopThreshold    *int    // nil defaults to 3; 0 disables
+}
+
+type suiteBudget struct {
+	mu    sync.Mutex
+	limit float64
+	spent float64
+}
+
+func (b *suiteBudget) exceeded() (bool, float64) {
+	if b == nil || b.limit <= 0 {
+		return false, 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.spent >= b.limit, b.spent
+}
+
+func (b *suiteBudget) add(delta float64) {
+	if b == nil || delta <= 0 {
+		return
+	}
+	b.mu.Lock()
+	b.spent += delta
+	b.mu.Unlock()
+}
+
+func matchesFilter(haystack, rawFilter string) bool {
+	rawFilter = strings.TrimSpace(rawFilter)
+	if rawFilter == "" {
+		return true
+	}
+	hay := strings.ToLower(haystack)
+	for _, tok := range strings.Split(rawFilter, ",") {
+		tok = strings.ToLower(strings.TrimSpace(tok))
+		if tok != "" && strings.Contains(hay, tok) {
+			return true
+		}
+	}
+	return false
 }
 
 func copyTree(src, dst string) error {
@@ -190,12 +232,17 @@ func buildOracleModel(task BenchmarkTask) agent.Model {
 	}
 }
 
-func runBenchmarkTask(ctx context.Context, task BenchmarkTask, opts BenchmarkOptions) CaseResult {
+func runBenchmarkTask(ctx context.Context, task BenchmarkTask, opts BenchmarkOptions, budget *suiteBudget) CaseResult {
 	start := time.Now()
 	res := CaseResult{
 		ID:       task.ID,
 		Title:    task.Title,
 		Category: task.Category,
+	}
+	if over, spent := budget.exceeded(); over {
+		res.Skipped = true
+		res.Error = fmt.Sprintf("skipped: suite budget exhausted ($%.4f / $%.4f)", spent, budget.limit)
+		return res
 	}
 
 	tmpDir, err := os.MkdirTemp("", "cobo-bench-"+task.ID+"-*")
@@ -235,9 +282,18 @@ func runBenchmarkTask(ctx context.Context, task BenchmarkTask, opts BenchmarkOpt
 		}
 	}
 
+	spillDir, err := os.MkdirTemp("", "cobo-bench-spill-"+task.ID+"-*")
+	if err == nil {
+		defer os.RemoveAll(spillDir)
+	}
 	env, err := (localtool.Factory{}).Build(taskCtx, tmpDir, app.BuildOptions{
-		Mode:         task.Mode,
-		AllowNetwork: opts.AllowNet,
+		Mode:              task.Mode,
+		AllowNetwork:      opts.AllowNet,
+		Protocol:          opts.Profile.Protocol,
+		ModelName:         modelName,
+		SpillDir:          spillDir,
+		DeferBuiltinTools: !opts.DisableDeferBuiltins,
+		RequireReadBefore: !opts.UseOracle,
 	})
 	if err != nil {
 		res.Error = fmt.Sprintf("build workspace tools: %v", err)
@@ -265,13 +321,31 @@ func runBenchmarkTask(ctx context.Context, task BenchmarkTask, opts BenchmarkOpt
 		outBudget = 4096
 	}
 
+	doomThreshold := 3
+	if opts.DoomLoopThreshold != nil {
+		doomThreshold = *opts.DoomLoopThreshold
+	}
+	var checkBudget agent.BudgetChecker
+	if budget != nil && budget.limit > 0 {
+		checkBudget = func(context.Context) error {
+			if over, spent := budget.exceeded(); over {
+				return fmt.Errorf("%w: eval suite spent $%.4f / max-budget-usd $%.4f", agent.ErrCostLimit, spent, budget.limit)
+			}
+			return nil
+		}
+	}
+	runCtx := provider.WithSessionCacheKey(taskCtx, "eval-"+task.ID)
 	loop := &agent.Loop{
-		Model:    mdl,
-		Tools:    env.Tools,
-		Recorder: rec,
+		Model:       mdl,
+		Tools:       env.Tools,
+		Recorder:    rec,
+		CheckBudget: checkBudget,
 		Observe: func(ev agent.Event) {
 			if f, ok := ev.(agent.ModelFinished); ok {
 				usage.Add(f.Usage)
+				if budget != nil {
+					budget.add(EstimateCostUSD(modelName, f.Usage, opts.Pricing))
+				}
 			}
 		},
 		Before: func(_ context.Context, ch agent.Check) (agent.Decision, error) {
@@ -281,14 +355,16 @@ func runBenchmarkTask(ctx context.Context, task BenchmarkTask, opts BenchmarkOpt
 			return agent.Decision{Verdict: agent.Allow}, nil
 		},
 		Config: agent.Config{
-			Instructions: env.Instructions,
-			Window:       window,
-			Output:       outBudget,
-			MaxTurns:     task.MaxTurns,
+			Instructions:      env.Instructions,
+			OutputSpillDir:    spillDir,
+			Window:            window,
+			Output:            outBudget,
+			MaxTurns:          task.MaxTurns,
+			DoomLoopThreshold: doomThreshold,
 		},
 	}
 
-	out, runErr := loop.Run(taskCtx, rec.State(env.Tools.Digests()))
+	out, runErr := loop.Run(runCtx, rec.State(env.Tools.Digests()))
 	metrics := collectRecorderMetrics(rec, usage)
 	res.Turns = metrics.Turns
 	res.ToolCalls = metrics.ToolCalls
@@ -370,7 +446,7 @@ func RunBenchmarkSuite(ctx context.Context, opts BenchmarkOptions) (Report, erro
 	}
 	var tasks []BenchmarkTask
 	for _, t := range allTasks {
-		if opts.Filter != "" && !strings.Contains(strings.ToLower(t.ID+" "+t.Category+" "+t.Language+" "+t.Title), strings.ToLower(opts.Filter)) {
+		if !matchesFilter(t.ID+" "+t.Category+" "+t.Language+" "+t.Title, opts.Filter) {
 			continue
 		}
 		tasks = append(tasks, t)
@@ -394,13 +470,17 @@ func RunBenchmarkSuite(ctx context.Context, opts BenchmarkOptions) (Report, erro
 	}
 	close(jobs)
 
+	var budget *suiteBudget
+	if opts.MaxBudgetUSD > 0 {
+		budget = &suiteBudget{limit: opts.MaxBudgetUSD}
+	}
 	var wg sync.WaitGroup
 	for w := 0; w < concurrency; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for idx := range jobs {
-				results[idx] = runBenchmarkTask(ctx, tasks[idx], opts)
+				results[idx] = runBenchmarkTask(ctx, tasks[idx], opts, budget)
 			}
 		}()
 	}
