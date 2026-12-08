@@ -123,6 +123,12 @@ func (r *Root) handleSubmit(ctx *scene.Context, value string) {
 		case "/theme":
 			r.openThemes(ctx)
 			return
+		case "/copy":
+			r.execCopy(ctx, arg)
+			return
+		case "/find":
+			r.openFind(ctx, arg)
+			return
 		case "/sidebar", "/info":
 			r.HandleAction(ctx, "sidebar")
 			return
@@ -166,8 +172,9 @@ func (r *Root) sendPrompt(ctx *scene.Context, textInput, kind string) {
 		return
 	}
 	sid := r.state.Snap.Session.ID
+	stagedCopy := append([]stagedAttachment(nil), r.attachments...)
 	var atts []app.AttachmentInput
-	for _, sa := range r.attachments {
+	for _, sa := range stagedCopy {
 		atts = append(atts, sa.input)
 	}
 	r.attachments = nil
@@ -187,7 +194,14 @@ func (r *Root) sendPrompt(ctx *scene.Context, textInput, kind string) {
 		}
 		ctx.Post(func(c *scene.Context) {
 			if err != nil {
-				c.ShowToast("发送失败："+err.Error(), scene.ToastError)
+				// Preserve unsent draft & attachments so the user never loses typing on transient failure.
+				if r.composer.Buf.Empty() && strings.TrimSpace(textInput) != "" {
+					r.composer.Buf.SetText(textInput)
+				}
+				if len(r.attachments) == 0 && len(stagedCopy) > 0 {
+					r.attachments = stagedCopy
+				}
+				c.ShowToast("发送失败（已保留草稿）："+err.Error(), scene.ToastError)
 				return
 			}
 			if ar != nil {
@@ -496,11 +510,15 @@ func (r *Root) openPalette(ctx *scene.Context) {
 	actions := []widget.PaletteAction{
 		{ID: "new", Name: "新建会话 (/new)", Description: "在当前工作区开启空白对话", Shortcut: "/new", Run: func(c *scene.Context) { r.execNewSession(c, "") }},
 		{ID: "sessions", Name: "会话列表 (/sessions)", Description: "切换、新建或归档会话", Shortcut: "Ctrl+X s", Run: r.openSessions},
-		{ID: "model", Name: "切换模型 (/model)", Description: "选择提供商或新增配置", Shortcut: "/model", Run: r.openModels},
+		{ID: "model", Name: "切换模型 (/model)", Description: "选择提供商或新增配置", Shortcut: "Ctrl+O", Run: r.openModels},
 		{ID: "mode", Name: "切换执行模式 (/mode)", Description: "Plan / Write 沙箱 / Full", Shortcut: "Ctrl+X m", Run: r.openModes},
+		{ID: "find", Name: "会话内搜索 (/find)", Description: "检索消息与工具输出并跳转", Shortcut: "Ctrl+F", Run: func(c *scene.Context) { r.openFind(c, "") }},
+		{ID: "copy", Name: "复制最新回复 (/copy)", Description: "复制最后一条 AI 正文（/copy code 复制代码块）", Shortcut: "Ctrl+X y", Run: func(c *scene.Context) { r.execCopy(c, "") }},
+		{ID: "reasoning", Name: "展开/折叠思考过程", Description: "切换全部思考块显示状态", Shortcut: "Ctrl+R", Run: r.toggleReasoning},
+		{ID: "tools", Name: "展开/折叠全部工具组", Description: "一键切换会话内所有工具调用树", Shortcut: "Ctrl+X o", Run: r.toggleAllTools},
 		{ID: "diff", Name: "工作区 Git Diff (/diff)", Description: "双栏 Split / 统一 Unified 视图", Shortcut: "Ctrl+D", Run: func(c *scene.Context) { r.openDiff(c, "") }},
 		{ID: "agents", Name: "子 Agent (/agents)", Description: "查看状态、实时钻取与发送消息", Shortcut: "Ctrl+X a", Run: func(c *scene.Context) { r.openSubagents(c, "") }},
-		{ID: "logs", Name: "工具输出日志 (/logs)", Description: "懒加载完整 stdout/stderr", Shortcut: "Ctrl+X l", Run: r.openLogs},
+		{ID: "logs", Name: "工具输出日志 (/logs)", Description: "懒加载完整 stdout/stderr", Shortcut: "Ctrl+L", Run: r.openLogs},
 		{ID: "undo", Name: "文件回滚 (/undo)", Description: "按 Run 检查点恢复工作区", Shortcut: "/undo", Run: r.openUndo},
 		{ID: "compact", Name: "压缩上下文 (/compact)", Description: "手动生成摘要释放窗口", Shortcut: "/compact", Run: r.execCompact},
 		{ID: "policy", Name: "工具与审批策略 (/policy)", Description: "禁用工具、允许规则、沙箱网络", Shortcut: "/policy", Run: r.openPolicy},
@@ -510,7 +528,7 @@ func (r *Root) openPalette(ctx *scene.Context) {
 		{ID: "sidebar", Name: "会话概览 (/info)", Description: "上下文窗口、改动文件、检查点与 MCP 健康", Shortcut: "Ctrl+B", Run: func(c *scene.Context) { r.HandleAction(c, "sidebar") }},
 		{ID: "editor", Name: "外部编辑器 ($EDITOR)", Description: "挂起 TUI 编辑长提示词", Shortcut: "Ctrl+X e", Run: func(c *scene.Context) { r.HandleAction(c, "editor") }},
 		{ID: "help", Name: "快捷键与鼠标说明", Description: "查看按键与 m 鼠标捕获开关", Shortcut: "?", Run: r.openHelp},
-		{ID: "quit", Name: "退出 Cobo", Description: "安全恢复终端状态", Shortcut: "Ctrl+C", Run: func(c *scene.Context) { c.Quit() }},
+		{ID: "quit", Name: "退出 Cobo", Description: "安全恢复终端状态（后台继续运行）", Shortcut: "Ctrl+X q", Run: func(c *scene.Context) { c.Quit() }},
 	}
 	ctx.PushOverlay(widget.NewCommandPalette(r.alloc, actions))
 }
@@ -529,19 +547,23 @@ func (r *Root) openThemes(ctx *scene.Context) {
 func (r *Root) openHelp(ctx *scene.Context) {
 	left := []widget.Hint{
 		{Key: "Ctrl+P", Desc: "命令面板"},
-		{Key: "Ctrl+T", Desc: "主题切换（g 透明）"},
+		{Key: "Ctrl+F", Desc: "会话内搜索 (/find)"},
+		{Key: "Ctrl+O", Desc: "快速切换模型"},
+		{Key: "Ctrl+R", Desc: "展开/折叠思考块"},
+		{Key: "Ctrl+L", Desc: "工具输出日志"},
 		{Key: "Ctrl+D", Desc: "Git Diff 检视器"},
+		{Key: "Ctrl+T", Desc: "主题切换（g 透明）"},
 		{Key: "Ctrl+B", Desc: "会话概览 Inspector"},
-		{Key: "Shift+Tab", Desc: "循环切换执行模式"},
-		{Key: "Ctrl+X …", Desc: "Leader 和弦前缀"},
 	}
 	right := []widget.Hint{
-		{Key: "Ctrl+X s/a/l", Desc: "会话 / 子Agent / 日志"},
-		{Key: "Ctrl+X e", Desc: "外部 $EDITOR 编辑"},
-		{Key: "Tab", Desc: "补全 / 立即转向 »"},
-		{Key: "Esc×2 / X k", Desc: "取消当前执行"},
-		{Key: "!cmd", Desc: "快速执行 Shell"},
-		{Key: "双击 / 拖选", Desc: "分栏划词复制"},
+		{Key: "↑ / ↓", Desc: "翻阅输入历史"},
+		{Key: "Ctrl+J / \\+↵", Desc: "插入换行（兼容所有终端）"},
+		{Key: "Home / End", Desc: "跳到顶部 / 最新输出"},
+		{Key: "Tab / Shift+Tab", Desc: "转向 » / 切换执行模式"},
+		{Key: "Ctrl+X y / o", Desc: "复制回复 / 折叠全部工具"},
+		{Key: "Ctrl+X s / a / e", Desc: "会话 / 子Agent / $EDITOR"},
+		{Key: "Esc×2 / Ctrl+C×2", Desc: "取消任务 / 清空草稿或退出"},
+		{Key: "拖入图片 / !cmd", Desc: "自动附带图片 / 本地 Shell"},
 	}
 	ctx.PushOverlay(widget.NewHelpModal(r.alloc, "cobo · 快捷键与鼠标", left, right))
 }
@@ -1360,4 +1382,238 @@ func (r *Root) execSkillCommand(ctx *scene.Context, name, args string) {
 			r.sendPrompt(c, exp.Prompt, "")
 		})
 	}()
+}
+
+func (r *Root) toggleReasoning(ctx *scene.Context) {
+	r.showReasoning = !r.showReasoning
+	r.expandedVer++
+	if r.showReasoning {
+		ctx.ShowToast("已展开思考过程（Ctrl+R 折叠）", scene.ToastInfo)
+	} else {
+		ctx.ShowToast("已折叠思考过程", scene.ToastInfo)
+	}
+}
+
+func (r *Root) toggleAllTools(ctx *scene.Context) {
+	if r.state == nil {
+		return
+	}
+	var keys []string
+	anyCollapsed := false
+	for _, m := range r.state.Snap.Messages {
+		if m.Role == "assistant" && len(m.Calls) > 0 {
+			k := fmt.Sprintf("seq:%d", m.Seq)
+			keys = append(keys, k)
+			if !r.expanded[k] {
+				anyCollapsed = true
+			}
+		}
+	}
+	if len(keys) == 0 {
+		ctx.ShowToast("当前会话暂无工具调用记录", scene.ToastInfo)
+		return
+	}
+	for _, k := range keys {
+		r.expanded[k] = anyCollapsed
+	}
+	r.expandedVer++
+	if anyCollapsed {
+		ctx.ShowToast(fmt.Sprintf("已展开全部 %d 组工具调用", len(keys)), scene.ToastInfo)
+	} else {
+		ctx.ShowToast(fmt.Sprintf("已折叠全部 %d 组工具调用", len(keys)), scene.ToastInfo)
+	}
+}
+
+func (r *Root) execCopy(ctx *scene.Context, arg string) {
+	if r.state == nil || len(r.state.Snap.Messages) == 0 {
+		ctx.ShowToast("当前会话无可复制内容", scene.ToastWarn)
+		return
+	}
+	fields := strings.Fields(strings.TrimSpace(arg))
+	msgs := r.state.Snap.Messages
+	if len(fields) > 0 && strings.EqualFold(fields[0], "code") {
+		want := 1
+		if len(fields) > 1 {
+			if n, err := strconv.Atoi(fields[1]); err == nil && n > 0 {
+				want = n
+			}
+		}
+		var all []string
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].Role != "assistant" || strings.TrimSpace(msgs[i].Text) == "" {
+				continue
+			}
+			bs := ExtractCodeBlocks(msgs[i].Text)
+			for j := len(bs) - 1; j >= 0; j-- {
+				all = append(all, bs[j])
+			}
+		}
+		if len(all) == 0 {
+			ctx.ShowToast("会话回复中未找到代码块", scene.ToastWarn)
+			return
+		}
+		if want > len(all) {
+			ctx.ShowToast(fmt.Sprintf("仅有 %d 个代码块（/copy code 1..%d）", len(all), len(all)), scene.ToastWarn)
+			return
+		}
+		textToCopy := all[want-1]
+		method := ctx.Copy(textToCopy)
+		if method == "" {
+			method = "buffer"
+		}
+		lines := strings.Count(textToCopy, "\n") + 1
+		ctx.ShowToast(fmt.Sprintf("已复制代码块 #%d（%d 行 · %s）", want, lines, method), scene.ToastOK)
+		return
+	}
+
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "assistant" && strings.TrimSpace(msgs[i].Text) != "" {
+			txt := strings.TrimSpace(msgs[i].Text)
+			method := ctx.Copy(txt)
+			if method == "" {
+				method = "buffer"
+			}
+			ctx.ShowToast(fmt.Sprintf("已复制最新回复（%d 字符 · %s）", len([]rune(txt)), method), scene.ToastOK)
+			return
+		}
+	}
+	ctx.ShowToast("未找到可复制的 AI 回复", scene.ToastWarn)
+}
+
+func excerptSnippet(raw, query string, maxLen int) string {
+	flat := strings.Join(strings.Fields(CleanText(raw)), " ")
+	if flat == "" {
+		return ""
+	}
+	if len(flat) <= maxLen || query == "" {
+		if len(flat) > maxLen {
+			return strings.ToValidUTF8(flat[:maxLen], "") + "…"
+		}
+		return flat
+	}
+	idx := strings.Index(strings.ToLower(flat), strings.ToLower(query))
+	if idx < 0 {
+		return strings.ToValidUTF8(flat[:maxLen], "") + "…"
+	}
+	start := max(0, idx-maxLen/3)
+	end := min(len(flat), start+maxLen)
+	prefix, suffix := "", ""
+	if start > 0 {
+		prefix = "…"
+	}
+	if end < len(flat) {
+		suffix = "…"
+	}
+	return prefix + strings.ToValidUTF8(flat[start:end], "") + suffix
+}
+
+func (r *Root) openFind(ctx *scene.Context, initialQuery string) {
+	if r.state == nil || len(r.state.Snap.Messages) == 0 {
+		ctx.ShowToast("当前会话暂无可搜索消息", scene.ToastInfo)
+		return
+	}
+	d := newListDialog(r.alloc, "会话内搜索 · /find", "直接输入关键词 · ↑↓ 选择 · Enter 跳转 · Esc 关闭", 64)
+	d.list.LabelWidth = 14
+	query := strings.TrimSpace(initialQuery)
+
+	type hitTarget struct {
+		seq int64
+	}
+	refresh := func() {
+		qLower := strings.ToLower(query)
+		var items []widget.ListItem
+		turn := 0
+		for _, m := range r.state.Snap.Messages {
+			if m.Role == "user" {
+				turn++
+			}
+			var roleTag, body string
+			targetSeq := m.Seq
+			switch m.Role {
+			case "user":
+				roleTag = fmt.Sprintf("#%02d 你", turn)
+				body = m.Text
+			case "assistant":
+				if strings.TrimSpace(m.Text) != "" {
+					roleTag = fmt.Sprintf("#%02d AI", turn)
+					body = m.Text
+				} else if strings.TrimSpace(m.Reasoning) != "" {
+					roleTag = fmt.Sprintf("#%02d 思考", turn)
+					body = m.Reasoning
+				} else if len(m.Calls) > 0 {
+					var names []string
+					for _, c := range m.Calls {
+						names = append(names, c.Name+" "+string(c.Args))
+					}
+					roleTag = fmt.Sprintf("#%02d 工具", turn)
+					body = strings.Join(names, " · ")
+				}
+			case "tool":
+				roleTag = fmt.Sprintf("#%02d 输出", turn)
+				body = m.Text
+				// Map tool result back to nearest preceding assistant message row.
+				for k := len(r.state.Snap.Messages) - 1; k >= 0; k-- {
+					pm := r.state.Snap.Messages[k]
+					if pm.Seq < m.Seq && pm.Role == "assistant" && len(pm.Calls) > 0 {
+						targetSeq = pm.Seq
+						break
+					}
+				}
+			}
+			if strings.TrimSpace(body) == "" {
+				continue
+			}
+			if qLower != "" && !strings.Contains(strings.ToLower(body), qLower) {
+				continue
+			}
+			items = append(items, widget.ListItem{
+				ID:          fmt.Sprintf("seq:%d", m.Seq),
+				Label:       roleTag,
+				Description: excerptSnippet(body, query, 90),
+				Tag:         fmt.Sprintf("seq %d", m.Seq),
+				Data:        hitTarget{seq: targetSeq},
+			})
+		}
+		if query == "" {
+			d.subtitle = fmt.Sprintf("输入关键词过滤 · 共 %d 条", len(items))
+		} else {
+			d.subtitle = fmt.Sprintf("关键词：%s · 匹配 %d 条", query, len(items))
+		}
+		d.list.EmptyText = "未找到匹配消息"
+		d.list.SetItems(items)
+	}
+	refresh()
+
+	d.onKey = func(_ *scene.Context, ev input.KeyEvent) bool {
+		switch ev.Code {
+		case input.KeyBackspace:
+			if len(query) > 0 {
+				rs := []rune(query)
+				query = string(rs[:len(rs)-1])
+				refresh()
+				return true
+			}
+		case input.KeyText:
+			if ev.Mod == 0 && ev.Text != "" {
+				query += ev.Text
+				refresh()
+				return true
+			}
+			if ev.Mod == input.ModCtrl && strings.EqualFold(ev.Text, "u") {
+				query = ""
+				refresh()
+				return true
+			}
+		}
+		return false
+	}
+	d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
+		c.PopOverlay(false)
+		tgt := it.Data.(hitTarget)
+		if idx, ok := r.cachedRowBySeq[tgt.seq]; ok {
+			r.scroll.ScrollToRow(idx)
+			c.ShowToast(fmt.Sprintf("已跳转到 seq #%d（End 回到底部）", tgt.seq), scene.ToastInfo)
+		}
+	}
+	ctx.PushOverlay(d)
 }

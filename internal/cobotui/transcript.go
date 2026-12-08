@@ -113,7 +113,9 @@ type TranscriptConfig struct {
 	ScreenW        int
 	ViewportH      int
 	SplitDiff      bool
+	ShowReasoning  bool
 	Expanded       map[string]bool
+	RowIndexBySeq  map[int64]int // optional out-map: message Seq -> first ScrollRow index
 	Cache          *markdown.BlockCache
 	Tools          *toolrender.Registry
 	Hits           *TranscriptHits
@@ -136,6 +138,9 @@ func BuildTranscriptRows(ctx *scene.Context, s *SessionState, cfg TranscriptConf
 	g := computeTapeGrid(max(24, cfg.ScreenW))
 	if cfg.Hits != nil {
 		cfg.Hits.reset()
+	}
+	if cfg.RowIndexBySeq != nil {
+		clear(cfg.RowIndexBySeq)
 	}
 
 	if s == nil || !s.Loaded {
@@ -221,6 +226,9 @@ func BuildTranscriptRows(ctx *scene.Context, s *SessionState, cfg TranscriptConf
 			if lastKind != "" {
 				rows = append(rows, blank, blank) // 2-line harmonic turn beat
 			}
+			if cfg.RowIndexBySeq != nil {
+				cfg.RowIndexBySeq[m.Seq] = len(rows)
+			}
 			body := CleanText(strings.TrimSpace(m.Text))
 			if body == "" && len(m.Attachments) > 0 {
 				body = "[图片附件]"
@@ -285,10 +293,16 @@ func BuildTranscriptRows(ctx *scene.Context, s *SessionState, cfg TranscriptConf
 		}
 
 		if m.Role == "assistant" {
+			if cfg.RowIndexBySeq != nil {
+				cfg.RowIndexBySeq[m.Seq] = len(rows)
+			}
 			if len(m.Calls) > 0 {
 				// 0/1/2 harmonic rhythm: 0 blank lines between consecutive tool groups!
 				if lastKind != "" && lastKind != "tool" {
 					rows = append(rows, blank)
+				}
+				if cfg.RowIndexBySeq != nil {
+					cfg.RowIndexBySeq[m.Seq] = len(rows)
 				}
 				groupKey := fmt.Sprintf("seq:%d", m.Seq)
 				tRows, active := buildToolGroupRows(ctx, s, m, groupKey, results, subByCall, cfg, g)
@@ -297,16 +311,48 @@ func BuildTranscriptRows(ctx *scene.Context, s *SessionState, cfg TranscriptConf
 				}
 				rows = append(rows, tRows...)
 				lastKind = "tool"
-			} else if strings.TrimSpace(m.Reasoning) != "" && strings.TrimSpace(m.Text) == "" {
+			} else if rawReason := CleanText(strings.TrimSpace(m.Reasoning)); rawReason != "" {
 				if lastKind != "" && lastKind != "tool" {
 					rows = append(rows, blank)
 				}
-				snippet := singleLineSnippet(CleanText(m.Reasoning), max(16, g.proseW-6))
-				rows = append(rows, widget.ScrollRow{
-					Paint: func(c *scene.Context, x, y, w int) {
-						c.Buf.DrawTextTrunc(x+g.padX+g.textOff, y, g.proseW, "思考："+snippet, t.TextMuted, color.None, buffer.AttrItalic)
-					},
-				})
+				if cfg.RowIndexBySeq != nil {
+					cfg.RowIndexBySeq[m.Seq] = len(rows)
+				}
+				reasonKey := fmt.Sprintf("reason:%d", m.Seq)
+				reasonHit := cfg.Hits.allocGroup(reasonKey)
+				reasonOpen := cfg.ShowReasoning || cfg.Expanded[reasonKey]
+				if !reasonOpen {
+					snippet := singleLineSnippet(rawReason, max(16, g.proseW-10))
+					rows = append(rows, widget.ScrollRow{
+						HitID: reasonHit,
+						Paint: func(c *scene.Context, x, y, w int) {
+							bx := x + g.padX + g.textOff
+							c.Buf.DrawText(bx, y, 2, "▸ ", t.Rail, color.None, 0)
+							c.Buf.DrawTextTrunc(bx+2, y, max(0, g.proseW-2), "思考 · "+snippet, t.TextMuted, color.None, buffer.AttrItalic)
+						},
+					})
+				} else {
+					rows = append(rows, widget.ScrollRow{
+						HitID: reasonHit,
+						Paint: func(c *scene.Context, x, y, w int) {
+							bx := x + g.padX + g.textOff
+							c.Buf.DrawText(bx, y, 2, "▾ ", t.AccentSoft, color.None, 0)
+							c.Buf.DrawTextTrunc(bx+2, y, max(0, g.proseW-2), "思考过程（点击或 Ctrl+R 折叠）", t.TextMuted, color.None, buffer.AttrItalic)
+						},
+					})
+					for _, wl := range text.Wrap(rawReason, max(12, g.proseW-3), mode) {
+						ln := wl
+						rows = append(rows, widget.ScrollRow{
+							Wrapped: ln.Wrapped,
+							HitID:   reasonHit,
+							Paint: func(c *scene.Context, x, y, w int) {
+								bx := x + g.padX + g.textOff
+								c.Buf.DrawText(bx, y, 2, "│ ", t.Hairline, color.None, 0)
+								c.Buf.DrawTextTrunc(bx+2, y, max(0, g.proseW-2), ln.Text, t.TextMuted, color.None, buffer.AttrItalic)
+							},
+						})
+					}
+				}
 				lastKind = "tool"
 			}
 
@@ -314,6 +360,9 @@ func BuildTranscriptRows(ctx *scene.Context, s *SessionState, cfg TranscriptConf
 			if answer != "" {
 				if lastKind != "" {
 					rows = append(rows, blank)
+				}
+				if cfg.RowIndexBySeq != nil && len(m.Calls) == 0 && strings.TrimSpace(m.Reasoning) == "" {
+					cfg.RowIndexBySeq[m.Seq] = len(rows)
 				}
 				id := fmt.Sprintf("%s:msg:%d", s.Snap.Session.ID, m.Seq)
 				mdLines := cfg.Cache.RenderCached(id, answer, g.proseW, t, mode, false)
@@ -607,14 +656,30 @@ func buildToolGroupRows(
 		return rows, false
 	}
 
-	// Expanded tree view: reasoning snippet + git-graph branch per call + inline diff well.
-	if rSnip := singleLineSnippet(CleanText(m.Reasoning), max(16, g.proseW-6)); rSnip != "" {
-		rows = append(rows, widget.ScrollRow{
-			Paint: func(c *scene.Context, x, y, w int) {
-				c.Buf.SetRune(x+g.padX+g.spineOff, y, '│', t.Hairline, color.None, 0)
-				c.Buf.DrawTextTrunc(x+g.padX+g.textOff, y, g.proseW, "思考："+rSnip, t.TextMuted, color.None, buffer.AttrItalic)
-			},
-		})
+	// Expanded tree view: reasoning (full when ShowReasoning) + git-graph branch per call + inline diff well.
+	if rawReason := CleanText(strings.TrimSpace(m.Reasoning)); rawReason != "" {
+		if cfg.ShowReasoning {
+			for _, wl := range text.Wrap(rawReason, max(12, g.proseW), mode) {
+				ln := wl
+				rows = append(rows, widget.ScrollRow{
+					Wrapped: ln.Wrapped,
+					HitID:   groupHit,
+					Paint: func(c *scene.Context, x, y, w int) {
+						c.Buf.SetRune(x+g.padX+g.spineOff, y, '│', t.Hairline, color.None, 0)
+						c.Buf.DrawTextTrunc(x+g.padX+g.textOff, y, g.proseW, ln.Text, t.TextMuted, color.None, buffer.AttrItalic)
+					},
+				})
+			}
+		} else {
+			rSnip := singleLineSnippet(rawReason, max(16, g.proseW-6))
+			rows = append(rows, widget.ScrollRow{
+				HitID: groupHit,
+				Paint: func(c *scene.Context, x, y, w int) {
+					c.Buf.SetRune(x+g.padX+g.spineOff, y, '│', t.Hairline, color.None, 0)
+					c.Buf.DrawTextTrunc(x+g.padX+g.textOff, y, g.proseW, "思考："+rSnip, t.TextMuted, color.None, buffer.AttrItalic)
+				},
+			})
+		}
 	}
 	for idx, c := range m.Calls {
 		info := infos[idx]

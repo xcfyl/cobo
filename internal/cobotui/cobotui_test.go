@@ -347,3 +347,155 @@ func TestSinglePulseSuppressesDuplicateRunningRow(t *testing.T) {
 		t.Fatalf("must suppress redundant running/spinner status rows when a tool is active:\n%s", plain)
 	}
 }
+
+func TestS1LayeredCtrlCReasoningCopyFindImageDropHistoryAndOSC(t *testing.T) {
+	home := t.TempDir()
+	ws := t.TempDir()
+	imgPath := filepath.Join(ws, "shot 1.png")
+	if err := os.WriteFile(imgPath, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 1, 2, 3}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Prompt history persistence round-trip.
+	if err := SavePromptHistory(home, []string{"alpha", "beta"}); err != nil {
+		t.Fatal(err)
+	}
+	gotHist := LoadPromptHistory(home)
+	if len(gotHist) != 2 || gotHist[0] != "alpha" || gotHist[1] != "beta" {
+		t.Fatalf("unexpected persisted history: %+v", gotHist)
+	}
+
+	// 2. Dropped image path detection (Finder escaped space + file:// URL + reject non-image).
+	escaped := strings.ReplaceAll(imgPath, " ", `\ `)
+	if p, ok := DetectDroppedImagePath(ws, escaped); !ok || p != imgPath {
+		t.Fatalf("failed to detect escaped image path %q -> %q (%v)", escaped, p, ok)
+	}
+	if p, ok := DetectDroppedImagePath(ws, "file://"+strings.ReplaceAll(imgPath, " ", "%20")); !ok || p != imgPath {
+		t.Fatalf("failed to detect file:// image URL -> %q (%v)", p, ok)
+	}
+	if _, ok := DetectDroppedImagePath(ws, "hello world"); ok {
+		t.Fatal("plain text must not match dropped image path")
+	}
+
+	// 3. Markdown code block extraction.
+	md := "Intro\n```go\nfmt.Println(1)\n```\nMid\n~~~sh\necho hi\n~~~\n"
+	blocks := ExtractCodeBlocks(md)
+	if len(blocks) != 2 || blocks[0] != "fmt.Println(1)" || blocks[1] != "echo hi" {
+		t.Fatalf("unexpected code blocks: %+v", blocks)
+	}
+
+	// 4. Headless Root: foldable reasoning (Ctrl+R), /find (Ctrl+F), Home/End,
+	//    transcript row cache reuse, OSC 2 title, image paste auto-attach, and layered Ctrl+C.
+	msgs := []agent.Entry{
+		{Seq: 1, Message: agent.Message{Role: "user", Text: "Explain alpha_needle"}},
+		{Seq: 2, Message: agent.Message{
+			Role:      "assistant",
+			Reasoning: strings.Repeat("thinking step detail ", 8) + "\nDEEP_TAIL_REASONING_MARKER",
+			Text:      "Here is code:\n```go\npackage main\n```",
+		}},
+	}
+	for i := 3; i <= 24; i++ {
+		msgs = append(msgs, agent.Entry{Seq: int64(i), Message: agent.Message{
+			Role: "assistant",
+			Text: fmt.Sprintf("Filler paragraph #%d so transcript overflows viewport.", i),
+		}})
+	}
+	snap := app.Snapshot{
+		Session:  app.Session{ID: "s_s1", Title: "s1", Workspace: ws, Mode: "workspace-write"},
+		Messages: msgs,
+		Runs:     []app.Run{{ID: "r1", State: "completed", Model: "deepseek-chat"}},
+	}
+	root := NewRoot(nil, Options{HomeDir: home})
+	defer root.Close()
+	root.SetSnapshot(snap)
+	h := testkit.New(100, 18, root, theme.Default(false), BuildKeymap())
+	h.App.OnAction(root.HandleAction)
+
+	// OSC 2 terminal title emitted.
+	if !strings.Contains(string(h.Term.Written()), "\x1b]2;cobo · ") {
+		t.Fatalf("expected OSC 2 title emitted on first frame")
+	}
+
+	// Transcript cache reuses exact backing slice across unchanged repaints.
+	if !root.cachedValid || len(root.cachedRows) == 0 {
+		t.Fatal("expected cachedRows populated")
+	}
+	firstPtr := &root.cachedRows[0]
+	h.App.StepFrame(h.Now.Add(100*time.Millisecond), true)
+	if &root.cachedRows[0] != firstPtr {
+		t.Fatal("expected cachedRows reused on unchanged repaint")
+	}
+
+	// Home jumps to top where seq 2 reasoning is folded; Ctrl+R expands full reasoning!
+	h.Press(input.KeyEvent{Code: input.KeyHome})
+	if root.scroll.AtBottom() {
+		t.Fatal("expected Home on empty composer to scroll to top")
+	}
+	if !strings.Contains(h.PlainText(), "▸ 思考") || strings.Contains(h.PlainText(), "DEEP_TAIL_REASONING_MARKER") {
+		t.Fatalf("expected reasoning folded initially:\n%s", h.PlainText())
+	}
+	h.Press(input.KeyEvent{Code: input.KeyText, Text: "r", Mod: input.ModCtrl})
+	if !root.showReasoning || !strings.Contains(h.PlainText(), "▾ 思考过程") || !strings.Contains(h.PlainText(), "DEEP_TAIL_REASONING_MARKER") {
+		t.Fatalf("expected Ctrl+R to expand reasoning:\n%s", h.PlainText())
+	}
+
+	// End jumps back to bottom.
+	h.Press(input.KeyEvent{Code: input.KeyEnd})
+	if !root.scroll.AtBottom() {
+		t.Fatal("expected End on empty composer to jump back to bottom")
+	}
+
+	// Ctrl+F opens in-session /find dialog, typing filters, Enter jumps straight to seq 1!
+	h.Press(input.KeyEvent{Code: input.KeyText, Text: "f", Mod: input.ModCtrl})
+	if !h.App.HasOverlay() {
+		t.Fatal("expected Ctrl+F to open /find overlay")
+	}
+	h.Type("alpha_needle")
+	h.Press(input.KeyEvent{Code: input.KeyEnter})
+	if h.App.HasOverlay() || root.scroll.AtBottom() {
+		t.Fatalf("expected /find Enter to close overlay and jump to seq 1 (atBottom=%v)", root.scroll.AtBottom())
+	}
+
+	// Drag-pasting an image path auto-attaches instead of inserting raw path text.
+	h.Paste(escaped)
+	if len(root.attachments) != 1 || !root.composer.Buf.Empty() {
+		t.Fatalf("expected auto-attached image, got attachments=%d buf=%q", len(root.attachments), root.composer.Buf.Text())
+	}
+
+	// /copy code 1 extracts latest fenced block and triggers toast.
+	h.Type("/copy code 1")
+	h.Press(input.KeyEvent{Code: input.KeyEnter})
+	h.Advance(200 * time.Millisecond)
+	if !strings.Contains(h.PlainText(), "已复制代码块 #1") {
+		t.Fatalf("expected /copy code 1 toast:\n%s", h.PlainText())
+	}
+
+	// Layered Ctrl+C:
+	// (a) With overlay open -> closes overlay, does NOT quit.
+	h.Press(input.KeyEvent{Code: input.KeyText, Text: "p", Mod: input.ModCtrl})
+	if !h.App.HasOverlay() {
+		t.Fatal("expected palette open")
+	}
+	h.Press(input.KeyEvent{Code: input.KeyText, Text: "c", Mod: input.ModCtrl})
+	if h.App.HasOverlay() || h.App.Quitting() {
+		t.Fatal("Ctrl+C with overlay must close overlay without quitting")
+	}
+
+	// (b) With non-empty draft -> clears draft, does NOT quit.
+	h.Type("important draft")
+	h.Press(input.KeyEvent{Code: input.KeyText, Text: "c", Mod: input.ModCtrl})
+	if !root.composer.Buf.Empty() || h.App.Quitting() {
+		t.Fatal("Ctrl+C with draft must clear draft without quitting")
+	}
+
+	// (c) Single Ctrl+C on empty draft -> warns, does NOT quit; second within 1.2s -> quits!
+	h.Press(input.KeyEvent{Code: input.KeyText, Text: "c", Mod: input.ModCtrl})
+	if h.App.Quitting() {
+		t.Fatal("single Ctrl+C on empty draft must warn before quitting")
+	}
+	h.Advance(300 * time.Millisecond)
+	h.Press(input.KeyEvent{Code: input.KeyText, Text: "c", Mod: input.ModCtrl})
+	if !h.App.Quitting() {
+		t.Fatal("second Ctrl+C within 1.2s must quit cleanly")
+	}
+}

@@ -43,6 +43,26 @@ type stagedAttachment struct {
 	input app.AttachmentInput
 }
 
+type transcriptCacheKey struct {
+	sessionID     string
+	stateVer      uint64
+	screenW       int
+	viewportH     int
+	splitDiff     bool
+	showReasoning bool
+	expandedVer   uint64
+	connState     string
+	modelName     string
+	contextWindow int
+	modeID        string
+	workspace     string
+	wtBranch      string
+	recentCount   int
+	recentHead    string
+	themeID       string
+	transparent   bool
+}
+
 // Root is Cobo's Chronicle Tape live TUI controller backed by pkg/tui/*.
 // Full-width single-axis timeline, zero idle sidebars, borderless prompt dock
 // with graduated viewfinder rule badges, and strict single-pulse status.
@@ -78,16 +98,26 @@ type Root struct {
 	connErr        string
 
 	// UI state.
-	expanded    map[string]bool
-	sideOpen    bool // persisted preference for optional on-demand inspector drawer
-	splitDiff   bool
-	attachments []stagedAttachment
-	lastCursor  render.CursorSpec
-	lastEscAt   time.Time
-	sseCancel   context.CancelFunc
-	appCancel   context.CancelFunc
-	appCtx      context.Context
-	started     bool
+	expanded       map[string]bool
+	expandedVer    uint64
+	showReasoning  bool
+	sideOpen       bool // persisted preference for optional on-demand inspector drawer
+	splitDiff      bool
+	attachments    []stagedAttachment
+	lastCursor     render.CursorSpec
+	lastEscAt      time.Time
+	lastCtrlCAt    time.Time
+	activeRunStart time.Time
+	sseCancel      context.CancelFunc
+	appCancel      context.CancelFunc
+	appCtx         context.Context
+	started        bool
+
+	// Cached virtualized transcript rows (avoids 60fps full rebuilds during pulse ticks).
+	cachedKey      transcriptCacheKey
+	cachedValid    bool
+	cachedRows     []widget.ScrollRow
+	cachedRowBySeq map[int64]int
 
 	// Active approval card state (bound to approvalID so new approvals reset selection).
 	approvalID      string
@@ -140,9 +170,19 @@ func NewRoot(client *Client, opts Options) *Root {
 		expanded:    map[string]bool{},
 		sideOpen:    sideOpen,
 		splitDiff:   splitDiff,
-		appCtx:      appCtx,
-		appCancel:   appCancel,
-		rejectNote:  edit.NewBuffer(),
+		appCtx:         appCtx,
+		appCancel:      appCancel,
+		rejectNote:     edit.NewBuffer(),
+		cachedRowBySeq: make(map[int64]int),
+	}
+	r.scroll.JumpPillHitID = alloc.One()
+	if client != nil || strings.TrimSpace(opts.HomeDir) != "" {
+		r.composer.SetHistory(LoadPromptHistory(opts.HomeDir))
+		home := opts.HomeDir
+		r.composer.OnHistoryAdd = func(string) {
+			snapshot := r.composer.History()
+			go func() { _ = SavePromptHistory(home, snapshot) }()
+		}
 	}
 
 	r.composer.Providers = edit.ChainProvider{
@@ -162,6 +202,7 @@ func NewRoot(client *Client, opts Options) *Root {
 	r.scroll.OnRowClick = func(ctx *scene.Context, hitID uint32) bool {
 		if key, ok := r.txHits.GroupByID[hitID]; ok {
 			r.expanded[key] = !r.expanded[key]
+			r.expandedVer++
 			return true
 		}
 		if callID, ok := r.txHits.LogByID[hitID]; ok {
@@ -184,6 +225,7 @@ func NewRoot(client *Client, opts Options) *Root {
 // SetSnapshot injects an initial snapshot directly (handy for headless tests and --dump).
 func (r *Root) SetSnapshot(snap app.Snapshot) {
 	r.state = NewSessionState(snap)
+	r.cachedValid = false
 	r.connState = "connected"
 	r.started = true
 }
@@ -200,14 +242,22 @@ func (r *Root) Close() {
 }
 
 // BuildKeymap returns Cobo's canonical direct + <leader> (Ctrl+X) bindings.
+// Ctrl+C is handled by Root.HandleInterrupt (layered copy / clear draft / double-press quit).
 func BuildKeymap() *input.Keymap {
 	km := input.NewKeymap("ctrl+x", 1200*time.Millisecond)
-	km.Bind("ctrl+c", "quit")
 	km.Bind("ctrl+p", "palette")
+	km.Bind("ctrl+f", "find")
+	km.Bind("ctrl+o", "models")
+	km.Bind("ctrl+r", "toggle_reasoning")
+	km.Bind("ctrl+l", "logs")
 	km.Bind("ctrl+t", "themes")
 	km.Bind("ctrl+b", "sidebar")
 	km.Bind("ctrl+d", "diff")
 	km.BindChord("p", "palette")
+	km.BindChord("f", "find")
+	km.BindChord("r", "toggle_reasoning")
+	km.BindChord("o", "toggle_tools")
+	km.BindChord("y", "copy_last")
 	km.BindChord("t", "themes")
 	km.BindChord("b", "sidebar")
 	km.BindChord("d", "diff")
@@ -360,9 +410,10 @@ func (r *Root) attachSession(ctx *scene.Context, sessionID string) {
 			ws := snap.Session.Workspace
 			ctx.Post(func(*scene.Context) {
 				r.state = NewSessionState(snap)
+				r.cachedValid = false
 				r.connState = "connected"
 				r.connErr = ""
-				r.scroll.ScrollToBottom()
+				r.scroll.ResetTracking()
 			})
 
 			go r.refreshSessionMeta(sctx, ctx, sessionID, ws)
@@ -370,13 +421,39 @@ func (r *Root) attachSession(ctx *scene.Context, sessionID string) {
 			streamErr := r.client.StreamSessionEvents(sctx, sessionID, after,
 				func(ev app.Event) {
 					after = max(after, ev.ID)
-					ctx.Post(func(*scene.Context) {
+					ctx.Post(func(ui *scene.Context) {
 						if r.state == nil || r.state.Snap.Session.ID != sessionID {
 							return
 						}
 						if r.state.ApplyEvent(ev) {
-							if ev.Type == "run.completed" || ev.Type == "run.failed" || ev.Type == "run.cancelled" {
+							switch ev.Type {
+							case "run.queued", "run.started":
+								r.activeRunStart = ui.Now
+							case "approval.requested":
+								if !ui.Focused {
+									var appr app.Approval
+									_ = json.Unmarshal(ev.Data, &appr)
+									if appr.Kind == "question" || appr.Tool == "ask_user" {
+										ui.Notify("cobo · 等待回答", "Agent 提出了需要确认的问题")
+									} else {
+										ui.Notify("cobo · 等待审批", "工具 "+appr.Tool+" 需要你的确认")
+									}
+								}
+							case "run.completed":
 								r.composer.Steer = false
+								if !ui.Focused && !r.activeRunStart.IsZero() && ui.Now.Sub(r.activeRunStart) >= 5*time.Second {
+									ui.Notify("cobo · 任务完成", filepath.Base(r.state.Snap.Session.Workspace))
+								}
+								r.activeRunStart = time.Time{}
+							case "run.failed", "run.interrupted":
+								r.composer.Steer = false
+								if !ui.Focused {
+									ui.Notify("cobo · 任务中断/失败", filepath.Base(r.state.Snap.Session.Workspace))
+								}
+								r.activeRunStart = time.Time{}
+							case "run.cancelled":
+								r.composer.Steer = false
+								r.activeRunStart = time.Time{}
 							}
 						}
 					})
@@ -490,6 +567,16 @@ func (r *Root) HandleAction(ctx *scene.Context, action string) {
 	switch action {
 	case "palette":
 		r.openPalette(ctx)
+	case "find":
+		r.openFind(ctx, "")
+	case "models":
+		r.openModels(ctx)
+	case "toggle_reasoning":
+		r.toggleReasoning(ctx)
+	case "toggle_tools":
+		r.toggleAllTools(ctx)
+	case "copy_last":
+		r.execCopy(ctx, "")
 	case "themes":
 		r.openThemes(ctx)
 	case "sidebar":
@@ -512,7 +599,7 @@ func (r *Root) HandleAction(ctx *scene.Context, action string) {
 		r.cancelActiveRun(ctx)
 	case "editor":
 		r.wantEditor = true
-		r.editorDraft = r.composer.Buf.Text()
+		r.editorDraft = r.composer.ExpandDraft(r.composer.Buf.Text())
 		ctx.Quit()
 	case "clear_attach":
 		if len(r.attachments) > 0 {
@@ -522,6 +609,60 @@ func (r *Root) HandleAction(ctx *scene.Context, action string) {
 	case "quit":
 		ctx.Quit()
 	}
+}
+
+// HandleInterrupt implements layered Ctrl+C protection so accidental Ctrl+C
+// never destroys an unsent draft or closes the TUI unexpectedly:
+//  1. Active text selection -> copy & clear selection
+//  2. Non-empty approval/question note -> clear note
+//  3. Open completion menu -> dismiss menu
+//  4. Non-empty composer draft -> clear draft (with undo hint)
+//  5. Double-press within 1.2s on empty draft -> quit cleanly
+func (r *Root) HandleInterrupt(ctx *scene.Context) bool {
+	if r.scroll.Sel.Active {
+		copied := ctx.Buf.ExtractText(r.scroll.Sel.Scope, r.scroll.Sel.Anchor, r.scroll.Sel.Focus)
+		r.scroll.Sel.Clear()
+		if strings.TrimSpace(copied) != "" {
+			method := ctx.Copy(copied)
+			if method == "" {
+				method = "buffer"
+			}
+			ctx.ShowToast("已复制选中文本 · "+method, scene.ToastOK)
+		}
+		return true
+	}
+	if r.state != nil && r.state.PendingApproval() != nil && !r.rejectNote.Empty() {
+		r.rejectNote.Clear()
+		r.lastCtrlCAt = time.Time{}
+		ctx.ShowToast("已清空输入（再按 Ctrl+C 退出）", scene.ToastInfo)
+		return true
+	}
+	if r.composer.DismissMenu() {
+		r.lastCtrlCAt = time.Time{}
+		return true
+	}
+	if !r.composer.Buf.Empty() {
+		r.composer.Clear()
+		r.lastCtrlCAt = time.Time{}
+		ctx.ShowToast("已清空草稿 · 再按一次 Ctrl+C 退出", scene.ToastInfo)
+		return true
+	}
+	now := ctx.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if !r.lastCtrlCAt.IsZero() && now.Sub(r.lastCtrlCAt) <= 1200*time.Millisecond {
+		r.lastCtrlCAt = time.Time{}
+		ctx.Quit()
+		return true
+	}
+	r.lastCtrlCAt = now
+	if r.state != nil && r.state.ActiveRun() != nil {
+		ctx.ShowToast("再按一次 Ctrl+C 退出（后台继续运行）· Esc×2 取消任务", scene.ToastWarn)
+	} else {
+		ctx.ShowToast("再按一次 Ctrl+C 退出 TUI", scene.ToastInfo)
+	}
+	return true
 }
 
 func (r *Root) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
@@ -554,6 +695,16 @@ func (r *Root) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
 	case input.KeyPageDown:
 		r.scroll.ScrollBy(max(4, r.scroll.LastRect().H-2))
 		return true
+	case input.KeyHome:
+		if r.composer.Buf.Empty() || ev.Mod&(input.ModCtrl|input.ModAlt) != 0 {
+			r.scroll.ScrollToTop()
+			return true
+		}
+	case input.KeyEnd:
+		if r.composer.Buf.Empty() || ev.Mod&(input.ModCtrl|input.ModAlt) != 0 {
+			r.scroll.ScrollToBottom()
+			return true
+		}
 	}
 	if r.connState == "error" && ev.Code == input.KeyText && ev.Text == "r" && ev.Mod == 0 && r.composer.Buf.Empty() {
 		r.started = false
@@ -729,6 +880,14 @@ func (r *Root) HandlePaste(ctx *scene.Context, ev input.PasteEvent) bool {
 		r.rejectNote.Insert(strings.ReplaceAll(ev.Text, "\n", " "), ctx.Now)
 		return true
 	}
+	ws := ""
+	if r.state != nil {
+		ws = r.state.Snap.Session.Workspace
+	}
+	if imgPath, ok := DetectDroppedImagePath(ws, ev.Text); ok {
+		r.attachImage(ctx, imgPath)
+		return true
+	}
 	return r.composer.HandlePaste(ctx, ev)
 }
 
@@ -821,29 +980,68 @@ func (r *Root) Paint(ctx *scene.Context, screen buffer.Rect) {
 	feedArea, dockArea := layout.SplitBottom(rest, min(dockH, max(1, rest.H-2)), 0)
 	feedRect := buffer.Rect{X: screen.X, Y: feedArea.Y, W: screen.W, H: max(0, feedArea.H-1)}
 
-	// 3. Full-width Chronicle Tape transcript stream.
-	var ws, modeID, wtBranch string
+	// 3. Full-width Chronicle Tape transcript stream (cached across idle/pulse frames).
+	var ws, modeID, wtBranch, sid string
+	var stateVer uint64
 	if r.state != nil {
+		sid = r.state.Snap.Session.ID
+		stateVer = r.state.Version
 		ws = r.state.Snap.Session.Workspace
 		modeID = r.state.Snap.Session.Mode
 		wtBranch = r.state.Snap.Session.WorktreeBranch
 	}
-	rows := BuildTranscriptRows(ctx, r.state, TranscriptConfig{
-		ScreenW:        screen.W,
-		ViewportH:      feedRect.H,
-		SplitDiff:      r.splitDiff,
-		Expanded:       r.expanded,
-		Cache:          r.mdCache,
-		Tools:          r.tools,
-		Hits:           r.txHits,
-		ModelName:      r.activeModelName(),
-		ContextWindow:  r.activeContextWindow(),
-		ModeID:         modeID,
-		Workspace:      ws,
-		WorktreeBranch: wtBranch,
-		ConnState:      r.connState,
-		RecentSessions: r.recentSessions,
-	})
+	modelName := r.activeModelName()
+	ctxWin := r.activeContextWindow()
+	recentHead := ""
+	if len(r.recentSessions) > 0 {
+		recentHead = r.recentSessions[0].ID + ":" + r.recentSessions[0].Title
+	}
+	cacheKey := transcriptCacheKey{
+		sessionID:     sid,
+		stateVer:      stateVer,
+		screenW:       screen.W,
+		viewportH:     feedRect.H,
+		splitDiff:     r.splitDiff,
+		showReasoning: r.showReasoning,
+		expandedVer:   r.expandedVer,
+		connState:     r.connState,
+		modelName:     modelName,
+		contextWindow: ctxWin,
+		modeID:        modeID,
+		workspace:     ws,
+		wtBranch:      wtBranch,
+		recentCount:   len(r.recentSessions),
+		recentHead:    recentHead,
+		themeID:       t.ID,
+		transparent:   t.Transparent,
+	}
+	if !r.cachedValid || r.cachedKey != cacheKey {
+		if r.cachedRowBySeq == nil {
+			r.cachedRowBySeq = make(map[int64]int)
+		}
+		r.cachedRows = BuildTranscriptRows(ctx, r.state, TranscriptConfig{
+			ScreenW:        screen.W,
+			ViewportH:      feedRect.H,
+			SplitDiff:      r.splitDiff,
+			ShowReasoning:  r.showReasoning,
+			Expanded:       r.expanded,
+			RowIndexBySeq:  r.cachedRowBySeq,
+			Cache:          r.mdCache,
+			Tools:          r.tools,
+			Hits:           r.txHits,
+			ModelName:      modelName,
+			ContextWindow:  ctxWin,
+			ModeID:         modeID,
+			Workspace:      ws,
+			WorktreeBranch: wtBranch,
+			ConnState:      r.connState,
+			RecentSessions: r.recentSessions,
+		})
+		r.cachedKey = cacheKey
+		r.cachedValid = true
+	}
+	rows := r.cachedRows
+	r.syncTerminalTitle(ctx, ws, appr)
 	r.scroll.BarX = screen.Right() - 1
 	r.scroll.ShowBar = len(rows) > feedRect.H && screen.W >= 40
 	r.scroll.PaintRows(ctx, feedRect, rows)
@@ -1456,6 +1654,27 @@ func (r *Root) openInspector(ctx *scene.Context) {
 		}
 	}
 	ctx.PushOverlay(d)
+}
+
+func (r *Root) syncTerminalTitle(ctx *scene.Context, ws string, appr *app.Approval) {
+	label := filepath.Base(strings.TrimSpace(ws))
+	if label == "" || label == "." || label == "/" {
+		label = "cobo"
+	} else {
+		label = "cobo · " + label
+	}
+	switch {
+	case appr != nil && isQuestionApproval(appr):
+		ctx.SetTitle("🔔 等待回答 · " + label)
+	case appr != nil:
+		ctx.SetTitle("🔔 等待审批 · " + label)
+	case r.state != nil && r.state.ActiveRun() != nil:
+		ctx.SetTitle("⏳ " + label)
+	case r.state != nil && len(r.state.Snap.Runs) > 0 && r.state.Snap.Runs[len(r.state.Snap.Runs)-1].State == "failed":
+		ctx.SetTitle("✕ " + label)
+	default:
+		ctx.SetTitle(label)
+	}
 }
 
 func (r *Root) Cursor(_ *scene.Context) render.CursorSpec { return r.lastCursor }

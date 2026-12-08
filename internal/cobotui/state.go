@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"cobo.local/agent/internal/agent"
@@ -24,14 +26,15 @@ type UndoEvent struct {
 // SessionState holds the client-side projection of a cobod session snapshot plus
 // incremental SSE deltas matching protocol/fixtures/session_events.json.
 type SessionState struct {
-	Snap   app.Snapshot
-	Undone []UndoEvent
-	Loaded bool
+	Snap    app.Snapshot
+	Undone  []UndoEvent
+	Loaded  bool
+	Version uint64
 }
 
 // NewSessionState initializes a SessionState from a hydrated GET /v1/sessions/{id} Snapshot.
 func NewSessionState(snap app.Snapshot) *SessionState {
-	return &SessionState{Snap: snap, Loaded: true}
+	return &SessionState{Snap: snap, Loaded: true, Version: 1}
 }
 
 // ApplyEvent folds one persisted SSE Event into s. Events with ID <= Snap.After are ignored.
@@ -150,6 +153,7 @@ func (s *SessionState) ApplyEvent(ev app.Event) bool {
 			}
 		}
 	}
+	s.Version++
 	return true
 }
 
@@ -158,7 +162,16 @@ func (s *SessionState) ApplyPartial(p app.Partial) bool {
 	if s == nil || p.Revision < s.Snap.Partial.Revision {
 		return false
 	}
+	if p.Revision == s.Snap.Partial.Revision &&
+		p.Phase == s.Snap.Partial.Phase &&
+		p.Text == s.Snap.Partial.Text &&
+		p.Reasoning == s.Snap.Partial.Reasoning &&
+		p.Attempt == s.Snap.Partial.Attempt &&
+		p.RetryAt == s.Snap.Partial.RetryAt {
+		return false
+	}
 	s.Snap.Partial = p
+	s.Version++
 	return true
 }
 
@@ -585,3 +598,49 @@ func SavePrefs(homeDir string, p Prefs) error {
 }
 
 func boolPtr(v bool) *bool { return &v }
+
+const maxPersistedHistory = 200
+
+// LoadPromptHistory reads persisted TUI prompt history from <COBO_HOME>/history.json.
+func LoadPromptHistory(homeDir string) []string {
+	dir, err := HomeDir(homeDir)
+	if err != nil {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "history.json"))
+	if err != nil {
+		return nil
+	}
+	var items []string
+	if json.Unmarshal(raw, &items) != nil {
+		return nil
+	}
+	if len(items) > maxPersistedHistory {
+		items = items[len(items)-maxPersistedHistory:]
+	}
+	return items
+}
+
+// SavePromptHistory atomically persists TUI prompt history to <COBO_HOME>/history.json (0600).
+func SavePromptHistory(homeDir string, items []string) error {
+	dir, err := HomeDir(homeDir)
+	if err != nil {
+		return err
+	}
+	if len(items) > maxPersistedHistory {
+		items = items[len(items)-maxPersistedHistory:]
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	data, err := json.Marshal(items)
+	if err != nil {
+		return err
+	}
+	dst := filepath.Join(dir, "history.json")
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, dst)
+}

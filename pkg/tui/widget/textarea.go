@@ -1,6 +1,7 @@
 package widget
 
 import (
+	"fmt"
 	"strings"
 
 	"cobo.local/agent/pkg/tui/buffer"
@@ -34,6 +35,11 @@ type TextArea struct {
 	OnSubmit      func(ctx *scene.Context, value string)
 	OnToggleSteer func(ctx *scene.Context)
 	OnOpenHelp    func(ctx *scene.Context)
+	OnHistoryAdd  func(entry string)
+
+	FoldPasteLines int // defaults to 6 (0 disables folding when explicitly < 0)
+	FoldPasteBytes int // defaults to 500
+	MaxHistory     int // defaults to 200
 
 	menu           *SelectList
 	activeMatch    *edit.CompletionMatch
@@ -41,6 +47,12 @@ type TextArea struct {
 	dismissedToken string
 	lastCursor     render.CursorSpec
 	lastInnerW     int
+
+	history     []string
+	histIdx     int // -1 when not browsing history
+	histDraft   string
+	pastes      map[string]string
+	nextPasteID int
 }
 
 // NewTextArea builds a TextArea with isolated HitGrid slots for the box and popup menu.
@@ -58,9 +70,144 @@ func NewTextArea(alloc *scene.HitAlloc) *TextArea {
 		HitID:          id,
 		menu:           NewSelectList(alloc, 12),
 		lastInnerW:     60,
+		FoldPasteLines: 6,
+		FoldPasteBytes: 500,
+		MaxHistory:     200,
+		histIdx:        -1,
 	}
 	ta.menu.LabelWidth = 15
 	return ta
+}
+
+// SetHistory replaces the prompt recall history (oldest -> newest).
+func (ta *TextArea) SetHistory(items []string) {
+	maxH := ta.MaxHistory
+	if maxH <= 0 {
+		maxH = 200
+	}
+	clean := make([]string, 0, min(len(items), maxH))
+	for _, it := range items {
+		t := strings.TrimSpace(it)
+		if t == "" {
+			continue
+		}
+		if len(clean) > 0 && clean[len(clean)-1] == t {
+			continue
+		}
+		clean = append(clean, t)
+	}
+	if len(clean) > maxH {
+		clean = clean[len(clean)-maxH:]
+	}
+	ta.history = clean
+	ta.histIdx = -1
+	ta.histDraft = ""
+}
+
+// History returns a copy of stored prompt history (oldest -> newest).
+func (ta *TextArea) History() []string {
+	out := make([]string, len(ta.history))
+	copy(out, ta.history)
+	return out
+}
+
+// PushHistory appends entry to prompt history, skipping empty or consecutive duplicate entries.
+func (ta *TextArea) PushHistory(entry string) {
+	t := strings.TrimSpace(entry)
+	if t == "" {
+		return
+	}
+	maxH := ta.MaxHistory
+	if maxH <= 0 {
+		maxH = 200
+	}
+	if len(ta.history) == 0 || ta.history[len(ta.history)-1] != t {
+		ta.history = append(ta.history, t)
+		if len(ta.history) > maxH {
+			ta.history = ta.history[len(ta.history)-maxH:]
+		}
+		if ta.OnHistoryAdd != nil {
+			ta.OnHistoryAdd(t)
+		}
+	}
+	ta.histIdx = -1
+	ta.histDraft = ""
+}
+
+// ExpandDraft substitutes any surviving folded paste placeholders back into verbatim text.
+func (ta *TextArea) ExpandDraft(raw string) string {
+	if len(ta.pastes) == 0 || raw == "" {
+		return raw
+	}
+	out := raw
+	for token, body := range ta.pastes {
+		out = strings.ReplaceAll(out, token, body)
+	}
+	return out
+}
+
+// Clear resets the editor text, folded paste map, completion dismissal, and history cursor.
+func (ta *TextArea) Clear() {
+	ta.Buf.Clear()
+	ta.pastes = nil
+	ta.nextPasteID = 0
+	ta.dismissedToken = ""
+	ta.activeMatch = nil
+	ta.activeProvider = nil
+	ta.histIdx = -1
+	ta.histDraft = ""
+}
+
+// DismissMenu closes an open autocomplete popup if any.
+func (ta *TextArea) DismissMenu() bool {
+	if ta.activeMatch == nil {
+		return false
+	}
+	ta.dismissedToken = ta.activeMatch.TokenKey
+	ta.activeMatch = nil
+	return true
+}
+
+func (ta *TextArea) exitHistory() {
+	ta.histIdx = -1
+	ta.histDraft = ""
+}
+
+func (ta *TextArea) stepHistory(dir int) bool {
+	if len(ta.history) == 0 {
+		return false
+	}
+	if dir < 0 {
+		if ta.histIdx == -1 {
+			ta.histDraft = ta.ExpandDraft(ta.Buf.Text())
+			ta.histIdx = len(ta.history) - 1
+		} else if ta.histIdx > 0 {
+			ta.histIdx--
+		} else {
+			return false
+		}
+		ta.pastes = nil
+		ta.Buf.SetText(ta.history[ta.histIdx])
+		ta.dismissedToken = ""
+		ta.syncCompletion()
+		return true
+	}
+	if ta.histIdx < 0 {
+		return false
+	}
+	if ta.histIdx+1 < len(ta.history) {
+		ta.histIdx++
+		ta.pastes = nil
+		ta.Buf.SetText(ta.history[ta.histIdx])
+	} else {
+		ta.histIdx = -1
+		ta.pastes = nil
+		ta.Buf.SetText(ta.histDraft)
+		ta.histDraft = ""
+	}
+	ta.dismissedToken = ""
+	ta.syncCompletion()
+	return true
 }
 
 func (ta *TextArea) syncCompletion() {
@@ -143,12 +290,41 @@ func (ta *TextArea) effectivePrompt() string {
 }
 
 // HandlePaste inserts atomic Bracketed Paste text cleanly without submitting newlines.
+// Multi-line / large pastes fold into a compact `[Pasted #N · M lines]` placeholder
+// that transparently expands back to verbatim text on submit or ExpandDraft.
 func (ta *TextArea) HandlePaste(ctx *scene.Context, ev input.PasteEvent) bool {
 	if !ta.Focused {
 		return false
 	}
+	raw := strings.ReplaceAll(ev.Text, "\r\n", "\n")
+	raw = strings.ReplaceAll(raw, "\r", "\n")
+	if raw == "" {
+		return false
+	}
 	ta.dismissedToken = ""
-	ta.Buf.Insert(ev.Text, ctx.Now)
+	ta.exitHistory()
+
+	lineThresh := ta.FoldPasteLines
+	byteThresh := ta.FoldPasteBytes
+	lines := strings.Count(raw, "\n") + 1
+	shouldFold := (lineThresh > 0 && lines >= lineThresh) || (byteThresh > 0 && len(raw) >= byteThresh)
+	if shouldFold {
+		ta.nextPasteID++
+		if ta.pastes == nil {
+			ta.pastes = make(map[string]string)
+		}
+		var label string
+		if lines >= 2 {
+			label = fmt.Sprintf("[Pasted #%d · %d lines]", ta.nextPasteID, lines)
+		} else {
+			label = fmt.Sprintf("[Pasted #%d · %.1f KB]", ta.nextPasteID, float64(len(raw))/1024.0)
+		}
+		ta.pastes[label] = raw
+		ta.Buf.Insert(label, ctx.Now)
+		ctx.ShowToast(fmt.Sprintf("已折叠粘贴内容 %s（发送时自动展开）", label), scene.ToastInfo)
+	} else {
+		ta.Buf.Insert(raw, ctx.Now)
+	}
 	ta.syncCompletion()
 	return true
 }
@@ -211,16 +387,26 @@ func (ta *TextArea) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
 	case input.KeyEnter:
 		if ev.Mod&(input.ModAlt|input.ModShift) != 0 {
 			ta.dismissedToken = ""
+			ta.exitHistory()
 			ta.Buf.Insert("\n", ctx.Now)
 			return true
 		}
-		val := strings.TrimSpace(ta.Buf.Text())
+		rawText := ta.Buf.Text()
+		// Universal backslash-Enter newline continuation for terminals without Shift+Enter.
+		if strings.HasSuffix(rawText, "\\") && ta.Buf.Cursor() == ta.Buf.Len() {
+			ta.dismissedToken = ""
+			ta.exitHistory()
+			ta.Buf.Backspace(ctx.Now)
+			ta.Buf.Insert("\n", ctx.Now)
+			return true
+		}
+		val := strings.TrimSpace(ta.ExpandDraft(rawText))
 		if val == "" {
 			return false
 		}
 		if ta.OnSubmit != nil {
-			ta.Buf.Clear()
-			ta.dismissedToken = ""
+			ta.PushHistory(val)
+			ta.Clear()
 			ta.OnSubmit(ctx, val)
 			return true
 		}
@@ -239,10 +425,25 @@ func (ta *TextArea) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
 		}
 		return true
 	case input.KeyUp:
-		return ta.Buf.MoveVertical(-1, ta.lastInnerW, mode, keepSel)
+		if ta.Buf.MoveVertical(-1, ta.lastInnerW, mode, keepSel) {
+			return true
+		}
+		if !keepSel {
+			return ta.stepHistory(-1)
+		}
+		return false
 	case input.KeyDown:
-		return ta.Buf.MoveVertical(1, ta.lastInnerW, mode, keepSel)
+		if ta.Buf.MoveVertical(1, ta.lastInnerW, mode, keepSel) {
+			return true
+		}
+		if !keepSel {
+			return ta.stepHistory(1)
+		}
+		return false
 	case input.KeyHome:
+		if ta.Buf.Empty() {
+			return false
+		}
 		ta.Buf.MoveLineStart(keepSel)
 		return true
 	case input.KeyEnd:
@@ -253,12 +454,14 @@ func (ta *TextArea) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
 		return true
 	case input.KeyBackspace:
 		ta.dismissedToken = ""
+		ta.exitHistory()
 		if ev.Mod&input.ModAlt != 0 {
 			return ta.Buf.DeleteWordLeft(ctx.Now)
 		}
 		return ta.Buf.Backspace(ctx.Now)
 	case input.KeyDelete:
 		ta.dismissedToken = ""
+		ta.exitHistory()
 		if ev.Mod&input.ModAlt != 0 {
 			return ta.Buf.DeleteWordRight(ctx.Now)
 		}
@@ -272,14 +475,22 @@ func (ta *TextArea) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
 			case "e":
 				ta.Buf.MoveLineEnd(false)
 				return true
+			case "j":
+				ta.dismissedToken = ""
+				ta.exitHistory()
+				ta.Buf.Insert("\n", ctx.Now)
+				return true
 			case "u":
 				ta.dismissedToken = ""
+				ta.exitHistory()
 				return ta.Buf.KillToLineStart(ctx.Now)
 			case "k":
 				ta.dismissedToken = ""
+				ta.exitHistory()
 				return ta.Buf.KillToLineEnd(ctx.Now)
 			case "w":
 				ta.dismissedToken = ""
+				ta.exitHistory()
 				return ta.Buf.DeleteWordLeft(ctx.Now)
 			case "z":
 				return ta.Buf.Undo()
@@ -308,6 +519,7 @@ func (ta *TextArea) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
 				return true
 			}
 			ta.dismissedToken = ""
+			ta.exitHistory()
 			ta.Buf.Insert(ev.Text, ctx.Now)
 			return true
 		}

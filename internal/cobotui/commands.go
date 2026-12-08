@@ -3,6 +3,7 @@ package cobotui
 import (
 	"encoding/base64"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,6 +41,8 @@ var BuiltinCommands = []edit.SlashCommand{
 	{Name: "/config", Description: "查看分层生效配置与 ~/.cobo/config.json 路径"},
 	{Name: "/trust", Description: "查看或信任当前仓库的 .cobo/ 配置与扩展"},
 	// Native Go TUI ergonomic utilities:
+	{Name: "/copy", Description: "复制最新 AI 回复或代码块（/copy [code [N]]）", Hint: "Ctrl+X y"},
+	{Name: "/find", Description: "在当前会话中搜索消息并跳转（/find 关键词）", Hint: "Ctrl+F"},
 	{Name: "/theme", Description: "切换光学主题与透明玻璃", Hint: "Ctrl+T"},
 	{Name: "/info", Description: "打开会话概览（上下文 / 改动 / MCP）", Hint: "Ctrl+B"},
 	{Name: "/edit", Description: "使用外部 $EDITOR 编辑当前草稿", Hint: "Ctrl+X e"},
@@ -185,4 +188,100 @@ func imageMimeByExt(p string) string {
 	default:
 		return ""
 	}
+}
+
+// DetectDroppedImagePath inspects a bracketed-paste string (such as dragging an image
+// file from macOS Finder into Terminal/iTerm2/Ghostty) and returns a verified local
+// image path when it resolves to an existing regular supported image file.
+func DetectDroppedImagePath(workspace, raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, "\r\n") || len(s) > 4096 {
+		return "", false
+	}
+	s = strings.Trim(s, `"'`)
+	if strings.HasPrefix(strings.ToLower(s), "file://") {
+		if u, err := url.Parse(s); err == nil && u.Path != "" {
+			if unesc, err := url.PathUnescape(u.Path); err == nil {
+				s = unesc
+			} else {
+				s = u.Path
+			}
+		}
+	} else if strings.Contains(s, `\`) {
+		// macOS Finder drag-drop escapes spaces and shell metacharacters with '\'.
+		var b strings.Builder
+		b.Grow(len(s))
+		for i := 0; i < len(s); i++ {
+			if s[i] == '\\' && i+1 < len(s) {
+				i++
+			}
+			b.WriteByte(s[i])
+		}
+		s = b.String()
+	}
+	if imageMimeByExt(s) == "" {
+		return "", false
+	}
+	p := s
+	if strings.HasPrefix(p, "~/") {
+		if h, err := os.UserHomeDir(); err == nil {
+			p = filepath.Join(h, p[2:])
+		}
+	} else if !filepath.IsAbs(p) {
+		if workspace == "" {
+			return "", false
+		}
+		p = filepath.Join(workspace, p)
+	}
+	info, err := os.Stat(p)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxAttachmentFileBytes {
+		return "", false
+	}
+	return p, true
+}
+
+// ExtractCodeBlocks returns fenced Markdown code block contents (``` or ~~~) in document order.
+func ExtractCodeBlocks(md string) []string {
+	lines := strings.Split(strings.ReplaceAll(md, "\r\n", "\n"), "\n")
+	var blocks []string
+	inFence := false
+	var fenceChar byte
+	fenceLen := 0
+	var cur []string
+	for _, line := range lines {
+		trimmed := strings.TrimLeft(line, " \t")
+		if !inFence {
+			if len(trimmed) >= 3 && (trimmed[0] == '`' || trimmed[0] == '~') {
+				ch := trimmed[0]
+				n := 0
+				for n < len(trimmed) && trimmed[n] == ch {
+					n++
+				}
+				if n >= 3 {
+					inFence = true
+					fenceChar = ch
+					fenceLen = n
+					cur = nil
+				}
+			}
+			continue
+		}
+		if len(trimmed) >= fenceLen && trimmed[0] == fenceChar {
+			n := 0
+			for n < len(trimmed) && trimmed[n] == fenceChar {
+				n++
+			}
+			if n >= fenceLen && strings.TrimSpace(trimmed[n:]) == "" {
+				blocks = append(blocks, strings.Join(cur, "\n"))
+				inFence = false
+				cur = nil
+				continue
+			}
+		}
+		cur = append(cur, line)
+	}
+	if inFence && len(cur) > 0 {
+		blocks = append(blocks, strings.Join(cur, "\n"))
+	}
+	return blocks
 }

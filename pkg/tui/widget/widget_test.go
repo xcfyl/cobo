@@ -12,6 +12,7 @@ import (
 	"cobo.local/agent/pkg/tui/render"
 	"cobo.local/agent/pkg/tui/scene"
 	"cobo.local/agent/pkg/tui/testkit"
+	"cobo.local/agent/pkg/tui/text"
 	"cobo.local/agent/pkg/tui/theme"
 	"cobo.local/agent/pkg/tui/widget"
 )
@@ -267,5 +268,118 @@ func TestScrollBoxDragSelectionCopiesAndToasts(t *testing.T) {
 	}
 	if !strings.Contains(string(h.Term.Written()), "\x1b]52;c;") {
 		t.Fatal("expected OSC 52 clipboard escape sequence emitted to MemoryTerminal")
+	}
+}
+
+func TestTextAreaHistoryPasteFoldingAndUniversalNewlines(t *testing.T) {
+	root := newHarnessRoot("composer")
+	var submitted []string
+	root.ta.OnSubmit = func(_ *scene.Context, val string) {
+		submitted = append(submitted, val)
+	}
+	h := testkit.New(70, 12, root, theme.Default(false), nil)
+
+	// Submit two entries; second repeats twice to verify consecutive dedup.
+	h.Type("first prompt")
+	h.Press(input.KeyEvent{Code: input.KeyEnter})
+	h.Type("second prompt")
+	h.Press(input.KeyEvent{Code: input.KeyEnter})
+	h.Type("second prompt")
+	h.Press(input.KeyEvent{Code: input.KeyEnter})
+	if got := root.ta.History(); len(got) != 2 || got[0] != "first prompt" || got[1] != "second prompt" {
+		t.Fatalf("unexpected deduplicated history: %+v", got)
+	}
+
+	// Start typing an unsent draft, press Up twice, then Down twice to restore draft!
+	h.Type("wip draft")
+	h.Press(input.KeyEvent{Code: input.KeyUp})
+	if root.ta.Buf.Text() != "second prompt" {
+		t.Fatalf("Up #1 got %q", root.ta.Buf.Text())
+	}
+	h.Press(input.KeyEvent{Code: input.KeyUp})
+	if root.ta.Buf.Text() != "first prompt" {
+		t.Fatalf("Up #2 got %q", root.ta.Buf.Text())
+	}
+	h.Press(input.KeyEvent{Code: input.KeyDown})
+	if root.ta.Buf.Text() != "second prompt" {
+		t.Fatalf("Down #1 got %q", root.ta.Buf.Text())
+	}
+	h.Press(input.KeyEvent{Code: input.KeyDown})
+	if root.ta.Buf.Text() != "wip draft" {
+		t.Fatalf("Down #2 failed to restore unsent draft, got %q", root.ta.Buf.Text())
+	}
+	root.ta.Clear()
+
+	// Universal Ctrl+J and trailing backslash+Enter newlines.
+	h.Type("line1")
+	h.Press(input.KeyEvent{Code: input.KeyText, Text: "j", Mod: input.ModCtrl})
+	h.Type(`line2\`)
+	h.Press(input.KeyEvent{Code: input.KeyEnter})
+	h.Type("line3")
+	if root.ta.Buf.Text() != "line1\nline2\nline3" {
+		t.Fatalf("unexpected multiline buffer: %q", root.ta.Buf.Text())
+	}
+	root.ta.Clear()
+
+	// Multi-line paste (>= 6 lines) folds into pill and expands verbatim on submit!
+	big := "L1\nL2\nL3\nL4\nL5\nL6\nL7\nL8"
+	h.Type("check ")
+	h.Paste(big)
+	if !strings.Contains(root.ta.Buf.Text(), "[Pasted #1 · 8 lines]") {
+		t.Fatalf("expected folded paste placeholder, got %q", root.ta.Buf.Text())
+	}
+	h.Press(input.KeyEvent{Code: input.KeyEnter})
+	last := submitted[len(submitted)-1]
+	if last != "check "+big {
+		t.Fatalf("expected verbatim expanded submit, got %q", last)
+	}
+}
+
+func TestScrollBoxAnchorsViewportOnStreamAndShowsJumpPill(t *testing.T) {
+	alloc := scene.NewHitAlloc()
+	sb := widget.NewScrollBox(alloc, true)
+	sb.JumpPillHitID = alloc.One()
+	total := 30
+	makeRows := func(n int) []widget.ScrollRow {
+		rows := make([]widget.ScrollRow, n)
+		for i := range n {
+			idx := i
+			rows[i] = widget.ScrollRow{Paint: func(c *scene.Context, x, y, w int) {
+				c.Buf.DrawTextTrunc(x, y, w, "row_"+string(rune('A'+(idx%26))), c.Theme.TextPrimary, color.None, 0)
+			}}
+		}
+		return rows
+	}
+
+	b := buffer.New(50, 8, text.NewGraphemePool())
+	ctx := &scene.Context{Buf: b, Theme: theme.Default(false), Width: 50, Height: 8}
+	r := buffer.Rect{X: 0, Y: 0, W: 50, H: 8}
+
+	sb.PaintRows(ctx, r, makeRows(total))
+	if !sb.AtBottom() || sb.UnreadRows() != 0 {
+		t.Fatalf("expected initially pinned to bottom")
+	}
+
+	// Scroll up 10 lines -> now reading lines [12..19].
+	sb.ScrollBy(-10)
+	if sb.ScrollOff != 10 {
+		t.Fatalf("expected ScrollOff=10, got %d", sb.ScrollOff)
+	}
+
+	// 5 new streaming lines arrive -> ScrollOff must advance to 15 so visible lines stay LOCKED!
+	b.Clear(ctx.Theme.Canvas)
+	sb.PaintRows(ctx, r, makeRows(total+5))
+	if sb.ScrollOff != 15 || sb.UnreadRows() != 5 {
+		t.Fatalf("expected anchored ScrollOff=15 unread=5, got off=%d unread=%d", sb.ScrollOff, sb.UnreadRows())
+	}
+	rendered := b.ExtractText(r, buffer.Point{X: 0, Y: 0}, buffer.Point{X: 49, Y: 7})
+	if !strings.Contains(rendered, "新输出 +5") {
+		t.Fatalf("expected floating unread jump pill:\n%s", rendered)
+	}
+
+	// Clicking the jump pill snaps back to bottom and clears unread counter.
+	sb.HandleMouse(ctx, input.MouseEvent{Kind: input.MousePress, Button: input.ButtonLeft}, sb.JumpPillHitID)
+	if !sb.AtBottom() || sb.UnreadRows() != 0 {
+		t.Fatalf("expected jump pill click to snap to bottom, off=%d unread=%d", sb.ScrollOff, sb.UnreadRows())
 	}
 }

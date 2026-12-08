@@ -3,6 +3,7 @@ package widget
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"cobo.local/agent/pkg/tui/buffer"
 	"cobo.local/agent/pkg/tui/color"
@@ -29,12 +30,18 @@ type ScrollBox struct {
 	TailSticky bool
 	ScrollOff  int // lines from bottom (when TailSticky) or from top (when !TailSticky)
 	Sel        selection.Controller
-	ShowBar    bool
-	BarX       int // optional override (-1 = r.Right()-1)
-	OnRowClick func(ctx *scene.Context, hitID uint32) bool
+	ShowBar       bool
+	BarX          int    // optional override (-1 = r.Right()-1)
+	JumpPillHitID uint32 // optional HitID enabling floating "↓ jump to bottom" pill
+	OnRowClick    func(ctx *scene.Context, hitID uint32) bool
 
-	lastRect  buffer.Rect
-	lastTotal int
+	lastRect     buffer.Rect
+	lastTotal    int
+	prevTotal    int
+	unreadRows   int
+	lastWheelAt  time.Time
+	lastWheelDir int
+	wheelStreak  int
 }
 
 // NewScrollBox allocates a ScrollBox with a dedicated HitGrid scope ID.
@@ -62,12 +69,41 @@ func (s *ScrollBox) AtBottom() bool {
 	return s.ScrollOff >= max(0, s.lastTotal-s.lastRect.H)
 }
 
-// ScrollToBottom snaps directly to the latest row.
+// ScrollToBottom snaps directly to the latest row and clears unread counter.
 func (s *ScrollBox) ScrollToBottom() {
+	s.unreadRows = 0
 	if s.TailSticky {
 		s.ScrollOff = 0
 	} else {
 		s.ScrollOff = max(0, s.lastTotal-s.lastRect.H)
+	}
+}
+
+// ResetTracking clears previous row totals (call when switching sessions).
+func (s *ScrollBox) ResetTracking() {
+	s.prevTotal = 0
+	s.unreadRows = 0
+	s.ScrollToBottom()
+}
+
+// UnreadRows reports how many new rows appended while the user was scrolled up.
+func (s *ScrollBox) UnreadRows() int { return s.unreadRows }
+
+// ScrollToRow brings 0-based row idx comfortably near the upper-middle of the viewport.
+func (s *ScrollBox) ScrollToRow(idx int) {
+	if s.lastTotal <= 0 || s.lastRect.H <= 0 {
+		return
+	}
+	idx = max(0, min(s.lastTotal-1, idx))
+	maxOff := max(0, s.lastTotal-s.lastRect.H)
+	targetFirst := max(0, min(maxOff, idx-s.lastRect.H/3))
+	if s.TailSticky {
+		s.ScrollOff = max(0, min(maxOff, maxOff-targetFirst))
+		if s.ScrollOff == 0 {
+			s.unreadRows = 0
+		}
+	} else {
+		s.ScrollOff = targetFirst
 	}
 }
 
@@ -85,8 +121,32 @@ func (s *ScrollBox) ScrollBy(delta int) {
 	maxOff := max(0, s.lastTotal-s.lastRect.H)
 	if s.TailSticky {
 		s.ScrollOff = max(0, min(maxOff, s.ScrollOff-delta))
+		if s.ScrollOff == 0 {
+			s.unreadRows = 0
+		}
 	} else {
 		s.ScrollOff = max(0, min(maxOff, s.ScrollOff+delta))
+	}
+}
+
+func (s *ScrollBox) wheelStep(now time.Time, dir int) int {
+	if now.IsZero() {
+		return 3
+	}
+	if dir == s.lastWheelDir && !s.lastWheelAt.IsZero() && now.Sub(s.lastWheelAt) <= 65*time.Millisecond {
+		s.wheelStreak++
+	} else {
+		s.wheelStreak = 1
+	}
+	s.lastWheelAt = now
+	s.lastWheelDir = dir
+	switch {
+	case s.wheelStreak >= 5:
+		return 8
+	case s.wheelStreak >= 3:
+		return 5
+	default:
+		return 3
 	}
 }
 
@@ -100,17 +160,21 @@ func (s *ScrollBox) HandleMouse(ctx *scene.Context, ev input.MouseEvent, hitID u
 	switch ev.Kind {
 	case input.MouseWheelUp:
 		if s.lastRect.Contains(ev.X, ev.Y) || hitID == s.ScopeID {
-			s.ScrollBy(-3)
+			s.ScrollBy(-s.wheelStep(ctx.Now, -1))
 			return true
 		}
 	case input.MouseWheelDown:
 		if s.lastRect.Contains(ev.X, ev.Y) || hitID == s.ScopeID {
-			s.ScrollBy(3)
+			s.ScrollBy(s.wheelStep(ctx.Now, 1))
 			return true
 		}
 	case input.MousePress:
 		if ev.Button != input.ButtonLeft {
 			return false
+		}
+		if s.JumpPillHitID != 0 && hitID == s.JumpPillHitID {
+			s.ScrollToBottom()
+			return true
 		}
 		if s.OnRowClick != nil && hitID != 0 && hitID != s.ScopeID && s.lastRect.Contains(ev.X, ev.Y) {
 			if s.OnRowClick(ctx, hitID) {
@@ -157,8 +221,15 @@ func (s *ScrollBox) HandleMouse(ctx *scene.Context, ev input.MouseEvent, hitID u
 // Paint draws the visible slice of rows inside r with scissor clipping, selection
 // highlight tinting, and an optional sleek edge scrollbar thumb.
 func (s *ScrollBox) PaintRows(ctx *scene.Context, r buffer.Rect, rows []ScrollRow) {
+	// Anchor the visible content when new streaming lines arrive while user scrolled up.
+	if s.TailSticky && s.ScrollOff > 0 && s.prevTotal > 0 && len(rows) > s.prevTotal {
+		delta := len(rows) - s.prevTotal
+		s.ScrollOff += delta
+		s.unreadRows += delta
+	}
 	s.lastRect = r
 	s.lastTotal = len(rows)
+	s.prevTotal = len(rows)
 	if r.Empty() {
 		return
 	}
@@ -167,8 +238,11 @@ func (s *ScrollBox) PaintRows(ctx *scene.Context, r buffer.Rect, rows []ScrollRo
 	if s.ScrollOff > maxOff {
 		s.ScrollOff = maxOff
 	}
-	if s.ScrollOff < 0 {
+	if s.ScrollOff <= 0 {
 		s.ScrollOff = 0
+		if s.TailSticky {
+			s.unreadRows = 0
+		}
 	}
 	first := s.ScrollOff
 	if s.TailSticky {
@@ -203,5 +277,26 @@ func (s *ScrollBox) PaintRows(ctx *scene.Context, r buffer.Rect, rows []ScrollRo
 		ratio := float32(first) / float32(max(1, maxOff))
 		thumbY := r.Y + int(ratio*float32(r.H-thumbH)+0.5)
 		b.DrawVLine(sbX, thumbY, thumbH, '│', ctx.Theme.Rail, color.None)
+	}
+
+	// Floating "jump to latest" pill when scrolled away from bottom.
+	if s.TailSticky && s.JumpPillHitID != 0 && !s.AtBottom() && r.H >= 4 && r.W >= 24 && (s.unreadRows > 0 || s.ScrollOff >= 6) {
+		var label string
+		fg := ctx.Theme.TextSecondary
+		if s.unreadRows > 0 {
+			label = fmt.Sprintf(" ↓ 新输出 +%d · End ", s.unreadRows)
+			fg = ctx.Theme.AccentSoft
+		} else {
+			label = " ↓ 回到底部 · End "
+		}
+		pw := text.StringWidth(label, b.WidthMode())
+		if pw < r.W-4 {
+			px := r.Right() - pw - 2
+			py := r.Bottom() - 1
+			pillRect := buffer.Rect{X: px, Y: py, W: pw, H: 1}
+			b.FillRect(pillRect, ctx.Theme.Float)
+			b.DrawTextTrunc(px, py, pw, label, fg, color.None, buffer.AttrBold)
+			b.RegisterHit(pillRect, s.JumpPillHitID)
+		}
 	}
 }

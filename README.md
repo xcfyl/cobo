@@ -26,7 +26,7 @@ make build
 
 `cobo` 在找不到或连不上本机 `cobod` 时会自动拉起同目录（或 `PATH` 中）的 `cobod`（可用 `--no-autostart` 或 `config.json` 中 `"autoStartDaemon": false` 关闭）。也可以手动先运行 `./build/cobod`，或用 `./build/cobo-tui --demo` 离线体验引擎与 6 套光学主题。
 
-常用快捷键：`Ctrl+P` 命令面板、`Ctrl+T` 主题实时预览（按 `g` 切换透明玻璃）、`Ctrl+D` 双栏/统一 Git Diff、`Ctrl+B` 打开会话概览（上下文 / 费用 / 任务清单 / 改动 / MCP）、`Shift+Tab` 切换执行模式、`Ctrl+X` Leader 和弦（`s` 会话 / `a` 子 Agent / `l` 日志 / `e` 外部 `$EDITOR` / `k` 取消执行）、`?` 帮助与鼠标捕获开关。
+常用快捷键：`Ctrl+P` 命令面板、`Ctrl+F` 会话内搜索（`/find`）、`Ctrl+O` 快速切换模型、`Ctrl+R` 展开/折叠思考块、`Ctrl+L` 工具输出日志、`Ctrl+T` 主题实时预览（按 `g` 切换透明玻璃）、`Ctrl+D` 双栏/统一 Git Diff、`Ctrl+B` 打开会话概览（上下文 / 费用 / 任务清单 / 改动 / MCP）、`Shift+Tab` 切换执行模式、`↑`/`↓` 翻阅输入历史、`Ctrl+J` 或 `\`+`Enter` 插入换行、`Home`/`End` 跳顶/回底、`Ctrl+X` Leader 和弦（`s` 会话 / `a` 子 Agent / `y` 复制最新回复 / `o` 展开或折叠全部工具 / `e` 外部 `$EDITOR` / `k` 取消执行 / `q` 退出）、`Ctrl+C` 分层保护（有选区复制 → 有弹窗关闭 → 有草稿清空 → 双击退出）、`?` 帮助与鼠标捕获开关。支持长粘贴自动折叠与拖入图片路径自动 `/attach`。
 
 首次构建后，也可以运行 `make install-cli` 将 `cobo` 安装到 `~/.local/bin`（`make uninstall-cli` 卸载）。
 

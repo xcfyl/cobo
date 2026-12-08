@@ -57,10 +57,27 @@ const (
 )
 
 type toastEntry struct {
-	text    string
-	tone    ToastTone
-	born    time.Time
-	expires time.Time
+	text     string
+	tone     ToastTone
+	born     time.Time
+	expires  time.Time
+	lastFade float32
+}
+
+func toastFade(ts toastEntry, now time.Time) float32 {
+	if !now.Before(ts.expires) {
+		return 0
+	}
+	if age := now.Sub(ts.born); age < 150*time.Millisecond {
+		if age <= 0 {
+			return 0
+		}
+		return anim.OutCubic(float32(age) / float32(150*time.Millisecond))
+	}
+	if rem := ts.expires.Sub(now); rem < 260*time.Millisecond {
+		return anim.OutQuad(float32(rem) / float32(260*time.Millisecond))
+	}
+	return 1
 }
 
 // Widget paints itself onto ctx.Buf within r.
@@ -83,6 +100,12 @@ type PasteHandler interface {
 // so native OS CJK IME candidate windows track focus precisely.
 type CursorOwner interface {
 	Cursor(ctx *Context) render.CursorSpec
+}
+
+// InterruptHandler optionally intercepts Ctrl+C on Root when no overlay is open
+// so apps can implement layered copy/clear-draft/double-press-to-quit ergonomics.
+type InterruptHandler interface {
+	HandleInterrupt(ctx *Context) bool
 }
 
 // Root is the top-level application view hosted by App.
@@ -111,9 +134,10 @@ type Context struct {
 	Keymap   *input.Keymap
 	Now      time.Time
 	Stats    render.FrameStats
-	Width    int
-	Height   int
-	MouseOn  bool
+	Width   int
+	Height  int
+	MouseOn bool
+	Focused bool
 
 	app *App
 }
@@ -161,6 +185,24 @@ func (c *Context) Copy(s string) string {
 	return method
 }
 
+// SetTitle updates the terminal window/tab title via OSC 2 when the title changes.
+func (c *Context) SetTitle(title string) {
+	if c.app == nil || title == c.app.lastTitle {
+		return
+	}
+	c.app.lastTitle = title
+	c.app.titleSet = true
+	term.WriteTitle(c.app.backend, title, c.Caps)
+}
+
+// Notify emits a native terminal notification (OSC 9 / OSC 777 / BEL).
+func (c *Context) Notify(title, body string) {
+	if c.app == nil {
+		return
+	}
+	term.WriteNotification(c.app.backend, title, body, c.Caps)
+}
+
 // ShowToast displays a non-blocking top-right toast with smooth fade-in/out.
 func (c *Context) ShowToast(msg string, tone ToastTone) {
 	if c.app == nil || msg == "" {
@@ -171,10 +213,11 @@ func (c *Context) ShowToast(msg string, tone ToastTone) {
 		now = time.Now()
 	}
 	c.app.toasts = append(c.app.toasts, toastEntry{
-		text:    msg,
-		tone:    tone,
-		born:    now,
-		expires: now.Add(3200 * time.Millisecond),
+		text:     msg,
+		tone:     tone,
+		born:     now,
+		expires:  now.Add(3200 * time.Millisecond),
+		lastFade: -1,
 	})
 	if len(c.app.toasts) > 3 {
 		c.app.toasts = c.app.toasts[len(c.app.toasts)-3:]
@@ -249,8 +292,11 @@ type App struct {
 
 	cols, rows int
 	mouseOn    bool
+	focused    bool
 	dirty      bool
 	quit       bool
+	lastTitle  string
+	titleSet   bool
 	lastStats  render.FrameStats
 	lastCursor render.CursorSpec
 }
@@ -290,6 +336,7 @@ func NewApp(backend term.Backend, root Root, initialTheme theme.Theme, km *input
 		cols:     sz.Cols,
 		rows:     sz.Rows,
 		mouseOn:  true,
+		focused:  true,
 		dirty:    true,
 	}, nil
 }
@@ -307,6 +354,9 @@ func (a *App) LastStats() render.FrameStats { return a.lastStats }
 
 // LastCursor returns the hardware cursor spec emitted on the latest frame.
 func (a *App) LastCursor() render.CursorSpec { return a.lastCursor }
+
+// Quitting reports whether Quit() or an unhandled exit trigger has requested termination.
+func (a *App) Quitting() bool { return a.quit }
 
 // Parser exposes the input Parser (e.g. to configure Esc timeout in tests).
 func (a *App) Parser() *input.Parser { return a.parser }
@@ -349,6 +399,7 @@ func (a *App) makeCtx(now time.Time) *Context {
 		Width:    a.cols,
 		Height:   a.rows,
 		MouseOn:  a.mouseOn,
+		Focused:  a.focused,
 		app:      a,
 	}
 }
@@ -380,8 +431,22 @@ func (a *App) Dispatch(ev input.Event, now time.Time) {
 			}
 		}
 
+	case input.FocusEvent:
+		a.focused = e.Focused
+
 	case input.KeyEvent:
 		if e.String() == "ctrl+c" {
+			if len(a.overlays) > 0 {
+				ctx.PopOverlay(true)
+				a.dirty = true
+				return
+			}
+			if ih, ok := a.root.(InterruptHandler); ok {
+				if ih.HandleInterrupt(ctx) {
+					a.dirty = true
+					return
+				}
+			}
 			a.quit = true
 			return
 		}
@@ -433,7 +498,7 @@ func (a *App) StepFrame(now time.Time, force bool) (render.FrameStats, error) {
 	if a.root.Tick(ctx) {
 		a.dirty = true
 	}
-	if len(a.toasts) > 0 {
+	if a.toastNeedsRepaint(now) {
 		a.dirty = true
 	}
 	if !a.dirty && !force {
@@ -495,16 +560,13 @@ func (a *App) paintToasts(screen buffer.Rect, now time.Time) {
 	}
 	t := a.curTheme
 	y := 1
-	for _, ts := range a.toasts {
+	for i := range a.toasts {
+		ts := &a.toasts[i]
 		if y >= screen.H-1 {
 			break
 		}
-		fade := float32(1)
-		if age := now.Sub(ts.born); age < 150*time.Millisecond {
-			fade = anim.OutCubic(float32(age) / float32(150*time.Millisecond))
-		} else if rem := ts.expires.Sub(now); rem < 260*time.Millisecond {
-			fade = anim.OutQuad(float32(rem) / float32(260*time.Millisecond))
-		}
+		fade := toastFade(*ts, now)
+		ts.lastFade = fade
 		tw := min(screen.W-4, text.StringWidth(ts.text, a.buf.WidthMode())+5)
 		if tw <= 4 {
 			continue
@@ -528,8 +590,42 @@ func (a *App) paintToasts(screen buffer.Rect, now time.Time) {
 	}
 }
 
+func (a *App) toastAnimating(now time.Time) bool {
+	for _, ts := range a.toasts {
+		if !now.Before(ts.expires) {
+			return true
+		}
+		if now.Sub(ts.born) < 150*time.Millisecond || ts.expires.Sub(now) < 260*time.Millisecond {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) toastNeedsRepaint(now time.Time) bool {
+	for _, ts := range a.toasts {
+		if !now.Before(ts.expires) {
+			return true
+		}
+		if toastFade(ts, now) != ts.lastFade {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) tickInterval(now time.Time) time.Duration {
+	if a.tl.Active() || a.toastAnimating(now) {
+		return 16 * time.Millisecond
+	}
+	if a.keymap.LeaderArmed(now) || a.root.NeedsTick(now) || len(a.toasts) > 0 {
+		return 80 * time.Millisecond
+	}
+	return 0
+}
+
 func (a *App) needsTick(now time.Time) bool {
-	return a.tl.Active() || len(a.toasts) > 0 || a.keymap.LeaderArmed(now) || a.root.NeedsTick(now)
+	return a.tickInterval(now) > 0
 }
 
 // Run starts the blocking event loop until Quit(), Ctrl+C, EOF, or SIGINT/SIGTERM.
@@ -558,19 +654,26 @@ func (a *App) Run() error {
 
 	var frameTicker *time.Ticker
 	var frameCh <-chan time.Time
+	var frameInterval time.Duration
 	var escTimer *time.Timer
 	var escCh <-chan time.Time
 
 	syncTimers := func(now time.Time) {
-		if a.needsTick(now) {
+		want := a.tickInterval(now)
+		if want > 0 {
 			if frameTicker == nil {
-				frameTicker = time.NewTicker(16 * time.Millisecond)
+				frameTicker = time.NewTicker(want)
 				frameCh = frameTicker.C
+				frameInterval = want
+			} else if frameInterval != want {
+				frameTicker.Reset(want)
+				frameInterval = want
 			}
 		} else if frameTicker != nil {
 			frameTicker.Stop()
 			frameTicker = nil
 			frameCh = nil
+			frameInterval = 0
 		}
 		if a.parser.HasPending() {
 			if escTimer == nil {
@@ -589,6 +692,9 @@ func (a *App) Run() error {
 		}
 		if escTimer != nil {
 			escTimer.Stop()
+		}
+		if a.titleSet {
+			term.WriteTitle(a.backend, "", a.caps)
 		}
 	}()
 
