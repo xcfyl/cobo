@@ -1,7 +1,6 @@
 package markdown
 
 import (
-	"hash/fnv"
 	"strconv"
 	"strings"
 
@@ -23,12 +22,24 @@ type Run struct {
 
 // Line is a pre-laid-out, cacheable visual row painted directly onto buffer.Buffer.
 type Line struct {
-	Runs    []Run
-	FillBG  color.RGBA // optional surface fill (e.g. frameless code well)
-	Rail    rune       // optional left vertical bar (│)
-	RailFG  color.RGBA
-	Indent  int
-	Wrapped bool
+	Runs        []Run
+	FillBG      color.RGBA // optional surface fill (e.g. frameless code well)
+	Rail        rune       // optional left vertical bar (│ or ┃)
+	RailFG      color.RGBA
+	Indent      int
+	Wrapped     bool
+	CodeBlockID int    // 1-based fenced code block index on header/body lines, 0 otherwise
+	CopyText    string // optional raw code fence payload attached to the fence header line
+}
+
+// BlockRenderer renders a fenced code block for a custom language tag
+// (e.g. "mermaid" or "math"). Returning nil falls back to the default syntax-highlighted renderer.
+type BlockRenderer func(lang, raw string, width int, th theme.Theme, mode text.WidthMode) []Line
+
+// RenderOptions configures optional Markdown rendering behaviors.
+type RenderOptions struct {
+	ShowLineNumbers bool
+	BlockRenderers  map[string]BlockRenderer
 }
 
 // PaintLine draws ln directly into b without any ANSI encode/decode round-trip.
@@ -55,12 +66,24 @@ func PaintLine(b *buffer.Buffer, x, y, w int, ln Line) {
 	}
 }
 
-// BlockCache memoizes rendered Markdown lines per block/width/theme/mode so scrolling
-// or toggling focus in a 100-turn transcript stays O(1).
+// BlockCache memoizes rendered Markdown lines at both document granularity
+// (for O(1), 0-alloc transcript scrolling) and closed-block granularity
+// (so incremental streaming only re-parses and re-renders the trailing block).
 type BlockCache struct {
-	max     int
-	entries map[cacheKey][]Line
-	order   []cacheKey
+	max          int
+	entries      map[cacheKey][]Line
+	order        []cacheKey
+	maxBlocks    int
+	blockEntries map[blockCacheKey][]Line
+	blockOrder   []blockCacheKey
+	maxStreams   int
+	streams      map[string]*streamCursor
+	streamOrder  []string
+
+	// Internal counters inspected by package tests to verify incremental reuse.
+	blockHits   int
+	blockMisses int
+	parsedBytes int
 }
 
 type cacheKey struct {
@@ -72,18 +95,39 @@ type cacheKey struct {
 	stream  bool
 }
 
-// NewBlockCache creates a bounded cache (default 512 blocks).
+type blockCacheKey struct {
+	hash    uint64
+	width   int
+	themeID string
+	mode    text.WidthMode
+}
+
+type streamCursor struct {
+	prefix    string
+	blocks    []parsedBlock
+	endsBlank bool
+}
+
+// NewBlockCache creates a bounded cache (default 512 document entries).
 func NewBlockCache(maxEntries int) *BlockCache {
 	if maxEntries <= 0 {
 		maxEntries = 512
 	}
+	maxBlocks := max(maxEntries*8, 256)
+	maxStreams := max(min(maxEntries, 32), 4)
 	return &BlockCache{
-		max:     maxEntries,
-		entries: make(map[cacheKey][]Line, min(maxEntries, 128)),
+		max:          maxEntries,
+		entries:      make(map[cacheKey][]Line, min(maxEntries, 128)),
+		maxBlocks:    maxBlocks,
+		blockEntries: make(map[blockCacheKey][]Line, min(maxBlocks, 256)),
+		maxStreams:   maxStreams,
+		streams:      make(map[string]*streamCursor, min(maxStreams, 8)),
 	}
 }
 
 // RenderCached returns cached lines when (id, src, width, th.ID, mode, streaming) matches.
+// For growing streaming inputs, closed prefix blocks are reused by (block.Hash, width, th.ID, mode)
+// so only the trailing unclosed or newly closed suffix is parsed and laid out.
 func (c *BlockCache) RenderCached(id, src string, width int, th theme.Theme, mode text.WidthMode, streaming bool) []Line {
 	h := fnv64(src)
 	key := cacheKey{id: id, hash: h, width: width, themeID: th.ID, mode: mode, stream: streaming}
@@ -91,10 +135,13 @@ func (c *BlockCache) RenderCached(id, src string, width int, th theme.Theme, mod
 		return lines
 	}
 	var lines []Line
-	if streaming {
-		lines = RenderStreaming(src, width, th, mode)
-	} else {
-		lines = Render(src, width, th, mode)
+	if width > 0 && src != "" {
+		if streaming {
+			lines = c.renderStreamingCached(id, src, width, th, mode)
+		} else {
+			c.dropStream(id)
+			lines = c.renderDocumentCached(src, width, th, mode)
+		}
 	}
 	if len(c.order) >= c.max {
 		evict := c.order[0]
@@ -106,13 +153,148 @@ func (c *BlockCache) RenderCached(id, src string, width int, th theme.Theme, mod
 	return lines
 }
 
-// Len returns the number of cached entries.
+// Len returns the number of cached document entries.
 func (c *BlockCache) Len() int { return len(c.entries) }
 
-func fnv64(s string) uint64 {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(s))
-	return h.Sum64()
+func (c *BlockCache) renderDocumentCached(src string, width int, th theme.Theme, mode text.WidthMode) []Line {
+	norm := normalizeNewlines(src)
+	c.parsedBytes += len(norm)
+	blocks := parseInternalBlocks(norm, false)
+	var out []Line
+	codeOffset := 0
+	for i := range blocks {
+		pb := blocks[i]
+		var bl []Line
+		if pb.block.Closed {
+			bl = c.renderClosedBlock(pb.block, width, th, mode)
+		} else {
+			localCode := 0
+			bl = renderBlock(pb.block, width, th, mode, RenderOptions{}, &localCode)
+		}
+		out = appendBlockLines(out, bl, pb.gapBefore, &codeOffset)
+	}
+	return trimTrailingBlankLines(out)
+}
+
+func (c *BlockCache) renderStreamingCached(id, src string, width int, th theme.Theme, mode text.WidthMode) []Line {
+	norm := normalizeNewlines(src)
+	var prefixBlocks []parsedBlock
+	prefixLen := 0
+	initBlank := false
+	if st, ok := c.streams[id]; ok {
+		if strings.HasPrefix(norm, st.prefix) {
+			prefixBlocks = st.blocks
+			prefixLen = len(st.prefix)
+			initBlank = st.endsBlank
+		} else {
+			c.dropStream(id)
+		}
+	}
+
+	tail := norm[prefixLen:]
+	c.parsedBytes += len(tail)
+	tailBlocks := parseInternalBlocks(tail, initBlank)
+	if prefixLen > 0 {
+		for i := range tailBlocks {
+			tailBlocks[i].start += prefixLen
+			tailBlocks[i].end += prefixLen
+			if tailBlocks[i].streamSafe {
+				tailBlocks[i].safeEnd += prefixLen
+			}
+		}
+	}
+
+	nSafe := 0
+	for nSafe < len(tailBlocks) && tailBlocks[nSafe].streamSafe {
+		nSafe++
+	}
+	if nSafe > 0 {
+		lastSafe := tailBlocks[nSafe-1]
+		newPrefix := strings.Clone(norm[:lastSafe.safeEnd])
+		combined := make([]parsedBlock, len(prefixBlocks)+nSafe)
+		copy(combined, prefixBlocks)
+		for i := range prefixBlocks {
+			combined[i].block.Raw = newPrefix[combined[i].start:combined[i].end]
+		}
+		for i := 0; i < nSafe; i++ {
+			pb := tailBlocks[i]
+			pb.block.Raw = newPrefix[pb.start:pb.end]
+			combined[len(prefixBlocks)+i] = pb
+		}
+		c.putStream(id, &streamCursor{
+			prefix:    newPrefix,
+			blocks:    combined,
+			endsBlank: lastSafe.safeEndsBlank,
+		})
+		prefixBlocks = combined
+		tailBlocks = tailBlocks[nSafe:]
+	}
+
+	var out []Line
+	codeOffset := 0
+	for i := range prefixBlocks {
+		pb := prefixBlocks[i]
+		bl := c.renderClosedBlock(pb.block, width, th, mode)
+		out = appendBlockLines(out, bl, pb.gapBefore, &codeOffset)
+	}
+	for i := range tailBlocks {
+		pb := tailBlocks[i]
+		var bl []Line
+		if pb.block.Closed {
+			bl = c.renderClosedBlock(pb.block, width, th, mode)
+		} else {
+			localCode := 0
+			bl = renderBlock(pb.block, width, th, mode, RenderOptions{}, &localCode)
+		}
+		out = appendBlockLines(out, bl, pb.gapBefore, &codeOffset)
+	}
+	return trimTrailingBlankLines(out)
+}
+
+func (c *BlockCache) renderClosedBlock(b Block, width int, th theme.Theme, mode text.WidthMode) []Line {
+	bk := blockCacheKey{hash: b.Hash, width: width, themeID: th.ID, mode: mode}
+	if lines, ok := c.blockEntries[bk]; ok {
+		c.blockHits++
+		return lines
+	}
+	c.blockMisses++
+	localCode := 0
+	lines := renderBlock(b, width, th, mode, RenderOptions{}, &localCode)
+	if len(c.blockOrder) >= c.maxBlocks {
+		evict := c.blockOrder[0]
+		c.blockOrder = c.blockOrder[1:]
+		delete(c.blockEntries, evict)
+	}
+	c.blockEntries[bk] = lines
+	c.blockOrder = append(c.blockOrder, bk)
+	return lines
+}
+
+func (c *BlockCache) putStream(id string, st *streamCursor) {
+	if _, exists := c.streams[id]; exists {
+		c.streams[id] = st
+		return
+	}
+	if len(c.streamOrder) >= c.maxStreams {
+		evict := c.streamOrder[0]
+		c.streamOrder = c.streamOrder[1:]
+		delete(c.streams, evict)
+	}
+	c.streams[id] = st
+	c.streamOrder = append(c.streamOrder, id)
+}
+
+func (c *BlockCache) dropStream(id string) {
+	if _, exists := c.streams[id]; !exists {
+		return
+	}
+	delete(c.streams, id)
+	for i, sid := range c.streamOrder {
+		if sid == id {
+			c.streamOrder = append(c.streamOrder[:i], c.streamOrder[i+1:]...)
+			break
+		}
+	}
 }
 
 // StableBoundary returns the byte offset of the last completely closed paragraph or
@@ -146,208 +328,299 @@ func StableBoundary(src string) int {
 	return stable
 }
 
-// RenderStreaming renders closed blocks via Render and handles an unfinished trailing
-// open code fence cleanly without leaking raw fence markers.
+// RenderStreaming renders closed blocks and handles an unfinished trailing open code
+// fence or partial block cleanly without leaking raw fence markers.
 func RenderStreaming(src string, width int, th theme.Theme, mode text.WidthMode) []Line {
-	norm := strings.ReplaceAll(src, "\r\n", "\n")
-	cut := StableBoundary(norm)
-	out := Render(norm[:cut], width, th, mode)
-	tail := norm[cut:]
-	if tail == "" {
-		return out
-	}
-	if nl := strings.IndexByte(tail, '\n'); nl >= 0 {
-		if _, ln, lang := parseFenceMarker(tail[:nl]); ln >= 3 {
-			codeBody := strings.TrimSuffix(tail[nl+1:], "\n")
-			if len(out) > 0 && !isBlankLine(out[len(out)-1]) {
-				out = append(out, Line{})
-			}
-			return append(out, renderCodeBlock(lang, codeBody, width, th, mode)...)
-		}
-	}
-	for _, wl := range text.Wrap(tail, max(1, width), mode) {
-		out = append(out, Line{
-			Runs:    []Run{{Text: wl.Text, FG: th.TextPrimary}},
-			Wrapped: wl.Wrapped,
-		})
-	}
-	return out
+	return RenderWithOptions(src, width, th, mode, RenderOptions{})
 }
 
 // Render parses and lays out Markdown into Cobo's quiet editorial aesthetic:
-// frameless Plane-backed code wells, subtle H1 rules, OSC 8 links, GFM tables, lists, quotes.
+// frameless Plane-backed code wells, subtle H1 rules, OSC 8 links, GitHub callouts,
+// GFM task lists, aligned GFM tables, lists, and blockquotes.
 func Render(src string, width int, th theme.Theme, mode text.WidthMode) []Line {
+	return RenderWithOptions(src, width, th, mode, RenderOptions{})
+}
+
+// RenderWithOptions parses and lays out Markdown using caller-supplied RenderOptions.
+func RenderWithOptions(src string, width int, th theme.Theme, mode text.WidthMode, opts RenderOptions) []Line {
 	if width <= 0 || src == "" {
 		return nil
 	}
-	rawLines := strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n")
+	norm := normalizeNewlines(src)
+	blocks := parseInternalBlocks(norm, false)
+	codeBlockID := 0
+	return renderBlocks(blocks, width, th, mode, opts, &codeBlockID)
+}
+
+func renderBlocks(blocks []parsedBlock, width int, th theme.Theme, mode text.WidthMode, opts RenderOptions, codeBlockID *int) []Line {
 	var out []Line
-	ensureGap := func() {
-		if len(out) > 0 && !isBlankLine(out[len(out)-1]) {
-			out = append(out, Line{})
+	for i := range blocks {
+		pb := blocks[i]
+		localCode := 0
+		bl := renderBlock(pb.block, width, th, mode, opts, &localCode)
+		out = appendBlockLines(out, bl, pb.gapBefore, codeBlockID)
+	}
+	return trimTrailingBlankLines(out)
+}
+
+func renderBlock(b Block, width int, th theme.Theme, mode text.WidthMode, opts RenderOptions, codeBlockID *int) []Line {
+	switch b.Kind {
+	case BlockCodeFence:
+		*codeBlockID++
+		body, hasBody := codeFenceBody(b)
+		return renderCodeBlock(b.Lang, body, hasBody, *codeBlockID, width, th, mode, opts)
+	case BlockRule:
+		return []Line{{Runs: []Run{{Text: strings.Repeat("─", min(width, 24)), FG: th.Hairline}}}}
+	case BlockHeading:
+		depth, body, ok := parseHeading(b.Raw)
+		if !ok {
+			return nil
+		}
+		return renderHeading(depth, body, width, th, mode)
+	case BlockTable:
+		return renderTable(b.Raw, width, th, mode)
+	case BlockCallout:
+		return renderCallout(b, width, th, mode, opts, codeBlockID)
+	case BlockBlockquote:
+		return renderBlockquote(b.Raw, width, th, mode, opts, codeBlockID)
+	case BlockList:
+		return renderList(b.Raw, width, th, mode)
+	default:
+		joined := strings.ReplaceAll(b.Raw, "\n", " ")
+		return wrapRuns(parseInline(joined, th.TextPrimary, 0, th), width, mode)
+	}
+}
+
+func appendBlockLines(out, blockLines []Line, gapBefore bool, codeOffset *int) []Line {
+	if len(blockLines) == 0 {
+		return out
+	}
+	if gapBefore && len(out) > 0 && !isBlankLine(out[len(out)-1]) {
+		out = append(out, Line{})
+	}
+	base := len(out)
+	out = append(out, blockLines...)
+	maxLocal := 0
+	for i := base; i < len(out); i++ {
+		if out[i].CodeBlockID > 0 {
+			if out[i].CodeBlockID > maxLocal {
+				maxLocal = out[i].CodeBlockID
+			}
+			out[i].CodeBlockID += *codeOffset
 		}
 	}
+	*codeOffset += maxLocal
+	return out
+}
 
-	for i := 0; i < len(rawLines); {
-		line := rawLines[i]
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			ensureGap()
-			i++
-			continue
-		}
-
-		// Fenced code block (``` or ~~~)
-		if fch, fln, lang := parseFenceMarker(line); fln >= 3 {
-			ensureGap()
-			i++
-			var body []string
-			for i < len(rawLines) {
-				c2, l2, r2 := parseFenceMarker(rawLines[i])
-				if c2 == fch && l2 >= fln && strings.TrimSpace(r2) == "" {
-					i++
-					break
-				}
-				body = append(body, rawLines[i])
-				i++
-			}
-			out = append(out, renderCodeBlock(lang, strings.Join(body, "\n"), width, th, mode)...)
-			continue
-		}
-
-		// Horizontal rule
-		if isHR(trimmed) {
-			ensureGap()
-			out = append(out, Line{Runs: []Run{{Text: strings.Repeat("─", min(width, 24)), FG: th.Hairline}}})
-			i++
-			continue
-		}
-
-		// ATX heading (# / ## / ###)
-		if depth, body, ok := parseHeading(line); ok {
-			ensureGap()
-			out = append(out, renderHeading(depth, body, width, th, mode)...)
-			i++
-			continue
-		}
-
-		// GFM table (header | row + | --- | separator)
-		if i+1 < len(rawLines) && strings.Contains(line, "|") && isTableSep(rawLines[i+1]) {
-			ensureGap()
-			var tLines []string
-			tLines = append(tLines, line)
-			i += 2
-			for i < len(rawLines) && strings.Contains(rawLines[i], "|") && strings.TrimSpace(rawLines[i]) != "" {
-				tLines = append(tLines, rawLines[i])
-				i++
-			}
-			out = append(out, renderTable(tLines, width, th, mode)...)
-			continue
-		}
-
-		// Blockquote (> ...)
-		if strings.HasPrefix(trimmed, ">") {
-			ensureGap()
-			var qLines []string
-			for i < len(rawLines) && strings.HasPrefix(strings.TrimSpace(rawLines[i]), ">") {
-				s := strings.TrimPrefix(strings.TrimSpace(rawLines[i]), ">")
-				qLines = append(qLines, strings.TrimPrefix(s, " "))
-				i++
-			}
-			inner := Render(strings.Join(qLines, "\n"), max(4, width-2), th, mode)
-			for _, il := range inner {
-				il.Rail = '│'
-				il.RailFG = th.Rail
-				for ri := range il.Runs {
-					if il.Runs[ri].FG == th.TextPrimary {
-						il.Runs[ri].FG = th.TextSecondary
-					}
-				}
-				out = append(out, il)
-			}
-			continue
-		}
-
-		// Bullet / Task / Ordered list item
-		if marker, mColor, body, ok := parseListItem(line, th); ok {
-			mw := text.StringWidth(marker, mode)
-			wrapped := wrapRuns(parseInline(body, th.TextPrimary, 0, th), max(4, width-mw), mode)
-			for wi, wl := range wrapped {
-				if wi == 0 {
-					wl.Runs = append([]Run{{Text: marker, FG: mColor}}, wl.Runs...)
-				} else {
-					wl.Indent += mw
-				}
-				out = append(out, wl)
-			}
-			i++
-			continue
-		}
-
-		// Regular paragraph (join consecutive plain lines until blank/block start)
-		var para []string
-		for i < len(rawLines) {
-			cur := rawLines[i]
-			ct := strings.TrimSpace(cur)
-			if ct == "" || isHR(ct) || strings.HasPrefix(ct, ">") {
-				break
-			}
-			if _, fln, _ := parseFenceMarker(cur); fln >= 3 {
-				break
-			}
-			if _, _, ok := parseHeading(cur); ok {
-				break
-			}
-			if _, _, _, ok := parseListItem(cur, th); ok {
-				break
-			}
-			if i+1 < len(rawLines) && strings.Contains(cur, "|") && isTableSep(rawLines[i+1]) {
-				break
-			}
-			para = append(para, cur)
-			i++
-		}
-		joined := strings.Join(para, " ")
-		out = append(out, wrapRuns(parseInline(joined, th.TextPrimary, 0, th), width, mode)...)
-	}
-
+func trimTrailingBlankLines(out []Line) []Line {
 	for len(out) > 0 && isBlankLine(out[len(out)-1]) {
 		out = out[:len(out)-1]
 	}
 	return out
 }
 
-func renderCodeBlock(langRaw, body string, width int, th theme.Theme, mode text.WidthMode) []Line {
-	label := strings.TrimSpace(langRaw)
-	if sp := strings.IndexAny(label, " \t"); sp >= 0 {
-		label = label[:sp]
+func renderBlockquote(raw string, width int, th theme.Theme, mode text.WidthMode, opts RenderOptions, codeBlockID *int) []Line {
+	lines := strings.Split(raw, "\n")
+	qLines := make([]string, len(lines))
+	for i, l := range lines {
+		qLines[i] = stripQuotePrefix(l)
 	}
+	inner := renderBlocks(parseInternalBlocks(strings.Join(qLines, "\n"), false), max(1, width-2), th, mode, opts, codeBlockID)
+	out := make([]Line, 0, len(inner))
+	for _, il := range inner {
+		if il.Indent > 0 && len(il.Runs) > 0 {
+			il.Runs = append([]Run{{Text: strings.Repeat(" ", il.Indent), FG: th.TextSecondary}}, il.Runs...)
+			il.Indent = 0
+		}
+		il.Rail = '│'
+		il.RailFG = th.Rail
+		for ri := range il.Runs {
+			if il.Runs[ri].FG == th.TextPrimary {
+				il.Runs[ri].FG = th.TextSecondary
+			}
+		}
+		out = append(out, il)
+	}
+	return out
+}
+
+func calloutStyle(alertType string, th theme.Theme) (icon string, fg color.RGBA) {
+	switch alertType {
+	case "NOTE":
+		return "ℹ", th.Accent
+	case "TIP":
+		return "✦", th.Success
+	case "IMPORTANT":
+		return "◆", th.BrandMid
+	case "WARNING":
+		return "▲", th.Warning
+	case "CAUTION":
+		return "✖", th.Danger
+	default:
+		return "ℹ", th.Accent
+	}
+}
+
+func renderCallout(b Block, width int, th theme.Theme, mode text.WidthMode, opts RenderOptions, codeBlockID *int) []Line {
+	lines := strings.Split(b.Raw, "\n")
+	qLines := make([]string, len(lines))
+	for i, l := range lines {
+		qLines[i] = stripQuotePrefix(l)
+	}
+	alertType, inlineRest, ok := parseCalloutMarker(qLines[0])
+	if !ok {
+		return renderBlockquote(b.Raw, width, th, mode, opts, codeBlockID)
+	}
+	icon, accent := calloutStyle(alertType, th)
+	badgeW := max(1, width-2)
+	badge := text.Truncate(icon+" "+alertType, badgeW, "…", mode)
+	out := []Line{{
+		Rail:   '┃',
+		RailFG: accent,
+		Runs:   []Run{{Text: badge, FG: accent, Attr: buffer.AttrBold}},
+	}}
+
+	var bodyLines []string
+	if inlineRest != "" {
+		bodyLines = append(bodyLines, inlineRest)
+	}
+	bodyLines = append(bodyLines, qLines[1:]...)
+	bodySrc := strings.Join(bodyLines, "\n")
+	if strings.TrimSpace(bodySrc) == "" {
+		return out
+	}
+
+	bodyIndent := 2
+	if width < 10 {
+		bodyIndent = 0
+	}
+	innerW := max(1, width-2-bodyIndent)
+	inner := renderBlocks(parseInternalBlocks(bodySrc, false), innerW, th, mode, opts, codeBlockID)
+	padStr := strings.Repeat(" ", bodyIndent)
+	for _, il := range inner {
+		lead := padStr
+		if il.Indent > 0 {
+			lead += strings.Repeat(" ", il.Indent)
+			il.Indent = 0
+		}
+		if lead != "" && len(il.Runs) > 0 {
+			il.Runs = append([]Run{{Text: lead, FG: th.TextSecondary}}, il.Runs...)
+		}
+		il.Rail = '┃'
+		il.RailFG = accent
+		out = append(out, il)
+	}
+	return out
+}
+
+func renderList(raw string, width int, th theme.Theme, mode text.WidthMode) []Line {
+	var out []Line
+	for pos := 0; pos < len(raw); {
+		line, _, nextPos, _ := nextLine(raw, pos)
+		pos = nextPos
+		marker, mColor, body, ok := parseListItem(line, th)
+		if !ok {
+			continue
+		}
+		mw := text.StringWidth(marker, mode)
+		wrapped := wrapRuns(parseInline(body, th.TextPrimary, 0, th), max(1, width-mw), mode)
+		for wi, wl := range wrapped {
+			if wi == 0 {
+				wl.Runs = append([]Run{{Text: marker, FG: mColor}}, wl.Runs...)
+			} else {
+				wl.Indent += mw
+			}
+			out = append(out, wl)
+		}
+	}
+	return out
+}
+
+func renderCodeBlock(lang, body string, hasBody bool, blockID int, width int, th theme.Theme, mode text.WidthMode, opts RenderOptions) []Line {
+	if len(opts.BlockRenderers) > 0 {
+		fn := opts.BlockRenderers[lang]
+		if fn == nil {
+			fn = opts.BlockRenderers[strings.ToLower(lang)]
+		}
+		if fn != nil {
+			if custom := fn(lang, body, width, th, mode); custom != nil {
+				out := make([]Line, len(custom))
+				copy(out, custom)
+				for i := range out {
+					if out[i].CodeBlockID == 0 {
+						out[i].CodeBlockID = blockID
+					}
+				}
+				if len(out) > 0 && out[0].CopyText == "" {
+					out[0].CopyText = body
+				}
+				return out
+			}
+		}
+	}
+
+	label := lang
 	if label == "" {
 		label = "code"
 	}
-	innerW := max(4, width-2)
+	innerW := max(1, width-2)
 	lines := []Line{{
-		FillBG: th.Plane,
-		Rail:   '│',
-		RailFG: th.Rail,
-		Runs:   []Run{{Text: text.Truncate(label, innerW, "…", mode), FG: th.TextMuted}},
+		FillBG:      th.Plane,
+		Rail:        '│',
+		RailFG:      th.Rail,
+		Runs:        []Run{{Text: text.Truncate(label, innerW, "…", mode), FG: th.TextMuted}},
+		CodeBlockID: blockID,
+		CopyText:    body,
 	}}
-	for _, raw := range strings.Split(body, "\n") {
+	if !hasBody {
+		return lines
+	}
+
+	rawLines := strings.Split(body, "\n")
+	showNums := opts.ShowLineNumbers
+	numW := 0
+	gutterW := 0
+	contPad := ""
+	codeW := innerW
+	if showNums {
+		numW = len(strconv.Itoa(len(rawLines)))
+		gutterW = numW + 2
+		if innerW > gutterW+3 {
+			codeW = innerW - gutterW
+			contPad = strings.Repeat(" ", gutterW)
+		} else {
+			showNums = false
+		}
+	}
+
+	var lexState syntax.LexState
+	for idx, raw := range rawLines {
 		raw = strings.ReplaceAll(raw, "\t", "    ")
-		toks := syntax.Tokenize(raw, label)
+		var toks []syntax.Token
+		toks, lexState = syntax.TokenizeLine(raw, label, lexState)
 		runs := make([]Run, 0, len(toks))
 		for _, tok := range toks {
 			fg, bg := syntax.ColorFor(tok.Kind, th)
 			runs = append(runs, Run{Text: tok.Text, FG: fg, BG: bg})
 		}
-		wrapped := wrapRuns(runs, innerW, mode)
+		wrapped := wrapRuns(runs, codeW, mode)
 		if len(wrapped) == 0 {
 			wrapped = []Line{{}}
 		}
-		for _, wl := range wrapped {
+		for wi, wl := range wrapped {
+			if showNums {
+				gutter := contPad
+				if wi == 0 {
+					ns := strconv.Itoa(idx + 1)
+					gutter = strings.Repeat(" ", numW-len(ns)) + ns + "  "
+				}
+				wl.Runs = append([]Run{{Text: gutter, FG: th.TextMuted}}, wl.Runs...)
+			}
 			wl.FillBG = th.Plane
 			wl.Rail = '│'
 			wl.RailFG = th.Rail
+			wl.CodeBlockID = blockID
 			lines = append(lines, wl)
 		}
 	}
@@ -377,46 +650,45 @@ func renderHeading(depth int, body string, width int, th theme.Theme, mode text.
 	return lines
 }
 
-func renderTable(tLines []string, width int, th theme.Theme, mode text.WidthMode) []Line {
-	grid := make([][]string, len(tLines))
+func renderTable(raw string, width int, th theme.Theme, mode text.WidthMode) []Line {
+	srcLines := strings.Split(raw, "\n")
+	if len(srcLines) < 2 {
+		return nil
+	}
+	sepLine := srcLines[1]
+	rowCount := len(srcLines) - 1
+	grid := make([][]string, 0, rowCount)
 	cols := 0
-	for i, raw := range tLines {
-		grid[i] = splitTableRow(raw)
-		cols = max(cols, len(grid[i]))
+	for i, line := range srcLines {
+		if i == 1 {
+			continue
+		}
+		cells := splitTableRow(line)
+		grid = append(grid, cells)
+		cols = max(cols, len(cells))
 	}
 	if cols == 0 {
 		return nil
 	}
+	aligns := parseTableAligns(sepLine, cols)
+
 	avail := width - (cols-1)*3
 	if avail < cols*5 {
-		// Narrow card fallback
-		var out []Line
-		for r := 1; r < len(grid); r++ {
-			if r > 1 {
-				out = append(out, Line{})
-			}
-			for c := range cols {
-				hv := cellAt(grid[0], c)
-				vv := cellAt(grid[r], c)
-				runs := append([]Run{{Text: hv + "  ", FG: th.TextPrimary, Attr: buffer.AttrBold}},
-					parseInline(vv, th.TextSecondary, 0, th)...)
-				out = append(out, wrapRuns(runs, width, mode)...)
-			}
-		}
-		return out
+		return renderTableNarrow(grid, cols, width, th, mode)
 	}
 
 	natural := make([]int, cols)
 	for _, row := range grid {
 		for c := range cols {
-			plain := inlinePlain(cellAt(row, c))
+			plain := inlinePlain(cellAt(row, c), th)
 			natural[c] = max(natural[c], max(1, text.StringWidth(plain, mode)))
 		}
 	}
 	widths := make([]int, cols)
 	used := 0
+	baseCap := avail / cols
 	for c := range cols {
-		widths[c] = min(natural[c], max(4, avail/cols))
+		widths[c] = min(natural[c], baseCap)
 		used += widths[c]
 	}
 	spare := avail - used
@@ -434,21 +706,26 @@ func renderTable(tLines []string, width int, th theme.Theme, mode text.WidthMode
 		}
 	}
 
-	var out []Line
+	out := make([]Line, 0, len(grid)+1)
 	for ri, row := range grid {
-		var runs []Run
+		runs := make([]Run, 0, cols*2-1)
+		var attr buffer.Attr
+		if ri == 0 {
+			attr = buffer.AttrBold
+		}
 		for c := range cols {
 			if c > 0 {
 				runs = append(runs, Run{Text: " │ ", FG: th.Hairline})
 			}
-			cell := inlinePlain(cellAt(row, c))
+			cell := inlinePlain(cellAt(row, c), th)
 			trunc := text.Truncate(cell, widths[c], "…", mode)
 			pad := max(0, widths[c]-text.StringWidth(trunc, mode))
-			var attr buffer.Attr
-			if ri == 0 {
-				attr = buffer.AttrBold
-			}
-			runs = append(runs, Run{Text: trunc + strings.Repeat(" ", pad), FG: th.TextPrimary, Attr: attr})
+			leftPad, rightPad := alignPads(aligns[c], pad)
+			runs = append(runs, Run{
+				Text: strings.Repeat(" ", leftPad) + trunc + strings.Repeat(" ", rightPad),
+				FG:   th.TextPrimary,
+				Attr: attr,
+			})
 		}
 		out = append(out, Line{Runs: runs})
 		if ri == 0 {
@@ -460,6 +737,46 @@ func renderTable(tLines []string, width int, th theme.Theme, mode text.WidthMode
 		}
 	}
 	return out
+}
+
+func renderTableNarrow(grid [][]string, cols, width int, th theme.Theme, mode text.WidthMode) []Line {
+	if width <= 1 {
+		txt := inlinePlain(cellAt(grid[0], 0), th)
+		return []Line{{Runs: []Run{{Text: text.Truncate(txt, width, "…", mode), FG: th.TextPrimary, Attr: buffer.AttrBold}}}}
+	}
+	if len(grid) == 1 {
+		hdr := make([]string, cols)
+		for c := range cols {
+			hdr[c] = inlinePlain(cellAt(grid[0], c), th)
+		}
+		return wrapRuns([]Run{{Text: strings.Join(hdr, " · "), FG: th.TextPrimary, Attr: buffer.AttrBold}}, width, mode)
+	}
+	var out []Line
+	for r := 1; r < len(grid); r++ {
+		if r > 1 {
+			out = append(out, Line{})
+		}
+		for c := range cols {
+			hv := inlinePlain(cellAt(grid[0], c), th)
+			vv := cellAt(grid[r], c)
+			runs := append([]Run{{Text: hv + "  ", FG: th.TextPrimary, Attr: buffer.AttrBold}},
+				parseInline(vv, th.TextSecondary, 0, th)...)
+			out = append(out, wrapRuns(runs, width, mode)...)
+		}
+	}
+	return out
+}
+
+func alignPads(a tableAlign, pad int) (left, right int) {
+	switch a {
+	case alignRight:
+		return pad, 0
+	case alignCenter:
+		left = pad / 2
+		return left, pad - left
+	default:
+		return 0, pad
+	}
 }
 
 // parseInline parses **bold**, *italic*, ~~strike~~, `code`, and [label](url).
@@ -520,7 +837,7 @@ func parseInline(s string, baseFG color.RGBA, baseAttr buffer.Attr, th theme.The
 				continue
 			}
 		}
-		// Link [label](url) -> real OSC 8 hyperlink!
+		// Link [label](url) -> real OSC 8 hyperlink.
 		if s[i] == '[' {
 			if closeB := strings.IndexByte(s[i+1:], ']'); closeB > 0 {
 				after := i + 2 + closeB
@@ -543,9 +860,9 @@ func parseInline(s string, baseFG color.RGBA, baseAttr buffer.Attr, th theme.The
 	return out
 }
 
-func inlinePlain(s string) string {
+func inlinePlain(s string, th theme.Theme) string {
 	var sb strings.Builder
-	for _, r := range parseInline(s, color.None, 0, theme.Builtins[0]) {
+	for _, r := range parseInline(s, color.None, 0, th) {
 		sb.WriteString(r.Text)
 	}
 	return sb.String()
@@ -629,8 +946,9 @@ func wrapRuns(runs []Run, width int, mode text.WidthMode) []Line {
 					col = 0
 					continue
 				}
-				// CJK Kinsoku shori: push out trailing grapheme so closing punctuation
-				// (，。；：！？）》】…) never begins a wrapped line, and opening brackets never dangle.
+				// CJK Kinsoku shori: push out trailing grapheme so closing fullwidth
+				// punctuation (commas, periods, colons, closing brackets, ellipsis)
+				// never begins a wrapped line, and opening brackets never dangle.
 				var carry Run
 				var carryW int
 				if text.IsNoLineStart(g) {
@@ -697,102 +1015,15 @@ func peekPopNoLineEnd(runs *[]Run, mode text.WidthMode) (Run, int, bool) {
 	return popLastGrapheme(runs, mode)
 }
 
-func parseFenceMarker(line string) (byte, int, string) {
-	trimmed := strings.TrimLeft(line, " ")
-	if len(line)-len(trimmed) > 3 || len(trimmed) < 3 {
-		return 0, 0, ""
-	}
-	ch := trimmed[0]
-	if ch != '`' && ch != '~' {
-		return 0, 0, ""
-	}
-	n := 0
-	for n < len(trimmed) && trimmed[n] == ch {
-		n++
-	}
-	return ch, n, strings.TrimSpace(trimmed[n:])
-}
-
-func parseHeading(line string) (int, string, bool) {
-	trimmed := strings.TrimLeft(line, " ")
-	if len(line)-len(trimmed) > 3 {
-		return 0, "", false
-	}
-	n := 0
-	for n < len(trimmed) && n < 6 && trimmed[n] == '#' {
-		n++
-	}
-	if n == 0 || n >= len(trimmed) || trimmed[n] != ' ' {
-		return 0, "", false
-	}
-	return n, strings.TrimSpace(trimmed[n+1:]), true
-}
-
 func parseListItem(line string, th theme.Theme) (marker string, mColor color.RGBA, body string, ok bool) {
-	trimmed := strings.TrimLeft(line, " ")
-	indent := len(line) - len(trimmed)
-	pad := strings.Repeat(" ", min(indent, 6))
-	if strings.HasPrefix(trimmed, "- [x] ") || strings.HasPrefix(trimmed, "- [X] ") {
-		return pad + "✓ ", th.Success, trimmed[6:], true
+	kind, marker, body, ok := parseListItemRaw(line)
+	if !ok {
+		return "", color.None, "", false
 	}
-	if strings.HasPrefix(trimmed, "- [ ] ") {
-		return pad + "○ ", th.TextMuted, trimmed[6:], true
+	if kind == listTaskChecked {
+		return marker, th.Success, body, true
 	}
-	if strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "* ") || strings.HasPrefix(trimmed, "+ ") {
-		return pad + "– ", th.TextMuted, trimmed[2:], true
-	}
-	dot := strings.Index(trimmed, ". ")
-	if dot > 0 && dot <= 3 {
-		if _, err := strconv.Atoi(trimmed[:dot]); err == nil {
-			return pad + trimmed[:dot] + ". ", th.TextMuted, trimmed[dot+2:], true
-		}
-	}
-	return "", color.None, "", false
-}
-
-func isHR(trimmed string) bool {
-	if len(trimmed) < 3 {
-		return false
-	}
-	ch := trimmed[0]
-	if ch != '-' && ch != '*' && ch != '_' {
-		return false
-	}
-	count := 0
-	for i := 0; i < len(trimmed); i++ {
-		if trimmed[i] == ch {
-			count++
-		} else if trimmed[i] != ' ' {
-			return false
-		}
-	}
-	return count >= 3
-}
-
-func isTableSep(line string) bool {
-	t := strings.TrimSpace(line)
-	if !strings.Contains(t, "-") || !strings.Contains(t, "|") {
-		return false
-	}
-	for i := 0; i < len(t); i++ {
-		switch t[i] {
-		case '|', '-', ':', ' ', '\t':
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-func splitTableRow(raw string) []string {
-	t := strings.TrimSpace(raw)
-	t = strings.TrimPrefix(t, "|")
-	t = strings.TrimSuffix(t, "|")
-	parts := strings.Split(t, "|")
-	for i := range parts {
-		parts[i] = strings.TrimSpace(parts[i])
-	}
-	return parts
+	return marker, th.TextMuted, body, true
 }
 
 func cellAt(row []string, c int) string {

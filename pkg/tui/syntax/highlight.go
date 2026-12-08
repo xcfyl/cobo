@@ -2,6 +2,7 @@ package syntax
 
 import (
 	"strings"
+	"sync"
 
 	"cobo.local/agent/pkg/tui/buffer"
 	"cobo.local/agent/pkg/tui/color"
@@ -19,7 +20,7 @@ const (
 	KindNumber
 	KindComment
 	KindPunct
-	KindKey // JSON / YAML mapping key
+	KindKey // JSON / YAML / TOML / CSS / HTML mapping key
 	KindDiffAdd
 	KindDiffDel
 	KindDiffHunk
@@ -31,152 +32,274 @@ type Token struct {
 	Kind Kind
 }
 
-var keywords = map[string]bool{
-	"as": true, "async": true, "await": true, "break": true, "case": true, "catch": true,
-	"chan": true, "class": true, "const": true, "continue": true, "crate": true, "def": true,
-	"default": true, "defer": true, "elif": true, "else": true, "enum": true, "export": true,
-	"extends": true, "fallthrough": true, "false": true, "finally": true, "fn": true, "for": true,
-	"from": true, "func": true, "function": true, "go": true, "goto": true, "if": true,
-	"impl": true, "import": true, "in": true, "interface": true, "lambda": true, "let": true,
-	"loop": true, "make": true, "map": true, "match": true, "mod": true, "mut": true,
-	"new": true, "nil": true, "none": true, "null": true, "package": true, "pass": true,
-	"pub": true, "raise": true, "range": true, "ref": true, "return": true, "select": true,
-	"self": true, "struct": true, "super": true, "switch": true, "throw": true, "trait": true,
-	"true": true, "try": true, "type": true, "typeof": true, "undefined": true, "unsafe": true,
-	"use": true, "var": true, "void": true, "where": true, "while": true, "with": true, "yield": true,
-	// Shell
-	"fi": true, "then": true, "do": true, "done": true, "esac": true, "local": true, "set": true,
-	// SQL (lowercase checked)
-	"from_sql": false, "and": true, "or": true, "not": true, "is": true, "into": true,
-	"values": true, "update": true, "delete": true, "insert": true, "create": true, "table": true,
-	"index": true, "join": true, "left": true, "right": true, "inner": true, "on": true,
-	"group": true, "order": true, "by": true, "limit": true, "offset": true, "having": true,
+// LexState encodes cross-line lexer state as a compact value type.
+// Zero represents the normal ground state at the start of a file.
+//
+// Bit layout for built-in highlighters:
+//   - bits  0..7:  active mode (block comment, raw string, template string, etc.)
+//   - bits  8..23: counter (nested comment depth, Rust raw hash count, fence length)
+//   - bits 24..31: flags (quote kind, fence character, sub-mode)
+//   - bits 32..63: reserved for custom Highlighter implementations
+type LexState uint64
+
+const (
+	modeNormal uint8 = iota
+	modeBlockComment
+	modeHTMLComment
+	modeRawString
+	modeTemplateString
+	modeTripleDouble
+	modeTripleSingle
+	modeTripleSingleLiteral
+	modeHTMLTag
+	modeHTMLCDATA
+	modeMarkdownFence
+)
+
+func packState(mode uint8, count uint16, flags uint8) LexState {
+	return LexState(mode) | LexState(count)<<8 | LexState(flags)<<24
 }
 
-var builtinTypes = map[string]bool{
-	"any": true, "bool": true, "boolean": true, "byte": true, "char": true, "error": true,
-	"f32": true, "f64": true, "float": true, "float32": true, "float64": true, "i8": true,
-	"i16": true, "i32": true, "i64": true, "int": true, "int8": true, "int16": true,
-	"int32": true, "int64": true, "isize": true, "never": true, "number": true, "object": true,
-	"rune": true, "str": true, "string": true, "u8": true, "u16": true, "u32": true,
-	"u64": true, "uint": true, "uint8": true, "uint16": true, "uint32": true, "uint64": true,
-	"uintptr": true, "unknown": true, "usize": true, "Option": true, "Result": true,
-	"String": true, "Vec": true, "Promise": true, "Map": true, "Set": true, "Record": true,
+func unpackState(s LexState) (mode uint8, count uint16, flags uint8) {
+	return uint8(s & 0xff), uint16((s >> 8) & 0xffff), uint8((s >> 24) & 0xff)
 }
 
-// Tokenize splits a single source line into highlighted tokens for lang.
-func Tokenize(line, lang string) []Token {
-	if line == "" {
+// Highlighter tokenizes source code one line at a time while carrying cross-line LexState.
+type Highlighter interface {
+	Supports(lang string) bool
+	TokenizeLine(line string, prev LexState) (tokens []Token, next LexState)
+}
+
+// Registry maps language names, file extensions, and special filenames to Highlighters.
+// All methods are safe for concurrent use.
+type Registry struct {
+	mu    sync.RWMutex
+	langs map[string]Highlighter
+	exts  map[string]string // lowercased ".ext" -> canonical language key
+	files map[string]string // lowercased basename -> canonical language key
+}
+
+// NewRegistry constructs an empty Registry with built-in extension and filename mappings.
+func NewRegistry() *Registry {
+	return &Registry{
+		langs: make(map[string]Highlighter),
+		exts:  defaultExtMap(),
+		files: defaultFileMap(),
+	}
+}
+
+var (
+	defaultRegOnce sync.Once
+	defaultReg     *Registry
+)
+
+// DefaultRegistry returns the shared process-wide Registry populated with all built-in grammars.
+func DefaultRegistry() *Registry {
+	defaultRegOnce.Do(func() {
+		defaultReg = NewRegistry()
+		registerBuiltinLanguages(defaultReg)
+	})
+	return defaultReg
+}
+
+// Register binds h to each language identifier in names (case-insensitive).
+// Entries starting with '.' are also added as extension mappings.
+func (r *Registry) Register(names []string, h Highlighter) {
+	if r == nil || h == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, raw := range names {
+		name := normalizeLang(raw)
+		if name == "" {
+			continue
+		}
+		if strings.HasPrefix(strings.TrimSpace(raw), ".") {
+			r.exts["."+name] = name
+		}
+		r.langs[name] = h
+	}
+}
+
+// ForLang looks up a Highlighter by language identifier or alias. Returns nil if unsupported.
+func (r *Registry) ForLang(lang string) Highlighter {
+	if r == nil {
 		return nil
 	}
-	l := strings.ToLower(strings.TrimSpace(lang))
-	if l == "diff" || l == "patch" {
-		switch {
-		case strings.HasPrefix(line, "@@"):
-			return []Token{{line, KindDiffHunk}}
-		case strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++"):
-			return []Token{{line, KindDiffAdd}}
-		case strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---"):
-			return []Token{{line, KindDiffDel}}
-		default:
-			return []Token{{line, KindPlain}}
+	key := normalizeLang(lang)
+	if key == "" {
+		return nil
+	}
+	r.mu.RLock()
+	h := r.langs[key]
+	if h == nil {
+		if mapped, ok := r.exts["."+key]; ok {
+			h = r.langs[mapped]
 		}
 	}
+	r.mu.RUnlock()
+	return h
+}
 
-	hashComment := l == "sh" || l == "bash" || l == "zsh" || l == "shell" ||
-		l == "py" || l == "python" || l == "yaml" || l == "yml" || l == "toml" || l == "dockerfile" || l == "makefile"
-	dashComment := l == "sql"
-	slashComment := !hashComment && !dashComment
-	isJSON := l == "json" || l == "jsonc"
-	isYAML := l == "yaml" || l == "yml"
-	isSQL := l == "sql"
+// ForPath looks up a Highlighter from a file path's basename or extension. Returns nil if unsupported.
+func (r *Registry) ForPath(path string) Highlighter {
+	if r == nil {
+		return nil
+	}
+	base := strings.ToLower(pathBase(strings.TrimSpace(path)))
+	if base == "" {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 
-	var out []Token
-	n := len(line)
-	for i := 0; i < n; {
-		ch := line[i]
-		// Comments
-		if slashComment && ch == '/' && i+1 < n && line[i+1] == '/' {
-			out = append(out, Token{line[i:], KindComment})
-			break
+	if lang, ok := r.files[base]; ok {
+		if h := r.langs[lang]; h != nil {
+			return h
 		}
-		if hashComment && ch == '#' {
-			out = append(out, Token{line[i:], KindComment})
-			break
-		}
-		if dashComment && ch == '-' && i+1 < n && line[i+1] == '-' {
-			out = append(out, Token{line[i:], KindComment})
-			break
-		}
-		// Strings
-		if ch == '"' || ch == '\'' || (ch == '`' && !isSQL && !isJSON) {
-			quote := ch
-			j := i + 1
-			for j < n {
-				if line[j] == '\\' && quote != '`' && j+1 < n {
-					j += 2
-					continue
-				}
-				if line[j] == quote {
-					j++
-					break
-				}
-				j++
-			}
-			kind := KindString
-			if isJSON && quote == '"' {
-				k := j
-				for k < n && (line[k] == ' ' || line[k] == '\t') {
-					k++
-				}
-				if k < n && line[k] == ':' {
-					kind = KindKey
+	}
+	// Support variant filenames like Dockerfile.prod, Containerfile.dev, Makefile.local.
+	for _, prefix := range []string{"dockerfile.", "containerfile.", "makefile."} {
+		if strings.HasPrefix(base, prefix) {
+			lang := strings.TrimSuffix(prefix, ".")
+			if mapped, ok := r.files[lang]; ok {
+				if h := r.langs[mapped]; h != nil {
+					return h
 				}
 			}
-			out = append(out, Token{line[i:j], kind})
-			i = j
+		}
+	}
+	if ext := pathExt(base); ext != "" {
+		if lang, ok := r.exts[ext]; ok {
+			if h := r.langs[lang]; h != nil {
+				return h
+			}
+		}
+		// Allow custom Highlighters registered by extension name without modifying exts.
+		if h := r.langs[ext[1:]]; h != nil {
+			return h
+		}
+	}
+	return nil
+}
+
+func normalizeLang(lang string) string {
+	s := strings.ToLower(strings.TrimSpace(lang))
+	s = strings.TrimPrefix(s, ".")
+	return s
+}
+
+func pathBase(p string) string {
+	i := strings.LastIndexAny(p, "/\\")
+	if i >= 0 {
+		return p[i+1:]
+	}
+	return p
+}
+
+func pathExt(base string) string {
+	i := strings.LastIndexByte(base, '.')
+	if i <= 0 || i == len(base)-1 {
+		return ""
+	}
+	return base[i:]
+}
+
+func defaultExtMap() map[string]string {
+	return map[string]string{
+		".go":       "go",
+		".ts":       "typescript",
+		".mts":      "typescript",
+		".cts":      "typescript",
+		".tsx":      "tsx",
+		".js":       "javascript",
+		".mjs":      "javascript",
+		".cjs":      "javascript",
+		".jsx":      "jsx",
+		".py":       "python",
+		".pyi":      "python",
+		".rs":       "rust",
+		".sh":       "shell",
+		".bash":     "shell",
+		".zsh":      "shell",
+		".json":     "json",
+		".jsonc":    "jsonc",
+		".yaml":     "yaml",
+		".yml":      "yaml",
+		".toml":     "toml",
+		".sql":      "sql",
+		".c":        "c",
+		".h":        "c",
+		".cc":       "cpp",
+		".cpp":      "cpp",
+		".cxx":      "cpp",
+		".hpp":      "cpp",
+		".hxx":      "cpp",
+		".hh":       "cpp",
+		".java":     "java",
+		".html":     "html",
+		".htm":      "html",
+		".xhtml":    "html",
+		".xml":      "xml",
+		".svg":      "xml",
+		".css":      "css",
+		".scss":     "scss",
+		".less":     "scss",
+		".md":       "markdown",
+		".markdown": "markdown",
+		".diff":     "diff",
+		".patch":    "patch",
+		".mk":       "makefile",
+		".mak":      "makefile",
+		".proto":    "protobuf",
+	}
+}
+
+func defaultFileMap() map[string]string {
+	return map[string]string{
+		"dockerfile":    "dockerfile",
+		"containerfile": "dockerfile",
+		"makefile":      "makefile",
+		"gnumakefile":   "makefile",
+	}
+}
+
+// Tokenize splits a single source line into highlighted tokens for lang starting from ground state.
+func Tokenize(line, lang string) []Token {
+	toks, _ := TokenizeLine(line, lang, 0)
+	return toks
+}
+
+// TokenizeLine splits a single source line for lang, resuming from prev and returning the next state.
+func TokenizeLine(line, lang string, prev LexState) ([]Token, LexState) {
+	if line == "" {
+		return nil, prev
+	}
+	h := DefaultRegistry().ForLang(lang)
+	if h == nil {
+		return []Token{{Text: line, Kind: KindPlain}}, 0
+	}
+	return h.TokenizeLine(line, prev)
+}
+
+// TokenizeLines tokenizes an ordered sequence of source lines for lang, threading LexState across lines.
+func TokenizeLines(lines []string, lang string) [][]Token {
+	if len(lines) == 0 {
+		return nil
+	}
+	h := DefaultRegistry().ForLang(lang)
+	out := make([][]Token, len(lines))
+	var state LexState
+	for i, line := range lines {
+		if line == "" {
 			continue
 		}
-		// Numbers
-		if ch >= '0' && ch <= '9' && (i == 0 || !isIdentChar(line[i-1])) {
-			j := i + 1
-			for j < n && (isHexOrNum(line[j])) {
-				j++
-			}
-			out = append(out, Token{line[i:j], KindNumber})
-			i = j
+		if h == nil {
+			out[i] = []Token{{Text: line, Kind: KindPlain}}
 			continue
 		}
-		// Identifiers / YAML keys / Keywords / Types
-		if isIdentStart(ch) {
-			j := i + 1
-			for j < n && isIdentChar(line[j]) {
-				j++
-			}
-			word := line[i:j]
-			kind := KindPlain
-			if isYAML && j < n && line[j] == ':' && (j+1 == n || line[j+1] == ' ') {
-				kind = KindKey
-			} else if keywords[word] || (isSQL && keywords[strings.ToLower(word)]) {
-				kind = KindKeyword
-			} else if builtinTypes[word] {
-				kind = KindType
-			}
-			out = append(out, Token{word, kind})
-			i = j
-			continue
-		}
-		// Plain/punctuation run (keeps token count low and handles multi-byte UTF-8 cleanly).
-		j := i + 1
-		for j < n {
-			c := line[j]
-			if c == '"' || c == '\'' || c == '`' || c == '#' || c == '/' || c == '-' || (c >= '0' && c <= '9') || isIdentStart(c) {
-				break
-			}
-			j++
-		}
-		out = append(out, Token{line[i:j], KindPlain})
-		i = j
+		out[i], state = h.TokenizeLine(line, state)
 	}
 	return out
 }
@@ -219,17 +342,4 @@ func PaintLine(b *buffer.Buffer, x, y, maxW int, line, lang string, th theme.The
 		used += b.DrawText(x+used, y, maxW-used, tok.Text, fg, bg, 0)
 	}
 	return used
-}
-
-func isIdentStart(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
-}
-
-func isIdentChar(b byte) bool {
-	return isIdentStart(b) || (b >= '0' && b <= '9')
-}
-
-func isHexOrNum(b byte) bool {
-	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') ||
-		b == '.' || b == '_' || b == 'x' || b == 'X' || b == 'o' || b == 'b'
 }
