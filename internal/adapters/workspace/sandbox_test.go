@@ -84,3 +84,86 @@ func TestSeatbeltBlocksHostWriteAndAllowsWorkspaceBuild(t *testing.T) {
 		t.Fatalf("read-only mode should block workspace writes: out=%q info=%+v err=%v", out, info, err)
 	}
 }
+
+func TestSeatbeltDeniesCredentialsWorktreeAndProtectedDirs(t *testing.T) {
+	home := t.TempDir()
+	ws := t.TempDir()
+	wt := filepath.Join(home, "worktrees", "wt-1")
+	if err := os.MkdirAll(wt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	credFile := filepath.Join(home, "credentials.json")
+	if err := os.WriteFile(credFile, []byte(`{"secret":"top-secret-token"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, ".git", "hooks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, ".cobo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify generated policies explicitly contain credential & .git/.cobo rules.
+	polWS, err := SeatbeltPolicyWithOptions(ws, "", CommandOptions{Sandbox: ModeWorkspaceWrite, HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(polWS, "(deny file-read*") || !strings.Contains(polWS, ".git") || !strings.Contains(polWS, ".cobo") {
+		t.Fatalf("expected credential read deny and .git/.cobo write deny in policy:\n%s", polWS)
+	}
+	polWT, err := SeatbeltPolicyWithOptions(wt, "", CommandOptions{Sandbox: ModeWorkspaceWrite, HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(polWT, "credentials.json") {
+		t.Fatalf("expected managed worktree policy to explicitly deny credentials.json:\n%s", polWT)
+	}
+
+	if !SandboxAvailable() {
+		t.Skip("sandbox-exec unavailable")
+	}
+
+	// 1. Normal workspace cannot read COBO_HOME/credentials.json.
+	out, info, err := StreamShellWithOptions(context.Background(), ws, "", "cat "+credFile, CommandOptions{
+		Sandbox: ModeWorkspaceWrite,
+		HomeDir: home,
+	}, nil)
+	if strings.Contains(out, "sandbox_apply") {
+		t.Skip("nested sandbox-exec disallowed by parent sandbox")
+	}
+	if err == nil || strings.Contains(out, "top-secret-token") || info == nil || !info.SandboxDenied {
+		t.Fatalf("expected credentials.json read blocked from workspace: out=%q info=%+v err=%v", out, info, err)
+	}
+
+	// 2. Managed worktree inside COBO_HOME/worktrees/ still cannot read COBO_HOME/credentials.json.
+	out, info, err = StreamShellWithOptions(context.Background(), wt, "", "cat "+credFile, CommandOptions{
+		Sandbox: ModeWorkspaceWrite,
+		HomeDir: home,
+	}, nil)
+	if err == nil || strings.Contains(out, "top-secret-token") || info == nil || !info.SandboxDenied {
+		t.Fatalf("expected credentials.json read blocked from managed worktree: out=%q info=%+v err=%v", out, info, err)
+	}
+
+	// 3. Cannot write into <ws>/.git/hooks/evil or <ws>/.cobo/evil.
+	for _, rel := range []string{".git/hooks/evil", ".cobo/evil"} {
+		out, info, err = StreamShellWithOptions(context.Background(), ws, "", "echo pwn > "+rel, CommandOptions{
+			Sandbox: ModeWorkspaceWrite,
+			HomeDir: home,
+		}, nil)
+		if err == nil || info == nil || !info.SandboxDenied {
+			t.Fatalf("expected write to %s blocked: out=%q info=%+v err=%v", rel, out, info, err)
+		}
+		if _, statErr := os.Stat(filepath.Join(ws, rel)); !os.IsNotExist(statErr) {
+			t.Fatalf("protected file %s must not exist", rel)
+		}
+	}
+
+	// 4. Normal write inside workspace still succeeds.
+	out, info, err = StreamShellWithOptions(context.Background(), ws, "", "echo ok > ok.txt && cat ok.txt", CommandOptions{
+		Sandbox: ModeWorkspaceWrite,
+		HomeDir: home,
+	}, nil)
+	if err != nil || !strings.Contains(out, "ok") {
+		t.Fatalf("expected normal workspace write to succeed: out=%q info=%+v err=%v", out, info, err)
+	}
+}

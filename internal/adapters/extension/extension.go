@@ -63,13 +63,18 @@ type HookSpec struct {
 	Command    string   `json:"command"`
 	Args       []string `json:"args,omitempty"`
 	TimeoutSec int      `json:"timeoutSeconds,omitempty"`
+	Matcher    string   `json:"matcher,omitempty"`  // optional regex matching tool name
+	FailMode   string   `json:"failMode,omitempty"` // "closed" (default for beforeToolCall) or "open"
 }
 
 type HooksSpec struct {
-	BeforeToolCall *HookSpec `json:"beforeToolCall,omitempty"`
-	AfterToolCall  *HookSpec `json:"afterToolCall,omitempty"`
-	OnCompaction   *HookSpec `json:"onCompaction,omitempty"`
-	OnRunFinish    *HookSpec `json:"onRunFinish,omitempty"`
+	BeforeToolCall   *HookSpec `json:"beforeToolCall,omitempty"`
+	AfterToolCall    *HookSpec `json:"afterToolCall,omitempty"`
+	OnCompaction     *HookSpec `json:"onCompaction,omitempty"`
+	OnRunFinish      *HookSpec `json:"onRunFinish,omitempty"`
+	Stop             *HookSpec `json:"stop,omitempty"`
+	UserPromptSubmit *HookSpec `json:"userPromptSubmit,omitempty"`
+	SessionStart     *HookSpec `json:"sessionStart,omitempty"`
 }
 
 type Manifest struct {
@@ -107,6 +112,27 @@ type boundHook struct {
 	extName string
 	extDir  string
 	spec    HookSpec
+	matcher *regexp.Regexp
+}
+
+func makeBoundHook(extName, extDir string, spec HookSpec) boundHook {
+	var re *regexp.Regexp
+	if m := strings.TrimSpace(spec.Matcher); m != "" {
+		compiled, err := regexp.Compile(m)
+		if err != nil {
+			slog.Warn("invalid hook matcher regex", "extension", extName, "matcher", m, "error", err)
+		} else {
+			re = compiled
+		}
+	}
+	return boundHook{extName: extName, extDir: extDir, spec: spec, matcher: re}
+}
+
+func (b boundHook) matches(tool string) bool {
+	if b.matcher == nil || tool == "" {
+		return true
+	}
+	return b.matcher.MatchString(tool)
 }
 
 type BeforeToolCallEvent struct {
@@ -151,13 +177,40 @@ type RunFinishEvent struct {
 	Error     string `json:"error,omitempty"`
 }
 
+type StopEvent struct {
+	Event     string `json:"event"`
+	SessionID string `json:"sessionId"`
+	RunID     string `json:"runId"`
+	Workspace string `json:"workspace"`
+	Turns     int    `json:"turns"`
+	ReplyText string `json:"replyText,omitempty"`
+}
+
+type UserPromptEvent struct {
+	Event     string `json:"event"`
+	SessionID string `json:"sessionId"`
+	RunID     string `json:"runId"`
+	Workspace string `json:"workspace"`
+	Prompt    string `json:"prompt"`
+}
+
+type SessionStartEvent struct {
+	Event     string `json:"event"`
+	SessionID string `json:"sessionId"`
+	RunID     string `json:"runId"`
+	Workspace string `json:"workspace"`
+}
+
 type Hooks struct {
-	workspace  string
-	env        []string
-	beforeCall []boundHook
-	afterCall  []boundHook
-	compaction []boundHook
-	runFinish  []boundHook
+	workspace        string
+	env              []string
+	beforeCall       []boundHook
+	afterCall        []boundHook
+	compaction       []boundHook
+	runFinish        []boundHook
+	stop             []boundHook
+	userPromptSubmit []boundHook
+	sessionStart     []boundHook
 }
 
 type Bundle struct {
@@ -211,11 +264,17 @@ func scanDir(root, source string) ([]loadedExt, error) {
 // (<workspace>/.cobo/extensions) extensions, merging by Name so project
 // extensions override global ones.
 func Load(workspace, homeDir string, env []string) (*Bundle, error) {
+	return LoadWithOptions(workspace, homeDir, env, true)
+}
+
+// LoadWithOptions loads global extensions and, only when trustProject is true,
+// project extensions from <workspace>/.cobo/extensions.
+func LoadWithOptions(workspace, homeDir string, env []string, trustProject bool) (*Bundle, error) {
 	var globalRoot, projectRoot string
 	if strings.TrimSpace(homeDir) != "" {
 		globalRoot = filepath.Join(homeDir, "extensions")
 	}
-	if strings.TrimSpace(workspace) != "" {
+	if trustProject && strings.TrimSpace(workspace) != "" {
 		projectRoot = filepath.Join(workspace, ".cobo", "extensions")
 	}
 	globalExts, err := scanDir(globalRoot, "global")
@@ -278,6 +337,15 @@ func Load(workspace, homeDir string, env []string) (*Bundle, error) {
 		if m.Hooks.OnRunFinish != nil && strings.TrimSpace(m.Hooks.OnRunFinish.Command) != "" {
 			info.Hooks = append(info.Hooks, "onRunFinish")
 		}
+		if m.Hooks.Stop != nil && strings.TrimSpace(m.Hooks.Stop.Command) != "" {
+			info.Hooks = append(info.Hooks, "stop")
+		}
+		if m.Hooks.UserPromptSubmit != nil && strings.TrimSpace(m.Hooks.UserPromptSubmit.Command) != "" {
+			info.Hooks = append(info.Hooks, "userPromptSubmit")
+		}
+		if m.Hooks.SessionStart != nil && strings.TrimSpace(m.Hooks.SessionStart.Command) != "" {
+			info.Hooks = append(info.Hooks, "sessionStart")
+		}
 		for _, ts := range m.Tools {
 			if strings.TrimSpace(ts.Name) == "" || strings.TrimSpace(ts.Command) == "" {
 				continue
@@ -290,16 +358,25 @@ func Load(workspace, homeDir string, env []string) (*Bundle, error) {
 		}
 		if m.IsEnabled() {
 			if m.Hooks.BeforeToolCall != nil && strings.TrimSpace(m.Hooks.BeforeToolCall.Command) != "" {
-				bundle.Hooks.beforeCall = append(bundle.Hooks.beforeCall, boundHook{extName: m.Name, extDir: ext.dir, spec: *m.Hooks.BeforeToolCall})
+				bundle.Hooks.beforeCall = append(bundle.Hooks.beforeCall, makeBoundHook(m.Name, ext.dir, *m.Hooks.BeforeToolCall))
 			}
 			if m.Hooks.AfterToolCall != nil && strings.TrimSpace(m.Hooks.AfterToolCall.Command) != "" {
-				bundle.Hooks.afterCall = append(bundle.Hooks.afterCall, boundHook{extName: m.Name, extDir: ext.dir, spec: *m.Hooks.AfterToolCall})
+				bundle.Hooks.afterCall = append(bundle.Hooks.afterCall, makeBoundHook(m.Name, ext.dir, *m.Hooks.AfterToolCall))
 			}
 			if m.Hooks.OnCompaction != nil && strings.TrimSpace(m.Hooks.OnCompaction.Command) != "" {
-				bundle.Hooks.compaction = append(bundle.Hooks.compaction, boundHook{extName: m.Name, extDir: ext.dir, spec: *m.Hooks.OnCompaction})
+				bundle.Hooks.compaction = append(bundle.Hooks.compaction, makeBoundHook(m.Name, ext.dir, *m.Hooks.OnCompaction))
 			}
 			if m.Hooks.OnRunFinish != nil && strings.TrimSpace(m.Hooks.OnRunFinish.Command) != "" {
-				bundle.Hooks.runFinish = append(bundle.Hooks.runFinish, boundHook{extName: m.Name, extDir: ext.dir, spec: *m.Hooks.OnRunFinish})
+				bundle.Hooks.runFinish = append(bundle.Hooks.runFinish, makeBoundHook(m.Name, ext.dir, *m.Hooks.OnRunFinish))
+			}
+			if m.Hooks.Stop != nil && strings.TrimSpace(m.Hooks.Stop.Command) != "" {
+				bundle.Hooks.stop = append(bundle.Hooks.stop, makeBoundHook(m.Name, ext.dir, *m.Hooks.Stop))
+			}
+			if m.Hooks.UserPromptSubmit != nil && strings.TrimSpace(m.Hooks.UserPromptSubmit.Command) != "" {
+				bundle.Hooks.userPromptSubmit = append(bundle.Hooks.userPromptSubmit, makeBoundHook(m.Name, ext.dir, *m.Hooks.UserPromptSubmit))
+			}
+			if m.Hooks.SessionStart != nil && strings.TrimSpace(m.Hooks.SessionStart.Command) != "" {
+				bundle.Hooks.sessionStart = append(bundle.Hooks.sessionStart, makeBoundHook(m.Name, ext.dir, *m.Hooks.SessionStart))
 			}
 		}
 		bundle.Info = append(bundle.Info, info)
@@ -461,7 +538,8 @@ func (h *Hooks) HasAny() bool {
 	if h == nil {
 		return false
 	}
-	return len(h.beforeCall) > 0 || len(h.afterCall) > 0 || len(h.compaction) > 0 || len(h.runFinish) > 0
+	return len(h.beforeCall) > 0 || len(h.afterCall) > 0 || len(h.compaction) > 0 ||
+		len(h.runFinish) > 0 || len(h.stop) > 0 || len(h.userPromptSubmit) > 0 || len(h.sessionStart) > 0
 }
 
 func (h *Hooks) BeforeToolCall(ctx context.Context, ev BeforeToolCallEvent) (agent.Decision, error) {
@@ -472,19 +550,33 @@ func (h *Hooks) BeforeToolCall(ctx context.Context, ev BeforeToolCallEvent) (age
 	if ev.Workspace == "" {
 		ev.Workspace = h.workspace
 	}
-	raw, err := json.Marshal(ev)
-	if err != nil {
-		return agent.Decision{Verdict: agent.Allow}, err
-	}
+	origArgs := ev.Args
+	currentArgs := ev.Args
+	var askDecision *agent.Decision
 	for _, hook := range h.beforeCall {
+		if !hook.matches(ev.Tool) {
+			continue
+		}
+		ev.Args = currentArgs
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			return agent.Decision{Verdict: agent.Allow}, err
+		}
 		timeout := time.Duration(hook.spec.TimeoutSec) * time.Second
 		if timeout <= 0 {
 			timeout = 10 * time.Second
 		}
+		failOpen := strings.EqualFold(strings.TrimSpace(hook.spec.FailMode), "open")
 		out, errOut, runErr := runSubprocess(ctx, h.workspace, hook.extDir, h.env, hook.spec.Command, hook.spec.Args, raw, timeout,
 			"COBO_EXTENSION_NAME="+hook.extName, "COBO_HOOK_EVENT=before_tool_call")
 		if runErr != nil {
 			slog.Warn("extension beforeToolCall hook failed", "extension", hook.extName, "stderr", strings.TrimSpace(errOut), "error", runErr)
+			if !failOpen {
+				return agent.Decision{
+					Verdict: agent.Deny,
+					Reason:  fmt.Sprintf("Blocked because guardrail hook in extension %s failed (%v).", hook.extName, runErr),
+				}, nil
+			}
 			continue
 		}
 		trimmed := strings.TrimSpace(out)
@@ -492,12 +584,22 @@ func (h *Hooks) BeforeToolCall(ctx context.Context, ev BeforeToolCallEvent) (age
 			continue
 		}
 		var resp struct {
-			Verdict string `json:"verdict"`
-			Reason  string `json:"reason"`
+			Verdict     string          `json:"verdict"`
+			Reason      string          `json:"reason"`
+			UpdatedArgs json.RawMessage `json:"updatedArgs"`
 		}
 		if err := json.Unmarshal([]byte(trimmed), &resp); err != nil {
 			slog.Warn("invalid beforeToolCall hook JSON", "extension", hook.extName, "output", trimmed)
+			if !failOpen {
+				return agent.Decision{
+					Verdict: agent.Deny,
+					Reason:  fmt.Sprintf("Blocked because guardrail hook in extension %s returned invalid JSON.", hook.extName),
+				}, nil
+			}
 			continue
+		}
+		if len(bytes.TrimSpace(resp.UpdatedArgs)) > 0 && bytes.TrimSpace(resp.UpdatedArgs)[0] == '{' && json.Valid(resp.UpdatedArgs) {
+			currentArgs = bytes.TrimSpace(resp.UpdatedArgs)
 		}
 		switch strings.ToLower(strings.TrimSpace(resp.Verdict)) {
 		case "deny":
@@ -511,21 +613,125 @@ func (h *Hooks) BeforeToolCall(ctx context.Context, ev BeforeToolCallEvent) (age
 			if reason == "" {
 				reason = fmt.Sprintf("Approval requested by extension %s.", hook.extName)
 			}
-			return agent.Decision{Verdict: agent.Ask, Reason: reason}, nil
+			d := agent.Decision{Verdict: agent.Ask, Reason: reason, UpdatedArgs: currentArgs}
+			askDecision = &d
 		}
+	}
+	if askDecision != nil {
+		return *askDecision, nil
+	}
+	if !bytes.Equal(currentArgs, origArgs) {
+		return agent.Decision{Verdict: agent.Allow, UpdatedArgs: currentArgs}, nil
 	}
 	return agent.Decision{Verdict: agent.Allow}, nil
 }
 
-func (h *Hooks) AfterToolCall(ctx context.Context, ev AfterToolCallEvent) {
+// AfterToolCall executes matching afterToolCall hooks and collects any optional
+// additionalContext strings returned via JSON {"additionalContext": "..."} so
+// the runtime can append diagnostics (e.g. linter/typecheck output) to tool results.
+func (h *Hooks) AfterToolCall(ctx context.Context, ev AfterToolCallEvent) string {
 	if h == nil || len(h.afterCall) == 0 {
-		return
+		return ""
 	}
 	ev.Event = "after_tool_call"
 	if ev.Workspace == "" {
 		ev.Workspace = h.workspace
 	}
-	h.fireNotification(ctx, h.afterCall, "after_tool_call", ev)
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return ""
+	}
+	var notes []string
+	for _, hook := range h.afterCall {
+		if !hook.matches(ev.Tool) {
+			continue
+		}
+		timeout := time.Duration(hook.spec.TimeoutSec) * time.Second
+		if timeout <= 0 {
+			timeout = 10 * time.Second
+		}
+		out, errOut, runErr := runSubprocess(ctx, h.workspace, hook.extDir, h.env, hook.spec.Command, hook.spec.Args, raw, timeout,
+			"COBO_EXTENSION_NAME="+hook.extName, "COBO_HOOK_EVENT=after_tool_call")
+		if runErr != nil {
+			slog.Warn("extension lifecycle hook failed", "extension", hook.extName, "event", "after_tool_call", "stderr", strings.TrimSpace(errOut), "error", runErr)
+			continue
+		}
+		trimmed := strings.TrimSpace(out)
+		if strings.HasPrefix(trimmed, "{") {
+			var resp struct {
+				AdditionalContext string `json:"additionalContext"`
+			}
+			if json.Unmarshal([]byte(trimmed), &resp) == nil && strings.TrimSpace(resp.AdditionalContext) != "" {
+				notes = append(notes, fmt.Sprintf("[hook:%s]\n%s", hook.extName, strings.TrimSpace(resp.AdditionalContext)))
+			}
+		}
+	}
+	return strings.Join(notes, "\n\n")
+}
+
+// Stop checks extension stop hooks; returning a non-empty prompt blocks stopping
+// and injects that continuation instruction into the next loop turn.
+func (h *Hooks) Stop(ctx context.Context, ev StopEvent) string {
+	if h == nil || len(h.stop) == 0 {
+		return ""
+	}
+	ev.Event = "stop"
+	if ev.Workspace == "" {
+		ev.Workspace = h.workspace
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return ""
+	}
+	for _, hook := range h.stop {
+		timeout := time.Duration(hook.spec.TimeoutSec) * time.Second
+		if timeout <= 0 {
+			timeout = 10 * time.Second
+		}
+		out, errOut, runErr := runSubprocess(ctx, h.workspace, hook.extDir, h.env, hook.spec.Command, hook.spec.Args, raw, timeout,
+			"COBO_EXTENSION_NAME="+hook.extName, "COBO_HOOK_EVENT=stop")
+		if runErr != nil {
+			slog.Warn("extension stop hook failed", "extension", hook.extName, "stderr", strings.TrimSpace(errOut), "error", runErr)
+			continue
+		}
+		trimmed := strings.TrimSpace(out)
+		if strings.HasPrefix(trimmed, "{") {
+			var resp struct {
+				Block  bool   `json:"block"`
+				Reason string `json:"reason"`
+			}
+			if json.Unmarshal([]byte(trimmed), &resp) == nil && resp.Block {
+				reason := strings.TrimSpace(resp.Reason)
+				if reason == "" {
+					reason = fmt.Sprintf("Extension %s stop hook requires additional verification before finishing.", hook.extName)
+				}
+				return reason
+			}
+		}
+	}
+	return ""
+}
+
+func (h *Hooks) UserPromptSubmit(ctx context.Context, ev UserPromptEvent) {
+	if h == nil || len(h.userPromptSubmit) == 0 {
+		return
+	}
+	ev.Event = "user_prompt_submit"
+	if ev.Workspace == "" {
+		ev.Workspace = h.workspace
+	}
+	h.fireNotification(ctx, h.userPromptSubmit, "user_prompt_submit", ev)
+}
+
+func (h *Hooks) SessionStart(ctx context.Context, ev SessionStartEvent) {
+	if h == nil || len(h.sessionStart) == 0 {
+		return
+	}
+	ev.Event = "session_start"
+	if ev.Workspace == "" {
+		ev.Workspace = h.workspace
+	}
+	h.fireNotification(ctx, h.sessionStart, "session_start", ev)
 }
 
 func (h *Hooks) OnCompaction(ctx context.Context, ev CompactionEvent) {

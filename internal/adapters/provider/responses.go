@@ -136,10 +136,30 @@ func (m *model) responses(ctx context.Context, system string, history []agent.Me
 				})
 			}
 		case "tool":
+			var output any = msg.Text
+			if len(msg.Attachments) > 0 {
+				parts := make([]map[string]any, 0, len(msg.Attachments)+1)
+				if msg.Text != "" {
+					parts = append(parts, map[string]any{"type": "input_text", "text": msg.Text})
+				}
+				hasImage := false
+				for _, att := range msg.Attachments {
+					if att.Kind == "image" && att.MimeType != "" && att.Data != "" {
+						hasImage = true
+						parts = append(parts, map[string]any{
+							"type":      "input_image",
+							"image_url": "data:" + att.MimeType + ";base64," + att.Data,
+						})
+					}
+				}
+				if hasImage {
+					output = parts
+				}
+			}
 			input = append(input, map[string]any{
 				"type":    "function_call_output",
 				"call_id": msg.CallID,
-				"output":  msg.Text,
+				"output":  output,
 			})
 		}
 	}
@@ -153,6 +173,12 @@ func (m *model) responses(ctx context.Context, system string, history []agent.Me
 	}
 	if system != "" {
 		req["instructions"] = system
+	}
+	if mapped := mapOpenAIReasoningEffort(m.p.ReasoningEffort); mapped != "" {
+		req["reasoning"] = map[string]any{"effort": mapped, "summary": "auto"}
+	}
+	if key := sessionCacheKey(ctx); key != "" {
+		req["prompt_cache_key"] = key
 	}
 	if len(specs) > 0 {
 		tools := make([]map[string]any, 0, len(specs))
@@ -168,7 +194,7 @@ func (m *model) responses(ctx context.Context, system string, history []agent.Me
 	}
 
 	resp, err := m.request(ctx, http.MethodPost, "/responses", req)
-	for range 2 {
+	for range 4 {
 		var rejected *agent.ModelError
 		if !errors.As(err, &rejected) || rejected.Status != http.StatusBadRequest {
 			break
@@ -180,6 +206,12 @@ func (m *model) responses(ctx context.Context, system string, history []agent.Me
 			changed = true
 		} else if _, has := req["store"]; has && strings.Contains(detail, "store") {
 			delete(req, "store")
+			changed = true
+		} else if _, has := req["reasoning"]; has && strings.Contains(detail, "reasoning") {
+			delete(req, "reasoning")
+			changed = true
+		} else if _, has := req["prompt_cache_key"]; has && strings.Contains(detail, "prompt_cache_key") {
+			delete(req, "prompt_cache_key")
 			changed = true
 		}
 		if !changed {

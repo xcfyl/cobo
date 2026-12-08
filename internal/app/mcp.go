@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/url"
 	"strings"
+
+	"cobo.local/agent/internal/config"
 )
 
 type mcpSettingsDoc struct {
@@ -52,6 +54,22 @@ func validateMCPServer(s MCPServer) (MCPServer, error) {
 // MCPServers returns global MCP server definitions, migrating legacy single-server
 // JSON automatically on read.
 func (s *Service) MCPServers() ([]MCPServer, error) {
+	if s.homeDir != "" {
+		cfg, ok, err := config.ReadFile(config.GlobalPath(s.homeDir))
+		if err != nil {
+			return nil, err
+		}
+		if !ok || len(cfg.MCPServers) == 0 {
+			return []MCPServer{}, nil
+		}
+		out := fromConfigMCP(cfg.MCPServers)
+		for i := range out {
+			if out[i].Source == "" {
+				out[i].Source = "global"
+			}
+		}
+		return out, nil
+	}
 	raw, err := s.settings.Setting("mcp")
 	if err != nil || raw == "" {
 		return []MCPServer{}, err
@@ -110,6 +128,12 @@ func (s *Service) SaveMCPServers(servers []MCPServer) error {
 		valid.Source = ""
 		clean = append(clean, valid)
 	}
+	if s.homeDir != "" {
+		_, err := config.PatchFile(config.GlobalPath(s.homeDir), map[string]any{
+			"mcpServers": toConfigMCP(clean),
+		}, 0o600)
+		return err
+	}
 	data, err := json.Marshal(mcpSettingsDoc{Servers: clean})
 	if err != nil {
 		return err
@@ -149,7 +173,13 @@ func (s *Service) MCPHealth(ctx context.Context, workspace, sessionID string) ([
 	if err != nil {
 		return nil, err
 	}
-	return s.tools.MCPHealth(ctx, ws, global)
+	trustProject := false
+	if ws != "" {
+		if st, tErr := s.WorkspaceTrustStatus(ws); tErr == nil {
+			trustProject = st.Trusted
+		}
+	}
+	return s.tools.MCPHealth(ctx, ws, global, trustProject)
 }
 
 func (s *Service) Extensions(workspace, sessionID string) ([]ExtensionInfo, error) {
@@ -158,6 +188,26 @@ func (s *Service) Extensions(workspace, sessionID string) ([]ExtensionInfo, erro
 		return nil, err
 	}
 	return s.tools.ListExtensions(ws)
+}
+
+func (s *Service) Skills(workspace, sessionID string) ([]SkillInfo, error) {
+	ws, err := s.resolveWorkspace(workspace, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	return s.tools.ListSkills(ws)
+}
+
+func (s *Service) ExpandSkill(workspace, sessionID, name, args string) (ExpandedSkill, error) {
+	ws, err := s.resolveWorkspace(workspace, sessionID)
+	if err != nil {
+		return ExpandedSkill{}, err
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ExpandedSkill{}, InputError("skill name is required")
+	}
+	return s.tools.ExpandSkill(ws, name, args)
 }
 
 func (s *Service) resolveWorkspace(workspace, sessionID string) (string, error) {

@@ -64,11 +64,7 @@ func (j *journal) Output(c agent.Call, chunks []agent.OutputChunk, truncated boo
 }
 
 func (j *journal) Finish(c agent.Call, res agent.Result) (int64, error) {
-	seq, err := j.s.records.FinishCall(j.r, c, res)
-	if err == nil && j.hooks != nil {
-		j.hooks.AfterToolCall(context.Background(), j.r.SessionID, j.r.ID, c, res)
-	}
-	return seq, err
+	return j.s.records.FinishCall(j.r, c, res)
 }
 
 func (j *journal) Await(c agent.Call, req agent.ApprovalRequest) (string, error) {
@@ -84,6 +80,9 @@ func (j *journal) Compact(cp agent.Checkpoint, stats agent.CompactStats) error {
 }
 
 func (j *journal) observe(ev agent.Event) {
+	if fin, ok := ev.(agent.ModelFinished); ok && fin.Ratio >= 0.5 && fin.Ratio <= 2.0 {
+		_ = j.s.runs.SaveTokenRatio(j.r.SessionID, fin.Ratio)
+	}
 	j.s.observeProgress(j.r.SessionID, j.r.ID, ev)
 }
 

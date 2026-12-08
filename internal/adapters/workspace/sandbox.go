@@ -15,10 +15,14 @@ const (
 	ModeFullAccess     = "full-access"
 )
 
-// CommandOptions controls OS-level sandboxing for subprocess execution.
+// CommandOptions controls OS-level sandboxing and output spilling for subprocess execution.
 type CommandOptions struct {
-	Sandbox      string // "", "read-only", "workspace-write", "full-access"
-	AllowNetwork bool
+	Sandbox       string   // "", "read-only", "workspace-write", "full-access"
+	AllowNetwork  bool
+	HomeDir       string   // Cobo data dir (~/.cobo) protected from sandboxed reads
+	WritablePaths []string // optional additional writable paths in workspace-write mode
+	SpillDir      string   // optional directory to spill full untruncated command logs
+	CallID        string   // tool call ID used as spill filename
 }
 
 func ValidMode(mode string) bool {
@@ -76,18 +80,125 @@ func goCacheDir() string {
 	return filepath.Join(home, "Library", "Caches", "go-build")
 }
 
+func commonCacheDirs() []string {
+	var dirs []string
+	if gc := goCacheDir(); gc != "" {
+		dirs = append(dirs, gc)
+	}
+	for _, envKey := range []string{"GOMODCACHE", "NPM_CONFIG_CACHE", "UV_CACHE_DIR", "PIP_CACHE_DIR", "CARGO_HOME"} {
+		if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+			dirs = append(dirs, v)
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		for _, rel := range []string{
+			filepath.Join("Library", "Caches", "pip"),
+			filepath.Join("Library", "Caches", "uv"),
+			filepath.Join(".npm"),
+		} {
+			p := filepath.Join(home, rel)
+			if info, err := os.Stat(p); err == nil && info.IsDir() {
+				dirs = append(dirs, p)
+			}
+		}
+	}
+	return dirs
+}
+
+func sensitiveReadDenyPaths(coboHome string) []string {
+	var raw []string
+	if strings.TrimSpace(coboHome) != "" {
+		raw = append(raw, coboHome)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		raw = append(raw,
+			filepath.Join(home, ".cobo"),
+			filepath.Join(home, ".ssh"),
+			filepath.Join(home, ".aws"),
+			filepath.Join(home, ".gnupg"),
+			filepath.Join(home, ".config", "gh"),
+			filepath.Join(home, ".netrc"),
+		)
+	}
+	return uniquePaths(raw)
+}
+
 // SeatbeltPolicy builds a macOS sandbox-exec (SBPL) policy for mode.
-// read-only denies all filesystem writes outside standard device nodes.
-// workspace-write limits filesystem writes to workspaceDir, /tmp (/private/tmp),
-// cmdTmpDir, and Go's build cache so workspace builds/tests succeed while host
-// files outside workspace and /tmp remain kernel-protected.
 func SeatbeltPolicy(workspaceDir, mode, cmdTmpDir string, allowNetwork bool) (string, error) {
+	return SeatbeltPolicyWithOptions(workspaceDir, cmdTmpDir, CommandOptions{
+		Sandbox:      mode,
+		AllowNetwork: allowNetwork,
+	})
+}
+
+// SeatbeltPolicyWithOptions builds a hardened macOS Seatbelt (SBPL) profile:
+// - denies reads of sensitive credential directories (~/.cobo, COBO_HOME, ~/.ssh, ~/.aws, ~/.gnupg, ~/.config/gh, ~/.netrc)
+// - read-only denies all filesystem writes outside standard device nodes
+// - workspace-write limits writes to workspaceDir, /tmp, cmdTmpDir, build caches, and configured WritablePaths,
+//   while explicitly denying writes into <workspace>/.git and <workspace>/.cobo
+// - when !AllowNetwork, denies outbound network except localhost and unix sockets.
+func SeatbeltPolicyWithOptions(workspaceDir, cmdTmpDir string, opts CommandOptions) (string, error) {
+	mode := opts.Sandbox
 	if mode != ModeReadOnly && mode != ModeWorkspaceWrite {
 		return "", fmt.Errorf("unsupported seatbelt mode %q", mode)
+	}
+	absWS, err := filepath.Abs(workspaceDir)
+	if err != nil {
+		return "", err
 	}
 	var b strings.Builder
 	b.WriteString("(version 1)\n")
 	b.WriteString("(allow default)\n")
+
+	// Protect sensitive credential stores from reads. Even when a managed Git
+	// worktree lives under <coboHome>/worktrees/..., always deny reading
+	// credential/database/token files inside coboHome.
+	var denyReadSubpaths []string
+	var denyReadLiterals []string
+	wsPaths := uniquePaths([]string{absWS})
+	isInside := func(parent string) bool {
+		for _, wp := range wsPaths {
+			if wp == parent || strings.HasPrefix(wp, parent+string(filepath.Separator)) {
+				return true
+			}
+		}
+		return false
+	}
+	coboRoots := uniquePaths([]string{opts.HomeDir})
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		coboRoots = uniquePaths(append(coboRoots, filepath.Join(home, ".cobo")))
+	}
+	for _, p := range sensitiveReadDenyPaths(opts.HomeDir) {
+		if !isInside(p) {
+			denyReadSubpaths = append(denyReadSubpaths, p)
+		}
+	}
+	for _, cr := range coboRoots {
+		if isInside(cr) {
+			for _, f := range []string{"credentials.json", "state.sqlite", "state.sqlite-wal", "state.sqlite-shm", "endpoint.json", "daemon.lock"} {
+				denyReadLiterals = append(denyReadLiterals, filepath.Join(cr, f))
+			}
+		}
+	}
+	if len(denyReadSubpaths) > 0 || len(denyReadLiterals) > 0 {
+		b.WriteString("(deny file-read*\n")
+		for _, p := range denyReadSubpaths {
+			quoted, err := sbplString(p)
+			if err != nil {
+				return "", err
+			}
+			b.WriteString("  (subpath " + quoted + ")\n")
+		}
+		for _, p := range uniquePaths(denyReadLiterals) {
+			quoted, err := sbplString(p)
+			if err != nil {
+				return "", err
+			}
+			b.WriteString("  (literal " + quoted + ")\n")
+		}
+		b.WriteString(")\n")
+	}
+
 	b.WriteString("(deny file-write*)\n")
 	b.WriteString(`(allow file-write*
   (literal "/dev/null")
@@ -99,17 +210,12 @@ func SeatbeltPolicy(workspaceDir, mode, cmdTmpDir string, allowNetwork bool) (st
   (regex #"^/dev/fd/"))` + "\n")
 
 	if mode == ModeWorkspaceWrite {
-		absWS, err := filepath.Abs(workspaceDir)
-		if err != nil {
-			return "", err
-		}
 		rawAllowed := []string{absWS, "/private/tmp", "/tmp"}
 		if cmdTmpDir != "" {
 			rawAllowed = append(rawAllowed, cmdTmpDir)
 		}
-		if cache := goCacheDir(); cache != "" {
-			rawAllowed = append(rawAllowed, cache)
-		}
+		rawAllowed = append(rawAllowed, commonCacheDirs()...)
+		rawAllowed = append(rawAllowed, opts.WritablePaths...)
 		allowed := uniquePaths(rawAllowed)
 		b.WriteString("(allow file-write*\n")
 		for _, p := range allowed {
@@ -120,9 +226,24 @@ func SeatbeltPolicy(workspaceDir, mode, cmdTmpDir string, allowNetwork bool) (st
 			b.WriteString("  (subpath " + quoted + ")\n")
 		}
 		b.WriteString(")\n")
+
+		// Protect Git metadata (.git) and project agent config (.cobo) inside the workspace.
+		protected := uniquePaths([]string{
+			filepath.Join(absWS, ".git"),
+			filepath.Join(absWS, ".cobo"),
+		})
+		b.WriteString("(deny file-write*\n")
+		for _, p := range protected {
+			quoted, err := sbplString(p)
+			if err != nil {
+				return "", err
+			}
+			b.WriteString("  (subpath " + quoted + ")\n")
+		}
+		b.WriteString(")\n")
 	}
 
-	if !allowNetwork {
+	if !opts.AllowNetwork {
 		b.WriteString("(deny network*)\n")
 		b.WriteString("(allow network* (local ip \"localhost:*\"))\n")
 		b.WriteString("(allow network* (remote ip \"localhost:*\"))\n")

@@ -34,6 +34,7 @@ type State struct {
 
 type ApprovalRequest struct {
 	Reason string
+	Kind   string // ""/"approval" or "question"
 }
 
 type CompactStats struct {

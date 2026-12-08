@@ -112,6 +112,22 @@ func New(s *app.Service, token string) http.Handler {
 		items, err := s.Extensions(r.URL.Query().Get("workspace"), r.URL.Query().Get("session"))
 		respond(w, items, err)
 	})
+	mux.HandleFunc("GET /v1/skills", func(w http.ResponseWriter, r *http.Request) {
+		items, err := s.Skills(r.URL.Query().Get("workspace"), r.URL.Query().Get("session"))
+		respond(w, items, err)
+	})
+	mux.HandleFunc("POST /v1/skills/expand", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Workspace string `json:"workspace"`
+			SessionID string `json:"sessionId"`
+			Name      string `json:"name"`
+			Args      string `json:"args"`
+		}
+		if parse(w, r, &req) {
+			exp, err := s.ExpandSkill(req.Workspace, req.SessionID, req.Name, req.Args)
+			respond(w, exp, err)
+		}
+	})
 	mux.HandleFunc("GET /v1/tools/policy", func(w http.ResponseWriter, _ *http.Request) {
 		policy, err := s.ToolPolicy()
 		respond(w, policy, err)
@@ -120,6 +136,36 @@ func New(s *app.Service, token string) http.Handler {
 		var policy app.ToolPolicy
 		if parse(w, r, &policy) {
 			respond(w, map[string]bool{"ok": true}, s.SaveToolPolicy(policy))
+		}
+	})
+	mux.HandleFunc("GET /v1/config", func(w http.ResponseWriter, r *http.Request) {
+		res, err := s.Config(r.URL.Query().Get("workspace"), r.URL.Query().Get("session"))
+		respond(w, res, err)
+	})
+	mux.HandleFunc("PATCH /v1/config", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Scope     string         `json:"scope"`
+			Workspace string         `json:"workspace"`
+			SessionID string         `json:"sessionId"`
+			Patch     map[string]any `json:"patch"`
+		}
+		if parse(w, r, &req) {
+			res, err := s.PatchConfig(req.Scope, req.Workspace, req.SessionID, req.Patch)
+			respond(w, res, err)
+		}
+	})
+	mux.HandleFunc("GET /v1/workspaces/trust", func(w http.ResponseWriter, r *http.Request) {
+		st, err := s.WorkspaceTrustStatus(r.URL.Query().Get("workspace"))
+		respond(w, st, err)
+	})
+	mux.HandleFunc("PUT /v1/workspaces/trust", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Workspace string `json:"workspace"`
+			Trusted   bool   `json:"trusted"`
+		}
+		if parse(w, r, &req) {
+			st, err := s.SetWorkspaceTrust(req.Workspace, req.Trusted)
+			respond(w, st, err)
 		}
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -218,7 +264,23 @@ func (a server) selectMode(w http.ResponseWriter, r *http.Request) {
 	}
 }
 func (a server) compact(w http.ResponseWriter, r *http.Request) {
-	result, err := a.s.Compact(r.Context(), r.PathValue("session"))
+	var req struct {
+		Instructions string `json:"instructions"`
+	}
+	if r.Body != nil {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<10))
+		if err != nil {
+			respond(w, nil, app.InputError("invalid request: "+err.Error()))
+			return
+		}
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if err := json.Unmarshal(raw, &req); err != nil {
+				respond(w, nil, app.InputError("invalid JSON: "+err.Error()))
+				return
+			}
+		}
+	}
+	result, err := a.s.CompactWithInstructions(r.Context(), r.PathValue("session"), req.Instructions)
 	respond(w, result, err)
 }
 func (a server) fork(w http.ResponseWriter, r *http.Request) {

@@ -4,7 +4,7 @@ set -eu
 label=local.cobo.agent
 domain="gui/$(id -u)"
 plist="$HOME/Library/LaunchAgents/$label.plist"
-data="${COBO_HOME:-$HOME/Library/Application Support/Cobo}"
+data="${COBO_HOME:-$HOME/.cobo}"
 
 escape_xml() {
   printf '%s' "$1" | sed -e 's/\&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'

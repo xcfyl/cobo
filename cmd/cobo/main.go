@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app"
 	"cobo.local/agent/internal/cobotui"
+	"cobo.local/agent/internal/config"
 )
 
 // tuiRunner is swapped in unit tests to verify default/flag routing without a TTY.
@@ -48,25 +50,24 @@ type client struct {
 	http    *http.Client
 }
 
-func resolveEndpoint(homeDir, rawURL, rawToken string) (client, error) {
-	if strings.TrimSpace(rawURL) != "" {
-		return client{
-			baseURL: strings.TrimRight(strings.TrimSpace(rawURL), "/"),
-			token:   strings.TrimSpace(rawToken),
-			http:    &http.Client{},
-		}, nil
+type stringSliceFlag []string
+
+func (f *stringSliceFlag) String() string { return strings.Join(*f, ",") }
+func (f *stringSliceFlag) Set(v string) error {
+	v = strings.TrimSpace(v)
+	if v != "" {
+		*f = append(*f, v)
 	}
-	dir := strings.TrimSpace(homeDir)
-	if dir == "" {
-		dir = strings.TrimSpace(os.Getenv("COBO_HOME"))
-	}
-	if dir == "" {
-		h, err := os.UserHomeDir()
-		if err != nil {
-			return client{}, err
-		}
-		dir = filepath.Join(h, "Library", "Application Support", "Cobo")
-	}
+	return nil
+}
+
+func (c client) healthy(timeout time.Duration) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return c.doJSON(ctx, http.MethodGet, "/health", nil, nil) == nil
+}
+
+func readEndpointFile(dir string) (client, error) {
 	raw, err := os.ReadFile(filepath.Join(dir, "endpoint.json"))
 	if err != nil {
 		return client{}, fmt.Errorf("cannot connect to cobod (%s/endpoint.json): %w", dir, err)
@@ -83,6 +84,93 @@ func resolveEndpoint(homeDir, rawURL, rawToken string) (client, error) {
 		token:   ep.Token,
 		http:    &http.Client{},
 	}, nil
+}
+
+func shouldAutoStart(dir string, noAutoStart bool) bool {
+	if noAutoStart {
+		return false
+	}
+	if cfg, ok, err := config.ReadFile(config.GlobalPath(dir)); err == nil && ok && cfg.AutoStartDaemon != nil {
+		return *cfg.AutoStartDaemon
+	}
+	return true
+}
+
+func findCobodBinary() (string, bool) {
+	if exe, err := os.Executable(); err == nil {
+		sibling := filepath.Join(filepath.Dir(exe), "cobod")
+		if info, err := os.Stat(sibling); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return sibling, true
+		}
+	}
+	if p, err := exec.LookPath("cobod"); err == nil {
+		return p, true
+	}
+	return "", false
+}
+
+func ensureDaemonStarted(homeDir string, noAutoStart bool) (client, error) {
+	dir, err := config.HomeDir(homeDir)
+	if err != nil {
+		return client{}, err
+	}
+	if c, err := readEndpointFile(dir); err == nil && c.healthy(400*time.Millisecond) {
+		return c, nil
+	}
+	if !shouldAutoStart(dir, noAutoStart) {
+		return readEndpointFile(dir)
+	}
+	bin, ok := findCobodBinary()
+	if !ok {
+		return readEndpointFile(dir)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return client{}, err
+	}
+	logFile, err := os.OpenFile(filepath.Join(dir, "cobod.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return client{}, err
+	}
+	cmd := exec.Command(bin, "-data", dir)
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	startErr := cmd.Start()
+	_ = logFile.Close()
+	if startErr != nil {
+		return client{}, fmt.Errorf("auto-start cobod: %w", startErr)
+	}
+	_ = cmd.Process.Release()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if c, err := readEndpointFile(dir); err == nil && c.healthy(300*time.Millisecond) {
+			return c, nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return client{}, fmt.Errorf("auto-started cobod (%s) did not become healthy within 3s (see %s/cobod.log)", bin, dir)
+}
+
+func resolveEndpoint(homeDir, rawURL, rawToken string) (client, error) {
+	return resolveEndpointOpts(homeDir, rawURL, rawToken, true)
+}
+
+func resolveEndpointOpts(homeDir, rawURL, rawToken string, noAutoStart bool) (client, error) {
+	if strings.TrimSpace(rawURL) != "" {
+		return client{
+			baseURL: strings.TrimRight(strings.TrimSpace(rawURL), "/"),
+			token:   strings.TrimSpace(rawToken),
+			http:    &http.Client{},
+		}, nil
+	}
+	if !noAutoStart {
+		return ensureDaemonStarted(homeDir, false)
+	}
+	dir, err := config.HomeDir(homeDir)
+	if err != nil {
+		return client{}, err
+	}
+	return readEndpointFile(dir)
 }
 
 func (c client) doJSON(ctx context.Context, method, path string, body any, out any) error {
@@ -167,6 +255,8 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		return runMCP(ctx, args[1:], stdout, stderr)
 	case "extensions":
 		return runExtensions(ctx, args[1:], stdout, stderr)
+	case "config":
+		return runConfig(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n\n", args[0])
 		printUsage(stderr)
@@ -185,12 +275,16 @@ func runTUI(args []string, stderr io.Writer) int {
 	token := fs.String("token", "", "Direct cobod bearer token")
 	themeID := fs.String("theme", "", "Theme ID (phosphor-moss, paper-draft, graphite-amber, titanium-mono, vesper-ember, obsidian-lens)")
 	transparent := fs.Bool("transparent", false, "Enable transparent glass canvas")
+	noAutoStart := fs.Bool("no-autostart", false, "Do not automatically launch cobod if unreachable")
 	if err := fs.Parse(args); err != nil {
 		return ExitUsage
 	}
 	if fs.NArg() > 0 {
 		fmt.Fprintf(stderr, "unexpected argument %q (use `cobo exec` for headless prompts)\n", fs.Arg(0))
 		return ExitUsage
+	}
+	if strings.TrimSpace(*daemonURL) == "" && !*noAutoStart {
+		_, _ = ensureDaemonStarted(*home, false)
 	}
 	var transOverride *bool
 	fs.Visit(func(f *flag.Flag) {
@@ -218,9 +312,18 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `Usage:
   cobo [tui] [flags]                   Launch the interactive pure-Go TUI (default)
   cobo exec [flags] "<prompt>"         Create a session and execute a headless run
-  cobo run --session ID [flags] "<p>"  Continue an existing session headlessly
+  cobo run --session ID|last "<p>"     Continue an existing (or latest) session headlessly
   cobo mcp health [flags]              Check health of global + project MCP servers
   cobo extensions [flags]              List discovered global + project extensions
+  cobo config <subcommand> [flags]     Inspect, edit, or validate ~/.cobo/config.json and .cobo/config.json
+
+Headless exec/run highlights:
+  --trust                 Trust workspace .cobo/ config, MCP servers, and extensions
+  --auto-approve          Auto-approve policy prompts (skips ask_user with assumption note)
+  --output-schema FILE    Require valid JSON output matching JSON Schema file
+  --max-budget-usd FLOAT  Cancel run if estimated USD cost exceeds cap
+  --image PATH            Attach local PNG/JPEG/WebP/GIF image (repeatable)
+  --no-autostart          Disable automatic cobod launch when unreachable
 
 Interactive TUI flags:
   --session ID       Attach directly to an existing session
@@ -290,6 +393,12 @@ func runExec(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	worktree := fs.Bool("worktree", false, "Create an isolated Git worktree for this session")
 	jsonOut := fs.Bool("json", false, "Stream structured JSONL events and final summary to stdout")
 	autoApprove := fs.Bool("auto-approve", false, "Automatically approve policy prompts during headless execution")
+	trustWS := fs.Bool("trust", false, "Trust the target workspace's .cobo/ configuration, MCP servers, and extensions before running")
+	outputSchema := fs.String("output-schema", "", "Path to a JSON Schema file; instructs model to return JSON and validates final reply is valid JSON")
+	maxBudgetUSD := fs.Float64("max-budget-usd", 0, "Cancel the run if estimated USD cost exceeds this cap")
+	noAutoStart := fs.Bool("no-autostart", false, "Do not automatically start cobod when endpoint.json is missing/unreachable")
+	var imagePaths stringSliceFlag
+	fs.Var(&imagePaths, "image", "Attach a local image file (PNG/JPEG/WebP/GIF); repeatable")
 	timeout := fs.Duration("timeout", 15*time.Minute, "Maximum execution time")
 	home := fs.String("home", "", "Override COBO_HOME directory")
 	daemonURL := fs.String("url", "", "Direct cobod base URL")
@@ -302,8 +411,31 @@ func runExec(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		fmt.Fprintln(stderr, "error:", err)
 		return ExitUsage
 	}
+	requireJSON := false
+	if strings.TrimSpace(*outputSchema) != "" {
+		rawSchema, sErr := os.ReadFile(*outputSchema)
+		if sErr != nil {
+			fmt.Fprintln(stderr, "error reading --output-schema:", sErr)
+			return ExitUsage
+		}
+		if !json.Valid(rawSchema) {
+			fmt.Fprintln(stderr, "error: --output-schema file is not valid JSON")
+			return ExitUsage
+		}
+		prompt += "\n\nRespond with ONLY valid JSON conforming to the following JSON Schema (no markdown fences or surrounding prose):\n" + strings.TrimSpace(string(rawSchema))
+		requireJSON = true
+	}
+	var attachments []app.AttachmentInput
+	for _, img := range imagePaths {
+		att, _, aErr := cobotui.LoadImageAttachment(*workspace, img)
+		if aErr != nil {
+			fmt.Fprintln(stderr, "error loading --image:", aErr)
+			return ExitUsage
+		}
+		attachments = append(attachments, att)
+	}
 
-	c, err := resolveEndpoint(*home, *daemonURL, *token)
+	c, err := resolveEndpointOpts(*home, *daemonURL, *token, *noAutoStart)
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return ExitDaemon
@@ -311,6 +443,16 @@ func runExec(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 
 	runCtx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
+
+	if *trustWS {
+		if err := c.doJSON(runCtx, http.MethodPut, "/workspaces/trust", map[string]any{
+			"workspace": *workspace,
+			"trusted":   true,
+		}, nil); err != nil {
+			fmt.Fprintln(stderr, "error trusting workspace:", err)
+			return mapErrExit(err)
+		}
+	}
 
 	var sess app.Session
 	if err := c.doJSON(runCtx, http.MethodPost, "/sessions", map[string]any{
@@ -324,27 +466,45 @@ func runExec(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		return mapErrExit(err)
 	}
 
-	var run app.Run
-	if err := c.doJSON(runCtx, http.MethodPost, "/sessions/"+sess.ID+"/runs", map[string]any{
+	payload := map[string]any{
 		"submissionId": "cli-" + agent.ID(),
 		"input":        prompt,
-	}, &run); err != nil {
+	}
+	if len(attachments) > 0 {
+		payload["attachments"] = attachments
+	}
+	var run app.Run
+	if err := c.doJSON(runCtx, http.MethodPost, "/sessions/"+sess.ID+"/runs", payload, &run); err != nil {
 		fmt.Fprintln(stderr, "error submitting run:", err)
 		return mapErrExit(err)
 	}
 
-	return watchRun(runCtx, c, sess.ID, run.ID, 0, *jsonOut, *autoApprove, stdout, stderr)
+	return watchRun(runCtx, c, sess.ID, run.ID, 0, watchOptions{
+		jsonOut:      *jsonOut,
+		autoApprove:  *autoApprove,
+		requireJSON:  requireJSON,
+		maxBudgetUSD: *maxBudgetUSD,
+	}, stdout, stderr)
 }
 
 func runExisting(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	sessionID := fs.String("session", "", "Existing session ID")
+	cwd, _ := os.Getwd()
+	workspace := fs.String("workspace", cwd, "Workspace directory (used with --session last)")
+	fs.StringVar(workspace, "C", cwd, "Workspace directory (shorthand)")
+	sessionID := fs.String("session", "", "Existing session ID (or 'last' for most recent session)")
 	fs.StringVar(sessionID, "s", "", "Existing session ID (shorthand)")
 	steer := fs.Bool("steer", false, "Send as steering input if a run is already active")
 	followup := fs.Bool("followup", false, "Send as follow-up input if a run is already active")
 	jsonOut := fs.Bool("json", false, "Stream structured JSONL events and final summary to stdout")
 	autoApprove := fs.Bool("auto-approve", false, "Automatically approve policy prompts")
+	trustWS := fs.Bool("trust", false, "Trust the session workspace's .cobo/ configuration before running")
+	outputSchema := fs.String("output-schema", "", "Path to a JSON Schema file; validates final reply is valid JSON")
+	maxBudgetUSD := fs.Float64("max-budget-usd", 0, "Cancel the run if estimated USD cost exceeds this cap")
+	noAutoStart := fs.Bool("no-autostart", false, "Do not automatically start cobod when unreachable")
+	var imagePaths stringSliceFlag
+	fs.Var(&imagePaths, "image", "Attach a local image file (PNG/JPEG/WebP/GIF); repeatable")
 	timeout := fs.Duration("timeout", 15*time.Minute, "Maximum execution time")
 	home := fs.String("home", "", "Override COBO_HOME directory")
 	daemonURL := fs.String("url", "", "Direct cobod base URL")
@@ -361,8 +521,22 @@ func runExisting(ctx context.Context, args []string, stdin io.Reader, stdout, st
 		fmt.Fprintln(stderr, "error:", err)
 		return ExitUsage
 	}
+	requireJSON := false
+	if strings.TrimSpace(*outputSchema) != "" {
+		rawSchema, sErr := os.ReadFile(*outputSchema)
+		if sErr != nil {
+			fmt.Fprintln(stderr, "error reading --output-schema:", sErr)
+			return ExitUsage
+		}
+		if !json.Valid(rawSchema) {
+			fmt.Fprintln(stderr, "error: --output-schema file is not valid JSON")
+			return ExitUsage
+		}
+		prompt += "\n\nRespond with ONLY valid JSON conforming to the following JSON Schema (no markdown fences or surrounding prose):\n" + strings.TrimSpace(string(rawSchema))
+		requireJSON = true
+	}
 
-	c, err := resolveEndpoint(*home, *daemonURL, *token)
+	c, err := resolveEndpointOpts(*home, *daemonURL, *token, *noAutoStart)
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return ExitDaemon
@@ -371,10 +545,60 @@ func runExisting(ctx context.Context, args []string, stdin io.Reader, stdout, st
 	runCtx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
 
+	sid := strings.TrimSpace(*sessionID)
+	if sid == "last" {
+		var list []app.Session
+		if err := c.doJSON(runCtx, http.MethodGet, "/sessions?archived=false", nil, &list); err != nil {
+			fmt.Fprintln(stderr, "error listing sessions:", err)
+			return mapErrExit(err)
+		}
+		wantWS, _ := filepath.Abs(*workspace)
+		if resolved, rErr := filepath.EvalSymlinks(wantWS); rErr == nil {
+			wantWS = resolved
+		}
+		picked := ""
+		for _, item := range list {
+			itemWS := item.Workspace
+			if resolved, rErr := filepath.EvalSymlinks(itemWS); rErr == nil {
+				itemWS = resolved
+			}
+			if itemWS == wantWS {
+				picked = item.ID
+				break
+			}
+		}
+		if picked == "" && len(list) > 0 {
+			picked = list[0].ID
+		}
+		if picked == "" {
+			fmt.Fprintln(stderr, "error: no existing session found for --session last")
+			return ExitFailed
+		}
+		sid = picked
+	}
+
 	var snap app.Snapshot
-	if err := c.doJSON(runCtx, http.MethodGet, "/sessions/"+*sessionID, nil, &snap); err != nil {
+	if err := c.doJSON(runCtx, http.MethodGet, "/sessions/"+sid, nil, &snap); err != nil {
 		fmt.Fprintln(stderr, "error loading session:", err)
 		return mapErrExit(err)
+	}
+	var attachments []app.AttachmentInput
+	for _, img := range imagePaths {
+		att, _, aErr := cobotui.LoadImageAttachment(snap.Session.Workspace, img)
+		if aErr != nil {
+			fmt.Fprintln(stderr, "error loading --image:", aErr)
+			return ExitUsage
+		}
+		attachments = append(attachments, att)
+	}
+	if *trustWS {
+		if err := c.doJSON(runCtx, http.MethodPut, "/workspaces/trust", map[string]any{
+			"workspace": snap.Session.Workspace,
+			"trusted":   true,
+		}, nil); err != nil {
+			fmt.Fprintln(stderr, "error trusting workspace:", err)
+			return mapErrExit(err)
+		}
 	}
 
 	var runID string
@@ -385,11 +609,15 @@ func runExisting(ctx context.Context, args []string, stdin io.Reader, stdout, st
 			if *steer {
 				kind = "steering"
 			}
-			if err := c.doJSON(runCtx, http.MethodPost, "/runs/"+last.ID+"/inputs", map[string]any{
+			payload := map[string]any{
 				"submissionId": "cli-" + agent.ID(),
 				"input":        prompt,
 				"kind":         kind,
-			}, nil); err != nil {
+			}
+			if len(attachments) > 0 {
+				payload["attachments"] = attachments
+			}
+			if err := c.doJSON(runCtx, http.MethodPost, "/runs/"+last.ID+"/inputs", payload, nil); err != nil {
 				fmt.Fprintln(stderr, "error sending input:", err)
 				return mapErrExit(err)
 			}
@@ -397,21 +625,39 @@ func runExisting(ctx context.Context, args []string, stdin io.Reader, stdout, st
 		}
 	}
 	if runID == "" {
-		var run app.Run
-		if err := c.doJSON(runCtx, http.MethodPost, "/sessions/"+*sessionID+"/runs", map[string]any{
+		payload := map[string]any{
 			"submissionId": "cli-" + agent.ID(),
 			"input":        prompt,
-		}, &run); err != nil {
+		}
+		if len(attachments) > 0 {
+			payload["attachments"] = attachments
+		}
+		var run app.Run
+		if err := c.doJSON(runCtx, http.MethodPost, "/sessions/"+sid+"/runs", payload, &run); err != nil {
 			fmt.Fprintln(stderr, "error submitting run:", err)
 			return mapErrExit(err)
 		}
 		runID = run.ID
 	}
 
-	return watchRun(runCtx, c, *sessionID, runID, snap.After, *jsonOut, *autoApprove, stdout, stderr)
+	return watchRun(runCtx, c, sid, runID, snap.After, watchOptions{
+		jsonOut:      *jsonOut,
+		autoApprove:  *autoApprove,
+		requireJSON:  requireJSON,
+		maxBudgetUSD: *maxBudgetUSD,
+	}, stdout, stderr)
 }
 
-func watchRun(ctx context.Context, c client, sessionID, runID string, after int64, jsonOut, autoApprove bool, stdout, stderr io.Writer) int {
+type watchOptions struct {
+	jsonOut      bool
+	autoApprove  bool
+	requireJSON  bool
+	maxBudgetUSD float64
+}
+
+func watchRun(ctx context.Context, c client, sessionID, runID string, after int64, opts watchOptions, stdout, stderr io.Writer) int {
+	jsonOut, autoApprove := opts.jsonOut, opts.autoApprove
+	budgetExceeded := false
 	emitJSON := func(v any) {
 		raw, err := json.Marshal(v)
 		if err == nil {
@@ -504,6 +750,15 @@ func watchRun(ctx context.Context, c client, sessionID, runID string, after int6
 			var u app.RunUsage
 			if json.Unmarshal(ev.Data, &u) == nil {
 				lastUsage = &u
+				if opts.maxBudgetUSD > 0 && !budgetExceeded && u.EstimatedCostUSD > opts.maxBudgetUSD {
+					budgetExceeded = true
+					cctx, ccancel := context.WithTimeout(context.Background(), 2*time.Second)
+					_ = c.doJSON(cctx, http.MethodPost, "/runs/"+runID+"/cancel", nil, nil)
+					ccancel()
+					if !jsonOut {
+						fmt.Fprintf(stderr, "[budget] estimated cost $%.4f exceeded --max-budget-usd $%.4f; cancelling run\n", u.EstimatedCostUSD, opts.maxBudgetUSD)
+					}
+				}
 			}
 		case "tool.started":
 			if !jsonOut {
@@ -515,16 +770,29 @@ func watchRun(ctx context.Context, c client, sessionID, runID string, after int6
 		case "approval.requested":
 			var appr app.Approval
 			if json.Unmarshal(ev.Data, &appr) == nil && appr.RunID == runID {
+				isQuestion := appr.Kind == "question" || appr.Tool == "ask_user"
 				if autoApprove {
-					if err := c.doJSON(ctx, http.MethodPost, "/approvals/"+appr.ID, app.ApprovalAnswer{
+					ans := app.ApprovalAnswer{
 						Approve: true,
 						Scope:   "allow_once",
 						Note:    "auto-approved by cobo headless CLI",
-					}, nil); err != nil && !jsonOut {
-						fmt.Fprintf(stderr, "[approval] auto-approve failed: %v\n", err)
+					}
+					if isQuestion {
+						ans = app.ApprovalAnswer{
+							Approve: false,
+							Scope:   "deny",
+							Note:    "non-interactive mode: proceed with your best reasonable assumption and state it explicitly",
+						}
+					}
+					if err := c.doJSON(ctx, http.MethodPost, "/approvals/"+appr.ID, ans, nil); err != nil && !jsonOut {
+						fmt.Fprintf(stderr, "[approval] auto-response failed: %v\n", err)
 					}
 				} else if !jsonOut {
-					fmt.Fprintf(stderr, "[approval required] tool=%s reason=%s\n", appr.Tool, appr.Reason)
+					if isQuestion {
+						fmt.Fprintf(stderr, "[question required] %s\n", appr.Reason)
+					} else {
+						fmt.Fprintf(stderr, "[approval required] tool=%s reason=%s\n", appr.Tool, appr.Reason)
+					}
 				}
 			}
 		case "run.waiting":
@@ -538,6 +806,9 @@ func watchRun(ctx context.Context, c client, sessionID, runID string, after int6
 					lastUsage = r.Usage
 				}
 				finalState = r.State
+			}
+			if opts.requireJSON && !json.Valid([]byte(strings.TrimSpace(lastText))) {
+				return true, finish(ExitFailed, "completed", "final response is not valid JSON matching --output-schema")
 			}
 			return true, finish(ExitCompleted, "completed", "")
 		case "run.failed", "run.interrupted":
@@ -556,6 +827,9 @@ func watchRun(ctx context.Context, c client, sessionID, runID string, after int6
 					lastUsage = r.Usage
 				}
 				finalState, finalError = r.State, r.Error
+			}
+			if budgetExceeded && finalError == "" {
+				finalError = fmt.Sprintf("exceeded --max-budget-usd ($%.4f)", opts.maxBudgetUSD)
 			}
 			return true, finish(ExitCancelled, "cancelled", finalError)
 		}

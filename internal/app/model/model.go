@@ -19,15 +19,17 @@ type InputError string
 func (e InputError) Error() string { return string(e) }
 
 type Profile struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	Protocol   string `json:"protocol"`
-	URL        string `json:"url"`
-	Model      string `json:"model"`
-	Context    int    `json:"context"`
-	Output     int    `json:"output"`
-	HasKey     bool   `json:"hasKey"`
-	Credential string `json:"-"`
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	Protocol        string `json:"protocol"`
+	URL             string `json:"url"`
+	Model           string `json:"model"`
+	Context         int    `json:"context"`
+	Output          int    `json:"output"`
+	ReasoningEffort string `json:"reasoningEffort,omitempty"`
+	ThinkingBudget  int    `json:"thinkingBudget,omitempty"`
+	HasKey          bool   `json:"hasKey"`
+	Credential      string `json:"-"`
 }
 
 type Probe struct {
@@ -135,11 +137,23 @@ func normalize(p Profile, needModel bool) (Profile, error) {
 	if needModel && (p.Name == "" || p.Model == "") {
 		return p, InputError("provide a provider name and model ID")
 	}
+	p.ReasoningEffort = strings.ToLower(strings.TrimSpace(p.ReasoningEffort))
+	switch p.ReasoningEffort {
+	case "", "off", "low", "medium", "high", "max":
+	default:
+		return p, InputError("invalid reasoning effort (want off, low, medium, high, or max)")
+	}
+	if p.ThinkingBudget < 0 || p.ThinkingBudget > 200000 {
+		return p, InputError("thinking budget must be between 0 and 200000")
+	}
 	if p.Context == 0 {
-		p.Context = 32768
+		p.Context = 128000
 	}
 	if p.Output == 0 {
-		p.Output = 2048
+		p.Output = 16384
+		if p.Context >= 4096 && p.Output > p.Context-2048 {
+			p.Output = p.Context - 2048
+		}
 	}
 	if p.Context < 4096 || p.Context > 4000000 || p.Output < 128 || p.Output > p.Context-2048 {
 		return p, InputError("invalid context or output token budget")

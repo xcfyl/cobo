@@ -7,22 +7,28 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
 	"cobo.local/agent/internal/adapters/extension"
 	"cobo.local/agent/internal/adapters/mcpclient"
+	"cobo.local/agent/internal/adapters/memory"
 	"cobo.local/agent/internal/adapters/skill"
+	"cobo.local/agent/internal/adapters/web"
 	"cobo.local/agent/internal/adapters/workspace"
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app"
 )
 
+const deferredMCPThreshold = 20
+
 // Factory assembles the per-run runtime environment (workspace tools, project
-// instructions, skills, and MCP tools) for the application layer.
+// instructions, skills, memory, web tools, MCP pool tools, and extensions).
 type Factory struct {
 	HomeDir   string
 	SkillsDir string
+	MCPPool   *mcpclient.Pool
 }
 
 type tool struct {
@@ -49,44 +55,55 @@ func define[T any](name string, effect agent.Effect, descr, properties, required
 	}}
 }
 
-type commandTool struct {
+type shellTool struct {
 	dir  string
 	opts workspace.CommandOptions
 }
 
-func (t commandTool) Spec() agent.Spec {
+func (t shellTool) Spec() agent.Spec {
 	return agent.Spec{
-		Name:        "run_command",
-		Description: "Run a program with explicit arguments in the selected workspace. Use it for project builds and tests.",
-		Schema:      json.RawMessage(`{"type":"object","properties":{"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"timeoutSeconds":{"type":"integer","minimum":1,"maximum":300}},"required":["program","args"],"additionalProperties":false}`),
-		Effect:      agent.External,
+		Name:        "shell",
+		Description: "Execute a shell command string (supports pipes, redirections, globs, and chaining via zsh/sh) inside the selected workspace and OS sandbox. Use cwd for subdirectories. Oversized output preserves head+tail and spills full logs to @spill/<callId>.log.",
+		Schema: json.RawMessage(`{
+			"type":"object",
+			"properties":{
+				"command":{"type":"string","description":"Shell command string to run"},
+				"cwd":{"type":"string","description":"Optional subdirectory relative to workspace"},
+				"timeoutSeconds":{"type":"integer","minimum":1,"maximum":600,"description":"Timeout in seconds (default 90, max 600)"}
+			},
+			"required":["command"],
+			"additionalProperties":false
+		}`),
+		Effect: agent.External,
 	}
 }
 
-func (t commandTool) Run(ctx context.Context, inv agent.Invocation) (agent.Result, error) {
+func (t shellTool) Run(ctx context.Context, inv agent.Invocation) (agent.Result, error) {
 	var args struct {
-		Program        string
-		Args           []string
-		TimeoutSeconds int
+		Command        string `json:"command"`
+		Cwd            string `json:"cwd"`
+		TimeoutSeconds int    `json:"timeoutSeconds"`
 	}
 	decoder := json.NewDecoder(bytes.NewReader(inv.Args))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&args); err != nil {
 		return agent.Result{Status: agent.Invalid}, fmt.Errorf("arguments: %w", err)
 	}
-	if args.Program == "" || len(args.Args) > 128 {
-		return agent.Result{Status: agent.Invalid}, errors.New("provide a program and a bounded argument list")
+	if strings.TrimSpace(args.Command) == "" || len(args.Command) > 65536 {
+		return agent.Result{Status: agent.Invalid}, errors.New("provide a non-empty bounded shell command")
 	}
 	timeout := args.TimeoutSeconds
 	if timeout == 0 {
 		timeout = 90
 	}
-	if timeout < 1 || timeout > 300 {
-		return agent.Result{Status: agent.Invalid}, errors.New("timeout must be 1–300 seconds")
+	if timeout < 1 || timeout > 600 {
+		return agent.Result{Status: agent.Invalid}, errors.New("timeoutSeconds must be 1–600")
 	}
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 	defer cancel()
-	output, info, err := workspace.StreamCommandWithOptions(runCtx, t.dir, args.Program, args.Args, t.opts, inv.Output)
+	opts := t.opts
+	opts.CallID = inv.CallID
+	output, info, err := workspace.StreamShellWithOptions(runCtx, t.dir, args.Cwd, args.Command, opts, inv.Output)
 	status := agent.Completed
 	if err != nil {
 		status = agent.Failed
@@ -97,46 +114,156 @@ func (t commandTool) Run(ctx context.Context, inv agent.Invocation) (agent.Resul
 	return agent.Result{Status: status, Text: output, Execution: info}, err
 }
 
+func appendSubdirGuidance(text string, tracker *workspace.SubdirTracker, paths ...string) string {
+	if tracker == nil {
+		return text
+	}
+	var notes []string
+	for _, p := range paths {
+		if p == "" || strings.HasPrefix(p, "@spill/") || filepath.IsAbs(p) {
+			continue
+		}
+		if note := tracker.ForFile(p); note != "" {
+			notes = append(notes, note)
+		}
+	}
+	if len(notes) == 0 {
+		return text
+	}
+	return text + "\n\n" + strings.Join(notes, "\n\n")
+}
+
 // Core returns the built-in local workspace tools.
 func Core(w *workspace.Workspace, cmdOpts workspace.CommandOptions, terms *workspace.TerminalManager) []agent.Tool {
+	return coreWithTracker(w, cmdOpts, terms, nil, false)
+}
+
+func coreWithTracker(w *workspace.Workspace, cmdOpts workspace.CommandOptions, terms *workspace.TerminalManager, tracker *workspace.SubdirTracker, requireRead bool) []agent.Tool {
+	readTool := tool{
+		spec: agent.Spec{
+			Name:        "read_file",
+			Description: "Read lines of a workspace text file (or @spill/<callId>.log overflow log, or configured extra read directories), or inspect an image (.png/.jpg/.webp/.gif). Always prints [file: path | lines X-Y of Z | truncated: yes/no].",
+			Schema:      json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"start":{"type":"integer","minimum":1},"end":{"type":"integer","minimum":1},"tail":{"type":"integer","minimum":1,"description":"Read the last N lines of the file"}},"required":["path"],"additionalProperties":false}`),
+			Effect:      agent.ReadOnly,
+		},
+		fn: func(_ context.Context, inv agent.Invocation) (agent.Result, error) {
+			var a struct {
+				Path             string `json:"path"`
+				Start, End, Tail int
+			}
+			dec := json.NewDecoder(bytes.NewReader(inv.Args))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&a); err != nil {
+				return agent.Result{Status: agent.Invalid}, fmt.Errorf("arguments: %w", err)
+			}
+			res, err := w.ReadFile(a.Path, a.Start, a.End, a.Tail)
+			if err != nil {
+				return agent.Result{Text: res.Text}, err
+			}
+			return agent.Result{
+				Status:      agent.Completed,
+				Text:        appendSubdirGuidance(res.Text, tracker, a.Path),
+				Attachments: res.Attachments,
+			}, nil
+		},
+	}
+
 	tools := []agent.Tool{
-		define("list_files", agent.ReadOnly, "List files and directories relative to the workspace.", `{"path":{"type":"string","description":"Directory relative to workspace, defaults to ."}}`, `[]`,
-			func(ctx context.Context, a struct{ Path string }) (string, error) {
+		define("list_files", agent.ReadOnly, "List files relative to the workspace, respecting .gitignore and optional max directory depth.", `{"path":{"type":"string","description":"Directory relative to workspace, defaults to ."},"depth":{"type":"integer","minimum":1,"maximum":20,"description":"Optional maximum recursion depth"}}`, `[]`,
+			func(ctx context.Context, a struct {
+				Path  string `json:"path"`
+				Depth int    `json:"depth"`
+			}) (string, error) {
+				if a.Depth > 0 {
+					return w.ListFilesWithDepth(ctx, a.Path, a.Depth)
+				}
 				return w.ListFiles(ctx, a.Path)
 			}),
-		define("search", agent.ReadOnly, "Search text in the current workspace with a regular expression, respecting .gitignore and optional glob/context filters.", `{"pattern":{"type":"string"},"path":{"type":"string","description":"Directory relative to workspace, defaults to ."},"glob":{"type":"string","description":"Optional file glob filter such as *.go or **/*.ts"},"context":{"type":"integer","minimum":0,"maximum":5,"description":"Optional surrounding context lines"}}`, `["pattern"]`,
+		define("glob", agent.ReadOnly, "Find workspace files matching a glob pattern (supports **, *, ?, {a,b}), respecting .gitignore and sorted by most recently modified.", `{"pattern":{"type":"string","description":"Glob pattern such as **/*.go or src/**/*.{ts,tsx}"},"path":{"type":"string","description":"Optional directory relative to workspace"},"maxResults":{"type":"integer","minimum":1,"maximum":500}}`, `["pattern"]`,
 			func(ctx context.Context, a struct {
-				Pattern, Path, Glob string
-				Context             int
+				Pattern    string `json:"pattern"`
+				Path       string `json:"path"`
+				MaxResults int    `json:"maxResults"`
+			}) (string, error) {
+				return w.Glob(ctx, a.Pattern, a.Path, a.MaxResults)
+			}),
+		define("search", agent.ReadOnly, "Search text in the current workspace via ripgrep (respecting .gitignore). Supports regex/literal, case-insensitive, outputMode (content|files_with_matches|count), glob/type filters, context lines, and offset/limit pagination.", `{"pattern":{"type":"string"},"path":{"type":"string","description":"Directory relative to workspace, defaults to ."},"glob":{"type":"string","description":"Optional file glob filter such as *.go or **/*.ts"},"type":{"type":"string","description":"Optional ripgrep file type such as go, ts, py, js, rust"},"context":{"type":"integer","minimum":0,"maximum":5,"description":"Optional surrounding context lines"},"caseInsensitive":{"type":"boolean"},"fixedStrings":{"type":"boolean","description":"Treat pattern as literal text instead of regex"},"outputMode":{"type":"string","enum":["content","files_with_matches","count"]},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":250}}`, `["pattern"]`,
+			func(ctx context.Context, a struct {
+				Pattern         string `json:"pattern"`
+				Path            string `json:"path"`
+				Glob            string `json:"glob"`
+				Type            string `json:"type"`
+				Context         int    `json:"context"`
+				CaseInsensitive bool   `json:"caseInsensitive"`
+				FixedStrings    bool   `json:"fixedStrings"`
+				OutputMode      string `json:"outputMode"`
+				Offset          int    `json:"offset"`
+				Limit           int    `json:"limit"`
 			}) (string, error) {
 				return w.SearchWithOptions(ctx, workspace.SearchOptions{
-					Path:    a.Path,
-					Pattern: a.Pattern,
-					Glob:    a.Glob,
-					Context: a.Context,
+					Path:            a.Path,
+					Pattern:         a.Pattern,
+					Glob:            a.Glob,
+					FileType:        a.Type,
+					Context:         a.Context,
+					CaseInsensitive: a.CaseInsensitive,
+					FixedStrings:    a.FixedStrings,
+					OutputMode:      a.OutputMode,
+					Offset:          a.Offset,
+					Limit:           a.Limit,
 				})
 			}),
-		define("read_file", agent.ReadOnly, "Read lines of a text file relative to the workspace.", `{"path":{"type":"string"},"start":{"type":"integer","minimum":1},"end":{"type":"integer","minimum":1}}`, `["path"]`,
-			func(_ context.Context, a struct {
-				Path       string
-				Start, End int
-			}) (string, error) {
-				return w.ReadLines(a.Path, a.Start, a.End)
-			}),
-		define("edit_file", agent.Writes, "Apply an exact replacement in a workspace file. To create a new file, set create=true and leave old empty.", `{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"create":{"type":"boolean"}}`, `["path","new"]`,
+		readTool,
+		define("edit_file", agent.Writes, "Replace text in a workspace file (with whitespace/indent fuzzy unique fallback), create a new file (create=true), overwrite an existing file (overwrite=true), or replace all exact occurrences (replaceAll=true). Returns a compact unified diff.", `{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"create":{"type":"boolean"},"overwrite":{"type":"boolean"},"replaceAll":{"type":"boolean"}}`, `["path","new"]`,
 			func(ctx context.Context, a struct {
-				Path, Old, New string
-				Create         bool
+				Path       string `json:"path"`
+				Old        string `json:"old"`
+				New        string `json:"new"`
+				Create     bool   `json:"create"`
+				Overwrite  bool   `json:"overwrite"`
+				ReplaceAll bool   `json:"replaceAll"`
 			}) (string, error) {
-				return w.Edit(ctx, a.Path, a.Old, a.New, a.Create)
+				out, err := w.EditWithOptions(ctx, workspace.EditOptions{
+					Path:        a.Path,
+					Old:         a.Old,
+					New:         a.New,
+					Create:      a.Create,
+					Overwrite:   a.Overwrite,
+					ReplaceAll:  a.ReplaceAll,
+					RequireRead: requireRead,
+				})
+				if err != nil {
+					return out, err
+				}
+				return appendSubdirGuidance(out, tracker, a.Path), nil
 			}),
-		define("apply_patch", agent.Writes, "Apply multiple exact hunk replacements, file creations, or deletions across one or more workspace files in a single call.", `{"files":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"path":{"type":"string"},"create":{"type":"boolean"},"delete":{"type":"boolean"},"content":{"type":"string"},"hunks":{"type":"array","items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"],"additionalProperties":false}}},"required":["path"],"additionalProperties":false}}}`, `["files"]`,
+		define("apply_patch", agent.Writes, "Apply coordinated edits, creations, overwrites, deletions, or renames across up to 32 workspace files in one call. Provide either structured `files` array OR Codex-style unified `patch` text (*** Begin Patch ... *** End Patch).", `{"patch":{"type":"string","description":"Optional Codex-style unified patch text (*** Begin Patch ... *** End Patch)"},"files":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"path":{"type":"string"},"renameTo":{"type":"string"},"create":{"type":"boolean"},"overwrite":{"type":"boolean"},"delete":{"type":"boolean"},"content":{"type":"string"},"hunks":{"type":"array","items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"],"additionalProperties":false}}},"required":["path"],"additionalProperties":false}}}`, `[]`,
 			func(ctx context.Context, a struct {
+				Patch string                `json:"patch"`
 				Files []workspace.FilePatch `json:"files"`
 			}) (string, error) {
-				return w.ApplyPatch(ctx, a.Files)
+				files := a.Files
+				if strings.TrimSpace(a.Patch) != "" {
+					if len(files) > 0 {
+						return "", errors.New("provide either patch or files, not both")
+					}
+					parsed, err := workspace.ParseUnifiedPatch(a.Patch)
+					if err != nil {
+						return "", err
+					}
+					files = parsed
+				}
+				out, err := w.ApplyPatchWithOptions(ctx, files, requireRead)
+				if err != nil {
+					return out, err
+				}
+				var touched []string
+				for _, f := range files {
+					touched = append(touched, f.Path, f.RenameTo)
+				}
+				return appendSubdirGuidance(out, tracker, touched...), nil
 			}),
-		commandTool{dir: w.Dir(), opts: cmdOpts},
+		shellTool{dir: w.Dir(), opts: cmdOpts},
 		define("git_diff", agent.ReadOnly, "Show changes and untracked file names in the selected workspace.", `{}`, `[]`,
 			func(ctx context.Context, _ struct{}) (string, error) { return workspace.Diff(ctx, w.Dir()) }),
 	}
@@ -190,6 +317,81 @@ func Core(w *workspace.Workspace, cmdOpts workspace.CommandOptions, terms *works
 		)
 	}
 	return tools
+}
+
+type deferredTool struct {
+	inner agent.Tool
+	spec  agent.Spec
+}
+
+func (d deferredTool) Spec() agent.Spec { return d.spec }
+func (d deferredTool) Run(ctx context.Context, inv agent.Invocation) (agent.Result, error) {
+	return d.inner.Run(ctx, inv)
+}
+
+func newSearchToolsTool(setPtr **agent.Toolset) agent.Tool {
+	return define("search_tools", agent.ReadOnly, "Search and activate deferred MCP tools by keyword or server name so their schemas become available on the next turn.", `{"query":{"type":"string","description":"Space-separated keywords to match tool names/descriptions (or * to list top matches)"},"limit":{"type":"integer","minimum":1,"maximum":20}}`, `["query"]`,
+		func(_ context.Context, a struct {
+			Query string `json:"query"`
+			Limit int    `json:"limit"`
+		}) (string, error) {
+			set := *setPtr
+			if set == nil {
+				return "No deferred tools available.", nil
+			}
+			limit := a.Limit
+			if limit <= 0 {
+				limit = 8
+			}
+			terms := strings.Fields(strings.ToLower(strings.TrimSpace(a.Query)))
+			type hit struct {
+				spec  agent.Spec
+				score int
+			}
+			var hits []hit
+			for _, sp := range set.Specs() {
+				if !sp.Deferred {
+					continue
+				}
+				hay := strings.ToLower(sp.Name + " " + sp.Description)
+				if len(terms) == 0 || (len(terms) == 1 && terms[0] == "*") {
+					hits = append(hits, hit{spec: sp, score: 1})
+					continue
+				}
+				score := 0
+				for _, term := range terms {
+					if strings.Contains(strings.ToLower(sp.Name), term) {
+						score += 3
+					} else if strings.Contains(hay, term) {
+						score += 1
+					}
+				}
+				if score > 0 {
+					hits = append(hits, hit{spec: sp, score: score})
+				}
+			}
+			sort.Slice(hits, func(i, j int) bool {
+				if hits[i].score != hits[j].score {
+					return hits[i].score > hits[j].score
+				}
+				return hits[i].spec.Name < hits[j].spec.Name
+			})
+			if len(hits) == 0 {
+				return fmt.Sprintf("No deferred tools matched %q.", a.Query), nil
+			}
+			if len(hits) > limit {
+				hits = hits[:limit]
+			}
+			names := make([]string, len(hits))
+			var b strings.Builder
+			fmt.Fprintf(&b, "Activated %d tool(s) for subsequent turns:\n", len(hits))
+			for i, h := range hits {
+				names[i] = h.spec.Name
+				fmt.Fprintf(&b, "- %s: %s\n", h.spec.Name, strings.Join(strings.Fields(h.spec.Description), " "))
+			}
+			set.Activate(names...)
+			return strings.TrimSpace(b.String()), nil
+		})
 }
 
 func toClientServers(list []app.MCPServer) []mcpclient.Server {
@@ -277,8 +479,8 @@ func (a extHooksAdapter) BeforeToolCall(ctx context.Context, sessionID, runID st
 	})
 }
 
-func (a extHooksAdapter) AfterToolCall(ctx context.Context, sessionID, runID string, c agent.Call, res agent.Result) {
-	a.hooks.AfterToolCall(ctx, extension.AfterToolCallEvent{
+func (a extHooksAdapter) AfterToolCall(ctx context.Context, sessionID, runID string, c agent.Call, res agent.Result) string {
+	return a.hooks.AfterToolCall(ctx, extension.AfterToolCallEvent{
 		SessionID: sessionID,
 		RunID:     runID,
 		Tool:      c.Name,
@@ -309,47 +511,125 @@ func (a extHooksAdapter) OnRunFinish(ctx context.Context, sessionID, runID, stat
 	})
 }
 
+func (a extHooksAdapter) Stop(ctx context.Context, sessionID, runID string, turns int, replyText string) string {
+	return a.hooks.Stop(ctx, extension.StopEvent{
+		SessionID: sessionID,
+		RunID:     runID,
+		Turns:     turns,
+		ReplyText: replyText,
+	})
+}
+
+func (a extHooksAdapter) UserPromptSubmit(ctx context.Context, sessionID, runID, prompt string) {
+	a.hooks.UserPromptSubmit(ctx, extension.UserPromptEvent{
+		SessionID: sessionID,
+		RunID:     runID,
+		Prompt:    prompt,
+	})
+}
+
+func (a extHooksAdapter) SessionStart(ctx context.Context, sessionID, runID string) {
+	a.hooks.SessionStart(ctx, extension.SessionStartEvent{
+		SessionID: sessionID,
+		RunID:     runID,
+	})
+}
+
 func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (app.Environment, error) {
 	ws, err := workspace.Open(dir)
 	if err != nil {
 		return app.Environment{}, err
+	}
+	if opts.SpillDir != "" {
+		_ = ws.SetSpillDir(opts.SpillDir)
+	}
+	if len(opts.ExtraReadDirs) > 0 {
+		ws.SetExtraReadDirs(opts.ExtraReadDirs)
+	}
+	if len(opts.PreReadPaths) > 0 {
+		ws.MarkRead(opts.PreReadPaths...)
 	}
 	mode := opts.Mode
 	if mode == "" {
 		mode = workspace.ModeWorkspaceWrite
 	}
 	cmdOpts := workspace.CommandOptions{
-		Sandbox:      mode,
-		AllowNetwork: opts.AllowNetwork,
+		Sandbox:       mode,
+		AllowNetwork:  opts.AllowNetwork,
+		HomeDir:       f.HomeDir,
+		WritablePaths: opts.WritablePaths,
+		SpillDir:      opts.SpillDir,
 	}
 	terms := workspace.NewTerminalManager(dir, cmdOpts)
-	all := Core(ws, cmdOpts, terms)
-	instructions, skillTool, closeSkills := skill.Load(ws.Root(), f.SkillsDir)
-	if skillTool != nil {
-		all = append(all, skillTool)
+	tracker := workspace.NewSubdirTracker(dir, f.HomeDir)
+	all := coreWithTracker(ws, cmdOpts, terms, tracker, opts.RequireReadBefore)
+
+	// Web tools (web_fetch out-of-the-box with SSRF protection; web_search hidden unless configured).
+	if ft := web.NewFetchTool(opts.WebFetch); ft != nil {
+		all = append(all, ft)
 	}
-	projMCP, err := mcpclient.LoadProjectConfig(dir)
-	if err != nil {
-		terms.CloseAll()
-		closeSkills()
-		_ = ws.Close()
-		return app.Environment{}, err
+	if st := web.NewSearchTool(opts.WebSearch); st != nil {
+		all = append(all, st)
+	}
+
+	// Persistent transparent Markdown memory.
+	memIndex := ""
+	if opts.MemoryEnabled {
+		memStore := memory.NewStore(f.HomeDir, dir, opts.RunID)
+		memIndex = memStore.BuildIndex(opts.MemoryMaxIndexBytes)
+		all = append(all, memStore.Tool())
+	}
+
+	// Cross-ecosystem skills + procedural skill_manage (default RequireApproval).
+	skillsDir := f.SkillsDir
+	if skillsDir == "" && f.HomeDir != "" {
+		skillsDir = filepath.Join(f.HomeDir, "skills")
+	}
+	skillBundle := skill.LoadWithOptions(skill.LoadOptions{
+		WorkspaceDir:      dir,
+		GlobalSkillsDir:   skillsDir,
+		IncludeUserCompat: opts.IncludeUserSkills,
+	})
+	if skillBundle.Tool != nil {
+		all = append(all, skillBundle.Tool)
+	}
+	if skillsDir != "" || dir != "" {
+		all = append(all, skill.NewManageTool(dir, skillsDir))
+	}
+
+	// Project MCP servers load ONLY when workspace is explicitly trusted!
+	var projMCP []mcpclient.Server
+	if opts.TrustProject {
+		projMCP, err = mcpclient.LoadProjectConfig(dir)
+		if err != nil {
+			terms.CloseAll()
+			skillBundle.Cleanup()
+			_ = ws.Close()
+			return app.Environment{}, err
+		}
 	}
 	mergedMCP := mcpclient.Merge(toClientServers(app.EffectiveMCPServers(opts.MCP, opts.MCPServers)), projMCP)
-	external, closeMCP, err := mcpclient.ConnectAll(ctx, dir, workspace.Environment(), mergedMCP)
+	var (
+		external    []agent.Tool
+		mcpWarnings []string
+		closeMCP    func()
+	)
+	if f.MCPPool != nil {
+		external, mcpWarnings, closeMCP = f.MCPPool.AcquireAll(ctx, dir, workspace.Environment(), mergedMCP)
+	} else {
+		external, mcpWarnings, closeMCP = mcpclient.ConnectAllBestEffort(ctx, dir, workspace.Environment(), mergedMCP)
+	}
 	cleanup := func() {
 		terms.CloseAll()
 		if closeMCP != nil {
 			closeMCP()
 		}
-		closeSkills()
+		skillBundle.Cleanup()
 		_ = ws.Close()
 	}
-	if err != nil {
-		cleanup()
-		return app.Environment{}, err
-	}
-	extBundle, err := extension.Load(dir, f.HomeDir, workspace.Environment())
+
+	// Project extensions load ONLY when workspace is explicitly trusted!
+	extBundle, err := extension.LoadWithOptions(dir, f.HomeDir, workspace.Environment(), opts.TrustProject)
 	if err != nil {
 		cleanup()
 		return app.Environment{}, err
@@ -358,6 +638,22 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 	if extBundle != nil && extBundle.Hooks.HasAny() {
 		hooks = extHooksAdapter{hooks: extBundle.Hooks}
 	}
+
+	// Deferred MCP Tool Search when external tool count exceeds threshold.
+	var setRef *agent.Toolset
+	deferredCount := 0
+	if len(external) > deferredMCPThreshold {
+		wrapped := make([]agent.Tool, len(external))
+		for i, t := range external {
+			sp := t.Spec()
+			sp.Deferred = true
+			wrapped[i] = deferredTool{inner: t, spec: sp}
+		}
+		external = wrapped
+		deferredCount = len(external)
+		all = append(all, newSearchToolsTool(&setRef))
+	}
+
 	candidates := make([]agent.Tool, 0, len(all)+len(external)+len(extBundle.Tools))
 	candidates = append(candidates, all...)
 	candidates = append(candidates, external...)
@@ -382,15 +678,31 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 		cleanup()
 		return app.Environment{}, err
 	}
-	parts := []string{"Workspace: " + dir}
-	if mode == workspace.ModeReadOnly {
-		parts = append(parts, "Execution mode: read-only (Plan Mode). Inspect the codebase and propose a clear plan. Do not attempt to edit files; write tools are blocked in this mode.")
+	setRef = set
+
+	parts := []string{
+		BuildSystemInstructions(ctx, PromptContext{
+			Workspace:        dir,
+			Mode:             mode,
+			AllowNetwork:     opts.AllowNetwork,
+			Protocol:         opts.Protocol,
+			ModelName:        opts.ModelName,
+			Profiles:         opts.Profiles,
+			TrustProject:     opts.TrustProject,
+			HasProjectConfig: opts.HasProjectConfig,
+			IgnoredUntrusted: opts.IgnoredUntrusted,
+			MCPWarnings:      mcpWarnings,
+			DeferredMCPCount: deferredCount,
+		}),
 	}
 	if projectInstructions := workspace.DiscoverInstructions(dir, f.HomeDir); projectInstructions != "" {
 		parts = append(parts, projectInstructions)
 	}
-	if instructions != "" {
-		parts = append(parts, instructions)
+	if memIndex != "" {
+		parts = append(parts, memIndex)
+	}
+	if skillBundle.Instructions != "" {
+		parts = append(parts, skillBundle.Instructions)
 	}
 	return app.Environment{
 		Tools:        set,
@@ -440,16 +752,23 @@ func (f Factory) ListMCPServers(dir string, global []app.MCPServer) ([]app.MCPSe
 	return fromClientServers(mcpclient.Merge(toClientServers(global), proj)), nil
 }
 
-func (f Factory) MCPHealth(ctx context.Context, dir string, global []app.MCPServer) ([]app.MCPServerStatus, error) {
+func (f Factory) MCPHealth(ctx context.Context, dir string, global []app.MCPServer, trustProject bool) ([]app.MCPServerStatus, error) {
 	proj, err := mcpclient.LoadProjectConfig(dir)
 	if err != nil {
 		return nil, err
 	}
-	merged := mcpclient.Merge(toClientServers(global), proj)
-	raw := mcpclient.HealthCheck(ctx, dir, workspace.Environment(), merged)
-	out := make([]app.MCPServerStatus, len(raw))
-	for i, s := range raw {
-		out[i] = app.MCPServerStatus{
+	toCheck := toClientServers(global)
+	blocked := proj
+	if trustProject {
+		toCheck = mcpclient.Merge(toCheck, proj)
+		blocked = nil
+	}
+	raw := mcpclient.HealthCheck(ctx, dir, workspace.Environment(), toCheck)
+	out := make([]app.MCPServerStatus, 0, len(raw)+len(blocked))
+	seen := make(map[string]bool, len(raw))
+	for _, s := range raw {
+		seen[s.Name] = true
+		out = append(out, app.MCPServerStatus{
 			Name:      s.Name,
 			Transport: s.Transport,
 			Source:    s.Source,
@@ -458,7 +777,32 @@ func (f Factory) MCPHealth(ctx context.Context, dir string, global []app.MCPServ
 			Tools:     s.Tools,
 			Error:     s.Error,
 			LatencyMs: s.LatencyMs,
+		})
+	}
+	for _, p := range blocked {
+		if seen[p.Name] {
+			continue
 		}
+		transport := p.Transport
+		if transport == "" {
+			if p.URL != "" {
+				transport = "http"
+			} else {
+				transport = "stdio"
+			}
+		}
+		src := p.Source
+		if src == "" {
+			src = "project"
+		}
+		out = append(out, app.MCPServerStatus{
+			Name:      p.Name,
+			Transport: transport,
+			Source:    src,
+			Enabled:   false,
+			Healthy:   false,
+			Error:     "untrusted workspace (run /trust or pass --trust to enable project MCP servers)",
+		})
 	}
 	return out, nil
 }
@@ -486,4 +830,62 @@ func (f Factory) ListExtensions(dir string) ([]app.ExtensionInfo, error) {
 		})
 	}
 	return out, nil
+}
+
+func (f Factory) ListSkills(dir string) ([]app.SkillInfo, error) {
+	b := skill.LoadWithOptions(skill.LoadOptions{
+		WorkspaceDir:      dir,
+		GlobalSkillsDir:   f.SkillsDir,
+		IncludeUserCompat: f.HomeDir != "",
+	})
+	defer b.Cleanup()
+	out := make([]app.SkillInfo, 0, len(b.Entries))
+	for _, e := range b.Entries {
+		out = append(out, app.SkillInfo{
+			Name:                   e.Meta.Name,
+			Description:            e.Meta.Description,
+			Source:                 e.Source,
+			Context:                e.Meta.Context,
+			Model:                  e.Meta.Model,
+			ArgumentHint:           e.Meta.ArgumentHint,
+			UserInvocable:          e.Meta.IsUserInvocable(),
+			DisableModelInvocation: e.Meta.DisableModelInvocation,
+		})
+	}
+	return out, nil
+}
+
+func (f Factory) ExpandSkill(dir, name, args string) (app.ExpandedSkill, error) {
+	b := skill.LoadWithOptions(skill.LoadOptions{
+		WorkspaceDir:      dir,
+		GlobalSkillsDir:   f.SkillsDir,
+		IncludeUserCompat: f.HomeDir != "",
+	})
+	defer b.Cleanup()
+	for _, e := range b.Entries {
+		if e.Meta.Name != name {
+			continue
+		}
+		if !e.Meta.IsUserInvocable() {
+			return app.ExpandedSkill{}, app.InputError("skill " + name + " is not user-invocable")
+		}
+		prompt, err := skill.ExpandInvocation(e, args)
+		if err != nil {
+			return app.ExpandedSkill{}, err
+		}
+		if strings.EqualFold(strings.TrimSpace(e.Meta.Context), "fork") {
+			modelHint := ""
+			if strings.TrimSpace(e.Meta.Model) != "" {
+				modelHint = fmt.Sprintf(" with profileId=%q", e.Meta.Model)
+			}
+			prompt = fmt.Sprintf("Execute this skill in an isolated subagent using run_subagent (role=\"task\"%s) and summarize the result:\n\n%s", modelHint, prompt)
+		}
+		return app.ExpandedSkill{
+			Name:    e.Meta.Name,
+			Prompt:  prompt,
+			Context: e.Meta.Context,
+			Model:   e.Meta.Model,
+		}, nil
+	}
+	return app.ExpandedSkill{}, app.ErrNotFound
 }

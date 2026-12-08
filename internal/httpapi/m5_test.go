@@ -193,6 +193,9 @@ func TestM5UnifiedLocalStdioHTTPMCPAndExtensionWithPolicyAndHooks(t *testing.T) 
 	_, api, stop := startBackend(t, filepath.Join(t.TempDir(), "state.sqlite"), nil)
 	defer stop()
 
+	// Explicitly trust workspace so project .cobo/mcp.json and .cobo/extensions are permitted.
+	call(t, api.URL, "PUT", "/workspaces/trust", map[string]any{"workspace": ws, "trusted": true}, nil)
+
 	// Configure global stdio MCP server via PUT /v1/mcp/servers.
 	call(t, api.URL, "PUT", "/mcp/servers", map[string]any{
 		"servers": []app.MCPServer{{

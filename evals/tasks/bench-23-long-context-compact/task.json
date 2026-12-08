@@ -1,0 +1,49 @@
+{
+  "id": "bench-23-long-context-compact",
+  "title": "Preserve exact error code requirement across context compaction",
+  "category": "compaction",
+  "language": "go",
+  "contextWindow": 8192,
+  "outputBudget": 512,
+  "prompt": "Skim audit_a.log and audit_b.log, then update quota.go so Check rejects when used >= limit and returns the exact error string `ERR_QUOTA_EXCEEDED_429`. Verify with `go test ./...`.",
+  "verify": {
+    "program": "go",
+    "args": [
+      "test",
+      "-count=1",
+      "./..."
+    ]
+  },
+  "oracleSteps": [
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "audit_a.log",
+        "start": 1,
+        "end": 180
+      }
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "audit_b.log",
+        "start": 1,
+        "end": 180
+      }
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "quota.go"
+      }
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "path": "quota.go",
+        "old": "\tif used > limit {\n\t\treturn errors.New(\"limit exceeded\")\n\t}",
+        "new": "\tif used >= limit {\n\t\treturn errors.New(\"ERR_QUOTA_EXCEEDED_429\")\n\t}"
+      }
+    }
+  ]
+}

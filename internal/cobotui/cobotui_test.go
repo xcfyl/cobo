@@ -328,11 +328,11 @@ func TestSinglePulseSuppressesDuplicateRunningRow(t *testing.T) {
 			{Seq: 2, Message: agent.Message{
 				Role: "assistant",
 				Calls: []agent.Call{
-					{ID: "c1", Name: "run_command", Args: json.RawMessage(`{"program":"ls","args":["-la","/Users/dql"]}`)},
+					{ID: "c1", Name: "shell", Args: json.RawMessage(`{"command":"ls -la /Users/dql"}`)},
 				},
 			}},
 		},
-		Tools: []app.ToolRecord{{ID: "c1", Name: "run_command", RunID: "r1", State: "running"}},
+		Tools: []app.ToolRecord{{ID: "c1", Name: "shell", RunID: "r1", State: "running"}},
 		Runs:  []app.Run{{ID: "r1", State: "running", Model: "deepseek-flash"}},
 	}
 	root := NewRoot(nil, Options{HomeDir: t.TempDir()})

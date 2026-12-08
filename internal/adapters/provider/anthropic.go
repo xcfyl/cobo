@@ -57,7 +57,31 @@ func (m *model) anthropic(ctx context.Context, system string, history []agent.Me
 		var blocks []map[string]any
 		if role == "tool" {
 			role = "user"
-			blocks = append(blocks, map[string]any{"type": "tool_result", "tool_use_id": msg.CallID, "content": msg.Text, "is_error": msg.Failed})
+			var toolContent any = msg.Text
+			if len(msg.Attachments) > 0 {
+				parts := make([]map[string]any, 0, len(msg.Attachments)+1)
+				if msg.Text != "" {
+					parts = append(parts, map[string]any{"type": "text", "text": msg.Text})
+				}
+				hasImage := false
+				for _, att := range msg.Attachments {
+					if att.Kind == "image" && att.MimeType != "" && att.Data != "" {
+						hasImage = true
+						parts = append(parts, map[string]any{
+							"type": "image",
+							"source": map[string]any{
+								"type":       "base64",
+								"media_type": att.MimeType,
+								"data":       att.Data,
+							},
+						})
+					}
+				}
+				if hasImage {
+					toolContent = parts
+				}
+			}
+			blocks = append(blocks, map[string]any{"type": "tool_result", "tool_use_id": msg.CallID, "content": toolContent, "is_error": msg.Failed})
 		} else {
 			if msg.Reasoning != "" && msg.ReasoningSignature != "" {
 				blocks = append(blocks, map[string]any{"type": "thinking", "thinking": msg.Reasoning, "signature": msg.ReasoningSignature})
@@ -111,10 +135,52 @@ func (m *model) anthropic(ctx context.Context, system string, history []agent.Me
 	if system != "" {
 		req["system"] = []map[string]any{{"type": "text", "text": system, "cache_control": ephemeral}}
 	}
-	switch m.officialHost() {
-	case "api.minimax.cn", "api.minimax.io", "api.minimaxi.com":
-		if m.p.Model == "MiniMax-M3" {
-			req["thinking"] = map[string]string{"type": "disabled"}
+	effort := strings.ToLower(strings.TrimSpace(m.p.ReasoningEffort))
+	switch effort {
+	case "off":
+		req["thinking"] = map[string]string{"type": "disabled"}
+	case "low", "medium", "high", "max":
+		budget := m.p.ThinkingBudget
+		if budget <= 0 {
+			switch effort {
+			case "low":
+				budget = 2048
+			case "medium":
+				budget = 8192
+			case "high":
+				budget = 16384
+			case "max":
+				budget = 32768
+			}
+		}
+		if m.p.Output > 1024 {
+			if budget >= m.p.Output {
+				budget = m.p.Output - 1
+			}
+			if budget < 1024 {
+				budget = 1024
+			}
+			req["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget}
+		}
+	default:
+		if m.p.ThinkingBudget > 0 {
+			if m.p.Output > 1024 {
+				budget := m.p.ThinkingBudget
+				if budget >= m.p.Output {
+					budget = m.p.Output - 1
+				}
+				if budget < 1024 {
+					budget = 1024
+				}
+				req["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget}
+			}
+		} else {
+			switch m.officialHost() {
+			case "api.minimax.cn", "api.minimax.io", "api.minimaxi.com":
+				if m.p.Model == "MiniMax-M3" {
+					req["thinking"] = map[string]string{"type": "disabled"}
+				}
+			}
 		}
 	}
 	var lastTool map[string]any
@@ -128,10 +194,15 @@ func (m *model) anthropic(ctx context.Context, system string, history []agent.Me
 		req["tools"] = tools
 	}
 	resp, err := m.request(ctx, http.MethodPost, "/messages", req)
-	var rejected *agent.ModelError
-	if errors.As(err, &rejected) && rejected.Status == http.StatusBadRequest {
+	strippedCache := false
+	for range 2 {
+		var rejected *agent.ModelError
+		if !errors.As(err, &rejected) || rejected.Status != http.StatusBadRequest {
+			break
+		}
 		detail := strings.ToLower(rejected.Detail)
-		if strings.Contains(detail, "cache_control") || (system != "" && strings.Contains(detail, "system")) {
+		changed := false
+		if !strippedCache && (strings.Contains(detail, "cache_control") || (system != "" && strings.Contains(detail, "system"))) {
 			if system != "" {
 				req["system"] = system
 			}
@@ -141,8 +212,16 @@ func (m *model) anthropic(ctx context.Context, system string, history []agent.Me
 			if cachedBlock != nil {
 				delete(cachedBlock, "cache_control")
 			}
-			resp, err = m.request(ctx, http.MethodPost, "/messages", req)
+			strippedCache = true
+			changed = true
+		} else if _, has := req["thinking"]; has && (strings.Contains(detail, "thinking") || strings.Contains(detail, "budget_tokens")) {
+			delete(req, "thinking")
+			changed = true
 		}
+		if !changed {
+			break
+		}
+		resp, err = m.request(ctx, http.MethodPost, "/messages", req)
 	}
 	if err != nil {
 		return agent.Reply{}, err

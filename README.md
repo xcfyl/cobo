@@ -1,8 +1,8 @@
 # Cobo
 
-Cobo 是一个本机运行的个人 Agent。Go 后台（`cobod`）持有会话、模型和任务状态，纯 Go 单二进制客户端（`cobo`）内建自研终端光学引擎 `pkg/tui/` 与无头 CLI（`exec`/`run`/`mcp`/`extensions`）。关闭终端后，只要后台进程还在，任务就能继续运行。
+Cobo 是一个本机运行的个人与软件工程 Agent。纯 Go 后台（`cobod`）持有会话、模型、耐久执行与 SQLite（`modernc.org/sqlite`，内置 FTS5）状态；纯 Go 单二进制客户端（`cobo`）内建自研终端光学引擎 `pkg/tui/` 与无头 CLI（`exec` / `run` / `config` / `mcp` / `extensions`）。关闭终端后，只要后台进程还在，任务就能继续运行。
 
-需要 macOS、Go 1.25 或更新版本，以及 Xcode Command Line Tools 提供的 C 编译器（SQLite 驱动需要 CGO）。运行 `cobo` 无需 Node.js（仅运行 `make demo` 脚本时需要 Node.js 22+）。
+需要 macOS 与 **Go 1.26+**。`make build` 使用 **`CGO_ENABLED=0`** 全纯 Go 编译，无需 Xcode Command Line Tools / C 编译器，也无需 Node.js（仅运行 `make demo` 脚本或 JS 扩展时需要 Node.js 22+；运行 `make test` 的 `-race` 检测器时由 Go 工具链启用 CGO）。
 
 ## 可复现演示
 
@@ -10,7 +10,7 @@ Cobo 是一个本机运行的个人 Agent。Go 后台（`cobod`）持有会话�
 make demo
 ```
 
-演示会创建临时 Git 仓库，使用本地模拟模型驱动真实的 Cobo 后台、文件编辑和测试。无须模型 API Key。
+演示会创建临时 Git 仓库，使用本地模拟模型驱动真实的 Cobo 后台、文件编辑和测试，无需模型 API Key。
 
 1. 保持演示终端运行。在第二个终端粘贴它打印的启动命令，然后在 TUI 输入「修复加法函数并运行测试」。
 2. 看到失败测试和重连提示后，关闭 TUI 所在的终端。打开新终端，重新运行同一条命令，按 **Esc**，再选中 `calculator-demo` 会话并按 **Enter**。
@@ -21,73 +21,75 @@ make demo
 
 ```sh
 make build
-./build/cobod
-```
-
-在项目目录打开另一个终端，运行下面的命令即可启动纯 Go 交互 TUI（也可用 `./build/cobo-tui --demo` 离线体验引擎与 6 套光学主题）：
-
-```sh
 ./build/cobo
 ```
 
-常用快捷键：`Ctrl+P` 命令面板、`Ctrl+T` 主题实时预览（按 `g` 切换透明玻璃）、`Ctrl+D` 双栏/统一 Git Diff、`Ctrl+B` 折叠右侧工作区栏、`Shift+Tab` 切换执行模式、`Ctrl+X` Leader 和弦（`s` 会话 / `a` 子 Agent / `l` 日志 / `e` 外部 `$EDITOR` / `k` 取消执行）、`?` 帮助与鼠标捕获开关。
+`cobo` 在找不到或连不上本机 `cobod` 时会自动拉起同目录（或 `PATH` 中）的 `cobod`（可用 `--no-autostart` 或 `config.json` 中 `"autoStartDaemon": false` 关闭）。也可以手动先运行 `./build/cobod`，或用 `./build/cobo-tui --demo` 离线体验引擎与 6 套光学主题。
 
-首次构建后，也可以在项目目录运行 `make install-cli`，把 `cobo` 加到 `~/.local/bin`。这个目录在 PATH 中时，进入任意仓库后运行 `cobo` 即可打开 TUI。用 `make uninstall-cli` 可以移除这个命令。
+常用快捷键：`Ctrl+P` 命令面板、`Ctrl+T` 主题实时预览（按 `g` 切换透明玻璃）、`Ctrl+D` 双栏/统一 Git Diff、`Ctrl+B` 打开会话概览（上下文 / 费用 / 任务清单 / 改动 / MCP）、`Shift+Tab` 切换执行模式、`Ctrl+X` Leader 和弦（`s` 会话 / `a` 子 Agent / `l` 日志 / `e` 外部 `$EDITOR` / `k` 取消执行）、`?` 帮助与鼠标捕获开关。
 
-没有配置提供商时，聊天界面会显示 **Setup Required**。输入 **`/setup`** 并选择 DeepSeek 或 MiniMax，只需粘贴 API Key，再按 **Enter** 保存。MiniMax 按 Key 的签发站点选择中国站或国际站。默认模型分别是 `deepseek-flash` 和 `MiniMax-M3`。DeepSeek 在历史可以回放思考内容时开启思考并显示过程；MiniMax 使用非思考模式，以便通过同一套会话历史连续调用工具。
+首次构建后，也可以运行 `make install-cli` 将 `cobo` 安装到 `~/.local/bin`（`make uninstall-cli` 卸载）。
 
-用 **`/model`** 可以切换、编辑或添加提供商。连接其他服务时，选择 **自定义提供商** 并填写协议、端点、模型 ID 和所需的 API Key。用 **Ctrl+T** 可以测试文本、流式输出与工具调用。第一个提供商会自动设为默认。如果发送时还没有选定模型，TUI 会提示配置并暂留这条消息，用 **↑** 可以取回。
-
-- **chat-completions** 支持 OpenAI 兼容接口。Base URL 要保留接口前缀，如本机 Ollama 的 `http://127.0.0.1:11434/v1`。选用支持工具调用的模型，本机免认证的端点可留空 API Key。
-- **anthropic** 支持 Anthropic Messages。可填写 `https://api.anthropic.com`，或采用同一协议的自定义端点。
-- 表单用 **Ctrl+L** 查询模型列表，**Ctrl+N** 逐个选取结果。也可以直接填写模型 ID。会话内用 **Ctrl+O** 切换下一次任务的模型。
-
-第一次成功提交消息时，新对话会保存为会话。输入 **/** 查看当前命令，使用 **↑↓** 选择、**Tab** 补全、**Enter** 执行或 **Esc** 收起菜单。
-
-Agent 正文以 Markdown 流式显示。模型思考时显示一行状态，收到的思考内容可按 **Ctrl+R** 定位，再按 **Enter** 展开。两段正文之间的连续工具调用合成一组，组内的思考按顺序保留。
-
-每个工具组默认占一行，显示正在执行或最近执行的调用，以及完成数和异常状态。点击工具组，或用 **Ctrl+L**、**/logs** 聚焦后按 **Enter** 展开列表。使用 **↑↓** 或鼠标选择单条记录，再展开查看实时 **stdout**、**stderr**、耗时和可取得的退出码。展开工具组后，新的调用会继续加入列表。每条命令每个输出流最多保留 64 KiB，超过时会标记已截断。
-
-点击输入框上方的 **子 Agent** 状态行，或输入 **/agents**，可以查看本会话委派的任务。工具组默认折叠，展开后可以查看调用结果和实时命令输出。可在详情页直接发送消息，运行中的子 Agent 会在当前操作结束后读取，**Ctrl+G** 会跳过这一轮尚未开始的工具调用。给已结束的子 Agent 发消息会保留原记录并开始新一轮。旧版任务可回看已保存的报告。按 **Esc** 返回列表，再按一次回到主会话。
-
-**PgUp/PgDn** 用于翻页，**End** 回到最新消息。**Ctrl+D** 查看 Git diff，**Ctrl+X** 取消任务。退出 TUI 后，再打开并按 **Esc** 选择原会话即可接回记录和后续输出。任务中断后，工具记录会标明没有确认结果的调用。
-
-## 常驻后台
-
-先退出以前台方式运行的后台，再执行：
+### 无头 CLI
 
 ```sh
-make install-agent
+cobo exec --workspace . --auto-approve --trust "修复测试并总结改动"
+cobo exec --output-schema ./schema.json --max-budget-usd 0.50 --image ./bug.png --json "分析截图并输出 JSON"
+cobo run --session last "继续补充边界测试"
 ```
 
-这会将后台安装为当前 macOS 登录用户的 LaunchAgent。用 `make uninstall-agent` 卸载，SQLite 数据与模型配置会保留。用 `COBO_HOME` 可以为后台和 TUI 指定同一个备用数据目录。默认目录为 `~/Library/Application Support/Cobo`。
+在 `--auto-approve` 无头模式下遇到 `ask_user` 澄清提问时，CLI 不会盲目批准，而是返回非交互提示让 Agent 基于合理假设继续执行并显式说明假设。
 
-重新构建后，等运行中的任务结束，再执行 `launchctl kill SIGTERM gui/$(id -u)/local.cobo.agent`。LaunchAgent 会重新启动 `cobod` 并加载新构建。
+## 统一配置系统（`~/.cobo/`）
 
-服务只监听本机随机端口，连接信息存放在当前用户私有目录。API Key 保存在数据目录的 `credentials.json`，文件权限为 0600。文件工具限制在会话工作区，运行命令与 stdio MCP 服务则具有当前用户的系统权限。请按信任范围选择工作区和 MCP 程序。
+全局目录默认为 **`~/.cobo/`**（可通过 `--home` 或环境变量 `$COBO_HOME` 覆盖）。配置采用 **`config.json`**（支持 JSONC `//`、`/* */` 注释与尾逗号），分层优先级从低到高为：
 
-### 凭据存储
+`默认值 < ~/.cobo/config.json < <repo>/.cobo/config.json < <repo>/.cobo/config.local.json < COBO_* 环境变量 < CLI 参数`
 
-Provider API Key 存在 `COBO_HOME` 下的 `credentials.json`，写入时使用临时文件加原子替换，文件权限固定为 0600，数据目录本身要求 0700。后台会在进程内缓存已读取的密钥，每次启动最多读取一次。
+使用 `cobo config` 可离线管理配置：
 
-这意味着任何以当前用户身份运行的程序都能读取这个文件。请依赖 FileVault 做静态加密，并注意备份或同步这个目录，不要把它提交到仓库。
+```sh
+cobo config path
+cobo config list
+cobo config get mode
+cobo config set reasoningEffort high
+cobo config set web.search.provider tavily --global
+cobo config validate
+cobo config edit
+```
 
-之前版本使用 macOS 钥匙串保存密钥，升级后这些条目不会再被读取。请在 **`/model`** 中编辑提供商，重新粘贴一次 API Key；旧的钥匙串条目可以留在原处或手动删除。
+- **工作区信任隔离**：未信任仓库的 `.cobo/mcp.json`、`.mcp.json`、`.cobo/extensions/` 以及 `.cobo/config.json` 中的危险字段（`mode`、`policy.allow`、`policy.allowNetwork`、`sandbox.writablePaths`、`mcpServers`、`web` 等）会自动被忽略。通过 TUI **`/trust`** 或 CLI **`--trust`** 信任后启用；任一受保护项目文件变更（SHA-256 哈希变化）时自动失效。
+- **OS 沙箱加固**：macOS Seatbelt 在 `workspace-write` 模式下阻止读取 `~/.cobo/`（及受管 worktree 内的 `credentials.json` / `state.sqlite*`）、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.config/gh`、`~/.netrc`，并禁止写入工作区 `.git/` 与 `.cobo/`。
 
-## Skill 与 MCP
+## 模型配置与核心能力
 
-- 在工作区的 `.cobo/skills/技能名/SKILL.md` 或数据目录的 `skills/技能名/SKILL.md` 添加 Agent Skills。YAML 元数据至少包括 `name` 和 `description`，并让名称与目录名一致。Agent 先看到索引，按需读取指令和引用文件。
-- 首页按 **m** 设置一个 stdio MCP 服务，填写名称、可执行文件和参数 JSON 数组。建议填写可执行文件的绝对路径。将命令字段清空可以禁用服务。MCP 服务在执行任务时连接，工具与本地工具走同一调用链。
-- 接近上下文预算时，后台会自动压缩早期对话。完整历史继续显示在会话里，压缩位置会插入一条提示。
+- **三协议支持**：`chat-completions`（OpenAI 兼容 / DeepSeek / MiniMax / Ollama）、`responses`（OpenAI Responses）与 `anthropic`（Anthropic Messages）。支持空闲流超时保护、Session Prompt Cache Key、多模态图片工具返回、推理深度（`/think off|low|medium|high|max`）及按模型估算费用与缓存节省。
+- **内置工具**：`shell`（完整管道/重定向/子目录 `cwd`/头尾保留截断与 `@spill/<callId>.log` 完整日志溢写）、`read_file`（行范围/`tail`/图片/溢写日志）、`edit_file`（三层精确/空白/缩进唯一匹配与统一 diff）、`apply_patch`（JSON `files[]`、重命名与 Codex 统一补丁格式）、`glob`、`search`（ripgrep + 内置兜底）、`list_files`、持久 PTY 终端、`git_diff`、`web_fetch`（SSRF 防护）、`web_search`（在 `config.json` 配置 `web.search` 后自动启用，支持 `tavily`/`brave`/`exa`/`firecrawl`/`searxng`）、`memory`（跨会话 `MEMORY.md` 索引）、`todo`、`ask_user`、`session_search`（SQLite FTS5 BM25 + 中文子串检索）、`read_skill`、`skill_manage`（默认受 `requireApproval` 保护）、`run_subagent`（并发只读 `explore`/`review`、`isolation="worktree"`、`background=true`、自定义 `.cobo/agents/*.md` 与 `.claude/agents/*.md` 角色）、`send_subagent_message`、`wait_subagent`，以及超过 20 个 MCP 工具时自动启用的 `search_tools` 延迟加载。
+- **常用斜杠命令**：`/setup`、`/model`、`/mode`、`/policy`、`/think`、`/compact [保留重点]`、`/init`、`/config`、`/trust`、`/undo`、`/fork`、`/steer`、`/attach`、`/worktree`、`/agents`、`/logs`、`/diff`、`/mcp`、`/extensions`、`/skill:<name> [参数]`、`/theme`、`/info`、`/help`。
+
+## 项目指令、Skill、MCP 与扩展
+
+- **项目指令**：自动发现并预算化注入 `AGENTS.override.md`、`AGENTS.md`、`CLAUDE.md`、`CLAUDE.local.md`（含全局 `~/.cobo/`、`~/.agents/`、`~/.claude/`、`~/.codex/`）、`@relative/path` 导入展开、`rules/*.md` 路径条件规则以及子目录懒加载规则。
+- **跨生态 Skill**：同时扫描项目与全局 `.cobo/skills/`、`.agents/skills/`、`.claude/skills/`、`.codex/skills/`（支持 symlink 与 Agent Skills 完整 YAML frontmatter：`allowed-tools`、`disable-model-invocation`、`user-invocable`、`argument-hint`、`context: fork`、`model`）。在 TUI 中可直接输入 `/skill:<名称> [参数]` 展开 `$ARGUMENTS`。
+- **MCP 与扩展**：支持全局 `config.json` 与项目 `.cobo/mcp.json` / `.mcp.json`（daemon 级连接池复用与容错降级）；扩展钩子（`beforeToolCall` 默认 fail-closed 并支持 `updatedArgs` 改写、`afterToolCall` 支持 `additionalContext` 注入、`stop` 最多拦截 2 次、`userPromptSubmit`、`sessionStart`）同样在受信任工作区生效，且主 Agent 与 Subagent 共享策略、钩子与 `/undo` 快照。
+
+## 常驻后台与凭据存储
+
+```sh
+make install-agent    # 安装为当前 macOS 用户的 LaunchAgent（默认数据目录 ~/.cobo）
+make uninstall-agent  # 卸载 LaunchAgent（保留数据与配置）
+```
+
+重新构建后，等待运行中的任务结束，再执行 `launchctl kill SIGTERM gui/$(id -u)/local.cobo.agent` 以加载新版本。Provider API Key 存储在 `~/.cobo/credentials.json`（原子写入，权限 `0600`，目录权限 `0700`）。
 
 ## 开发与验证
 
 ```sh
-make test
+make build         # CGO_ENABLED=0 编译 cobod / cobo / cobo-eval / cobo-tui
+make test          # go test -race ./...
+make eval-offline  # 8 项离线可靠性评测
+make eval-bench    # 24 项基准编码与压缩评测
+make proto-check   # 校验 protocol/openapi.json 与 Go 协议定义一致
 ```
 
-前端按 `package-lock.json` 安装。后端集成测试以本地模拟 Provider 测试 HTTP/SSE、编码任务、历史恢复和跨协议续聊。真实云模型的验证可以用 TUI 设置页执行。
-
-[CI 工作流](.github/workflows/ci.yml) 在 macOS 上执行 `make build` 和 `make test`，覆盖推送到 `main` 和拉取请求。构建和测试可以在没有模型 API Key 的环境里运行。
-
-分层、开发阶段与首版验收见 [实现计划](IMPLEMENTATION_PLAN.md)，后续演进里程碑见 [路线图](ROADMAP.md)。
+[CI 工作流](.github/workflows/ci.yml) 在 macOS 上执行 `make build` 和 `make test`，所有测试均使用本地模拟 Provider，无需真实 API Key。分层与演进记录见 [实现计划](IMPLEMENTATION_PLAN.md) 与 [路线图](ROADMAP.md)。

@@ -952,8 +952,20 @@ func drawNarrativeWithDiffTint(b *buffer.Buffer, x, y, maxW int, summary string,
 
 func toolVerbTag(name string) string {
 	switch name {
-	case "run_command", "start_terminal":
+	case "shell", "start_terminal":
 		return "exec"
+	case "glob", "web_search", "session_search", "search_tools":
+		return "find"
+	case "web_fetch":
+		return "fetch"
+	case "todo":
+		return "plan"
+	case "ask_user":
+		return "ask"
+	case "memory":
+		return "mem"
+	case "skill_manage":
+		return "skill"
 	case "read_file":
 		return "read"
 	case "edit_file", "apply_patch":

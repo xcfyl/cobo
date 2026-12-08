@@ -111,3 +111,185 @@ func TestStaleReadDetectionForEditAndApplyPatch(t *testing.T) {
 		t.Fatalf("ApplyPatch after reread failed: %v", err)
 	}
 }
+
+func TestApplyPatchRenameOverwriteThreeTierAndRequireRead(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "src.go"), []byte("package p\n\nfunc F() {\n\t\tx := 1  \n\t\treturn\n}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "taken.go"), []byte("package p\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "rep.txt"), []byte("before\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	ws, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+
+	// requireRead rejects editing an unread file.
+	if _, err := ws.ApplyPatchWithOptions(context.Background(), []FilePatch{
+		{Path: "src.go", Hunks: []PatchHunk{{Old: "x := 1", New: "x := 2"}}},
+	}, true); err == nil || !strings.Contains(err.Error(), "read before edit") {
+		t.Fatalf("expected read-before-edit error, got %v", err)
+	}
+
+	// Rename to existing file fails preflight without modifying anything.
+	if _, err := ws.ApplyPatch(context.Background(), []FilePatch{
+		{Path: "src.go", RenameTo: "taken.go"},
+	}); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("expected rename destination exists error, got %v", err)
+	}
+
+	// Overwrite works without prior read (both existing and missing with nested dir).
+	out, err := ws.ApplyPatchWithOptions(context.Background(), []FilePatch{
+		{Path: "rep.txt", Overwrite: true, Content: "after\n"},
+		{Path: "fresh/dir/file.txt", Overwrite: true, Content: "created\n"},
+	}, true)
+	if err != nil || !strings.Contains(out, "- overwritten rep.txt") || !strings.Contains(out, "+after") {
+		t.Fatalf("overwrite patch = %q, %v", out, err)
+	}
+
+	// Read src.go, then apply Tier-3 indentation-agnostic hunk + RenameTo across subdirs.
+	if _, err := ws.ReadFile("src.go", 1, 50, 0); err != nil {
+		t.Fatal(err)
+	}
+	out, err = ws.ApplyPatchWithOptions(context.Background(), []FilePatch{
+		{
+			Path:     "src.go",
+			RenameTo: "moved/dst.go",
+			Hunks: []PatchHunk{{
+				Old: "x := 1\nreturn",
+				New: "x := 99\nreturn",
+			}},
+		},
+	}, true)
+	if err != nil {
+		t.Fatalf("edit+rename failed: %v", err)
+	}
+	if !strings.Contains(out, "- renamed src.go -> moved/dst.go (1 hunk(s))") || !strings.Contains(out, "+		x := 99") {
+		t.Fatalf("unexpected rename summary/diff:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "src.go")); !os.IsNotExist(err) {
+		t.Fatalf("old path src.go still exists: %v", err)
+	}
+	rawDst, err := os.ReadFile(filepath.Join(dir, "moved", "dst.go"))
+	if err != nil || string(rawDst) != "package p\n\nfunc F() {\n\t\tx := 99\n\t\treturn\n}\n" {
+		t.Fatalf("moved/dst.go = %q, %v", rawDst, err)
+	}
+	// Stamp moved to new path, so a follow-up requireRead edit succeeds immediately.
+	if _, err := ws.ApplyPatchWithOptions(context.Background(), []FilePatch{
+		{Path: "moved/dst.go", Hunks: []PatchHunk{{Old: "x := 99", New: "x := 100"}}},
+	}, true); err != nil {
+		t.Fatalf("follow-up edit after rename failed: %v", err)
+	}
+}
+
+func TestParseUnifiedPatchAndApply(t *testing.T) {
+	raw := `*** Begin Patch
+*** Add File: added/hello.txt
++hello
++world
+*** Update File: main.go
+@@ func greet
+ package main
+ 
+ func greet() string {
+-	return "old"
++	return "new"
+ }
+@@ second hunk
+ const A = 1
+-const B = 2
++const B = 20
+*** Update File: legacy.txt
+*** Move to: modern/renamed.txt
+@@
+ line1
+-line2
++line2-updated
+*** Delete File: remove.txt
+*** Add File: noeol.txt
++no newline
+*** End of File
+*** End Patch`
+
+	patches, err := ParseUnifiedPatch(raw)
+	if err != nil {
+		t.Fatalf("ParseUnifiedPatch failed: %v", err)
+	}
+	if len(patches) != 5 {
+		t.Fatalf("expected 5 file patches, got %d: %+v", len(patches), patches)
+	}
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n\nfunc greet() string {\n\treturn \"old\"\n}\n\nconst A = 1\nconst B = 2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "legacy.txt"), []byte("line1\nline2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "remove.txt"), []byte("bye\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	ws, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+
+	out, err := ws.ApplyPatch(context.Background(), patches)
+	if err != nil {
+		t.Fatalf("ApplyPatch(parsed) failed: %v", err)
+	}
+	if !strings.Contains(out, "5 file(s)") {
+		t.Fatalf("unexpected summary:\n%s", out)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "added", "hello.txt")); string(got) != "hello\nworld\n" {
+		t.Fatalf("added/hello.txt = %q", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "noeol.txt")); string(got) != "no newline" {
+		t.Fatalf("noeol.txt = %q", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "main.go")); !strings.Contains(string(got), `return "new"`) || !strings.Contains(string(got), "const B = 20") {
+		t.Fatalf("main.go = %q", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "modern", "renamed.txt")); string(got) != "line1\nline2-updated\n" {
+		t.Fatalf("modern/renamed.txt = %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "remove.txt")); !os.IsNotExist(err) {
+		t.Fatalf("remove.txt should be deleted")
+	}
+
+	// Pure deletion hunk removes trailing newline cleanly.
+	delRaw := "*** Begin Patch\n*** Update File: modern/renamed.txt\n@@\n-line1\n*** End Patch\n"
+	delPatches, err := ParseUnifiedPatch(delRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ws.ApplyPatch(context.Background(), delPatches); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "modern", "renamed.txt")); string(got) != "line2-updated\n" {
+		t.Fatalf("after pure deletion hunk = %q", got)
+	}
+
+	// Malformed inputs fail cleanly.
+	for name, bad := range map[string]string{
+		"missing_begin": "*** End Patch",
+		"missing_end":   "*** Begin Patch\n*** Delete File: a.txt",
+		"empty":         "*** Begin Patch\n*** End Patch",
+		"bad_directive": "*** Begin Patch\n*** Explode File: a.txt\n*** End Patch",
+		"bad_add_line":  "*** Begin Patch\n*** Add File: a.txt\nno-plus\n*** End Patch",
+		"pure_add_hunk": "*** Begin Patch\n*** Update File: a.txt\n@@\n+only added\n*** End Patch",
+		"delete_body":   "*** Begin Patch\n*** Delete File: a.txt\n-stray\n*** End Patch",
+	} {
+		if _, err := ParseUnifiedPatch(bad); err == nil {
+			t.Fatalf("expected error for malformed patch %s", name)
+		}
+	}
+}

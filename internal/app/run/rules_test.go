@@ -8,41 +8,73 @@ import (
 )
 
 func TestSuggestedRuleAndMatchesRule(t *testing.T) {
-	gitStatus := json.RawMessage(`{"program":"git","args":["status","--short"]}`)
-	if got := SuggestedRule("run_command", gitStatus); got != "run_command:git status" {
+	gitStatus := json.RawMessage(`{"command":"git status --short"}`)
+	if got := SuggestedRule("shell", gitStatus); got != "shell:git status" {
 		t.Fatalf("SuggestedRule(git status) = %q", got)
 	}
-	goTest := json.RawMessage(`{"program":"/usr/local/go/bin/go","args":["test","./..."]}`)
-	if got := SuggestedRule("run_command", goTest); got != "run_command:go test" {
+	goTest := json.RawMessage(`{"command":"/usr/local/go/bin/go test ./..."}`)
+	if got := SuggestedRule("shell", goTest); got != "shell:go test" {
 		t.Fatalf("SuggestedRule(go test) = %q", got)
 	}
-	shCmd := json.RawMessage(`{"program":"sh","args":["-c","rm -rf foo"]}`)
-	if got := SuggestedRule("run_command", shCmd); got != "run_command" {
-		t.Fatalf("SuggestedRule(sh -c) = %q, want run_command", got)
+	shCmd := json.RawMessage(`{"command":"sh -c 'rm -rf foo'"}`)
+	if got := SuggestedRule("shell", shCmd); got != "shell" {
+		t.Fatalf("SuggestedRule(sh -c) = %q, want shell", got)
+	}
+	compound := json.RawMessage(`{"command":"git status && rm -rf foo"}`)
+	if got := SuggestedRule("shell", compound); got != "shell" {
+		t.Fatalf("SuggestedRule(compound) = %q, want shell", got)
 	}
 	if got := SuggestedRule("edit_file", json.RawMessage(`{"path":"a.go"}`)); got != "edit_file" {
 		t.Fatalf("SuggestedRule(edit_file) = %q", got)
 	}
 
 	checkGitStatus := agent.Check{
-		Call: agent.Call{Name: "run_command", Args: gitStatus},
-		Spec: agent.Spec{Name: "run_command", Effect: agent.External},
+		Call: agent.Call{Name: "shell", Args: gitStatus},
+		Spec: agent.Spec{Name: "shell", Effect: agent.External},
 	}
 	checkGitPush := agent.Check{
-		Call: agent.Call{Name: "run_command", Args: json.RawMessage(`{"program":"git","args":["push","origin","main"]}`)},
-		Spec: agent.Spec{Name: "run_command", Effect: agent.External},
+		Call: agent.Call{Name: "shell", Args: json.RawMessage(`{"command":"git push origin main"}`)},
+		Spec: agent.Spec{Name: "shell", Effect: agent.External},
 	}
-	if !MatchesRule("run_command:git status", checkGitStatus) {
-		t.Fatal("expected run_command:git status to match git status --short")
+	if !MatchesRule("shell:git status", checkGitStatus) {
+		t.Fatal("expected shell:git status to match git status --short")
 	}
-	if MatchesRule("run_command:git status", checkGitPush) {
-		t.Fatal("run_command:git status must not match git push")
+	if MatchesRule("shell:git status", checkGitPush) {
+		t.Fatal("shell:git status must not match git push")
 	}
-	if !MatchesRule("run_command:go test", agent.Check{Call: agent.Call{Name: "run_command", Args: goTest}}) {
+	if !MatchesRule("shell:go test", agent.Check{Call: agent.Call{Name: "shell", Args: goTest}}) {
 		t.Fatal("expected basename matching for /usr/local/go/bin/go test")
 	}
 	if !MatchesRule("external", checkGitStatus) {
 		t.Fatal("expected external effect rule to match")
+	}
+
+	// Strict compound allow-rule checks: every segment must be allowed and no dynamic syntax.
+	safeCompound := agent.Check{Call: agent.Call{Name: "shell", Args: json.RawMessage(`{"command":"git status && go test ./..."}`)}}
+	unsafeCompound := agent.Check{Call: agent.Call{Name: "shell", Args: compound}}
+	subshell := agent.Check{Call: agent.Call{Name: "shell", Args: json.RawMessage(`{"command":"git status $(whoami)"}`)}}
+	redir := agent.Check{Call: agent.Call{Name: "shell", Args: json.RawMessage(`{"command":"git status > /tmp/x"}`)}}
+	allow := []string{"shell:git status", "shell:go test"}
+	if !matchesAllow(allow, safeCompound) {
+		t.Fatal("expected safe compound command to match allow list")
+	}
+	if matchesAllow(allow, unsafeCompound) {
+		t.Fatal("unsafe compound command MUST NOT be auto-allowed")
+	}
+	if matchesAllow(allow, subshell) {
+		t.Fatal("command substitution MUST NOT be auto-allowed")
+	}
+	if matchesAllow(allow, redir) {
+		t.Fatal("redirection MUST NOT be auto-allowed")
+	}
+	// Deny rule hits ANY segment in compound command.
+	if !matchesAny([]string{"shell:rm"}, unsafeCompound) {
+		t.Fatal("expected deny rule shell:rm to hit second segment in compound command")
+	}
+	// Path-scoped file rule.
+	envEdit := agent.Check{Call: agent.Call{Name: "edit_file", Args: json.RawMessage(`{"path":"config/.env"}`)}}
+	if !MatchesRule("edit_file:.env", envEdit) {
+		t.Fatal("expected edit_file:.env to match config/.env")
 	}
 
 	mcpCheck := agent.Check{

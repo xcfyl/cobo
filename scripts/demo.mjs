@@ -10,7 +10,7 @@ import {fileURLToPath} from 'node:url';
 
 const project = fileURLToPath(new URL('../', import.meta.url));
 const moduleName = 'example.org/calculator-demo';
-const testArgs = {program: 'go', args: ['test', './...']};
+const testArgs = {command: 'go test ./...'};
 const resume = Promise.withResolvers();
 const stop = Promise.withResolvers();
 let waitingForResume = false;
@@ -69,7 +69,7 @@ async function serveModel(request, response) {
 
   if (results.length === 0) {
     say('我先运行测试，确认加法出了什么问题。');
-    call('run_command', testArgs);
+    call('shell', testArgs);
   } else if (results.length === 1 && results[0].includes('Add(2, 3) = -1, want 5')) {
     say('测试复现了错误。我再读取加法的实现。');
     call('read_file', {path: 'calculator.go'});
@@ -80,7 +80,7 @@ async function serveModel(request, response) {
     await resume.promise;
     call('edit_file', {path: 'calculator.go', old: 'return a - b', new: 'return a + b'});
   } else if (results.length === 3 && results[2].includes('Updated calculator.go')) {
-    call('run_command', testArgs);
+    call('shell', testArgs);
   } else if (results.length === 4 && results[3].split('\n').some(line => {
     const [status, testedModule] = line.split(/\s+/);
     return status === 'ok' && testedModule === moduleName;

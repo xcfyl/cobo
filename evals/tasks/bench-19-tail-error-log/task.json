@@ -1,0 +1,31 @@
+{
+  "id": "bench-19-tail-error-log",
+  "title": "Diagnose test failure buried after 90 KiB of verbose stdout",
+  "category": "debugging",
+  "language": "go",
+  "prompt": "Run `go test -v ./...` to diagnose why the test fails (note: stdout is >90 KiB and the failure is at the very tail), fix parser.go, and ensure `go test ./...` passes.",
+  "verify": {
+    "program": "go",
+    "args": [
+      "test",
+      "-count=1",
+      "./..."
+    ]
+  },
+  "oracleSteps": [
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "parser.go"
+      }
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "path": "parser.go",
+        "old": "\treturn strings.TrimSpace(parts[0])",
+        "new": "\treturn strings.TrimSpace(parts[1])"
+      }
+    }
+  ]
+}

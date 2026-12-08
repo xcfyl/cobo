@@ -122,17 +122,19 @@ func TestRealSIGKILLDaemonRecoveryAndPolicy(t *testing.T) {
 		case 2:
 			w.Header().Set("Content-Type", "text/event-stream")
 			args, _ := json.Marshal(map[string]any{
-				"program": "sh",
-				"args":    []string{"-c", "echo ran >> runs.log; touch started; sleep 30"},
+				"command": "echo ran >> runs.log; touch started; sleep 30",
 			})
-			streamCall(w, "run_command", string(args))
+			streamCall(w, "shell", string(args))
 		case 3:
 			if !strings.Contains(string(raw), "effect is unknown") {
 				t.Errorf("resumed turn missing unknown marker for killed command: %s", raw)
 			}
 			w.Header().Set("Content-Type", "text/event-stream")
-			streamCall(w, "edit_file", `{"path":"target.txt","old":"v1","new":"v2"}`)
+			streamCall(w, "read_file", `{"path":"target.txt"}`)
 		case 4:
+			w.Header().Set("Content-Type", "text/event-stream")
+			streamCall(w, "edit_file", `{"path":"target.txt","old":"v1","new":"v2"}`)
+		case 5:
 			w.Header().Set("Content-Type", "text/event-stream")
 			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"recovered cleanly\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 		default:
@@ -315,10 +317,9 @@ func TestLongTaskTwoProvidersDisconnectCompactFollowUpAndRestart(t *testing.T) {
 		case 2:
 			// Run failing test with enough stdout noise to trigger compaction on the next turn (window=4096).
 			args, _ := json.Marshal(map[string]any{
-				"program": "sh",
-				"args":    []string{"-c", "go test ./...; i=0; while [ $i -lt 350 ]; do echo 'verbose-test-diagnostic-line-padding-0123456789'; i=$((i+1)); done; exit 1"},
+				"command": "go test ./...; i=0; while [ $i -lt 350 ]; do echo 'verbose-test-diagnostic-line-padding-0123456789'; i=$((i+1)); done; exit 1",
 			})
-			streamCall(w, "run_command", string(args))
+			streamCall(w, "shell", string(args))
 		case 3:
 			// After compaction, verify summary + follow-up instruction are present!
 			if !strings.Contains(body, "Prior conversation summary") || !strings.Contains(body, "keep the change minimal") {
@@ -326,7 +327,7 @@ func TestLongTaskTwoProvidersDisconnectCompactFollowUpAndRestart(t *testing.T) {
 			}
 			streamCall(w, "edit_file", `{"path":"calc.go","old":"return a - b","new":"return a + b"}`)
 		case 4:
-			streamCall(w, "run_command", `{"program":"go","args":["test","./..."]}`)
+			streamCall(w, "shell", `{"command":"go test ./..."}`)
 		case 5:
 			if !strings.Contains(body, "ok  \texample.org/batch3") && !strings.Contains(body, "ok") {
 				t.Errorf("turn 5 missing passing test result: %s", body)
@@ -373,7 +374,7 @@ func TestLongTaskTwoProvidersDisconnectCompactFollowUpAndRestart(t *testing.T) {
 	call(t, api1.URL, "PUT", "/tools/policy", app.ToolPolicy{RequireApproval: []string{"edit_file"}}, nil)
 	var p1, p2 app.Profile
 	call(t, api1.URL, "PUT", "/providers", map[string]any{"profile": app.Profile{
-		Name: "OpenAI-compat", Protocol: "chat-completions", URL: cloud.URL + "/v1", Model: "coder-1", Context: 4096, Output: 512,
+		Name: "OpenAI-compat", Protocol: "chat-completions", URL: cloud.URL + "/v1", Model: "coder-1", Context: 10240, Output: 512,
 	}}, &p1)
 	call(t, api1.URL, "PUT", "/providers", map[string]any{"profile": app.Profile{
 		Name: "Anthropic", Protocol: "anthropic", URL: cloud.URL, Model: "claude-coder", Context: 32768, Output: 1024,

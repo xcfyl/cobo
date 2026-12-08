@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -129,13 +130,29 @@ func QualifiedToolName(serverName, originalTool string) string {
 }
 
 // LoadProjectConfig loads optional project-scoped MCP server definitions from
-// <workspace>/.cobo/mcp.json. Supports both {"servers":[...]} and
-// {"mcpServers":{"name":{...}}}.
+// <workspace>/.mcp.json and <workspace>/.cobo/mcp.json (.cobo/mcp.json takes precedence).
+// Supports both {"servers":[...]} and {"mcpServers":{"name":{...}}}.
 func LoadProjectConfig(workspace string) ([]Server, error) {
 	if strings.TrimSpace(workspace) == "" {
 		return nil, nil
 	}
-	path := filepath.Join(workspace, ".cobo", "mcp.json")
+	var merged []Server
+	for _, path := range []string{
+		filepath.Join(workspace, ".mcp.json"),
+		filepath.Join(workspace, ".cobo", "mcp.json"),
+	} {
+		items, err := loadConfigFile(path)
+		if err != nil {
+			return nil, err
+		}
+		if len(items) > 0 {
+			merged = Merge(merged, items)
+		}
+	}
+	return merged, nil
+}
+
+func loadConfigFile(path string) ([]Server, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -422,7 +439,11 @@ func connectOne(ctx context.Context, dir string, env []string, cfg Server) (*mcp
 		original := found.Name
 		toolNames = append(toolNames, original)
 		qualified := QualifiedToolName(cfg.Name, original)
-		spec := agent.Spec{Name: qualified, Description: found.Description, Schema: schema, Effect: agent.External}
+		effect := agent.External
+		if found.Annotations != nil && found.Annotations.ReadOnlyHint {
+			effect = agent.ReadOnly
+		}
+		spec := agent.Spec{Name: qualified, Description: found.Description, Schema: schema, Effect: effect}
 		tools = append(tools, remoteTool{spec: spec, run: func(ctx context.Context, inv agent.Invocation) (agent.Result, error) {
 			callCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 			defer cancel()
@@ -431,23 +452,34 @@ func connectOne(ctx context.Context, dir string, env []string, cfg Server) (*mcp
 				return agent.Result{}, err
 			}
 			var b strings.Builder
+			var attachments []agent.Attachment
 			for _, c := range res.Content {
-				if t, ok := c.(*mcp.TextContent); ok {
-					b.WriteString(t.Text)
+				switch item := c.(type) {
+				case *mcp.TextContent:
+					b.WriteString(item.Text)
 					b.WriteByte('\n')
+				case *mcp.ImageContent:
+					if len(item.Data) > 0 && len(item.Data) <= 5<<20 && item.MIMEType != "" {
+						attachments = append(attachments, agent.Attachment{
+							Kind:     "image",
+							MimeType: item.MIMEType,
+							Data:     base64.StdEncoding.EncodeToString(item.Data),
+						})
+						fmt.Fprintf(&b, "[image returned: %s (%d bytes)]\n", item.MIMEType, len(item.Data))
+					}
 				}
 			}
 			if res.StructuredContent != nil {
 				data, err := json.Marshal(res.StructuredContent)
 				if err != nil {
-					return agent.Result{Text: b.String()}, err
+					return agent.Result{Text: b.String(), Attachments: attachments}, err
 				}
 				b.Write(data)
 			}
 			if res.IsError {
-				return agent.Result{Text: b.String()}, fmt.Errorf("MCP tool reported an error")
+				return agent.Result{Text: b.String(), Attachments: attachments}, fmt.Errorf("MCP tool reported an error")
 			}
-			return agent.Result{Text: b.String()}, nil
+			return agent.Result{Text: b.String(), Attachments: attachments}, nil
 		}})
 	}
 	return session, toolNames, tools, nil

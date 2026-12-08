@@ -25,9 +25,11 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
-      - name: Build the daemon, single-binary CLI/TUI, and eval runner
+      - name: Build pure-Go single-binary daemon, CLI/TUI, and eval runner
         run: make build
       - name: Run Go race test suite
+        env:
+          CGO_ENABLED: '1'
         run: make test
       - name: Verify OpenAPI schema and protocol sync
         run: make proto-check

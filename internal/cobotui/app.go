@@ -2,6 +2,7 @@ package cobotui
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -71,6 +72,7 @@ type Root struct {
 	mcpHealth      []app.MCPServerStatus
 	extensions     []app.ExtensionInfo
 	extCmds        []app.ExtensionCommand
+	skills         []app.SkillInfo
 	filesCache     []string
 	connState      string // "connecting" | "connected" | "reconnecting" | "error"
 	connErr        string
@@ -144,7 +146,7 @@ func NewRoot(client *Client, opts Options) *Root {
 	}
 
 	r.composer.Providers = edit.ChainProvider{
-		&edit.SlashProvider{Commands: func() []edit.SlashCommand { return MergedSlashCommands(r.extCmds) }},
+		&edit.SlashProvider{Commands: func() []edit.SlashCommand { return MergedSlashCommandsWithSkills(r.extCmds, r.skills) }},
 		&edit.AtFileProvider{Files: func() []string { return r.filesCache }, Limit: 8},
 	}
 	r.composer.OnSubmit = r.handleSubmit
@@ -416,6 +418,11 @@ func (r *Root) refreshSessionMeta(sctx context.Context, ui *scene.Context, sessi
 			r.extCmds = CollectExtensionCommands(exts)
 		})
 	}
+	if skills, err := r.client.Skills(sctx, workspace, sessionID); err == nil {
+		ui.Post(func(*scene.Context) {
+			r.skills = skills
+		})
+	}
 	hctx, cancel := context.WithTimeout(sctx, 8*time.Second)
 	defer cancel()
 	if statuses, err := r.client.MCPHealth(hctx, workspace, sessionID); err == nil {
@@ -576,6 +583,10 @@ func (r *Root) handleApprovalKey(ctx *scene.Context, appr *app.Approval, ev inpu
 		r.approvalSel = (r.approvalSel + 1) % 4
 		return true
 	case input.KeyEscape:
+		if isQuestionApproval(appr) {
+			r.sendApprovalCancel(ctx, appr)
+			return true
+		}
 		r.sendApproval(ctx, appr, 3)
 		return true
 	case input.KeyEnter:
@@ -608,6 +619,47 @@ func (r *Root) handleApprovalKey(ctx *scene.Context, appr *app.Approval, ev inpu
 	return true
 }
 
+func isQuestionApproval(appr *app.Approval) bool {
+	return appr != nil && (appr.Kind == "question" || appr.Tool == "ask_user")
+}
+
+func parseQuestionOptions(appr *app.Approval) []string {
+	if !isQuestionApproval(appr) {
+		return nil
+	}
+	var qdoc struct {
+		Questions []struct {
+			Options []string `json:"options"`
+		} `json:"questions"`
+	}
+	if json.Unmarshal(appr.Args, &qdoc) != nil || len(qdoc.Questions) == 0 {
+		return nil
+	}
+	return qdoc.Questions[0].Options
+}
+
+func (r *Root) sendApprovalCancel(ctx *scene.Context, appr *app.Approval) {
+	if r.approvalSending || r.client == nil {
+		return
+	}
+	r.approvalSending = true
+	id := appr.ID
+	go func() {
+		_, err := r.client.AnswerApproval(r.appCtx, id, app.ApprovalAnswer{
+			Approve: false, Scope: "deny", Note: strings.TrimSpace(r.rejectNote.Text()),
+		})
+		ctx.Post(func(c *scene.Context) {
+			r.approvalSending = false
+			if err != nil {
+				c.ShowToast("提交失败："+err.Error(), scene.ToastError)
+				return
+			}
+			r.rejectNote.Clear()
+			c.ShowToast("已跳过提问", scene.ToastWarn)
+		})
+	}()
+}
+
 func (r *Root) sendApproval(ctx *scene.Context, appr *app.Approval, choice int) {
 	if r.approvalSending || r.client == nil {
 		return
@@ -616,17 +668,31 @@ func (r *Root) sendApproval(ctx *scene.Context, appr *app.Approval, choice int) 
 	rule := strings.TrimSpace(appr.SuggestedRule)
 	note := strings.TrimSpace(r.rejectNote.Text())
 	var ans app.ApprovalAnswer
-	switch choice {
-	case 0:
-		ans = app.ApprovalAnswer{Approve: true, Scope: "allow_once"}
-	case 1:
-		ans = app.ApprovalAnswer{Approve: true, Scope: "allow_session", Rule: rule}
-	case 2:
-		ans = app.ApprovalAnswer{Approve: true, Scope: "allow_always", Rule: rule}
-	default:
-		ans = app.ApprovalAnswer{Approve: false, Scope: "deny", Note: note}
+	if isQuestionApproval(appr) {
+		qOpts := parseQuestionOptions(appr)
+		if choice >= 0 && choice < 3 && choice < len(qOpts) {
+			ans = app.ApprovalAnswer{Approve: true, Scope: "allow_once", Note: qOpts[choice]}
+		} else if choice == 3 && note != "" {
+			ans = app.ApprovalAnswer{Approve: true, Scope: "allow_once", Note: note}
+		} else if choice == 0 && len(qOpts) == 0 {
+			ans = app.ApprovalAnswer{Approve: true, Scope: "allow_once", Note: note}
+		} else {
+			ans = app.ApprovalAnswer{Approve: false, Scope: "deny", Note: note}
+		}
+	} else {
+		switch choice {
+		case 0:
+			ans = app.ApprovalAnswer{Approve: true, Scope: "allow_once"}
+		case 1:
+			ans = app.ApprovalAnswer{Approve: true, Scope: "allow_session", Rule: rule}
+		case 2:
+			ans = app.ApprovalAnswer{Approve: true, Scope: "allow_always", Rule: rule}
+		default:
+			ans = app.ApprovalAnswer{Approve: false, Scope: "deny", Note: note}
+		}
 	}
 	id := appr.ID
+	isQ := isQuestionApproval(appr)
 	go func() {
 		_, err := r.client.AnswerApproval(r.appCtx, id, ans)
 		ctx.Post(func(c *scene.Context) {
@@ -636,7 +702,13 @@ func (r *Root) sendApproval(ctx *scene.Context, appr *app.Approval, choice int) 
 				return
 			}
 			r.rejectNote.Clear()
-			if ans.Approve {
+			if isQ {
+				if ans.Approve {
+					c.ShowToast("已回复问题", scene.ToastOK)
+				} else {
+					c.ShowToast("已跳过提问", scene.ToastWarn)
+				}
+			} else if ans.Approve {
 				c.ShowToast("已批准（"+ans.Scope+"）", scene.ToastOK)
 			} else if note != "" {
 				c.ShowToast("已拒绝并发送指导意见", scene.ToastWarn)
@@ -939,6 +1011,34 @@ func (r *Root) paintPromptDock(ctx *scene.Context, area buffer.Rect, g tapeGrid,
 		leftBadges = append(leftBadges, widget.RuleBadge{HitID: r.hitSubagent, Priority: 50, Segs: sSegs})
 	}
 
+	// Surface compact todo checklist progress badge when session todos are active.
+	if r.state != nil && len(r.state.Snap.Todos) > 0 {
+		doneCnt, activeCnt := 0, 0
+		for _, td := range r.state.Snap.Todos {
+			switch td.Status {
+			case "completed":
+				doneCnt++
+			case "in_progress":
+				activeCnt++
+			}
+		}
+		total := len(r.state.Snap.Todos)
+		tCol := t.TextMuted
+		icon := "✓ "
+		if activeCnt > 0 {
+			icon = "● "
+			tCol = t.AccentSoft
+		} else if doneCnt < total {
+			icon = "○ "
+			tCol = t.TextSecondary
+		}
+		leftBadges = append(leftBadges, widget.RuleBadge{
+			HitID:    r.hitCtx,
+			Priority: 45,
+			Segs:     []widget.RuleSeg{{Text: fmt.Sprintf("%s%d/%d todo", icon, doneCnt, total), FG: tCol}},
+		})
+	}
+
 	// Single context readout on the entire screen (fine hairline meter, zero chunky blocks).
 	var rightBadges []widget.RuleBadge
 	cu := r.state.ComputeContextUsage(r.activeContextWindow())
@@ -982,6 +1082,17 @@ func (r *Root) paintPromptDock(ctx *scene.Context, area buffer.Rect, g tapeGrid,
 					Segs:     []widget.RuleSeg{{Text: fmt.Sprintf("%d%% cache", cu.CachePct), FG: t.TextMuted}},
 				})
 			}
+		}
+		if cu.CostUSD > 0 {
+			costLabel := fmt.Sprintf("$%.3f", cu.CostUSD)
+			if cu.CostUSD >= 0.1 {
+				costLabel = fmt.Sprintf("$%.2f", cu.CostUSD)
+			}
+			rightBadges = append(rightBadges, widget.RuleBadge{
+				HitID:    r.hitCtx,
+				Priority: 30,
+				Segs:     []widget.RuleSeg{{Text: costLabel, FG: t.TextMuted}},
+			})
 		}
 	}
 
@@ -1123,7 +1234,27 @@ func (r *Root) paintApprovalDock(ctx *scene.Context, appr *app.Approval, area bu
 				diffview.PaintUnifiedRow(b, g.padX+2, y, max(0, g.frameW-2), ur, t)
 				y++
 			}
-		} else if appr.Tool == "run_command" || appr.Tool == "start_terminal" {
+		} else if appr.Kind == "question" || appr.Tool == "ask_user" {
+			var qdoc struct {
+				Questions []struct {
+					Question string   `json:"question"`
+					Options  []string `json:"options"`
+				} `json:"questions"`
+			}
+			if json.Unmarshal(appr.Args, &qdoc) == nil && len(qdoc.Questions) > 0 {
+				for _, q := range qdoc.Questions {
+					if y >= optStart {
+						break
+					}
+					b.DrawTextTrunc(g.padX+2, y, max(0, g.frameW-2), "? "+CleanText(q.Question), t.TextPrimary, color.None, buffer.AttrBold)
+					y++
+					if y < optStart && len(q.Options) > 0 {
+						b.DrawTextTrunc(g.padX+4, y, max(0, g.frameW-4), CleanText(strings.Join(q.Options, "  |  ")), t.TextSecondary, color.None, 0)
+						y++
+					}
+				}
+			}
+		} else if appr.Tool == "shell" || appr.Tool == "start_terminal" {
 			b.DrawTextTrunc(g.padX+2, y, max(0, g.frameW-2), "$ "+r.tools.Describe(info), t.TextSecondary, color.None, 0)
 			y++
 		} else if appr.Tool == "apply_patch" {
@@ -1140,11 +1271,28 @@ func (r *Root) paintApprovalDock(ctx *scene.Context, appr *app.Approval, area bu
 	if appr.SuggestedRule != "" {
 		ruleTag = " (" + CleanText(appr.SuggestedRule) + ")"
 	}
-	opts := [4]string{
-		"1  仅本次允许",
-		"2  本会话放行" + ruleTag,
-		"3  永久记住规则" + ruleTag,
-		"4  拒绝并附指导：",
+	var opts [4]string
+	notePlaceholder := "直接打字输入替代方案…"
+	if isQuestionApproval(appr) {
+		qOpts := parseQuestionOptions(appr)
+		for i := 0; i < 3; i++ {
+			if i < len(qOpts) {
+				opts[i] = fmt.Sprintf("%d  %s", i+1, CleanText(qOpts[i]))
+			} else if i == 0 {
+				opts[i] = "1  采用推荐方案继续"
+			} else {
+				opts[i] = fmt.Sprintf("%d  跳过此问题", i+1)
+			}
+		}
+		opts[3] = "4  自定义回答："
+		notePlaceholder = "直接打字输入你的回答…"
+	} else {
+		opts = [4]string{
+			"1  仅本次允许",
+			"2  本会话放行" + ruleTag,
+			"3  永久记住规则" + ruleTag,
+			"4  拒绝并附指导：",
+		}
 	}
 	for i, lbl := range opts {
 		ry := optY + i
@@ -1161,7 +1309,7 @@ func (r *Root) paintApprovalDock(ctx *scene.Context, appr *app.Approval, area bu
 		if active {
 			prefix = "❯ "
 			attr = buffer.AttrBold
-			if i == 3 {
+			if i == 3 && !isQuestionApproval(appr) {
 				fg = t.Danger
 			} else {
 				fg = t.AccentSoft
@@ -1173,7 +1321,7 @@ func (r *Root) paintApprovalDock(ctx *scene.Context, appr *app.Approval, area bu
 			nw := max(0, g.padX+g.frameW-nx)
 			note := r.rejectNote.Text()
 			if note == "" {
-				b.DrawTextTrunc(nx, ry, nw, "直接打字输入替代方案…", t.TextMuted, color.None, 0)
+				b.DrawTextTrunc(nx, ry, nw, notePlaceholder, t.TextMuted, color.None, 0)
 			} else {
 				b.DrawTextTrunc(nx, ry, nw, note, t.TextPrimary, color.None, 0)
 			}
@@ -1214,8 +1362,34 @@ func (r *Root) openInspector(ctx *scene.Context) {
 		if cu.CachePct > 0 {
 			ctxDesc += fmt.Sprintf(" · %d%% cache hit", cu.CachePct)
 		}
+		if cu.CostUSD > 0 {
+			ctxDesc += fmt.Sprintf(" · $%.4f", cu.CostUSD)
+			if cu.CacheSavedUSD > 0 {
+				ctxDesc += fmt.Sprintf(" (saved $%.4f)", cu.CacheSavedUSD)
+			}
+		}
 	}
 	items = append(items, widget.ListItem{ID: "ctx", Label: "上下文窗口", Description: ctxDesc, Tag: cu.FooterText})
+
+	if r.state != nil && len(r.state.Snap.Todos) > 0 {
+		for _, td := range r.state.Snap.Todos {
+			mark := "○"
+			switch td.Status {
+			case "in_progress":
+				mark = "●"
+			case "completed":
+				mark = "✓"
+			case "cancelled":
+				mark = "✕"
+			}
+			items = append(items, widget.ListItem{
+				ID:          "todo:" + td.ID,
+				Label:       mark + " " + CleanText(td.Content),
+				Description: "任务清单 · " + td.Status,
+				Tag:         td.Status,
+			})
+		}
+	}
 
 	if files := r.state.ChangedFilesFromHistory(); len(files) > 0 {
 		for _, f := range files {

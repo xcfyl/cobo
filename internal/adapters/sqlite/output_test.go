@@ -15,14 +15,14 @@ import (
 
 func TestMigrateRetainsHistoryAndReopensCommandOutput(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.sqlite")
-	old, err := sql.Open("sqlite3", path)
+	old, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := old.Exec(schema + `
 		INSERT INTO sessions(id,title,workspace,profile) VALUES('s','existing','/private/tmp','p');
 		INSERT INTO runs(id,session,submission,state,provider,model,snapshot,credential) VALUES('old','s','a','completed','p','m','{}','');
-		INSERT INTO tool_calls(id,run,name,state) VALUES('old-call','old','run_command','completed');
+		INSERT INTO tool_calls(id,run,name,state) VALUES('old-call','old','shell','completed');
 		INSERT INTO messages(session,run,body) VALUES('s','old','{"role":"user","text":"old history"}');
 	`); err != nil {
 		t.Fatal(err)
@@ -47,7 +47,7 @@ func TestMigrateRetainsHistoryAndReopensCommandOutput(t *testing.T) {
 	if _, err := store.Claim(nil); err != nil {
 		t.Fatal(err)
 	}
-	c := agent.Call{ID: "new-call", Name: "run_command", Args: json.RawMessage(`{"program":"echo","args":["hi"]}`)}
+	c := agent.Call{ID: "new-call", Name: "shell", Args: json.RawMessage(`{"command":"echo hi"}`)}
 	if _, err := store.Reply(r, agent.Message{Role: "assistant", Calls: []agent.Call{c}}); err != nil {
 		t.Fatal(err)
 	}

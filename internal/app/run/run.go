@@ -11,6 +11,7 @@ import (
 
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app/model"
+	"cobo.local/agent/internal/config"
 )
 
 var ErrConflict = errors.New("a run is already active in this session")
@@ -19,9 +20,11 @@ var ErrConflict = errors.New("a run is already active in this session")
 // most recent turn's context footprint and model context window.
 type RunUsage struct {
 	agent.Usage
-	LastInputTokens     int `json:"lastInputTokens,omitempty"`
-	LastCacheReadTokens int `json:"lastCacheReadTokens,omitempty"`
-	ContextWindow       int `json:"contextWindow,omitempty"`
+	LastInputTokens     int     `json:"lastInputTokens,omitempty"`
+	LastCacheReadTokens int     `json:"lastCacheReadTokens,omitempty"`
+	ContextWindow       int     `json:"contextWindow,omitempty"`
+	EstimatedCostUSD    float64 `json:"estimatedCostUsd,omitempty"`
+	CacheSavedUSD       float64 `json:"cacheSavedUsd,omitempty"`
 }
 
 type Run struct {
@@ -64,6 +67,7 @@ type Approval struct {
 	RunID         string          `json:"runId"`
 	CallID        string          `json:"callId"`
 	Tool          string          `json:"tool"`
+	Kind          string          `json:"kind,omitempty"` // ""/"approval" or "question"
 	Args          json.RawMessage `json:"args,omitempty"`
 	Reason        string          `json:"reason"`
 	SuggestedRule string          `json:"suggestedRule,omitempty"`
@@ -72,6 +76,22 @@ type Approval struct {
 	Rule          string          `json:"rule,omitempty"`
 	Note          string          `json:"note,omitempty"`
 	Answered      string          `json:"answered,omitempty"`
+}
+
+type TodoItem struct {
+	ID      string `json:"id,omitempty"`
+	Content string `json:"content"`
+	Status  string `json:"status"` // pending | in_progress | completed | cancelled
+}
+
+type MessageHit struct {
+	SessionID    string `json:"sessionId"`
+	SessionTitle string `json:"sessionTitle"`
+	Workspace    string `json:"workspace"`
+	RunID        string `json:"runId"`
+	Seq          int64  `json:"seq"`
+	Role         string `json:"role"`
+	Snippet      string `json:"snippet"`
 }
 
 type UndoCheckpoint struct {
@@ -172,12 +192,33 @@ type ExtensionInfo struct {
 	Hooks       []string           `json:"hooks,omitempty"`
 }
 
+type SkillInfo struct {
+	Name                   string `json:"name"`
+	Description            string `json:"description"`
+	Source                 string `json:"source"`
+	Context                string `json:"context,omitempty"`
+	Model                  string `json:"model,omitempty"`
+	ArgumentHint           string `json:"argumentHint,omitempty"`
+	UserInvocable          bool   `json:"userInvocable"`
+	DisableModelInvocation bool   `json:"disableModelInvocation,omitempty"`
+}
+
+type ExpandedSkill struct {
+	Name    string `json:"name"`
+	Prompt  string `json:"prompt"`
+	Context string `json:"context,omitempty"`
+	Model   string `json:"model,omitempty"`
+}
+
 // LifecycleHooks are optional per-run hooks contributed by loaded extensions.
 type LifecycleHooks interface {
 	BeforeToolCall(ctx context.Context, sessionID, runID string, ch agent.Check) (agent.Decision, error)
-	AfterToolCall(ctx context.Context, sessionID, runID string, c agent.Call, res agent.Result)
+	AfterToolCall(ctx context.Context, sessionID, runID string, c agent.Call, res agent.Result) string
 	OnCompaction(ctx context.Context, sessionID, runID string, cp agent.Checkpoint, stats agent.CompactStats)
 	OnRunFinish(ctx context.Context, sessionID, runID, state, detail string)
+	Stop(ctx context.Context, sessionID, runID string, turns int, replyText string) string
+	UserPromptSubmit(ctx context.Context, sessionID, runID, prompt string)
+	SessionStart(ctx context.Context, sessionID, runID string)
 }
 
 func EffectiveMCPServers(legacy MCPConfig, list []MCPServer) []MCPServer {
@@ -202,6 +243,7 @@ func EffectiveMCPServers(legacy MCPConfig, list []MCPServer) []MCPServer {
 // network access.
 type ToolPolicy struct {
 	Disabled        []string `json:"disabled,omitempty"`
+	Deny            []string `json:"deny,omitempty"`
 	RequireApproval []string `json:"requireApproval,omitempty"`
 	Allow           []string `json:"allow,omitempty"`
 	AllowNetwork    bool     `json:"allowNetwork,omitempty"`
@@ -218,11 +260,28 @@ type ToolSnapshot struct {
 }
 
 type BuildOptions struct {
-	MCP          MCPConfig
-	MCPServers   []MCPServer
-	Disabled     []string
-	Mode         string
-	AllowNetwork bool
+	RunID               string
+	MCP                 MCPConfig
+	MCPServers          []MCPServer
+	Disabled            []string
+	Mode                string
+	AllowNetwork        bool
+	Protocol            string
+	ModelName           string
+	Profiles            []string
+	TrustProject        bool
+	HasProjectConfig    bool
+	IgnoredUntrusted    []string
+	WritablePaths       []string
+	ExtraReadDirs       []string
+	SpillDir            string
+	WebSearch           *config.WebSearchConfig
+	WebFetch            *config.WebFetchConfig
+	MemoryEnabled       bool
+	MemoryMaxIndexBytes int
+	IncludeUserSkills   bool
+	RequireReadBefore   bool
+	PreReadPaths        []string
 }
 
 type BlobStore interface {
@@ -241,6 +300,8 @@ type Environment struct {
 type ToolFactory interface {
 	Build(ctx context.Context, workspace string, opts BuildOptions) (Environment, error)
 	CaptureSnapshot(workspace, prevManifest string, blobs BlobStore) (string, error)
+	CreateWorktree(ctx context.Context, repoDir, label string) (worktreePath, repoRoot, branch string, err error)
+	Diff(ctx context.Context, workspace string) (string, error)
 }
 
 type Job struct {
@@ -267,6 +328,12 @@ type Store interface {
 	LoadState(runID, sessionID string) (agent.State, error)
 	LatestUndoManifest(sessionID string) (string, error)
 	SaveUndoCheckpoint(r Run, turn int, seq int64, manifest string) error
+	TokenRatio(sessionID string) (float64, error)
+	SaveTokenRatio(sessionID string, ratio float64) error
+	Todos(sessionID string) ([]TodoItem, error)
+	SaveTodos(r Run, items []TodoItem) error
+	SearchMessages(query, workspace string, limit int) ([]MessageHit, error)
+	AddRunUsage(r Run, delta agent.Usage) error
 }
 
 type JournalStore interface {
@@ -287,14 +354,26 @@ type JournalStore interface {
 	TakeSubagentInputs(r Run, id string, seq int64) ([]agent.Entry, error)
 	HasSubagentSteering(id string) (bool, error)
 	ClaimSubagent(excludeWorkspaces []string) (Job, error)
+	ClaimSubagentByID(session, id string) (Job, error)
 	LoadSubagentState(session, id string) (agent.State, error)
+	SubagentStatus(session, id string) (SubagentEvent, error)
 	SaveSubagentCheckpoint(r Run, id string, cp agent.Checkpoint, stats agent.CompactStats) error
 }
 
 type ModelOpener interface {
 	Open(model.Profile) (agent.Model, error)
 	ResolveProfile(string) (model.Profile, error)
+	Profiles() ([]model.Profile, string, error)
 }
+
+type WorkspaceConfig struct {
+	HomeDir          string
+	Resolved         config.Resolved
+	Trusted          bool
+	HasProjectConfig bool
+}
+
+type WorkspaceConfigProvider func(workspace string) WorkspaceConfig
 
 type OptionsProvider func() ([]MCPServer, ToolPolicy, error)
 type AllowPersister func(rule string) error
@@ -312,6 +391,7 @@ type Service struct {
 	tools        ToolFactory
 	options      OptionsProvider
 	persistAllow AllowPersister
+	wsConfig     WorkspaceConfigProvider
 	wake         chan struct{}
 
 	gate           sync.Mutex
@@ -350,6 +430,22 @@ func (s *Service) SetBeforeToolCall(hook agent.BeforeToolCall) {
 	s.before = hook
 }
 
+func (s *Service) SetWorkspaceConfigProvider(fn WorkspaceConfigProvider) {
+	s.gate.Lock()
+	defer s.gate.Unlock()
+	s.wsConfig = fn
+}
+
+func (s *Service) workspaceConfig(workspace string) WorkspaceConfig {
+	s.gate.Lock()
+	fn := s.wsConfig
+	s.gate.Unlock()
+	if fn == nil {
+		return WorkspaceConfig{Resolved: config.Resolved{Effective: config.Defaults()}, Trusted: false}
+	}
+	return fn(workspace)
+}
+
 func (s *Service) beforeHook(sessionID, runID, mode string, policy ToolPolicy, hooks LifecycleHooks) agent.BeforeToolCall {
 	s.gate.Lock()
 	custom := s.before
@@ -359,17 +455,35 @@ func (s *Service) beforeHook(sessionID, runID, mode string, policy ToolPolicy, h
 		if err != nil || decision.Verdict != agent.Allow {
 			return decision, err
 		}
+		if ch.Call.Name == "ask_user" && !ch.Approved {
+			return agent.Decision{
+				Verdict: agent.Ask,
+				Kind:    "question",
+				Reason:  "The agent asked clarifying question(s).",
+			}, nil
+		}
 		if mode == "read-only" && ch.Spec.Effect == agent.Writes {
 			return agent.Decision{
 				Verdict: agent.Deny,
 				Reason:  "Session is in read-only (Plan) mode. Switch to workspace-write or full-access with /mode before editing files.",
 			}, nil
 		}
+		if matchesAny(policy.Deny, ch) {
+			return agent.Decision{
+				Verdict: agent.Deny,
+				Reason:  "Call denied by tool policy deny rule.",
+			}, nil
+		}
 		var extAsk *agent.Decision
+		var updatedArgs json.RawMessage
 		if hooks != nil {
 			extDec, extErr := hooks.BeforeToolCall(ctx, sessionID, runID, ch)
 			if extErr != nil {
 				return agent.Decision{}, extErr
+			}
+			if len(extDec.UpdatedArgs) > 0 {
+				updatedArgs = extDec.UpdatedArgs
+				ch.Call.Args = updatedArgs
 			}
 			switch extDec.Verdict {
 			case agent.Deny:
@@ -379,33 +493,37 @@ func (s *Service) beforeHook(sessionID, runID, mode string, policy ToolPolicy, h
 			}
 		}
 		if s.isAllowed(sessionID, policy, ch) {
-			return agent.Decision{Verdict: agent.Allow}, nil
+			return agent.Decision{Verdict: agent.Allow, UpdatedArgs: updatedArgs}, nil
 		}
 		if extAsk != nil {
 			return *extAsk, nil
 		}
 		if matchesAny(policy.RequireApproval, ch) {
-			return agent.Decision{Verdict: agent.Ask, Reason: "Approval required by tool policy."}, nil
+			return agent.Decision{Verdict: agent.Ask, Reason: "Approval required by tool policy.", UpdatedArgs: updatedArgs}, nil
 		}
 		if custom == nil {
-			return decision, nil
+			return agent.Decision{Verdict: agent.Allow, UpdatedArgs: updatedArgs}, nil
 		}
-		return custom(ctx, ch)
+		cdec, cerr := custom(ctx, ch)
+		if cerr == nil && len(cdec.UpdatedArgs) == 0 && len(updatedArgs) > 0 {
+			cdec.UpdatedArgs = updatedArgs
+		}
+		return cdec, cerr
 	}
 }
 
 func (s *Service) isAllowed(sessionID string, snapshotPolicy ToolPolicy, ch agent.Check) bool {
-	if matchesAny(snapshotPolicy.Allow, ch) {
+	if matchesAllow(snapshotPolicy.Allow, ch) {
 		return true
 	}
 	s.gate.Lock()
 	sessionRules := append([]string(nil), s.sessionAllow[sessionID]...)
 	s.gate.Unlock()
-	if matchesAny(sessionRules, ch) {
+	if matchesAllow(sessionRules, ch) {
 		return true
 	}
 	if s.options != nil {
-		if _, live, err := s.options(); err == nil && matchesAny(live.Allow, ch) {
+		if _, live, err := s.options(); err == nil && matchesAllow(live.Allow, ch) {
 			return true
 		}
 	}

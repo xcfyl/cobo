@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 )
 
@@ -29,6 +30,7 @@ type ModelRetry struct {
 
 type ModelFinished struct {
 	Usage Usage
+	Ratio float64
 }
 
 type Compacting struct {
@@ -51,8 +53,10 @@ const (
 )
 
 type Decision struct {
-	Verdict Verdict
-	Reason  string
+	Verdict     Verdict
+	Reason      string
+	Kind        string          // optional approval kind: ""/"approval" or "question"
+	UpdatedArgs json.RawMessage // optional rewritten tool arguments when Verdict == Allow
 }
 
 type Check struct {
@@ -65,3 +69,11 @@ type Check struct {
 
 // BeforeToolCall decides whether a validated call may run. An error stops the run.
 type BeforeToolCall func(context.Context, Check) (Decision, error)
+
+// AfterToolCall runs after a tool completes and before Recorder.Finish commits
+// its result to history, allowing hooks to append diagnostic context.
+type AfterToolCall func(context.Context, Call, Result) (Result, error)
+
+// StopHook runs when the model finishes a turn with no tool calls. Returning a
+// non-empty continuation prompt appends a user follow-up and continues the loop.
+type StopHook func(context.Context, State, Reply) (string, error)

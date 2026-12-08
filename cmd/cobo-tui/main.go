@@ -63,7 +63,7 @@ func buildDemoSnapshot(mode string) app.Snapshot {
 					Calls: []agent.Call{
 						{ID: "c1", Name: "read_file", Args: mustRaw(map[string]any{"path": "pkg/calc/calc.go"})},
 						{ID: "c2", Name: "edit_file", Args: mustRaw(map[string]any{"path": "pkg/calc/calc.go", "old": oldDiff, "new": newDiff})},
-						{ID: "c3", Name: "run_command", Args: mustRaw(map[string]any{"program": "go", "args": []any{"test", "./pkg/calc"}})},
+						{ID: "c3", Name: "shell", Args: mustRaw(map[string]any{"command": "go test ./pkg/calc"})},
 					},
 				},
 			},
@@ -95,7 +95,7 @@ func Add(a, b int) int { return a + b } // 已修复并验证通过
 		Tools: []app.ToolRecord{
 			{ID: "c1", Name: "read_file", RunID: "run_1", State: "completed", Execution: &agent.Execution{DurationMs: 14}},
 			{ID: "c2", Name: "edit_file", RunID: "run_1", State: "completed", Execution: &agent.Execution{DurationMs: 28}},
-			{ID: "c3", Name: "run_command", RunID: "run_1", State: "completed", Execution: &agent.Execution{DurationMs: 560}},
+			{ID: "c3", Name: "shell", RunID: "run_1", State: "completed", Execution: &agent.Execution{DurationMs: 560}},
 		},
 		Runs: []app.Run{
 			{
@@ -121,13 +121,13 @@ func Add(a, b int) int { return a + b } // 已修复并验证通过
 			agent.Entry{Seq: 8, Message: agent.Message{
 				Role: "assistant",
 				Calls: []agent.Call{
-					{ID: "c4", Name: "run_command", Args: mustRaw(map[string]any{"program": "ls", "args": []any{"-la", "/Users/dql"}})},
+					{ID: "c4", Name: "shell", Args: mustRaw(map[string]any{"command": "ls -la /Users/dql"})},
 				},
 			}},
 		)
 		snap.Tools = append(snap.Tools, app.ToolRecord{
 			ID:    "c4",
-			Name:  "run_command",
+			Name:  "shell",
 			RunID: "run_2",
 			State: "running",
 			Preview: []agent.OutputChunk{

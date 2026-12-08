@@ -219,3 +219,82 @@ func TestDefaultAndTUISubcommandRouting(t *testing.T) {
 		t.Fatalf("help code=%d stderr=%s", code, stderr.String())
 	}
 }
+
+func TestHeadlessCLIM65FlagsAndAskUser(t *testing.T) {
+	ws := t.TempDir()
+	schemaFile := filepath.Join(ws, "schema.json")
+	if err := os.WriteFile(schemaFile, []byte(`{"type":"object","properties":{"ok":{"type":"boolean"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var askTurn atomic.Int32
+	var sawNonInteractiveNote atomic.Bool
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		body := string(raw)
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch {
+		case strings.Contains(body, "CONTINUE_LAST"):
+			if !strings.Contains(body, "assumed A") {
+				t.Errorf("--session last did not pick previous workspace session: %s", body)
+			}
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"continued ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+		case strings.Contains(body, "ASK_NOW"):
+			if askTurn.Add(1) == 1 {
+				fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"q1\",\"type\":\"function\",\"function\":{\"name\":\"ask_user\",\"arguments\":\"{\\\"questions\\\":[{\\\"question\\\":\\\"Pick one\\\",\\\"options\\\":[\\\"A\\\",\\\"B\\\"]}]}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
+				return
+			}
+			if strings.Contains(body, "non-interactive mode") {
+				sawNonInteractiveNote.Store(true)
+			}
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"assumed A\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+		case strings.Contains(body, "BAD_JSON"):
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"not json at all\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+		case strings.Contains(body, "GOOD_JSON"):
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"ok\\\":true}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+		default:
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+		}
+	}))
+	defer cloud.Close()
+
+	daemonURL, token, _, stop := startTestDaemon(t, cloud.URL)
+	defer stop()
+
+	// 1. --output-schema passes on valid JSON and fails on non-JSON.
+	var stdout, stderr bytes.Buffer
+	code := runCLI(context.Background(), []string{
+		"exec", "--url", daemonURL, "--token", token, "-C", ws, "--output-schema", schemaFile, "GOOD_JSON",
+	}, strings.NewReader(""), &stdout, &stderr)
+	if code != ExitCompleted || strings.TrimSpace(stdout.String()) != `{"ok":true}` {
+		t.Fatalf("valid schema code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI(context.Background(), []string{
+		"exec", "--url", daemonURL, "--token", token, "-C", ws, "--output-schema", schemaFile, "BAD_JSON",
+	}, strings.NewReader(""), &stdout, &stderr)
+	if code != ExitFailed || !strings.Contains(stderr.String(), "not valid JSON") {
+		t.Fatalf("invalid schema expected ExitFailed, got code=%d stderr=%q", code, stderr.String())
+	}
+
+	// 2. ask_user under --auto-approve sends non-interactive denial note instead of blind approve.
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI(context.Background(), []string{
+		"exec", "--url", daemonURL, "--token", token, "-C", ws, "--auto-approve", "ASK_NOW",
+	}, strings.NewReader(""), &stdout, &stderr)
+	if code != ExitCompleted || !sawNonInteractiveNote.Load() {
+		t.Fatalf("ask_user auto-approve code=%d sawNote=%v stdout=%q stderr=%q", code, sawNonInteractiveNote.Load(), stdout.String(), stderr.String())
+	}
+
+	// 3. cobo run --session last attaches to the latest session for this workspace.
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI(context.Background(), []string{
+		"run", "--url", daemonURL, "--token", token, "-C", ws, "--session", "last", "CONTINUE_LAST",
+	}, strings.NewReader(""), &stdout, &stderr)
+	if code != ExitCompleted || !strings.Contains(stdout.String(), "continued ok") {
+		t.Fatalf("--session last code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+}

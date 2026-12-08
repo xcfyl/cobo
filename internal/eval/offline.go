@@ -305,8 +305,8 @@ func evalApprovalBoundaries(ctx context.Context) (CaseResult, error) {
 		check agent.Check
 		want  bool
 	}{
-		{"run_command:git status", agent.Check{Call: agent.Call{Name: "run_command", Args: json.RawMessage(`{"program":"git","args":["status","-s"]}`)}, Spec: agent.Spec{Effect: agent.External}}, true},
-		{"run_command:git status", agent.Check{Call: agent.Call{Name: "run_command", Args: json.RawMessage(`{"program":"git","args":["push"]}`)}, Spec: agent.Spec{Effect: agent.External}}, false},
+		{"shell:git status", agent.Check{Call: agent.Call{Name: "shell", Args: json.RawMessage(`{"command":"git status -s"}`)}, Spec: agent.Spec{Effect: agent.External}}, true},
+		{"shell:git status", agent.Check{Call: agent.Call{Name: "shell", Args: json.RawMessage(`{"command":"git push"}`)}, Spec: agent.Spec{Effect: agent.External}}, false},
 		{"mcp:github", agent.Check{Call: agent.Call{Name: "mcp_github_create_issue_12ab34cd"}, Spec: agent.Spec{Effect: agent.External}}, true},
 		{"mcp:github:list_issues", agent.Check{Call: agent.Call{Name: "mcp_github_create_issue_12ab34cd"}, Spec: agent.Spec{Effect: agent.External}}, false},
 		{"ext:local-notes:search_notes", agent.Check{Call: agent.Call{Name: "ext_local-notes_search_notes"}, Spec: agent.Spec{Effect: agent.ReadOnly}}, true},

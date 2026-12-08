@@ -26,6 +26,8 @@ type (
 	ToolLog          = run.ToolLog
 	Approval         = run.Approval
 	ApprovalAnswer   = run.ApprovalAnswer
+	TodoItem         = run.TodoItem
+	MessageHit       = run.MessageHit
 	UndoCheckpoint   = run.UndoCheckpoint
 	UndoResult       = run.UndoResult
 	RunInput         = run.Input
@@ -37,6 +39,8 @@ type (
 	MCPServerStatus  = run.MCPServerStatus
 	ExtensionCommand = run.ExtensionCommand
 	ExtensionInfo    = run.ExtensionInfo
+	SkillInfo        = run.SkillInfo
+	ExpandedSkill    = run.ExpandedSkill
 	LifecycleHooks   = run.LifecycleHooks
 	ToolPolicy       = run.ToolPolicy
 	ToolSnapshot     = run.ToolSnapshot
@@ -76,6 +80,7 @@ type Snapshot struct {
 	Compactions []Compaction     `json:"compactions"`
 	Undo        []UndoCheckpoint `json:"undo,omitempty"`
 	Subagents   []SubagentEvent  `json:"subagents,omitempty"`
+	Todos       []TodoItem       `json:"todos,omitempty"`
 	After       int64            `json:"after"`
 	Partial     Partial          `json:"partial"`
 }

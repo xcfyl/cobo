@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -13,25 +14,170 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/app"
+	appmodel "cobo.local/agent/internal/app/model"
 )
 
-type Factory struct{ client *http.Client }
+const (
+	defaultResponseHeaderTimeout = 90 * time.Second
+	defaultStreamIdleTimeout     = 120 * time.Second
+)
+
+type sessionCacheKeyContextKey struct{}
+
+// WithSessionCacheKey attaches a stable prompt cache key (such as a session ID)
+// to ctx so protocol adapters that support it (e.g. OpenAI Responses API) can
+// send prompt_cache_key without changing the agent.Model interface.
+func WithSessionCacheKey(ctx context.Context, sessionID string) context.Context {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" && sessionCacheKey(ctx) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, sessionCacheKeyContextKey{}, sessionID)
+}
+
+func sessionCacheKey(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(sessionCacheKeyContextKey{}).(string)
+	return v
+}
+
+func mapOpenAIReasoningEffort(effort string) string {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "low":
+		return "low"
+	case "medium":
+		return "medium"
+	case "high", "max":
+		return "high"
+	default:
+		return ""
+	}
+}
+
+type streamTimeoutError struct {
+	modelErr *agent.ModelError
+}
+
+func newStreamTimeoutError(d time.Duration) error {
+	return streamTimeoutError{
+		modelErr: &agent.ModelError{
+			Kind:   agent.ErrTimeout,
+			Detail: fmt.Sprintf("provider stream idle for %s", d),
+		},
+	}
+}
+
+func (e streamTimeoutError) Error() string   { return e.modelErr.Error() }
+func (e streamTimeoutError) Unwrap() []error { return []error{e.modelErr, context.DeadlineExceeded} }
+
+type idleTimeoutReadCloser struct {
+	rc        io.ReadCloser
+	timeout   time.Duration
+	mu        sync.Mutex
+	timer     *time.Timer
+	closed    bool
+	timedOut  atomic.Bool
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func newIdleTimeoutReadCloser(rc io.ReadCloser, timeout time.Duration) io.ReadCloser {
+	if rc == nil || timeout <= 0 {
+		return rc
+	}
+	r := &idleTimeoutReadCloser{rc: rc, timeout: timeout}
+	r.mu.Lock()
+	r.timer = time.AfterFunc(timeout, r.onTimeout)
+	r.mu.Unlock()
+	return r
+}
+
+func (r *idleTimeoutReadCloser) onTimeout() {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	r.closed = true
+	r.timedOut.Store(true)
+	r.mu.Unlock()
+	r.closeOnce.Do(func() { r.closeErr = r.rc.Close() })
+}
+
+func (r *idleTimeoutReadCloser) reset() {
+	r.mu.Lock()
+	if !r.closed && r.timer != nil {
+		r.timer.Reset(r.timeout)
+	}
+	r.mu.Unlock()
+}
+
+func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
+	if r.timedOut.Load() {
+		return 0, newStreamTimeoutError(r.timeout)
+	}
+	n, err := r.rc.Read(p)
+	if n > 0 {
+		r.reset()
+	}
+	if err != nil && !errors.Is(err, io.EOF) && r.timedOut.Load() {
+		return n, newStreamTimeoutError(r.timeout)
+	}
+	return n, err
+}
+
+func (r *idleTimeoutReadCloser) Close() error {
+	r.mu.Lock()
+	if r.timer != nil {
+		r.timer.Stop()
+	}
+	r.closed = true
+	r.mu.Unlock()
+	r.closeOnce.Do(func() { r.closeErr = r.rc.Close() })
+	return r.closeErr
+}
+
+type Factory struct {
+	client            *http.Client
+	streamIdleTimeout time.Duration
+}
 
 func New() *Factory {
-	return &Factory{client: &http.Client{
-		Timeout:       3 * time.Minute,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.ResponseHeaderTimeout = defaultResponseHeaderTimeout
+	return &Factory{
+		client: &http.Client{
+			Transport:     tr,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		streamIdleTimeout: defaultStreamIdleTimeout,
+	}
+}
+
+func (f *Factory) idleTimeout() time.Duration {
+	if f.streamIdleTimeout > 0 {
+		return f.streamIdleTimeout
+	}
+	return defaultStreamIdleTimeout
 }
 
 type model struct {
-	client *http.Client
-	p      app.Profile
-	key    string
+	client      *http.Client
+	p           appmodel.Profile
+	key         string
+	idleTimeout time.Duration
 }
 
 func retryAfter(header string) time.Duration {
@@ -50,11 +196,11 @@ func retryAfter(header string) time.Duration {
 	return 0
 }
 
-func (f *Factory) New(p app.Profile, key string) (agent.Model, error) {
+func (f *Factory) New(p appmodel.Profile, key string) (agent.Model, error) {
 	if p.Protocol != "chat-completions" && p.Protocol != "responses" && p.Protocol != "anthropic" {
 		return nil, errors.New("unsupported model protocol")
 	}
-	return &model{f.client, p, key}, nil
+	return &model{client: f.client, p: p, key: key, idleTimeout: f.idleTimeout()}, nil
 }
 
 func (m *model) endpoint(path string) string {
@@ -108,6 +254,7 @@ func (m *model) request(ctx context.Context, method, path string, body any) (*ht
 		return nil, &agent.ModelError{Kind: kind, Detail: err.Error()}
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		resp.Body = newIdleTimeoutReadCloser(resp.Body, m.idleTimeout)
 		return resp, nil
 	}
 	defer resp.Body.Close()
@@ -154,8 +301,8 @@ func (m *model) request(ctx context.Context, method, path string, body any) (*ht
 	}
 }
 
-func (f *Factory) List(ctx context.Context, p app.Profile, key string) ([]string, error) {
-	m := &model{f.client, p, key}
+func (f *Factory) List(ctx context.Context, p appmodel.Profile, key string) ([]string, error) {
+	m := &model{client: f.client, p: p, key: key, idleTimeout: f.idleTimeout()}
 	out := []string{}
 	path := "/models"
 	for range 20 {

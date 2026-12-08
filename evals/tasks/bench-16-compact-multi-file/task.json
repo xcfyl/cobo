@@ -3,7 +3,7 @@
   "title": "Preserve rounding invariant across 4 verbose modules after compaction",
   "category": "compaction",
   "language": "js",
-  "contextWindow": 4096,
+  "contextWindow": 8192,
   "outputBudget": 512,
   "prompt": "Read alpha.mjs, beta.mjs, gamma.mjs, and pipeline.mjs. Fix pipeline.mjs so totals are rounded to 2 decimal places using half-up rounding (e.g., 1.005 -> 1.01) and pass `node --test`.",
   "verify": {

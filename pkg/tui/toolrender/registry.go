@@ -48,16 +48,27 @@ func NewDefaultRegistry() *Registry {
 	r.Register("read_file", readRenderer{})
 	r.Register("edit_file", editRenderer{})
 	r.Register("apply_patch", patchRenderer{})
-	r.Register("run_command", cmdRenderer{})
+	r.Register("shell", cmdRenderer{})
 	r.Register("search", searchRenderer{})
+	r.Register("glob", simpleRenderer{CatSearch, "匹配文件", "确认匹配文件"})
 	r.Register("list_files", listRenderer{})
 	r.Register("start_terminal", termStartRenderer{})
 	r.Register("read_terminal", simpleRenderer{CatOther, "读取终端输出", "确认读取终端"})
 	r.Register("write_terminal", simpleRenderer{CatOther, "向终端写入", "确认写入终端"})
 	r.Register("close_terminal", simpleRenderer{CatOther, "关闭终端", "确认关闭终端"})
 	r.Register("run_subagent", subagentRenderer{})
+	r.Register("send_subagent_message", simpleRenderer{CatSubagent, "向子 Agent 发消息", "确认发送子 Agent 消息"})
+	r.Register("wait_subagent", simpleRenderer{CatSubagent, "等待子 Agent 返回", "确认等待子 Agent"})
 	r.Register("git_diff", simpleRenderer{CatRead, "查看 Git diff", "确认查看 diff"})
 	r.Register("read_skill", skillRenderer{})
+	r.Register("skill_manage", simpleRenderer{CatEdit, "管理 Skill", "确认写入 Skill"})
+	r.Register("web_search", simpleRenderer{CatSearch, "联网搜索", "确认联网搜索"})
+	r.Register("web_fetch", simpleRenderer{CatRead, "抓取网页", "确认抓取网页"})
+	r.Register("todo", simpleRenderer{CatOther, "更新任务清单", "确认更新任务清单"})
+	r.Register("ask_user", simpleRenderer{CatOther, "向用户提问", "请回答问题"})
+	r.Register("memory", simpleRenderer{CatOther, "读写本地记忆", "确认修改记忆"})
+	r.Register("session_search", simpleRenderer{CatSearch, "检索历史会话", "确认检索历史会话"})
+	r.Register("search_tools", simpleRenderer{CatSearch, "按需检索 MCP 工具", "确认检索工具"})
 	return r
 }
 
@@ -300,6 +311,12 @@ func (cmdRenderer) Category() Category               { return CatCommand }
 func (cmdRenderer) ApprovalHeadline(CallInfo) string { return "确认运行命令" }
 func (cmdRenderer) Badge(c CallInfo) string          { return lineCountBadge(c.Result, "行") }
 func (cmdRenderer) Describe(c CallInfo) string {
+	if cmdStr := compactShellScript(strArg(c.Args, "command")); cmdStr != "" {
+		if cwd := strings.TrimSpace(strArg(c.Args, "cwd")); cwd != "" && cwd != "." {
+			return fmt.Sprintf("(%s) %s", cwd, cmdStr)
+		}
+		return cmdStr
+	}
 	prog := strArg(c.Args, "program")
 	if prog == "" {
 		return "运行命令"

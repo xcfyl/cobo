@@ -10,6 +10,7 @@ import (
 	"cobo.local/agent/internal/app/model"
 	"cobo.local/agent/internal/app/run"
 	"cobo.local/agent/internal/app/session"
+	"cobo.local/agent/internal/config"
 )
 
 type ToolFactory interface {
@@ -20,9 +21,11 @@ type ToolFactory interface {
 	CreateWorktree(ctx context.Context, repoDir, label string) (worktreePath, repoRoot, branch string, err error)
 	MergeWorktree(ctx context.Context, repoRoot, worktreePath, branch string) (string, error)
 	RemoveWorktree(ctx context.Context, repoRoot, worktreePath, branch string) error
-	MCPHealth(ctx context.Context, workspace string, global []MCPServer) ([]MCPServerStatus, error)
+	MCPHealth(ctx context.Context, workspace string, global []MCPServer, trustProject bool) ([]MCPServerStatus, error)
 	ListMCPServers(workspace string, global []MCPServer) ([]MCPServer, error)
 	ListExtensions(workspace string) ([]ExtensionInfo, error)
+	ListSkills(workspace string) ([]SkillInfo, error)
+	ExpandSkill(workspace, name, args string) (ExpandedSkill, error)
 }
 
 // Service coordinates the session, model and run use-case services and serves
@@ -35,6 +38,7 @@ type Service struct {
 	blobs          BlobStore
 	settings       model.Settings
 	tools          ToolFactory
+	homeDir        string
 }
 
 func New(store Store, models ModelFactory, credentials Credentials, tools ToolFactory) *Service {
@@ -62,6 +66,25 @@ func New(store Store, models ModelFactory, credentials Credentials, tools ToolFa
 		}
 		policy.Allow = append(policy.Allow, rule)
 		return s.SaveToolPolicy(policy)
+	})
+	s.runs.SetWorkspaceConfigProvider(func(workspace string) run.WorkspaceConfig {
+		st, _ := s.WorkspaceTrustStatus(workspace)
+		res := config.Resolved{Effective: config.Defaults()}
+		if s.homeDir != "" {
+			if loaded, err := config.Load(config.LoadOptions{
+				HomeDir:      s.homeDir,
+				Workspace:    workspace,
+				TrustProject: st.Trusted,
+			}); err == nil {
+				res = loaded
+			}
+		}
+		return run.WorkspaceConfig{
+			HomeDir:          s.homeDir,
+			Resolved:         res,
+			Trusted:          st.Trusted,
+			HasProjectConfig: st.HasProject,
+		}
 	})
 	return s
 }
@@ -241,6 +264,10 @@ func (s *Service) Diff(ctx context.Context, id string) (string, error) {
 }
 
 func (s *Service) Compact(ctx context.Context, sessionID string) (Compaction, error) {
+	return s.CompactWithInstructions(ctx, sessionID, "")
+}
+
+func (s *Service) CompactWithInstructions(ctx context.Context, sessionID, instructions string) (Compaction, error) {
 	entry, err := s.sessions.Get(sessionID)
 	if err != nil {
 		return Compaction{}, err
@@ -266,12 +293,20 @@ func (s *Service) Compact(ctx context.Context, sessionID string) (Compaction, er
 	if err != nil {
 		return Compaction{}, err
 	}
-	m, err := s.models.Open(p)
+	compactProf := p
+	if s.homeDir != "" {
+		if cfg, cfgErr := s.Config(entry.Workspace, ""); cfgErr == nil && strings.TrimSpace(cfg.Effective.CompactModel) != "" {
+			if resolved, rErr := s.models.ResolveProfile(cfg.Effective.CompactModel); rErr == nil {
+				compactProf = resolved
+			}
+		}
+	}
+	m, err := s.models.Open(compactProf)
 	if err != nil {
 		return Compaction{}, err
 	}
 	budget := max(2048, p.Context-p.Output)
-	next, stats, err := agent.CompactNow(ctx, m, "", nil, history, cp, budget)
+	next, stats, err := agent.CompactNowWithInstructions(ctx, m, "", nil, history, cp, budget, instructions)
 	if err != nil {
 		if errors.Is(err, agent.ErrNothingToCompact) {
 			return Compaction{}, InputError("nothing new to compact since last compaction")
@@ -388,6 +423,25 @@ func (s *Service) Probe(ctx context.Context, p Profile, key string, clear bool) 
 }
 
 func (s *Service) ToolPolicy() (ToolPolicy, error) {
+	if s.homeDir != "" {
+		cfg, ok, err := config.ReadFile(config.GlobalPath(s.homeDir))
+		if err != nil {
+			return ToolPolicy{}, err
+		}
+		if ok && cfg.Policy != nil {
+			p := ToolPolicy{
+				Disabled:        append([]string(nil), cfg.Policy.Disabled...),
+				Deny:            append([]string(nil), cfg.Policy.Deny...),
+				RequireApproval: append([]string(nil), cfg.Policy.RequireApproval...),
+				Allow:           append([]string(nil), cfg.Policy.Allow...),
+			}
+			if cfg.Policy.AllowNetwork != nil {
+				p.AllowNetwork = *cfg.Policy.AllowNetwork
+			}
+			return p, nil
+		}
+		return ToolPolicy{}, nil
+	}
 	raw, err := s.settings.Setting("toolPolicy")
 	if err != nil || raw == "" {
 		return ToolPolicy{}, err
@@ -411,8 +465,22 @@ func cleanList(items []string) []string {
 
 func (s *Service) SaveToolPolicy(policy ToolPolicy) error {
 	policy.Disabled = cleanList(policy.Disabled)
+	policy.Deny = cleanList(policy.Deny)
 	policy.RequireApproval = cleanList(policy.RequireApproval)
 	policy.Allow = cleanList(policy.Allow)
+	if s.homeDir != "" {
+		allowNet := policy.AllowNetwork
+		_, err := config.PatchFile(config.GlobalPath(s.homeDir), map[string]any{
+			"policy": config.PolicyConfig{
+				Disabled:        policy.Disabled,
+				Deny:            policy.Deny,
+				RequireApproval: policy.RequireApproval,
+				Allow:           policy.Allow,
+				AllowNetwork:    &allowNet,
+			},
+		}, 0o600)
+		return err
+	}
 	data, err := json.Marshal(policy)
 	if err != nil {
 		return err

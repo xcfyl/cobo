@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"sync"
 )
 
 // Effect declares what a tool may change. Recovery re-runs interrupted
@@ -25,6 +26,7 @@ type Spec struct {
 	Description string
 	Schema      json.RawMessage
 	Effect      Effect
+	Deferred    bool // hidden from model prompt until activated via Toolset.Activate
 }
 
 // Digest identifies a tool definition for resume verification.
@@ -69,6 +71,8 @@ type Invocation struct {
 	Args   json.RawMessage
 	// Output receives incremental output. It is never nil when called by Loop.
 	Output OutputSink
+	// Answer carries the user's approval/question response when a paused call resumes.
+	Answer *Answer
 }
 
 // Status is the terminal state of a tool call. The values double as the
@@ -86,14 +90,29 @@ const (
 )
 
 type Result struct {
-	Status    Status
-	Text      string
-	Execution *Execution
+	Status      Status
+	Text        string
+	Attachments []Attachment
+	Execution   *Execution
 }
 
 // Message is the tool result as stored in the session history.
 func (r Result) Message(callID string) Message {
-	return Message{Role: "tool", CallID: callID, Text: r.Text, Failed: r.Status != Completed}
+	return Message{
+		Role:        "tool",
+		CallID:      callID,
+		Text:        r.Text,
+		Attachments: r.Attachments,
+		Failed:      r.Status != Completed,
+	}
+}
+
+// Parallelizable may be implemented by non-ReadOnly tools whose specific call
+// arguments are safe to execute concurrently within a turn batch (for example,
+// read-only subagent roles or worktree-isolated subtasks) while retaining their
+// crash-recovery Effect classification.
+type Parallelizable interface {
+	CanParallel(args json.RawMessage) bool
 }
 
 // Tool runs one call. A returned error marks the call failed and is shown to
@@ -112,12 +131,17 @@ type Reconciler interface {
 // Toolset is the fixed set of tools for one run. The model sees exactly the
 // specs of the tools that can be executed.
 type Toolset struct {
-	specs  []Spec
-	lookup map[string]Tool
+	specs     []Spec
+	lookup    map[string]Tool
+	mu        sync.RWMutex
+	activated map[string]bool
 }
 
 func NewToolset(tools []Tool) (*Toolset, error) {
-	set := &Toolset{lookup: make(map[string]Tool, len(tools))}
+	set := &Toolset{
+		lookup:    make(map[string]Tool, len(tools)),
+		activated: make(map[string]bool),
+	}
 	for _, t := range tools {
 		spec := t.Spec()
 		if _, exists := set.lookup[spec.Name]; exists {
@@ -129,7 +153,61 @@ func NewToolset(tools []Tool) (*Toolset, error) {
 	return set, nil
 }
 
+// Add appends additional tools to the Toolset prior to starting Loop.Run.
+func (s *Toolset) Add(tools ...Tool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, t := range tools {
+		spec := t.Spec()
+		if _, exists := s.lookup[spec.Name]; exists {
+			return fmt.Errorf("duplicate tool %s", spec.Name)
+		}
+		s.lookup[spec.Name] = t
+		s.specs = append(s.specs, spec)
+	}
+	return nil
+}
+
+// Specs returns all registered tool specifications (including deferred ones).
 func (s *Toolset) Specs() []Spec { return s.specs }
+
+// ActiveSpecs returns non-deferred tool specifications plus any deferred tools
+// explicitly activated during the current run.
+func (s *Toolset) ActiveSpecs() []Spec {
+	hasDeferred := false
+	for _, sp := range s.specs {
+		if sp.Deferred {
+			hasDeferred = true
+			break
+		}
+	}
+	if !hasDeferred {
+		return s.specs
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]Spec, 0, len(s.specs))
+	for _, sp := range s.specs {
+		if !sp.Deferred || s.activated[sp.Name] {
+			out = append(out, sp)
+		}
+	}
+	return out
+}
+
+// Activate makes a deferred tool visible to subsequent model requests in the run.
+func (s *Toolset) Activate(names ...string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var added []string
+	for _, n := range names {
+		if t, ok := s.lookup[n]; ok && t.Spec().Deferred && !s.activated[n] {
+			s.activated[n] = true
+			added = append(added, n)
+		}
+	}
+	return added
+}
 func (s *Toolset) Lookup(name string) (Tool, bool) {
 	t, ok := s.lookup[name]
 	return t, ok

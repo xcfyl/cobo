@@ -17,10 +17,12 @@ import (
 
 	"cobo.local/agent/internal/adapters/credentials"
 	"cobo.local/agent/internal/adapters/localtool"
+	"cobo.local/agent/internal/adapters/mcpclient"
 	"cobo.local/agent/internal/adapters/provider"
 	"cobo.local/agent/internal/adapters/sqlite"
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app"
+	"cobo.local/agent/internal/config"
 	"cobo.local/agent/internal/httpapi"
 )
 
@@ -31,16 +33,12 @@ func main() {
 	}
 }
 func run() error {
-	home, err := os.UserHomeDir()
+	defaultData, err := config.HomeDir("")
 	if err != nil {
 		return err
 	}
-	data := os.Getenv("COBO_HOME")
-	if data == "" {
-		data = filepath.Join(home, "Library", "Application Support", "Cobo")
-	}
-	path := flag.String("data", data, "Cobo runtime and database directory")
-	workers := flag.Int("workers", 4, "Maximum concurrent runs across distinct workspaces")
+	path := flag.String("data", defaultData, "Cobo runtime and database directory")
+	workers := flag.Int("workers", 0, "Maximum concurrent runs across distinct workspaces (overrides config.json)")
 	flag.Parse()
 	dir, err := filepath.Abs(*path)
 	if err != nil {
@@ -75,6 +73,12 @@ func run() error {
 		return err
 	}
 	defer storage.Close()
+	storage.SetPricingProvider(func() map[string]config.Price {
+		if cfg, ok, err := config.ReadFile(config.GlobalPath(dir)); err == nil && ok {
+			return cfg.Pricing
+		}
+		return nil
+	})
 	if err := storage.Recover(); err != nil {
 		return err
 	}
@@ -82,10 +86,31 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	service := app.New(storage, provider.New(), secrets, localtool.Factory{HomeDir: dir, SkillsDir: filepath.Join(dir, "skills")})
-	if *workers > 0 {
-		service.SetMaxWorkers(*workers)
+	mcpPool := mcpclient.NewPool(10 * time.Minute)
+	defer mcpPool.Close()
+	service := app.New(storage, provider.New(), secrets, localtool.Factory{
+		HomeDir:   dir,
+		SkillsDir: filepath.Join(dir, "skills"),
+		MCPPool:   mcpPool,
+	})
+	storage.SetPricingProvider(func() map[string]config.Price {
+		cfg, ok, cfgErr := config.ReadFile(config.GlobalPath(dir))
+		if cfgErr != nil || !ok {
+			return nil
+		}
+		return cfg.Pricing
+	})
+	service.SetHomeDir(dir)
+	effectiveWorkers := config.DefaultWorkers
+	if resolved, cfgErr := config.Load(config.LoadOptions{HomeDir: dir}); cfgErr == nil && resolved.Effective.Workers != nil {
+		effectiveWorkers = *resolved.Effective.Workers
+	} else if cfgErr != nil {
+		slog.Warn("load global config.json", "error", cfgErr)
 	}
+	if *workers > 0 {
+		effectiveWorkers = *workers
+	}
+	service.SetMaxWorkers(effectiveWorkers)
 	token := agent.ID() + agent.ID()
 	endpoint := filepath.Join(dir, "endpoint.json")
 	if err := publish(dir, endpoint, map[string]string{"url": "http://" + listener.Addr().String(), "token": token}); err != nil {

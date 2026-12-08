@@ -27,7 +27,9 @@ var BuiltinCommands = []edit.SlashCommand{
 	{Name: "/fork", Description: "从当前或指定消息序号分叉新会话（/fork [seq]）"},
 	{Name: "/steer", Description: "运行中立即转向，跳过本轮剩余工具调用（/steer 指令）", Hint: "Tab"},
 	{Name: "/worktree", Description: "合并或清理当前 Git Worktree（/worktree merge|cleanup）"},
-	{Name: "/compact", Description: "手动压缩当前会话上下文"},
+	{Name: "/compact", Description: "手动压缩当前会话上下文（/compact [保留重点]）"},
+	{Name: "/think", Description: "设置默认推理深度（off|low|medium|high|max）"},
+	{Name: "/init", Description: "分析当前仓库并生成 AGENTS.md 项目指令"},
 	{Name: "/logs", Description: "浏览和展开会话里的工具结果", Hint: "Ctrl+X l"},
 	{Name: "/agents", Description: "查看子 Agent 的运行状态与会话记录", Hint: "Ctrl+X a"},
 	{Name: "/diff", Description: "查看工作区的 Git diff", Hint: "Ctrl+D"},
@@ -35,6 +37,8 @@ var BuiltinCommands = []edit.SlashCommand{
 	{Name: "/sessions", Description: "打开会话列表", Hint: "Ctrl+X s"},
 	{Name: "/mcp", Description: "管理多 MCP 服务与健康状态"},
 	{Name: "/extensions", Description: "查看已加载的本地扩展与自定义命令"},
+	{Name: "/config", Description: "查看分层生效配置与 ~/.cobo/config.json 路径"},
+	{Name: "/trust", Description: "查看或信任当前仓库的 .cobo/ 配置与扩展"},
 	// Native Go TUI ergonomic utilities:
 	{Name: "/theme", Description: "切换光学主题与透明玻璃", Hint: "Ctrl+T"},
 	{Name: "/info", Description: "打开会话概览（上下文 / 改动 / MCP）", Hint: "Ctrl+B"},
@@ -46,8 +50,14 @@ var BuiltinCommands = []edit.SlashCommand{
 
 // MergedSlashCommands merges canonical commands with dynamic loaded extension commands.
 func MergedSlashCommands(extra []app.ExtensionCommand) []edit.SlashCommand {
+	return MergedSlashCommandsWithSkills(extra, nil)
+}
+
+// MergedSlashCommandsWithSkills merges canonical commands, loaded extension commands,
+// and user-invocable /skill:<name> entries.
+func MergedSlashCommandsWithSkills(extra []app.ExtensionCommand, skills []app.SkillInfo) []edit.SlashCommand {
 	seen := make(map[string]bool, len(BuiltinCommands))
-	out := make([]edit.SlashCommand, 0, len(BuiltinCommands)+len(extra))
+	out := make([]edit.SlashCommand, 0, len(BuiltinCommands)+len(extra)+len(skills))
 	for _, c := range BuiltinCommands {
 		seen[c.Name] = true
 		out = append(out, c)
@@ -61,6 +71,25 @@ func MergedSlashCommands(extra []app.ExtensionCommand) []edit.SlashCommand {
 			Name:        ec.Name,
 			Description: "[扩展] " + CleanText(ec.Description),
 			Hint:        "ext",
+		})
+	}
+	for _, sk := range skills {
+		if !sk.UserInvocable || sk.Name == "" {
+			continue
+		}
+		cmd := "/skill:" + sk.Name
+		if seen[cmd] {
+			continue
+		}
+		seen[cmd] = true
+		hint := sk.Source
+		if sk.ArgumentHint != "" {
+			hint = CleanText(sk.ArgumentHint)
+		}
+		out = append(out, edit.SlashCommand{
+			Name:        cmd,
+			Description: "[skill] " + CleanText(sk.Description),
+			Hint:        hint,
 		})
 	}
 	return out

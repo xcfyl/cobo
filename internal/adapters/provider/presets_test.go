@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/app"
+	appmodel "cobo.local/agent/internal/app/model"
 )
 
 type transportFunc func(*http.Request) (*http.Response, error)
@@ -71,7 +71,7 @@ func TestPresetToolRounds(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(reply))}, nil
 			})
 			factory := Factory{client: &http.Client{Transport: transport}}
-			model, err := factory.New(app.Profile{Protocol: tc.protocol, URL: tc.url, Model: tc.model, Output: 4096}, "fixture-key")
+			model, err := factory.New(appmodel.Profile{Protocol: tc.protocol, URL: tc.url, Model: tc.model, Output: 4096}, "fixture-key")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -105,7 +105,7 @@ func TestReasoningStreamAndSignatureReplay(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})
 	factory := Factory{client: &http.Client{Transport: chat}}
-	model, err := factory.New(app.Profile{Protocol: "chat-completions", URL: "https://gateway.example/v1", Model: "reasoner", Output: 4096}, "")
+	model, err := factory.New(appmodel.Profile{Protocol: "chat-completions", URL: "https://gateway.example/v1", Model: "reasoner", Output: 4096}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +148,7 @@ func TestReasoningStreamAndSignatureReplay(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})
 	factory = Factory{client: &http.Client{Transport: anthropic}}
-	model, err = factory.New(app.Profile{Protocol: "anthropic", URL: "https://api.anthropic.com", Model: "claude-test", Output: 4096}, "")
+	model, err = factory.New(appmodel.Profile{Protocol: "anthropic", URL: "https://api.anthropic.com", Model: "claude-test", Output: 4096}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +191,7 @@ func TestModelErrorClassification(t *testing.T) {
 				return &http.Response{StatusCode: tc.status, Header: h, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
 			})
 			factory := Factory{client: &http.Client{Transport: transport}}
-			model, err := factory.New(app.Profile{Protocol: "chat-completions", URL: "https://gateway.example/v1", Model: "m", Output: 1024}, "secret-key")
+			model, err := factory.New(appmodel.Profile{Protocol: "chat-completions", URL: "https://gateway.example/v1", Model: "m", Output: 1024}, "secret-key")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -221,7 +221,7 @@ func TestPromptCachingAndNormalizedUsage(t *testing.T) {
 			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
 		})
 		factory := Factory{client: &http.Client{Transport: transport}}
-		m, err := factory.New(app.Profile{Protocol: "anthropic", URL: "https://api.anthropic.com", Model: "claude-test", Output: 1024}, "key")
+		m, err := factory.New(appmodel.Profile{Protocol: "anthropic", URL: "https://api.anthropic.com", Model: "claude-test", Output: 1024}, "key")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -265,7 +265,7 @@ func TestPromptCachingAndNormalizedUsage(t *testing.T) {
 			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"type":"message","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}`))}, nil
 		})
 		factory := Factory{client: &http.Client{Transport: transport}}
-		m, err := factory.New(app.Profile{Protocol: "anthropic", URL: "https://gateway.example", Model: "claude-compat", Output: 1024}, "key")
+		m, err := factory.New(appmodel.Profile{Protocol: "anthropic", URL: "https://gateway.example", Model: "claude-compat", Output: 1024}, "key")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -297,7 +297,7 @@ func TestPromptCachingAndNormalizedUsage(t *testing.T) {
 			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
 		})
 		factory := Factory{client: &http.Client{Transport: transport}}
-		m, err := factory.New(app.Profile{Protocol: "chat-completions", URL: "https://gateway.example/v1", Model: "gpt", Output: 1024}, "key")
+		m, err := factory.New(appmodel.Profile{Protocol: "chat-completions", URL: "https://gateway.example/v1", Model: "gpt", Output: 1024}, "key")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -359,7 +359,7 @@ func TestMultimodalImageEncodingAcrossThreeProtocols(t *testing.T) {
 				}, nil
 			})
 			factory := Factory{client: &http.Client{Transport: transport}}
-			m, err := factory.New(app.Profile{Protocol: tc.protocol, URL: tc.url, Model: "vision-1", Output: 1024}, "key")
+			m, err := factory.New(appmodel.Profile{Protocol: tc.protocol, URL: tc.url, Model: "vision-1", Output: 1024}, "key")
 			if err != nil {
 				t.Fatal(err)
 			}

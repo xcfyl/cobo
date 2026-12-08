@@ -113,7 +113,7 @@ func (m *TerminalManager) Start(ctx context.Context, program string, args []stri
 				cmdTmpDir = tmp
 			}
 		}
-		policy, err := SeatbeltPolicy(m.dir, sandboxMode, cmdTmpDir, m.opts.AllowNetwork)
+		policy, err := SeatbeltPolicyWithOptions(m.dir, cmdTmpDir, m.opts)
 		if err != nil {
 			if cmdTmpDir != "" {
 				_ = os.RemoveAll(cmdTmpDir)

@@ -54,14 +54,14 @@ func TestM2SandboxAndExecutionModes(t *testing.T) {
 		switch turn.Add(1) {
 		case 1:
 			// workspace-write: attempt host write outside workspace and /tmp -> blocked by kernel.
-			args, _ := json.Marshal(map[string]any{"program": "sh", "args": []string{"-c", "echo evil > " + outsideFile}})
-			streamCall(w, "run_command", string(args))
+			args, _ := json.Marshal(map[string]any{"command": "echo evil > " + outsideFile})
+			streamCall(w, "shell", string(args))
 		case 2:
 			if !strings.Contains(body, "[sandbox:") {
 				t.Errorf("sandbox denial hint missing from model context: %s", body)
 			}
 			// workspace-write: workspace go test succeeds without approval.
-			streamCall(w, "run_command", `{"program":"go","args":["test","./..."]}`)
+			streamCall(w, "shell", `{"command":"go test ./..."}`)
 		case 3:
 			if !strings.Contains(body, "ok") {
 				t.Errorf("go test output missing: %s", body)
@@ -155,21 +155,21 @@ func TestM2GradedApprovalRulesAndRestart(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		switch turn.Add(1) {
 		case 1:
-			streamCall(w, "run_command", `{"program":"git","args":["status","--short"]}`)
+			streamCall(w, "shell", `{"command":"git status --short"}`)
 		case 2:
 			// Same prefix `git status` -> auto-allowed by session rule!
-			streamCall(w, "run_command", `{"program":"git","args":["status","-b"]}`)
+			streamCall(w, "shell", `{"command":"git status -b"}`)
 		case 3:
 			// Different prefix `git diff` -> asks for approval; user grants allow_always!
-			streamCall(w, "run_command", `{"program":"git","args":["diff","HEAD"]}`)
+			streamCall(w, "shell", `{"command":"git diff HEAD"}`)
 		case 4:
 			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"run 1 done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 		case 5:
 			// After daemon restart: `git diff` must still be auto-allowed by permanent rule!
-			streamCall(w, "run_command", `{"program":"git","args":["diff","--stat"]}`)
+			streamCall(w, "shell", `{"command":"git diff --stat"}`)
 		case 6:
 			// After daemon restart: `git status` session rule expired -> must ask again!
-			streamCall(w, "run_command", `{"program":"git","args":["status"]}`)
+			streamCall(w, "shell", `{"command":"git status"}`)
 		case 7:
 			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"run 2 done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 		default:
@@ -195,7 +195,7 @@ func TestM2GradedApprovalRulesAndRestart(t *testing.T) {
 
 	// Daemon #1
 	_, api1, stop1 := startBackend(t, db, nil)
-	call(t, api1.URL, "PUT", "/tools/policy", app.ToolPolicy{RequireApproval: []string{"run_command"}}, nil)
+	call(t, api1.URL, "PUT", "/tools/policy", app.ToolPolicy{RequireApproval: []string{"shell"}}, nil)
 	var profile app.Profile
 	call(t, api1.URL, "PUT", "/providers", map[string]any{"profile": app.Profile{
 		Name: "p", Protocol: "chat-completions", URL: cloud.URL, Model: "m",
@@ -208,7 +208,7 @@ func TestM2GradedApprovalRulesAndRestart(t *testing.T) {
 
 	// Approval #1: `git status --short` -> allow_session
 	a1 := waitApproval(api1.URL, base, 1)
-	if a1.SuggestedRule != "run_command:git status" || !strings.Contains(string(a1.Args), `"status"`) {
+	if a1.SuggestedRule != "shell:git status" || !strings.Contains(string(a1.Args), `status`) {
 		t.Fatalf("unexpected approval #1: %+v", a1)
 	}
 	call(t, api1.URL, "POST", "/approvals/"+a1.ID, map[string]any{"scope": "allow_session"}, nil)
@@ -216,7 +216,7 @@ func TestM2GradedApprovalRulesAndRestart(t *testing.T) {
 	// Second `git status -b` runs automatically without pausing!
 	// Approval #2 must be `git diff HEAD` -> allow_always!
 	a2 := waitApproval(api1.URL, base, 2)
-	if a2.SuggestedRule != "run_command:git diff" {
+	if a2.SuggestedRule != "shell:git diff" {
 		t.Fatalf("expected approval #2 for git diff (git status -b should have been auto-allowed), got %+v", a2)
 	}
 	call(t, api1.URL, "POST", "/approvals/"+a2.ID, map[string]any{"scope": "allow_always"}, nil)
@@ -232,14 +232,14 @@ func TestM2GradedApprovalRulesAndRestart(t *testing.T) {
 	defer stop2()
 	var policy app.ToolPolicy
 	call(t, api2.URL, "GET", "/tools/policy", nil, &policy)
-	if len(policy.Allow) != 1 || policy.Allow[0] != "run_command:git diff" {
+	if len(policy.Allow) != 1 || policy.Allow[0] != "shell:git diff" {
 		t.Fatalf("permanent allow rule did not persist: %+v", policy)
 	}
 
 	call(t, api2.URL, "POST", base+"/runs", map[string]string{"submissionId": "r2", "input": "check after restart"}, nil)
 	// `git diff --stat` runs automatically; Approval #3 must be `git status` (session rule expired)!
 	a3 := waitApproval(api2.URL, base, 3)
-	if a3.SuggestedRule != "run_command:git status" {
+	if a3.SuggestedRule != "shell:git status" {
 		t.Fatalf("expected approval #3 for git status after restart, got %+v", a3)
 	}
 	call(t, api2.URL, "POST", "/approvals/"+a3.ID, map[string]any{"scope": "allow_once"}, nil)
@@ -284,14 +284,16 @@ func TestM2TwoRoundEditsAndUndoByteExactRollback(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		switch turn.Add(1) {
 		case 1:
+			streamCall(w, "read_file", `{"path":"version.go"}`)
+		case 2:
 			// Round 1 edit: v1 -> v2 and create notes.txt
 			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"e1\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"version.go\\\",\\\"old\\\":\\\"v1\\\",\\\"new\\\":\\\"v2\\\"}\"}}]}}]}\n\n")
 			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"e2\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"notes.txt\\\",\\\"old\\\":\\\"\\\",\\\"new\\\":\\\"round 1 note\\\\n\\\",\\\"create\\\":true}\"}}]}}]}\n\n")
 			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
-		case 2:
+		case 3:
 			// Round 2 edit: v2 -> v3
 			streamCall(w, "edit_file", `{"path":"version.go","old":"v2","new":"v3"}`)
-		case 3:
+		case 4:
 			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"applied two edit rounds\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 		default:
 			t.Errorf("unexpected turn %d", turn.Load())

@@ -3,16 +3,19 @@ package cobotui
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app"
+	"cobo.local/agent/internal/config"
 	"cobo.local/agent/pkg/tui/diffview"
 	"cobo.local/agent/pkg/tui/input"
 	"cobo.local/agent/pkg/tui/scene"
@@ -82,7 +85,13 @@ func (r *Root) handleSubmit(ctx *scene.Context, value string) {
 			r.execWorktree(ctx, arg)
 			return
 		case "/compact":
-			r.execCompact(ctx)
+			r.execCompactWithHint(ctx, arg)
+			return
+		case "/think":
+			r.execThink(ctx, arg)
+			return
+		case "/init":
+			r.sendPrompt(ctx, "Inspect this repository's structure, build/test commands, key architecture invariants, and conventions, then create or update a concise AGENTS.md at the workspace root.", "")
 			return
 		case "/logs":
 			r.openLogs(ctx)
@@ -105,6 +114,12 @@ func (r *Root) handleSubmit(ctx *scene.Context, value string) {
 		case "/extensions":
 			r.openExtensions(ctx)
 			return
+		case "/config":
+			r.openConfig(ctx)
+			return
+		case "/trust":
+			r.openTrust(ctx, arg)
+			return
 		case "/theme":
 			r.openThemes(ctx)
 			return
@@ -121,6 +136,11 @@ func (r *Root) handleSubmit(ctx *scene.Context, value string) {
 			ctx.Quit()
 			return
 		default:
+			if strings.HasPrefix(cmdName, "/skill:") {
+				skillName := strings.TrimSpace(strings.TrimPrefix(cmdName, "/skill:"))
+				r.execSkillCommand(ctx, skillName, arg)
+				return
+			}
 			if expanded, ok := ExpandExtensionCommand(trimmed, r.extCmds); ok {
 				r.sendPrompt(ctx, expanded, "")
 				return
@@ -247,19 +267,53 @@ func (r *Root) applyMode(ctx *scene.Context, mode string) {
 }
 
 func (r *Root) execCompact(ctx *scene.Context) {
+	r.execCompactWithHint(ctx, "")
+}
+
+func (r *Root) execCompactWithHint(ctx *scene.Context, hint string) {
 	if r.state == nil || !r.state.Loaded {
 		return
 	}
 	sid := r.state.Snap.Session.ID
 	ctx.ShowToast("正在压缩上下文…", scene.ToastInfo)
 	go func() {
-		_, err := r.client.Compact(r.appCtx, sid)
+		_, err := r.client.CompactWithInstructions(r.appCtx, sid, hint)
 		ctx.Post(func(c *scene.Context) {
 			if err != nil {
 				c.ShowToast("压缩失败："+err.Error(), scene.ToastError)
 			} else {
 				c.ShowToast("上下文压缩完成", scene.ToastOK)
 			}
+		})
+	}()
+}
+
+func (r *Root) execThink(ctx *scene.Context, arg string) {
+	level := strings.ToLower(strings.TrimSpace(arg))
+	if level == "" {
+		d := newListDialog(r.alloc, "推理深度 (/think)", "Enter 保存到 ~/.cobo/config.json · Esc 关闭", 24)
+		d.list.SetItems([]widget.ListItem{
+			{ID: "off", Label: "off", Description: "关闭扩展思考（最快/最省）"},
+			{ID: "low", Label: "low", Description: "轻度思考 (~2K budget)"},
+			{ID: "medium", Label: "medium", Description: "均衡思考 (~8K budget)"},
+			{ID: "high", Label: "high", Description: "深度思考 (~16K budget)"},
+			{ID: "max", Label: "max", Description: "最大思考 (~32K budget)"},
+		})
+		d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
+			c.PopOverlay(false)
+			r.execThink(c, it.ID)
+		}
+		ctx.PushOverlay(d)
+		return
+	}
+	go func() {
+		_, err := r.client.PatchConfig(r.appCtx, "global", "", map[string]any{"reasoningEffort": level})
+		ctx.Post(func(c *scene.Context) {
+			if err != nil {
+				c.ShowToast("设置失败："+CleanText(err.Error()), scene.ToastError)
+				return
+			}
+			c.ShowToast("已将默认 reasoningEffort 设为 "+level, scene.ToastOK)
 		})
 	}()
 }
@@ -1127,6 +1181,115 @@ func (r *Root) openExtensions(ctx *scene.Context) {
 	}()
 }
 
+func (r *Root) openConfig(ctx *scene.Context) {
+	ws, sid := "", ""
+	if r.state != nil {
+		ws = r.state.Snap.Session.Workspace
+		sid = r.state.Snap.Session.ID
+	}
+	d := newListDialog(r.alloc, "生效配置 (~/.cobo/config.json)", "↑↓ 浏览 · Esc 关闭", 34)
+	d.list.EmptyText = "加载中…"
+	ctx.PushOverlay(d)
+	go func() {
+		res, err := r.client.Config(r.appCtx, ws, sid)
+		ctx.Post(func(c *scene.Context) {
+			if err != nil {
+				d.list.EmptyText = "加载失败：" + CleanText(err.Error())
+				return
+			}
+			keys := make([]string, 0, len(res.Sources))
+			for k := range res.Sources {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			items := []widget.ListItem{
+				{ID: "_global", Label: "global path", Description: CleanText(res.Paths.Global), Tag: "file"},
+			}
+			if res.Paths.Project != "" {
+				items = append(items, widget.ListItem{ID: "_project", Label: "project path", Description: CleanText(res.Paths.Project), Tag: "file"})
+			}
+			for _, k := range keys {
+				v, ok, _ := config.Get(res.Effective, k)
+				if !ok {
+					continue
+				}
+				raw, _ := json.Marshal(v)
+				items = append(items, widget.ListItem{
+					ID:          k,
+					Label:       k,
+					Description: CleanText(string(raw)),
+					Tag:         res.Sources[k],
+				})
+			}
+			if len(res.IgnoredUntrusted) > 0 {
+				items = append(items, widget.ListItem{
+					ID:          "_ignored",
+					Label:       "ignored (untrusted project)",
+					Description: CleanText(strings.Join(res.IgnoredUntrusted, ", ")),
+					Tag:         "blocked",
+				})
+			}
+			d.list.SetItems(items)
+		})
+	}()
+}
+
+func (r *Root) openTrust(ctx *scene.Context, arg string) {
+	ws := ""
+	if r.state != nil {
+		ws = r.state.Snap.Session.Workspace
+	}
+	if ws == "" {
+		ctx.ShowToast("当前没有活跃工作区", scene.ToastWarn)
+		return
+	}
+	arg = strings.ToLower(strings.TrimSpace(arg))
+	if arg == "allow" || arg == "yes" || arg == "on" || arg == "deny" || arg == "revoke" || arg == "off" {
+		trust := arg == "allow" || arg == "yes" || arg == "on"
+		go func() {
+			st, err := r.client.SetWorkspaceTrust(r.appCtx, ws, trust)
+			ctx.Post(func(c *scene.Context) {
+				if err != nil {
+					c.ShowToast("更新信任状态失败："+CleanText(err.Error()), scene.ToastError)
+					return
+				}
+				if st.Trusted {
+					c.ShowToast("已信任当前工作区配置（下一次 Run 生效）", scene.ToastInfo)
+				} else {
+					c.ShowToast("已撤销当前工作区信任", scene.ToastInfo)
+				}
+			})
+		}()
+		return
+	}
+	d := newListDialog(r.alloc, "工作区信任 (/trust)", "Enter 切换 · Esc 关闭", 24)
+	d.list.EmptyText = "加载中…"
+	ctx.PushOverlay(d)
+	go func() {
+		st, err := r.client.WorkspaceTrust(r.appCtx, ws)
+		ctx.Post(func(c *scene.Context) {
+			if err != nil {
+				d.list.EmptyText = "读取失败：" + CleanText(err.Error())
+				return
+			}
+			statusLabel := "未信任（项目级 MCP / 扩展 / 危险配置已拦截）"
+			if !st.HasProject {
+				statusLabel = "该仓库无项目级可执行配置"
+			} else if st.Trusted {
+				statusLabel = "已信任 (hash: " + st.ConfigHash + ")"
+			}
+			d.list.SetItems([]widget.ListItem{
+				{ID: "allow", Label: "信任此仓库的 .cobo/ 配置与扩展", Description: statusLabel, Tag: "allow"},
+				{ID: "revoke", Label: "撤销信任（沙箱外项目配置将被跳过）", Description: CleanText(st.Workspace), Tag: "deny"},
+			})
+			d.list.OnConfirm = func(cc *scene.Context, _ int, it widget.ListItem) {
+				cc.PopOverlay(false)
+				r.openTrust(cc, it.ID)
+			}
+		})
+	}()
+}
+
 func (r *Root) openUndo(ctx *scene.Context) {
 	if r.state == nil || !r.state.Loaded {
 		return
@@ -1168,6 +1331,33 @@ func (r *Root) openUndo(ctx *scene.Context) {
 				}
 			}
 			d.list.SetItems(items)
+		})
+	}()
+}
+
+func (r *Root) execSkillCommand(ctx *scene.Context, name, args string) {
+	if r.client == nil {
+		ctx.ShowToast("离线预览模式无法展开 skill", scene.ToastWarn)
+		return
+	}
+	if r.state == nil || !r.state.Loaded {
+		ctx.ShowToast("尚未连接到会话，请稍候", scene.ToastWarn)
+		return
+	}
+	if name == "" {
+		ctx.ShowToast("用法：/skill:<名称> [参数]", scene.ToastInfo)
+		return
+	}
+	sid := r.state.Snap.Session.ID
+	ws := r.state.Snap.Session.Workspace
+	go func() {
+		exp, err := r.client.ExpandSkill(r.appCtx, ws, sid, name, args)
+		ctx.Post(func(c *scene.Context) {
+			if err != nil {
+				c.ShowToast("展开 skill 失败："+err.Error(), scene.ToastError)
+				return
+			}
+			r.sendPrompt(c, exp.Prompt, "")
 		})
 	}()
 }

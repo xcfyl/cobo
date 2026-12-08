@@ -63,7 +63,7 @@ func TestSkillAndStdioTool(t *testing.T) {
 			found++
 		case spec.Name == "read_skill":
 			res, err := tool.Run(context.Background(), agent.Invocation{Args: json.RawMessage(`{"name":"verify"}`)})
-			if err != nil || res.Text != "Read the fixture." {
+			if err != nil || !strings.Contains(res.Text, "Read the fixture.") {
 				t.Fatalf("skill read %q: %v", res.Text, err)
 			}
 			found++

@@ -7,6 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 
@@ -33,6 +36,11 @@ type SubagentConfig struct {
 	Mode         string
 	MaxTurns     int
 	AllowNetwork bool
+	Workspace    string // optional isolated worktree path
+	Branch       string // optional isolated worktree branch
+	RolePrompt   string // optional custom agent prompt
+	AllowedTools []string
+	DeniedTools  []string
 }
 
 type SubagentJob struct {
@@ -42,12 +50,16 @@ type SubagentJob struct {
 }
 
 type subagentRecorder struct {
-	s       *Service
-	run     Run
-	id      string
-	seq     int64
-	turns   int
-	summary string
+	s           *Service
+	run         Run
+	workspace   string
+	mode        string
+	tools       *agent.Toolset
+	id          string
+	seq         int64
+	turns       int
+	snapshotted int
+	summary     string
 }
 
 func (r *subagentRecorder) append(m agent.Message) (int64, error) {
@@ -70,6 +82,7 @@ func (r *subagentRecorder) TakeInputs() ([]agent.Entry, error) {
 func (r *subagentRecorder) HasSteering() (bool, error) {
 	return r.s.records.HasSubagentSteering(r.id)
 }
+
 func (r *subagentRecorder) Reply(m agent.Message) (int64, error) {
 	r.s.progress.Lock()
 	defer r.s.progress.Unlock()
@@ -85,16 +98,36 @@ func (r *subagentRecorder) Reply(m agent.Message) (int64, error) {
 	}
 	return seq, nil
 }
+
 func (r *subagentRecorder) Begin(c agent.Call) error {
+	// Capture an undo snapshot on the parent workspace before a task subagent mutates files.
+	if r.mode != "read-only" && r.workspace != "" && r.tools != nil && r.snapshotted != r.turns {
+		if tool, ok := r.tools.Lookup(c.Name); ok && tool.Spec().Effect != agent.ReadOnly {
+			prev, err := r.s.runs.LatestUndoManifest(r.run.SessionID)
+			if err != nil {
+				return err
+			}
+			manifest, err := r.s.tools.CaptureSnapshot(r.workspace, prev, r.s.runs)
+			if err != nil {
+				return err
+			}
+			if err := r.s.runs.SaveUndoCheckpoint(r.run, r.turns, r.seq, manifest); err != nil {
+				return err
+			}
+			r.snapshotted = r.turns
+		}
+	}
 	return r.s.records.RecordSubagentEvent(r.run, r.id, "tool.started", ToolRecord{
 		ID: c.ID, Name: c.Name, RunID: r.run.ID, State: "running",
 	})
 }
+
 func (r *subagentRecorder) Output(c agent.Call, chunks []agent.OutputChunk, truncated bool) error {
 	return r.s.records.RecordSubagentEvent(r.run, r.id, "tool.output", ToolOutput{
 		CallID: c.ID, Chunks: chunks, Truncated: truncated,
 	})
 }
+
 func (r *subagentRecorder) Finish(c agent.Call, res agent.Result) (int64, error) {
 	entry := agent.Entry{Seq: r.seq + 1, Message: res.Message(c.ID)}
 	if err := r.s.records.FinishSubagentCall(r.run, r.id, entry, ToolRecord{
@@ -105,9 +138,11 @@ func (r *subagentRecorder) Finish(c agent.Call, res agent.Result) (int64, error)
 	r.seq = entry.Seq
 	return entry.Seq, nil
 }
+
 func (r *subagentRecorder) Await(agent.Call, agent.ApprovalRequest) (string, error) {
 	return "", errors.New("subagents cannot pause for interactive approval")
 }
+
 func (r *subagentRecorder) Compact(cp agent.Checkpoint, stats agent.CompactStats) error {
 	return r.s.records.SaveSubagentCheckpoint(r.run, r.id, cp, stats)
 }
@@ -131,24 +166,67 @@ func (s *Service) SendSubagentInput(session, id, submission, input, kind string)
 }
 
 type subagentTool struct {
-	s          *Service
-	job        Job
-	mode       string
-	mcpServers []MCPServer
-	policy     ToolPolicy
+	s            *Service
+	job          Job
+	mode         string
+	mcpServers   []MCPServer
+	policy       ToolPolicy
+	wsCfg        WorkspaceConfig
+	customAgents map[string]CustomAgentDef
+}
+
+// CanParallel unlocks true same-turn fan-out for read-only roles (explore, review,
+// custom readOnly agents) and worktree-isolated subtasks while retaining Effect: External
+// for safe crash recovery.
+func (t subagentTool) CanParallel(args json.RawMessage) bool {
+	var a struct {
+		Role       string `json:"role"`
+		Isolation  string `json:"isolation"`
+		Background bool   `json:"background"`
+	}
+	if json.Unmarshal(args, &a) != nil {
+		return false
+	}
+	if a.Background || a.Isolation == "worktree" || a.Role == "explore" || a.Role == "review" {
+		return true
+	}
+	if def, ok := t.customAgents[a.Role]; ok && def.IsReadOnly() {
+		return true
+	}
+	return false
 }
 
 func (t subagentTool) Spec() agent.Spec {
+	desc := "Delegate a scoped subtask to an isolated subagent (built-in roles: explore, review, task; or custom .cobo/agents/*.md / .claude/agents/*.md roles). Read-only roles and worktree-isolated tasks execute concurrently when called together in one turn. Set background=true to spawn asynchronously and collect results with wait_subagent."
+	if len(t.customAgents) > 0 {
+		names := make([]string, 0, len(t.customAgents))
+		for k := range t.customAgents {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		var extra []string
+		for _, n := range names {
+			d := t.customAgents[n]
+			tag := "rw"
+			if d.IsReadOnly() {
+				tag = "ro"
+			}
+			extra = append(extra, fmt.Sprintf("%s[%s]: %s", d.Name, tag, d.Description))
+		}
+		desc += " Custom roles available: " + strings.Join(extra, "; ")
+	}
 	return agent.Spec{
 		Name:        "run_subagent",
-		Description: "Delegate a scoped subtask to an isolated subagent (role: explore, review, or task) with its own context window and turn budget. Returns only the concise summary so large intermediate reads stay out of parent context.",
+		Description: desc,
 		Schema: json.RawMessage(`{
 			"type":"object",
 			"properties":{
-				"role":{"type":"string","enum":["explore","review","task"]},
+				"role":{"type":"string","description":"Built-in role (explore, review, task) or custom agent name"},
 				"task":{"type":"string"},
-				"profileId":{"type":"string","description":"Optional profile ID or name for a lighter/alternate model"},
-				"maxTurns":{"type":"integer","minimum":1,"maximum":25,"description":"Budget for model replies, including the last reply for reporting with no tools. Use at least two turns for a task that needs tools."}
+				"profileId":{"type":"string","description":"Optional profile ID, name, or model for an alternate/lighter model"},
+				"maxTurns":{"type":"integer","minimum":1,"maximum":40,"description":"Budget for model replies including final summary turn (default 14)"},
+				"isolation":{"type":"string","enum":["inherit","worktree"],"description":"Optional workspace isolation; worktree creates an isolated Git worktree for parallel edits"},
+				"background":{"type":"boolean","description":"Run asynchronously and immediately return subagent ID; collect later with wait_subagent"}
 			},
 			"required":["role","task"],
 			"additionalProperties":false
@@ -159,10 +237,12 @@ func (t subagentTool) Spec() agent.Spec {
 
 func (t subagentTool) Run(ctx context.Context, inv agent.Invocation) (agent.Result, error) {
 	var args struct {
-		Role      string `json:"role"`
-		Task      string `json:"task"`
-		ProfileID string `json:"profileId"`
-		MaxTurns  int    `json:"maxTurns"`
+		Role       string `json:"role"`
+		Task       string `json:"task"`
+		ProfileID  string `json:"profileId"`
+		MaxTurns   int    `json:"maxTurns"`
+		Isolation  string `json:"isolation"`
+		Background bool   `json:"background"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(inv.Args))
 	dec.DisallowUnknownFields()
@@ -170,23 +250,33 @@ func (t subagentTool) Run(ctx context.Context, inv agent.Invocation) (agent.Resu
 		return agent.Result{Status: agent.Invalid}, fmt.Errorf("arguments: %w", err)
 	}
 	args.Task = strings.TrimSpace(args.Task)
+	args.Role = strings.TrimSpace(args.Role)
 	if args.Task == "" {
 		return agent.Result{Status: agent.Invalid}, errors.New("provide a non-empty task for the subagent")
 	}
-	if args.Role != "explore" && args.Role != "review" && args.Role != "task" {
-		return agent.Result{Status: agent.Invalid}, errors.New("subagent role must be explore, review, or task")
+	customDef, isCustom := t.customAgents[args.Role]
+	if !isCustom && args.Role != "explore" && args.Role != "review" && args.Role != "task" {
+		return agent.Result{Status: agent.Invalid}, fmt.Errorf("unknown subagent role %q (use explore, review, task, or a configured custom agent)", args.Role)
 	}
-	if t.mode == "read-only" && args.Role == "task" {
-		return agent.Result{Status: agent.Denied}, errors.New("task subagent cannot run in read-only (Plan) mode; use explore or review")
+	roleReadOnly := args.Role == "explore" || args.Role == "review" || (isCustom && customDef.IsReadOnly())
+	if t.mode == "read-only" && !roleReadOnly {
+		return agent.Result{Status: agent.Denied}, errors.New("writable subagent cannot run in read-only (Plan) mode; use explore or review")
 	}
 	maxTurns := args.MaxTurns
-	if maxTurns <= 0 {
-		maxTurns = 12
+	if maxTurns <= 0 && isCustom && customDef.MaxTurns > 0 {
+		maxTurns = customDef.MaxTurns
 	}
-	maxTurns = min(maxTurns, 25)
+	if maxTurns <= 0 {
+		maxTurns = 14
+	}
+	maxTurns = min(maxTurns, 40)
 
 	profile := t.job.Profile
-	if ref := strings.TrimSpace(args.ProfileID); ref != "" {
+	ref := strings.TrimSpace(args.ProfileID)
+	if ref == "" && isCustom {
+		ref = strings.TrimSpace(customDef.Model)
+	}
+	if ref != "" {
 		resolved, err := t.s.models.ResolveProfile(ref)
 		if err != nil {
 			return agent.Result{Status: agent.Failed}, fmt.Errorf("subagent profile %q: %w", ref, err)
@@ -194,10 +284,36 @@ func (t subagentTool) Run(ctx context.Context, inv agent.Invocation) (agent.Resu
 		profile = resolved
 	}
 	mode := t.mode
-	if args.Role == "explore" || args.Role == "review" {
+	if roleReadOnly {
 		mode = "read-only"
+	} else if isCustom && customDef.Mode == "workspace-write" && mode == "full-access" {
+		mode = "workspace-write"
 	}
-	cfg := SubagentConfig{Profile: profile, Mode: mode, MaxTurns: maxTurns, AllowNetwork: t.policy.AllowNetwork}
+
+	targetWS := t.job.Workspace
+	branch := ""
+	if args.Isolation == "worktree" {
+		wtPath, _, wtBranch, err := t.s.tools.CreateWorktree(ctx, t.job.Workspace, args.Role+"-sub")
+		if err != nil {
+			return agent.Result{Status: agent.Failed}, fmt.Errorf("create subagent worktree: %w", err)
+		}
+		targetWS = wtPath
+		branch = wtBranch
+	}
+
+	cfg := SubagentConfig{
+		Profile:      profile,
+		Mode:         mode,
+		MaxTurns:     maxTurns,
+		AllowNetwork: t.policy.AllowNetwork,
+		Workspace:    targetWS,
+		Branch:       branch,
+	}
+	if isCustom {
+		cfg.RolePrompt = customDef.Prompt
+		cfg.AllowedTools = customDef.Tools
+		cfg.DeniedTools = customDef.DisallowedTools
+	}
 	status := SubagentEvent{
 		ID: "sub_" + agent.ID(), CallID: inv.CallID, RunID: t.job.ID, Role: args.Role,
 		Model: profile.Model, Phase: "started", Task: truncateLabel(args.Task, 120),
@@ -206,10 +322,53 @@ func (t subagentTool) Run(ctx context.Context, inv agent.Invocation) (agent.Resu
 	if err := t.s.records.StartSubagent(t.job.Run, status, task, cfg); err != nil {
 		return agent.Result{Status: agent.Failed}, err
 	}
-	return t.s.executeSubagent(ctx, t.job.Workspace, SubagentJob{Parent: t.job.Run, Status: status, Config: cfg},
-		agent.State{History: []agent.Entry{task}}, BuildOptions{
-			MCPServers: t.mcpServers, Disabled: t.policy.Disabled, Mode: mode, AllowNetwork: cfg.AllowNetwork,
-		})
+	eff := t.wsCfg.Resolved.Effective
+	buildOpts := BuildOptions{
+		RunID:             t.job.ID,
+		MCPServers:        t.mcpServers,
+		Disabled:          t.policy.Disabled,
+		Mode:              mode,
+		AllowNetwork:      cfg.AllowNetwork,
+		Protocol:          profile.Protocol,
+		ModelName:         profile.Model,
+		TrustProject:      t.wsCfg.Trusted,
+		HasProjectConfig:  t.wsCfg.HasProjectConfig,
+		IncludeUserSkills: t.wsCfg.HomeDir != "",
+		MemoryEnabled:     false,
+		RequireReadBefore: true,
+	}
+	if t.wsCfg.HomeDir != "" {
+		buildOpts.SpillDir = filepath.Join(t.wsCfg.HomeDir, "tmp", "outputs", t.job.ID+"_"+status.ID)
+	}
+	if eff.Sandbox != nil {
+		buildOpts.WritablePaths = eff.Sandbox.WritablePaths
+		buildOpts.ExtraReadDirs = eff.Sandbox.ExtraReadDirs
+	}
+	if eff.Web != nil {
+		buildOpts.WebSearch = eff.Web.Search
+		buildOpts.WebFetch = eff.Web.Fetch
+	}
+	child := SubagentJob{Parent: t.job.Run, Status: status, Config: cfg}
+	initState := agent.State{History: []agent.Entry{task}}
+	if args.Background {
+		go func() {
+			_, _ = t.s.executeSubagent(ctx, targetWS, child, initState, buildOpts, t.policy)
+		}()
+		msg := fmt.Sprintf("Started background subagent %s (role: %s, model: %s). Call wait_subagent(ids=[%q]) to collect its report.", status.ID, status.Role, profile.Model, status.ID)
+		if branch != "" {
+			msg += fmt.Sprintf("\nIsolated worktree: %s (branch: %s)", targetWS, branch)
+		}
+		return agent.Result{Status: agent.Completed, Text: msg}, nil
+	}
+	return t.s.executeSubagent(ctx, targetWS, child, initState, buildOpts, t.policy)
+}
+
+func (s *Service) tryResumeQueuedSubagent(ctx context.Context, sessionID, id string) {
+	job, err := s.records.ClaimSubagentByID(sessionID, id)
+	if err != nil {
+		return
+	}
+	go s.resumeSubagent(ctx, job)
 }
 
 func (s *Service) resumeSubagent(ctx context.Context, job Job) {
@@ -222,6 +381,11 @@ func (s *Service) resumeSubagent(ctx context.Context, job Job) {
 	case job.Mode != "full-access" && mode == "full-access":
 		mode = "workspace-write"
 	}
+	ws := job.Workspace
+	if cfg.Workspace != "" {
+		ws = cfg.Workspace
+	}
+	wsCfg := s.workspaceConfig(ws)
 	state, err := s.records.LoadSubagentState(job.SessionID, child.Status.ID)
 	var servers []MCPServer
 	var policy ToolPolicy
@@ -233,9 +397,34 @@ func (s *Service) resumeSubagent(ctx context.Context, job Job) {
 		return
 	}
 	state.History = completeHistory(state.History, nil)
-	_, _ = s.executeSubagent(ctx, job.Workspace, child, state, BuildOptions{
-		MCPServers: servers, Disabled: policy.Disabled, Mode: mode, AllowNetwork: cfg.AllowNetwork && policy.AllowNetwork,
-	})
+	eff := wsCfg.Resolved.Effective
+	buildOpts := BuildOptions{
+		RunID:             child.Parent.ID,
+		MCPServers:        servers,
+		Disabled:          policy.Disabled,
+		Mode:              mode,
+		AllowNetwork:      cfg.AllowNetwork && policy.AllowNetwork,
+		Protocol:          cfg.Profile.Protocol,
+		ModelName:         cfg.Profile.Model,
+		TrustProject:      wsCfg.Trusted,
+		HasProjectConfig:  wsCfg.HasProjectConfig,
+		IncludeUserSkills: wsCfg.HomeDir != "",
+		MemoryEnabled:     false,
+		RequireReadBefore: true,
+		PreReadPaths:      collectReadPaths(state.History),
+	}
+	if wsCfg.HomeDir != "" {
+		buildOpts.SpillDir = filepath.Join(wsCfg.HomeDir, "tmp", "outputs", child.Parent.ID+"_"+child.Status.ID)
+	}
+	if eff.Sandbox != nil {
+		buildOpts.WritablePaths = eff.Sandbox.WritablePaths
+		buildOpts.ExtraReadDirs = eff.Sandbox.ExtraReadDirs
+	}
+	if eff.Web != nil {
+		buildOpts.WebSearch = eff.Web.Search
+		buildOpts.WebFetch = eff.Web.Fetch
+	}
+	_, _ = s.executeSubagent(ctx, ws, child, state, buildOpts, policy)
 }
 
 func (s *Service) endSubagent(parent Run, status SubagentEvent, phase, detail string, usage *agent.Usage) {
@@ -249,7 +438,7 @@ func (s *Service) endSubagent(parent Run, status SubagentEvent, phase, detail st
 	s.wakeWorker()
 }
 
-func (s *Service) executeSubagent(ctx context.Context, workspace string, child SubagentJob, state agent.State, opts BuildOptions) (agent.Result, error) {
+func (s *Service) executeSubagent(ctx context.Context, workspace string, child SubagentJob, state agent.State, opts BuildOptions, policy ToolPolicy) (agent.Result, error) {
 	status, cfg := child.Status, child.Config
 	subID := status.ID
 	profile, maxTurns := cfg.Profile, cfg.MaxTurns
@@ -270,7 +459,16 @@ func (s *Service) executeSubagent(ctx context.Context, workspace string, child S
 	}
 	var subTools []agent.Tool
 	for _, spec := range env.Tools.Specs() {
-		if spec.Name == "run_subagent" || (opts.Mode == "read-only" && spec.Effect != agent.ReadOnly) {
+		if spec.Name == "run_subagent" || spec.Name == "send_subagent_message" || spec.Name == "wait_subagent" || spec.Name == "ask_user" {
+			continue
+		}
+		if opts.Mode == "read-only" && spec.Effect != agent.ReadOnly {
+			continue
+		}
+		if len(cfg.AllowedTools) > 0 && !slices.Contains(cfg.AllowedTools, spec.Name) {
+			continue
+		}
+		if slices.Contains(cfg.DeniedTools, spec.Name) {
 			continue
 		}
 		if tool, ok := env.Tools.Lookup(spec.Name); ok {
@@ -282,11 +480,14 @@ func (s *Service) executeSubagent(ctx context.Context, workspace string, child S
 		return fail(err)
 	}
 
-	rolePrompt := map[string]string{
-		"explore": "You are a read-only exploration subagent. Search and read files thoroughly, then return a concise, high-signal report with exact file paths, line numbers, and findings. Keep your final summary focused and compact.",
-		"review":  "You are a read-only code review subagent. Inspect changes and relevant code, then return a concise list of concrete bugs, risks, and edge cases with file paths and line numbers.",
-		"task":    "You are a focused subtask agent. Complete the delegated subtask cleanly within the workspace and report the exact changes and verification results concisely.",
-	}[status.Role]
+	rolePrompt := cfg.RolePrompt
+	if rolePrompt == "" {
+		rolePrompt = map[string]string{
+			"explore": "You are a read-only exploration subagent. Batch parallel search/glob/read_file calls to inspect the codebase thoroughly, then return a concise, high-signal report with exact file paths, line numbers, and findings.",
+			"review":  "You are a read-only code review subagent. Inspect changes and relevant code, then return a concise list of concrete bugs, security risks, and edge cases with file paths and line numbers.",
+			"task":    "You are a focused subtask agent. Complete the delegated subtask cleanly within the workspace, run relevant verification checks, and report the exact changes and test results concisely.",
+		}[status.Role]
+	}
 
 	var usageMu sync.Mutex
 	var totalUsage agent.Usage
@@ -294,7 +495,35 @@ func (s *Service) executeSubagent(ctx context.Context, workspace string, child S
 	for _, entry := range state.History {
 		seq = max(seq, entry.Seq)
 	}
-	rec := &subagentRecorder{s: s, run: child.Parent, id: subID, seq: seq}
+	snapshotWS := ""
+	if cfg.Branch == "" && opts.Mode != "read-only" {
+		snapshotWS = workspace
+	}
+	rec := &subagentRecorder{
+		s:         s,
+		run:       child.Parent,
+		workspace: snapshotWS,
+		mode:      opts.Mode,
+		tools:     subToolset,
+		id:        subID,
+		seq:       seq,
+	}
+	// Inherit parent policy, deny rules, extension guardrail hooks, and custom Before hook!
+	// Because subagents cannot pause for interactive approval, Ask verdicts degrade cleanly to Deny.
+	parentBefore := s.beforeHook(child.Parent.SessionID, child.Parent.ID, opts.Mode, policy, env.Hooks)
+	var afterFn agent.AfterToolCall
+	if env.Hooks != nil {
+		afterFn = func(actx context.Context, c agent.Call, res agent.Result) (agent.Result, error) {
+			if extra := env.Hooks.AfterToolCall(actx, child.Parent.SessionID, child.Parent.ID, c, res); strings.TrimSpace(extra) != "" {
+				if res.Text != "" {
+					res.Text += "\n\n" + extra
+				} else {
+					res.Text = extra
+				}
+			}
+			return res, nil
+		}
+	}
 	loop := &agent.Loop{
 		Model:    subModel,
 		Tools:    subToolset,
@@ -315,21 +544,34 @@ func (s *Service) executeSubagent(ctx context.Context, workspace string, child S
 			}
 		},
 		Before: func(bctx context.Context, ch agent.Check) (agent.Decision, error) {
-			dec, err := defaultBeforeToolCall(bctx, ch)
-			if err != nil || dec.Verdict != agent.Allow {
-				return dec, err
-			}
 			if opts.Mode == "read-only" && ch.Spec.Effect != agent.ReadOnly {
 				return agent.Decision{Verdict: agent.Deny, Reason: "Read-only subagent cannot invoke non-readonly tools."}, nil
 			}
-			return agent.Decision{Verdict: agent.Allow}, nil
+			dec, err := parentBefore(bctx, ch)
+			if err != nil {
+				return dec, err
+			}
+			if dec.Verdict == agent.Ask {
+				reason := dec.Reason
+				if reason == "" {
+					reason = "Tool requires user approval."
+				}
+				return agent.Decision{
+					Verdict: agent.Deny,
+					Reason:  reason + " Subagents cannot pause for interactive approval; report back to the main agent to request permission.",
+				}, nil
+			}
+			return dec, nil
 		},
+		After: afterFn,
 		Config: agent.Config{
-			Instructions: rolePrompt + "\n\n" + env.Instructions,
-			Window:       profile.Context,
-			Output:       profile.Output,
-			MaxTurns:     maxTurns,
-			FinalSummary: true,
+			Instructions:     rolePrompt + "\n\n" + env.Instructions,
+			OutputSpillDir:   opts.SpillDir,
+			MaxContinuations: 1,
+			Window:           profile.Context,
+			Output:           profile.Output,
+			MaxTurns:         maxTurns,
+			FinalSummary:     true,
 		},
 	}
 
@@ -340,6 +582,11 @@ func (s *Service) executeSubagent(ctx context.Context, workspace string, child S
 	var usagePtr *agent.Usage
 	if !u.Empty() {
 		usagePtr = &u
+		pricedParent := child.Parent
+		pricedParent.Model = profile.Model
+		if rollErr := s.runs.AddRunUsage(pricedParent, u); rollErr != nil {
+			slog.Warn("roll up subagent usage", "subagent", subID, "error", rollErr)
+		}
 	}
 
 	if ctx.Err() != nil {
@@ -358,11 +605,16 @@ func (s *Service) executeSubagent(ctx context.Context, workspace string, child S
 	if summary == "" {
 		summary = "Subagent completed without a final summary."
 	}
-	if len(summary) > 8000 {
-		summary = strings.ToValidUTF8(summary[:8000], "") + "\n[summary truncated]"
+	if len(summary) > 16000 {
+		head := strings.ToValidUTF8(summary[:4800], "")
+		tail := strings.ToValidUTF8(summary[len(summary)-11200:], "")
+		summary = head + "\n\n... [summary truncated: showing head+tail] ...\n\n" + tail
 	}
 	status.Summary = truncateLabel(summary, 300)
 	header := fmt.Sprintf("[subagent:%s · model:%s · turns:%d · id:%s]\n", status.Role, profile.Model, turns, subID)
+	if cfg.Branch != "" {
+		header += fmt.Sprintf("[worktree: %s · branch: %s]\n", workspace, cfg.Branch)
+	}
 	detail := ""
 	if turns == maxTurns {
 		detail = "Turn budget reached. The final report may be incomplete."

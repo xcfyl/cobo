@@ -4,12 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app"
+	"cobo.local/agent/internal/config"
 	"cobo.local/agent/pkg/tui/diffview"
 )
 
@@ -74,6 +73,12 @@ func (s *SessionState) ApplyEvent(ev app.Event) bool {
 		var appr app.Approval
 		if json.Unmarshal(ev.Data, &appr) == nil {
 			s.Snap.Approvals = upsertApproval(s.Snap.Approvals, appr)
+		}
+
+	case "session.todos":
+		var items []app.TodoItem
+		if json.Unmarshal(ev.Data, &items) == nil {
+			s.Snap.Todos = items
 		}
 
 	case "context.compacted":
@@ -222,6 +227,8 @@ type ContextUsage struct {
 	ContextWindow int
 	Ratio         float32
 	CachePct      int
+	CostUSD       float64
+	CacheSavedUSD float64
 	Label         string
 	FooterText    string
 	Warning       bool
@@ -262,6 +269,12 @@ func (s *SessionState) ComputeContextUsage(fallbackWindow int) ContextUsage {
 		Compacted:     compacted,
 		LastInput:     usage.LastInputTokens,
 		ContextWindow: usage.ContextWindow,
+	}
+	for _, rn := range s.Snap.Runs {
+		if rn.Usage != nil {
+			cu.CostUSD += rn.Usage.EstimatedCostUSD
+			cu.CacheSavedUSD += rn.Usage.CacheSavedUSD
+		}
 	}
 	if cu.ContextWindow <= 0 {
 		cu.ContextWindow = fallbackWindow
@@ -525,7 +538,7 @@ func decodeArgs(raw json.RawMessage) map[string]any {
 	return m
 }
 
-// Prefs stores lightweight user UI preferences in $COBO_HOME/tui_prefs.json.
+// Prefs mirrors the `ui` section of ~/.cobo/config.json (or $COBO_HOME/config.json).
 type Prefs struct {
 	ThemeID     string `json:"themeId,omitempty"`
 	Transparent bool   `json:"transparent,omitempty"`
@@ -534,16 +547,19 @@ type Prefs struct {
 }
 
 func LoadPrefs(homeDir string) Prefs {
-	dir, err := HomeDir(homeDir)
-	if err != nil {
+	res, err := config.Load(config.LoadOptions{HomeDir: homeDir})
+	if err != nil || res.Effective.UI == nil {
 		return Prefs{}
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, "tui_prefs.json"))
-	if err != nil {
-		return Prefs{}
+	ui := res.Effective.UI
+	p := Prefs{
+		ThemeID:   ui.ThemeID,
+		SideOpen:  ui.SideOpen,
+		SplitDiff: ui.SplitDiff,
 	}
-	var p Prefs
-	_ = json.Unmarshal(raw, &p)
+	if ui.Transparent != nil {
+		p.Transparent = *ui.Transparent
+	}
 	return p
 }
 
@@ -552,19 +568,20 @@ func SavePrefs(homeDir string, p Prefs) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+	patch := map[string]any{
+		"ui.transparent": p.Transparent,
 	}
-	data, err := json.MarshalIndent(p, "", "  ")
-	if err != nil {
-		return err
+	if strings.TrimSpace(p.ThemeID) != "" {
+		patch["ui.themeId"] = p.ThemeID
 	}
-	tmp := filepath.Join(dir, "tui_prefs.json.tmp")
-	dst := filepath.Join(dir, "tui_prefs.json")
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
+	if p.SideOpen != nil {
+		patch["ui.sideOpen"] = *p.SideOpen
 	}
-	return os.Rename(tmp, dst)
+	if p.SplitDiff != nil {
+		patch["ui.splitDiff"] = *p.SplitDiff
+	}
+	_, err = config.PatchFile(config.GlobalPath(dir), patch, 0o600)
+	return err
 }
 
 func boolPtr(v bool) *bool { return &v }

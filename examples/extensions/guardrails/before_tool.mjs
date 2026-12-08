@@ -22,7 +22,7 @@ if (tool === 'apply_patch' && Array.isArray(args.files)) {
     }
   }
 }
-if (tool === 'run_command' && args.program === 'rm' && Array.isArray(args.args) && args.args.some(a => String(a).includes('rf'))) {
+if (tool === 'shell' && /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b/.test(String(args.command || ''))) {
   console.log(JSON.stringify({verdict: 'ask', reason: 'Guardrails requires confirmation before running rm -rf.'}));
   process.exit(0);
 }

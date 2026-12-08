@@ -74,3 +74,50 @@ func TestTerminalManagerInteractiveAndCleanupReapsProcessGroup(t *testing.T) {
 	}
 	t.Fatalf("orphan child process %d survived TerminalManager.CloseAll()", childPID)
 }
+
+func TestTerminalManagerSeatbeltUsesOptions(t *testing.T) {
+	if !SandboxAvailable() {
+		t.Skip("sandbox-exec unavailable")
+	}
+	ws := t.TempDir()
+	coboHome := t.TempDir()
+	secretFile := filepath.Join(coboHome, "credentials.json")
+	if err := os.WriteFile(secretFile, []byte("SECRET_CRED_VALUE"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	extraWritable := t.TempDir()
+	extraFile := filepath.Join(extraWritable, "term_ok.txt")
+
+	mgr := NewTerminalManager(ws, CommandOptions{
+		Sandbox:       ModeWorkspaceWrite,
+		HomeDir:       coboHome,
+		WritablePaths: []string{extraWritable},
+	})
+	defer mgr.CloseAll()
+
+	snap, err := mgr.Start(context.Background(), "/bin/sh", []string{
+		"-c", "echo ok > " + extraFile + "; cat " + secretFile + " 2>&1; echo DONE",
+	}, 120, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := snap.Output
+	deadline := time.Now().Add(3 * time.Second)
+	for snap.Running && time.Now().Before(deadline) {
+		more, rerr := mgr.Read(context.Background(), snap.ID, 200)
+		if rerr != nil {
+			break
+		}
+		out += more.Output
+		snap.Running = more.Running
+	}
+	if strings.Contains(out, "sandbox_apply") {
+		t.Skip("nested sandbox-exec disallowed by parent sandbox")
+	}
+	if strings.Contains(out, "SECRET_CRED_VALUE") {
+		t.Fatalf("terminal sandbox leaked HomeDir secret:\n%s", out)
+	}
+	if _, err := os.Stat(extraFile); err != nil {
+		t.Fatalf("terminal sandbox blocked WritablePaths write: %v (out=%q)", err, out)
+	}
+}

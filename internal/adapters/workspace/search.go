@@ -15,13 +15,240 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
+)
+
+const (
+	SearchModeContent          = "content"
+	SearchModeFilesWithMatches = "files_with_matches"
+	SearchModeCount            = "count"
 )
 
 type SearchOptions struct {
-	Path    string
-	Pattern string
-	Glob    string
-	Context int
+	Path            string
+	Pattern         string
+	Glob            string
+	Context         int
+	CaseInsensitive bool
+	FixedStrings    bool
+	OutputMode      string // "", "content", "files_with_matches", "count"
+	FileType        string
+	Offset          int
+	Limit           int
+}
+
+func normalizeSearchOptions(opts SearchOptions) (SearchOptions, error) {
+	if opts.Pattern == "" {
+		return opts, errors.New("provide a search pattern")
+	}
+	if opts.Context < 0 || opts.Context > 5 {
+		return opts, errors.New("context lines must be between 0 and 5")
+	}
+	if opts.Offset < 0 {
+		return opts, errors.New("offset must be non-negative")
+	}
+	if opts.Limit < 0 {
+		return opts, errors.New("limit must be non-negative")
+	}
+	if opts.Limit > 1000 {
+		opts.Limit = 1000
+	}
+	mode := strings.TrimSpace(opts.OutputMode)
+	if mode == "" {
+		mode = SearchModeContent
+	}
+	switch mode {
+	case SearchModeContent, SearchModeFilesWithMatches, SearchModeCount:
+		opts.OutputMode = mode
+	default:
+		return opts, fmt.Errorf("invalid output mode %q (expected content, files_with_matches, or count)", opts.OutputMode)
+	}
+	glob := strings.TrimSpace(opts.Glob)
+	if glob != "" {
+		if err := validateGlobPattern(glob, true); err != nil {
+			return opts, err
+		}
+	}
+	opts.Glob = glob
+
+	ft := strings.TrimSpace(opts.FileType)
+	if ft != "" {
+		if err := validateFileType(ft); err != nil {
+			return opts, err
+		}
+		opts.FileType = canonicalFileType(ft)
+	}
+	return opts, nil
+}
+
+func validateGlobPattern(glob string, allowNegate bool) error {
+	if strings.ContainsAny(glob, "\x00\r\n") {
+		return errors.New("invalid glob pattern")
+	}
+	check := glob
+	if allowNegate {
+		check = strings.TrimPrefix(check, "!")
+	}
+	if check == "" {
+		return errors.New("invalid glob pattern")
+	}
+	for _, part := range strings.Split(filepath.ToSlash(check), "/") {
+		if part == ".." {
+			return errors.New("invalid glob pattern")
+		}
+		if part == ".git" {
+			return errors.New("Git metadata is outside the search scope")
+		}
+	}
+	return nil
+}
+
+func validateFileType(ft string) error {
+	if strings.HasPrefix(ft, "-") || len(ft) > 32 {
+		return fmt.Errorf("invalid file type %q", ft)
+	}
+	for i := 0; i < len(ft); i++ {
+		c := ft[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '+'
+		if !ok {
+			return fmt.Errorf("invalid file type %q", ft)
+		}
+	}
+	return nil
+}
+
+func canonicalFileType(ft string) string {
+	switch strings.ToLower(ft) {
+	case "rs", "rust":
+		return "rust"
+	case "py", "python":
+		return "py"
+	case "js", "javascript":
+		return "js"
+	case "ts", "typescript":
+		return "ts"
+	case "md", "markdown":
+		return "md"
+	case "yml", "yaml":
+		return "yaml"
+	case "rb", "ruby":
+		return "ruby"
+	case "kt", "kotlin":
+		return "kotlin"
+	case "c++", "cpp", "cxx":
+		return "cpp"
+	case "cs", "csharp":
+		return "csharp"
+	case "sh", "shell", "bash", "zsh":
+		return "sh"
+	case "proto", "protobuf":
+		return "proto"
+	case "txt", "text":
+		return "txt"
+	case "tf", "terraform":
+		return "tf"
+	default:
+		return strings.ToLower(ft)
+	}
+}
+
+var fileTypeMatchers = map[string][]string{
+	"go":         {".go"},
+	"rust":       {".rs"},
+	"py":         {".py", ".pyi"},
+	"js":         {".cjs", ".js", ".jsx", ".mjs", ".vue"},
+	"jsx":        {".jsx"},
+	"ts":         {".cts", ".mts", ".ts", ".tsx"},
+	"tsx":        {".tsx"},
+	"java":       {".java", ".jsp", ".jspx", ".properties"},
+	"c":          {".c", ".h", ".cats"},
+	"cpp":        {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl"},
+	"h":          {".h", ".hh", ".hpp", ".hxx"},
+	"csharp":     {".cs"},
+	"ruby":       {".rb", ".gemspec", ".rake"},
+	"php":        {".php", ".php3", ".php4", ".php5", ".php7", ".php8", ".pht", ".phtml"},
+	"swift":      {".swift"},
+	"kotlin":     {".kt", ".kts"},
+	"scala":      {".scala", ".sbt"},
+	"zig":        {".zig"},
+	"lua":        {".lua"},
+	"sh":         {".sh", ".bash", ".zsh", ".ksh", ".csh", ".tcsh", ".bashrc", ".zshrc", ".env"},
+	"md":         {".md", ".markdown", ".mdown", ".mdwn", ".mdx", ".mkd", ".mkdn"},
+	"json":       {".json", ".sarif"},
+	"yaml":       {".yaml", ".yml"},
+	"toml":       {".toml"},
+	"xml":        {".xml", ".dtd", ".rng", ".sch", ".xhtml", ".xjb", ".xsd", ".xsl", ".xslt"},
+	"html":       {".html", ".htm", ".ejs"},
+	"css":        {".css", ".scss"},
+	"scss":       {".scss"},
+	"sql":        {".sql", ".psql"},
+	"proto":      {".proto"},
+	"txt":        {".txt"},
+	"tf":         {".tf", ".tfvars", ".tfstate"},
+	"vue":        {".vue"},
+	"svelte":     {".svelte"},
+	"graphql":    {".graphql", ".gql"},
+	"dart":       {".dart"},
+	"elixir":     {".ex", ".exs"},
+	"erlang":     {".erl", ".hrl"},
+	"haskell":    {".hs", ".lhs"},
+	"ocaml":      {".ml", ".mli"},
+	"perl":       {".pl", ".pm", ".t"},
+	"r":          {".r", ".rmd"},
+	"make":       {".mk", ".mak"},
+	"docker":     {".dockerfile"},
+	"dockerfile": {".dockerfile"},
+}
+
+func matchesFileType(fileType, relPath string) bool {
+	if fileType == "" {
+		return true
+	}
+	ft := canonicalFileType(fileType)
+	base := path.Base(filepath.ToSlash(relPath))
+	lowerBase := strings.ToLower(base)
+	switch ft {
+	case "make":
+		if lowerBase == "makefile" || lowerBase == "gnumakefile" {
+			return true
+		}
+	case "docker", "dockerfile":
+		if lowerBase == "dockerfile" || strings.HasPrefix(lowerBase, "dockerfile.") {
+			return true
+		}
+	case "toml":
+		if base == "Cargo.lock" {
+			return true
+		}
+	case "json":
+		if base == "composer.lock" {
+			return true
+		}
+	case "ruby":
+		if lowerBase == "gemfile" || lowerBase == "rakefile" {
+			return true
+		}
+	}
+	ext := strings.ToLower(path.Ext(base))
+	if exts, ok := fileTypeMatchers[ft]; ok {
+		for _, want := range exts {
+			if ext == want {
+				return true
+			}
+		}
+		return false
+	}
+	return ext == "."+ft
+}
+
+func effectiveSearchLimit(opts SearchOptions) int {
+	if opts.Limit > 0 {
+		return opts.Limit
+	}
+	if opts.OutputMode == SearchModeContent && opts.Context > 0 {
+		return 250
+	}
+	return 100
 }
 
 func (w *Workspace) SearchWithOptions(ctx context.Context, opts SearchOptions) (string, error) {
@@ -33,24 +260,10 @@ func (w *Workspace) SearchWithOptions(ctx context.Context, opts SearchOptions) (
 	if err != nil {
 		return "", err
 	}
-	if opts.Pattern == "" {
-		return "", errors.New("provide a search pattern")
+	opts, err = normalizeSearchOptions(opts)
+	if err != nil {
+		return "", err
 	}
-	if opts.Context < 0 || opts.Context > 5 {
-		return "", errors.New("context lines must be between 0 and 5")
-	}
-	glob := strings.TrimSpace(opts.Glob)
-	if glob != "" {
-		if strings.ContainsAny(glob, "\x00\r\n") || strings.Contains(glob, "..") {
-			return "", errors.New("invalid glob pattern")
-		}
-		for _, part := range strings.Split(filepath.ToSlash(strings.TrimPrefix(glob, "!")), "/") {
-			if part == ".git" {
-				return "", errors.New("Git metadata is outside the search scope")
-			}
-		}
-	}
-	opts.Glob = glob
 
 	if rgPath, err := exec.LookPath("rg"); err == nil {
 		return w.searchRipgrep(ctx, rgPath, clean, opts)
@@ -59,17 +272,18 @@ func (w *Workspace) SearchWithOptions(ctx context.Context, opts SearchOptions) (
 }
 
 func (w *Workspace) searchRipgrep(ctx context.Context, rgPath, clean string, opts SearchOptions) (string, error) {
+	opts, err := normalizeSearchOptions(opts)
+	if err != nil {
+		return "", err
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	maxLines := effectiveSearchLimit(opts)
 	args := []string{
-		"--no-heading",
-		"--line-number",
-		"--with-filename",
 		"--color=never",
 		"--no-require-git",
 		"--max-filesize=512K",
-		"--max-count=100",
 		"--glob=!.git/**",
 		"--glob=!node_modules/**",
 		"--glob=!.venv/**",
@@ -77,11 +291,37 @@ func (w *Workspace) searchRipgrep(ctx context.Context, rgPath, clean string, opt
 		"--glob=!dist/**",
 		"--glob=!target/**",
 	}
+	switch opts.OutputMode {
+	case SearchModeFilesWithMatches:
+		args = append(args, "--files-with-matches")
+	case SearchModeCount:
+		args = append(args, "--count", "--with-filename")
+	default:
+		maxCount := max(100, opts.Offset+maxLines)
+		args = append(args,
+			"--no-heading",
+			"--line-number",
+			"--with-filename",
+			"--max-count="+strconv.Itoa(maxCount),
+		)
+		if opts.Context > 0 {
+			args = append(args, "-C", strconv.Itoa(opts.Context))
+		}
+	}
+	if opts.CaseInsensitive {
+		args = append(args, "-i")
+	}
+	if opts.FixedStrings {
+		args = append(args, "-F")
+	}
+	if opts.FileType != "" {
+		args = append(args, "--type="+opts.FileType)
+	}
 	if opts.Glob != "" {
 		args = append(args, "--glob="+opts.Glob)
 	}
-	if opts.Context > 0 {
-		args = append(args, "-C", strconv.Itoa(opts.Context))
+	if opts.Offset > 0 {
+		args = append(args, "--sort=path")
 	}
 	args = append(args, "--", opts.Pattern, filepath.ToSlash(clean))
 
@@ -98,10 +338,7 @@ func (w *Workspace) searchRipgrep(ctx context.Context, rgPath, clean string, opt
 
 	var out strings.Builder
 	lines := 0
-	maxLines := 100
-	if opts.Context > 0 {
-		maxLines = 250
-	}
+	skipped := 0
 	truncated := false
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 8192), 256<<10)
@@ -109,6 +346,10 @@ func (w *Workspace) searchRipgrep(ctx context.Context, rgPath, clean string, opt
 		line := strings.TrimPrefix(scanner.Text(), "./")
 		if len(line) > 500 {
 			line = strings.ToValidUTF8(line[:500], "") + "…"
+		}
+		if skipped < opts.Offset {
+			skipped++
+			continue
 		}
 		if lines >= maxLines || out.Len()+len(line)+1 > 20000 {
 			truncated = true
@@ -147,9 +388,9 @@ func (w *Workspace) searchRipgrep(ctx context.Context, rgPath, clean string, opt
 }
 
 type ignoreRule struct {
-	pattern string
-	dirOnly bool
-	negate  bool
+	pattern  string
+	dirOnly  bool
+	negate   bool
 	hasSlash bool
 }
 
@@ -184,31 +425,200 @@ func loadGitignore(w *Workspace) []ignoreRule {
 	return rules
 }
 
+const maxBraceExpansions = 64
+
+// expandBraces expands {a,b} (including nested/multiple brace groups) into up
+// to maxCount patterns. Brace groups without a top-level comma stay literal.
+func expandBraces(pattern string, maxCount int) ([]string, error) {
+	if maxCount <= 0 {
+		return nil, errors.New("glob brace expansion exceeds limit")
+	}
+	openIdx := -1
+	closeIdx := -1
+	depth := 0
+	var commaPos []int
+
+	for i := 0; i < len(pattern); i++ {
+		switch pattern[i] {
+		case '\\':
+			i++
+		case '{':
+			if depth == 0 {
+				openIdx = i
+				commaPos = nil
+			}
+			depth++
+		case ',':
+			if depth == 1 {
+				commaPos = append(commaPos, i)
+			}
+		case '}':
+			if depth > 0 {
+				depth--
+				if depth == 0 && openIdx >= 0 {
+					if len(commaPos) > 0 {
+						closeIdx = i
+						goto found
+					}
+					openIdx = -1
+				}
+			}
+		}
+	}
+found:
+	if openIdx < 0 || closeIdx < 0 {
+		return []string{pattern}, nil
+	}
+
+	prefix := pattern[:openIdx]
+	suffix := pattern[closeIdx+1:]
+	var alts []string
+	prev := openIdx + 1
+	for _, cp := range commaPos {
+		alts = append(alts, pattern[prev:cp])
+		prev = cp + 1
+	}
+	alts = append(alts, pattern[prev:closeIdx])
+
+	out := make([]string, 0, len(alts))
+	for _, alt := range alts {
+		sub, err := expandBraces(prefix+alt+suffix, maxCount-len(out))
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sub...)
+		if len(out) > maxCount {
+			return nil, errors.New("glob brace expansion exceeds limit")
+		}
+	}
+	return out, nil
+}
+
+// compileDoublestarGlob compiles a slash-separated glob pattern supporting
+// **, *, ?, and [...] character classes into an anchored regular expression.
+func compileDoublestarGlob(pattern string) (*regexp.Regexp, error) {
+	pat := filepath.ToSlash(pattern)
+	var b strings.Builder
+	b.WriteString("^")
+	for i := 0; i < len(pat); {
+		switch pat[i] {
+		case '*':
+			if i+1 < len(pat) && pat[i+1] == '*' {
+				// Collapse consecutive stars.
+				j := i + 2
+				for j < len(pat) && pat[j] == '*' {
+					j++
+				}
+				atSegStart := i == 0 || pat[i-1] == '/'
+				if atSegStart && j < len(pat) && pat[j] == '/' {
+					// "**/": zero or more path segments.
+					b.WriteString("(?:.+/)?")
+					i = j + 1
+				} else if j == len(pat) && i > 0 && pat[i-1] == '/' {
+					// trailing "/**" (slash already written; replace with optional subtree).
+					cur := b.String()
+					b.Reset()
+					b.WriteString(strings.TrimSuffix(cur, "/"))
+					b.WriteString("(?:/.*)?")
+					i = j
+				} else {
+					b.WriteString(".*")
+					i = j
+				}
+			} else {
+				b.WriteString("[^/]*")
+				i++
+			}
+		case '?':
+			b.WriteString("[^/]")
+			i++
+		case '[':
+			end := i + 1
+			if end < len(pat) && (pat[end] == '!' || pat[end] == '^') {
+				end++
+			}
+			if end < len(pat) && pat[end] == ']' {
+				end++
+			}
+			for end < len(pat) && pat[end] != ']' {
+				if pat[end] == '/' {
+					end = len(pat)
+					break
+				}
+				end++
+			}
+			if end < len(pat) && pat[end] == ']' {
+				inner := pat[i+1 : end]
+				if strings.HasPrefix(inner, "!") {
+					inner = "^" + inner[1:]
+				}
+				b.WriteByte('[')
+				b.WriteString(inner)
+				b.WriteByte(']')
+				i = end + 1
+			} else {
+				b.WriteString(`\[`)
+				i++
+			}
+		case '\\':
+			if i+1 < len(pat) {
+				b.WriteString(regexp.QuoteMeta(pat[i+1 : i+2]))
+				i += 2
+			} else {
+				b.WriteString(`\\`)
+				i++
+			}
+		default:
+			b.WriteString(regexp.QuoteMeta(pat[i : i+1]))
+			i++
+		}
+	}
+	b.WriteString("$")
+	return regexp.Compile(b.String())
+}
+
+func compileGlobMatchers(pattern string) ([]*regexp.Regexp, error) {
+	expanded, err := expandBraces(filepath.ToSlash(pattern), maxBraceExpansions)
+	if err != nil {
+		return nil, err
+	}
+	matchers := make([]*regexp.Regexp, 0, len(expanded))
+	for _, pat := range expanded {
+		re, err := compileDoublestarGlob(pat)
+		if err != nil {
+			return nil, fmt.Errorf("invalid glob pattern %q: %w", pattern, err)
+		}
+		matchers = append(matchers, re)
+	}
+	return matchers, nil
+}
+
 func matchGlobPattern(pattern, relPath string) bool {
 	pattern = filepath.ToSlash(pattern)
 	relPath = filepath.ToSlash(relPath)
-	if strings.HasPrefix(pattern, "**/") {
-		suffix := strings.TrimPrefix(pattern, "**/")
-		if ok, _ := path.Match(suffix, relPath); ok {
-			return true
-		}
-		if ok, _ := path.Match(suffix, path.Base(relPath)); ok {
-			return true
-		}
-		parts := strings.Split(relPath, "/")
-		for i := 1; i < len(parts); i++ {
-			if ok, _ := path.Match(suffix, strings.Join(parts[i:], "/")); ok {
+	expanded, err := expandBraces(pattern, maxBraceExpansions)
+	if err != nil {
+		expanded = []string{pattern}
+	}
+	base := path.Base(relPath)
+	for _, pat := range expanded {
+		if strings.Contains(pat, "**") {
+			if re, err := compileDoublestarGlob(pat); err == nil && re.MatchString(relPath) {
 				return true
 			}
+			continue
 		}
-		return false
+		if strings.Contains(pat, "/") {
+			if ok, _ := path.Match(pat, relPath); ok {
+				return true
+			}
+			continue
+		}
+		if ok, _ := path.Match(pat, base); ok {
+			return true
+		}
 	}
-	if strings.Contains(pattern, "/") {
-		ok, _ := path.Match(pattern, relPath)
-		return ok
-	}
-	ok, _ := path.Match(pattern, path.Base(relPath))
-	return ok
+	return false
 }
 
 func isIgnored(rules []ignoreRule, relPath string, isDir bool) bool {
@@ -248,26 +658,59 @@ func matchesSearchGlob(glob, relPath string) bool {
 }
 
 func (w *Workspace) searchBuiltin(ctx context.Context, clean string, opts SearchOptions) (string, error) {
-	compiled, err := regexp.Compile(opts.Pattern)
+	opts, err := normalizeSearchOptions(opts)
 	if err != nil {
 		return "", err
 	}
+	pat := opts.Pattern
+	if opts.FixedStrings {
+		pat = regexp.QuoteMeta(pat)
+	}
+	if opts.CaseInsensitive {
+		pat = "(?i)" + pat
+	}
+	compiled, err := regexp.Compile(pat)
+	if err != nil {
+		return "", err
+	}
+
 	rules := loadGitignore(w)
+	maxLines := effectiveSearchLimit(opts)
 	var out strings.Builder
-	count, visited := 0, 0
+	emitted, skipped, visited := 0, 0, 0
 	truncated := false
-	err = fs.WalkDir(w.root.FS(), filepath.ToSlash(clean), func(name string, e fs.DirEntry, walkErr error) error {
+
+	emit := func(line string) bool {
+		if len(line) > 500 {
+			line = strings.ToValidUTF8(line[:500], "") + "…"
+		}
+		if skipped < opts.Offset {
+			skipped++
+			return true
+		}
+		if emitted >= maxLines || out.Len()+len(line)+1 > 20000 {
+			truncated = true
+			return false
+		}
+		out.WriteString(line)
+		out.WriteByte('\n')
+		emitted++
+		return true
+	}
+
+	cleanSlash := filepath.ToSlash(clean)
+	err = fs.WalkDir(w.root.FS(), cleanSlash, func(name string, e fs.DirEntry, walkErr error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if walkErr != nil {
-			if name == clean {
+			if name == cleanSlash {
 				return walkErr
 			}
 			return nil
 		}
 		visited++
-		if visited > 20000 || count >= 100 || out.Len() > 20000 {
+		if visited > 20000 {
 			truncated = true
 			return fs.SkipAll
 		}
@@ -289,6 +732,9 @@ func (w *Workspace) searchBuiltin(ctx context.Context, clean string, opts Search
 		if isIgnored(rules, name, false) {
 			return nil
 		}
+		if !matchesFileType(opts.FileType, name) {
+			return nil
+		}
 		if !matchesSearchGlob(opts.Glob, name) {
 			return nil
 		}
@@ -306,21 +752,29 @@ func (w *Workspace) searchBuiltin(ctx context.Context, clean string, opts Search
 		if len(matched) == 0 {
 			return nil
 		}
+
+		switch opts.OutputMode {
+		case SearchModeFilesWithMatches:
+			if !emit(name) {
+				return fs.SkipAll
+			}
+			return nil
+		case SearchModeCount:
+			if !emit(fmt.Sprintf("%s:%d", name, len(matched))) {
+				return fs.SkipAll
+			}
+			return nil
+		}
+
 		if opts.Context == 0 {
 			for _, i := range matched {
-				line := lines[i]
-				if len(line) > 500 {
-					line = strings.ToValidUTF8(line[:500], "") + "…"
-				}
-				fmt.Fprintf(&out, "%s:%d: %s\n", name, i+1, line)
-				count++
-				if count >= 100 || out.Len() > 20000 {
-					truncated = true
+				if !emit(fmt.Sprintf("%s:%d:%s", name, i+1, lines[i])) {
 					return fs.SkipAll
 				}
 			}
 			return nil
 		}
+
 		// Render context ranges for matched lines.
 		isMatch := make(map[int]bool, len(matched))
 		for _, idx := range matched {
@@ -341,21 +795,16 @@ func (w *Workspace) searchBuiltin(ctx context.Context, clean string, opts Search
 		}
 		for si, sp := range spans {
 			if si > 0 {
-				out.WriteString("--\n")
+				if !emit("--") {
+					return fs.SkipAll
+				}
 			}
 			for i := sp.start; i <= sp.end; i++ {
-				line := lines[i]
-				if len(line) > 500 {
-					line = strings.ToValidUTF8(line[:500], "") + "…"
-				}
 				sep := "-"
 				if isMatch[i] {
 					sep = ":"
-					count++
 				}
-				fmt.Fprintf(&out, "%s%s%d%s%s\n", name, sep, i+1, sep, line)
-				if count >= 100 || out.Len() > 20000 {
-					truncated = true
+				if !emit(fmt.Sprintf("%s%s%d%s%s", name, sep, i+1, sep, lines[i])) {
 					return fs.SkipAll
 				}
 			}
@@ -374,12 +823,144 @@ func (w *Workspace) searchBuiltin(ctx context.Context, clean string, opts Search
 	return out.String(), nil
 }
 
+// Glob matches workspace regular files under dir against a doublestar/brace glob
+// pattern (supporting **, *, ?, [...], and {a,b}), respecting hardcoded ignore
+// directories and .gitignore rules, sorted by ModTime descending (most recently
+// modified first).
+func (w *Workspace) Glob(ctx context.Context, pattern, dir string, maxResults int) (string, error) {
+	pat := strings.TrimSpace(pattern)
+	if pat == "" {
+		return "", errors.New("provide a glob pattern")
+	}
+	if strings.HasPrefix(pat, "/") {
+		return "", errors.New("glob pattern must be relative")
+	}
+	if err := validateGlobPattern(pat, false); err != nil {
+		return "", err
+	}
+	if dir == "" {
+		dir = "."
+	}
+	clean, err := CleanPath(dir)
+	if err != nil {
+		return "", err
+	}
+	if maxResults <= 0 {
+		maxResults = 200
+	}
+	if maxResults > 500 {
+		maxResults = 500
+	}
+	matchers, err := compileGlobMatchers(pat)
+	if err != nil {
+		return "", err
+	}
+
+	rules := loadGitignore(w)
+	cleanSlash := filepath.ToSlash(clean)
+
+	type globEntry struct {
+		path    string
+		modTime time.Time
+	}
+	var hits []globEntry
+	visited := 0
+	walkTruncated := false
+
+	err = fs.WalkDir(w.root.FS(), cleanSlash, func(name string, e fs.DirEntry, walkErr error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if walkErr != nil {
+			if name == cleanSlash {
+				return walkErr
+			}
+			return nil
+		}
+		visited++
+		if visited > 50000 {
+			walkTruncated = true
+			return fs.SkipAll
+		}
+		if e.IsDir() {
+			if name != "." {
+				switch e.Name() {
+				case ".git", "node_modules", ".venv", "vendor", "dist", "target":
+					return fs.SkipDir
+				}
+				if isIgnored(rules, name, true) {
+					return fs.SkipDir
+				}
+			}
+			return nil
+		}
+		if !e.Type().IsRegular() || isIgnored(rules, name, false) {
+			return nil
+		}
+		rel := name
+		if cleanSlash != "." {
+			rel = strings.TrimPrefix(name, cleanSlash+"/")
+		}
+		matched := false
+		for _, re := range matchers {
+			if re.MatchString(rel) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return nil
+		}
+		var mt time.Time
+		if info, ierr := e.Info(); ierr == nil {
+			mt = info.ModTime()
+		}
+		hits = append(hits, globEntry{path: name, modTime: mt})
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if len(hits) == 0 {
+		return "No matching files.", nil
+	}
+
+	sort.Slice(hits, func(i, j int) bool {
+		if !hits[i].modTime.Equal(hits[j].modTime) {
+			return hits[i].modTime.After(hits[j].modTime)
+		}
+		return hits[i].path < hits[j].path
+	})
+
+	total := len(hits)
+	capped := false
+	if len(hits) > maxResults {
+		hits = hits[:maxResults]
+		capped = true
+	}
+
+	var out strings.Builder
+	for _, h := range hits {
+		out.WriteString(h.path)
+		out.WriteByte('\n')
+	}
+	if capped {
+		fmt.Fprintf(&out, "[glob results truncated: showing %d of %d matches]\n", maxResults, total)
+	} else if walkTruncated {
+		out.WriteString("[glob results truncated]\n")
+	}
+	return out.String(), nil
+}
+
 // ListWorkspaceFiles lists regular workspace files (respecting common ignores
 // and .gitignore) optionally filtered by a case-insensitive subsequence/substring
 // query for @file autocomplete.
 func ListWorkspaceFiles(ctx context.Context, dir, query string, limit int) ([]string, error) {
-	if limit <= 0 || limit > 200 {
+	if limit <= 0 {
 		limit = 50
+	}
+	if limit > 500 {
+		limit = 500
 	}
 	ws, err := Open(dir)
 	if err != nil {

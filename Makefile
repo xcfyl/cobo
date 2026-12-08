@@ -3,10 +3,10 @@
 BINDIR ?= $(HOME)/.local/bin
 
 build:
-	go build -o build/cobod ./cmd/cobod
-	go build -o build/cobo ./cmd/cobo
-	go build -o build/cobo-eval ./cmd/cobo-eval
-	go build -o build/cobo-tui ./cmd/cobo-tui
+	CGO_ENABLED=0 go build -o build/cobod ./cmd/cobod
+	CGO_ENABLED=0 go build -o build/cobo ./cmd/cobo
+	CGO_ENABLED=0 go build -o build/cobo-eval ./cmd/cobo-eval
+	CGO_ENABLED=0 go build -o build/cobo-tui ./cmd/cobo-tui
 
 proto-gen:
 	go run ./cmd/proto-gen

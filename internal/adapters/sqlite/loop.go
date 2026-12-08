@@ -8,6 +8,7 @@ import (
 
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app"
+	"cobo.local/agent/internal/app/model"
 	"cobo.local/agent/internal/app/run"
 )
 
@@ -165,8 +166,8 @@ func (s *Store) Reply(r app.Run, m agent.Message) (int64, error) {
 			return err
 		}
 		if m.Usage != nil && !m.Usage.Empty() {
-			var rawUsage, snapRaw string
-			if err := tx.QueryRow("SELECT usage,snapshot FROM runs WHERE id=?", r.ID).Scan(&rawUsage, &snapRaw); err != nil {
+			var rawUsage, snapRaw, runModel string
+			if err := tx.QueryRow("SELECT usage,snapshot,model FROM runs WHERE id=?", r.ID).Scan(&rawUsage, &snapRaw, &runModel); err != nil {
 				return err
 			}
 			var u app.RunUsage
@@ -185,6 +186,14 @@ func (s *Store) Reply(r app.Run, m agent.Message) (int64, error) {
 			if m.Usage.InputTokens > 0 {
 				u.LastInputTokens = m.Usage.InputTokens
 				u.LastCacheReadTokens = m.Usage.CacheReadTokens
+			}
+			modelName := r.Model
+			if modelName == "" {
+				modelName = runModel
+			}
+			if cost, saved, ok := model.EstimateCost(modelName, *m.Usage, s.pricingOverrides()); ok {
+				u.EstimatedCostUSD += cost
+				u.CacheSavedUSD += saved
 			}
 			encoded, err := json.Marshal(u)
 			if err != nil {

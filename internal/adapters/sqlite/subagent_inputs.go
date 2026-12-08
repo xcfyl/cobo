@@ -133,25 +133,68 @@ func (s *Store) HasSubagentSteering(id string) (bool, error) {
 	return pending, err
 }
 
+type subagentCandidate struct {
+	app.Job
+	profile, credential, extra string
+}
+
+func scanSubagentCandidate(row scan) (subagentCandidate, error) {
+	c := subagentCandidate{Job: app.Job{Subagent: &run.SubagentJob{}}}
+	cfg := &c.Subagent.Config
+	err := row.Scan(&c.ID, &c.SessionID, &c.Subagent.Parent.ID, &c.Workspace, &c.Mode,
+		&c.profile, &c.credential, &cfg.Mode, &cfg.MaxTurns, &cfg.AllowNetwork, &c.extra)
+	return c, err
+}
+
+func activateSubagentCandidate(tx *sql.Tx, c subagentCandidate) (app.Job, error) {
+	job := c.Job
+	child := job.Subagent
+	child.Parent.SessionID = job.SessionID
+	var err error
+	child.Status, err = readSubagentStatus(tx, job.SessionID, job.ID)
+	if err != nil {
+		return app.Job{}, err
+	}
+	if err := json.Unmarshal([]byte(c.profile), &child.Config.Profile); err != nil {
+		return app.Job{}, err
+	}
+	child.Config.Profile.Credential = c.credential
+	if c.extra != "" {
+		var ex subagentExtraConfig
+		if json.Unmarshal([]byte(c.extra), &ex) == nil {
+			child.Config.Workspace = ex.Workspace
+			child.Config.Branch = ex.Branch
+			child.Config.RolePrompt = ex.RolePrompt
+			child.Config.AllowedTools = ex.AllowedTools
+			child.Config.DeniedTools = ex.DeniedTools
+		}
+	}
+	res, err := tx.Exec("UPDATE subagent_runs SET state='active' WHERE id=? AND state='queued'", job.ID)
+	if err != nil {
+		return app.Job{}, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		if err != nil {
+			return app.Job{}, err
+		}
+		return app.Job{}, app.ErrNotFound
+	}
+	child.Status.Phase = "started"
+	if err := recordSubagentStatus(tx, child.Parent, child.Status); err != nil {
+		return app.Job{}, err
+	}
+	return job, nil
+}
+
 func (s *Store) ClaimSubagent(excludeWorkspaces []string) (app.Job, error) {
 	var job app.Job
 	err := s.tx(func(tx *sql.Tx) error {
-		type candidate struct {
-			app.Job
-			profile, credential string
-		}
 		candidates, err := list(tx, `
-			SELECT a.id,r.session,r.id,s.workspace,s.mode,a.profile,a.credential,a.mode,a.max_turns,a.allow_network
+			SELECT a.id,r.session,r.id,s.workspace,s.mode,a.profile,a.credential,a.mode,a.max_turns,a.allow_network,a.extra
 			FROM subagent_runs a JOIN runs r ON r.id=a.run JOIN sessions s ON s.id=r.session
 			WHERE a.state='queued' AND s.archived=0
 			ORDER BY (SELECT min(i.id) FROM subagent_inputs i WHERE i.subagent=a.id AND i.consumed=0)`,
-			func(row scan) (candidate, error) {
-				c := candidate{Job: app.Job{Subagent: &run.SubagentJob{}}}
-				cfg := &c.Subagent.Config
-				err := row.Scan(&c.ID, &c.SessionID, &c.Subagent.Parent.ID, &c.Workspace, &c.Mode,
-					&c.profile, &c.credential, &cfg.Mode, &cfg.MaxTurns, &cfg.AllowNetwork)
-				return c, err
-			})
+			scanSubagentCandidate)
 		if err != nil {
 			return err
 		}
@@ -163,24 +206,30 @@ func (s *Store) ClaimSubagent(excludeWorkspaces []string) (app.Job, error) {
 			if busy[canonicalPath(c.Workspace)] {
 				continue
 			}
-			job = c.Job
-			child := job.Subagent
-			child.Parent.SessionID = job.SessionID
-			child.Status, err = readSubagentStatus(tx, job.SessionID, job.ID)
-			if err != nil {
-				return err
-			}
-			if err := json.Unmarshal([]byte(c.profile), &child.Config.Profile); err != nil {
-				return err
-			}
-			child.Config.Profile.Credential = c.credential
-			if _, err := tx.Exec("UPDATE subagent_runs SET state='active' WHERE id=?", job.ID); err != nil {
-				return err
-			}
-			child.Status.Phase = "started"
-			return recordSubagentStatus(tx, child.Parent, child.Status)
+			job, err = activateSubagentCandidate(tx, c)
+			return err
 		}
 		return app.ErrNotFound
+	})
+	return job, err
+}
+
+// ClaimSubagentByID atomically claims a specific queued subagent belonging to
+// session, allowing a parent run that already owns the workspace lock to resume
+// its child without deadlocking on busyWorkspaces.
+func (s *Store) ClaimSubagentByID(session, id string) (app.Job, error) {
+	var job app.Job
+	err := s.tx(func(tx *sql.Tx) error {
+		row := tx.QueryRow(`
+			SELECT a.id,r.session,r.id,s.workspace,s.mode,a.profile,a.credential,a.mode,a.max_turns,a.allow_network,a.extra
+			FROM subagent_runs a JOIN runs r ON r.id=a.run JOIN sessions s ON s.id=r.session
+			WHERE s.id=? AND a.id=? AND a.state='queued' AND s.archived=0`, session, id)
+		c, err := scanSubagentCandidate(row)
+		if err != nil {
+			return missing(err)
+		}
+		job, err = activateSubagentCandidate(tx, c)
+		return err
 	})
 	return job, err
 }

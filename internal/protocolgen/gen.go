@@ -36,6 +36,9 @@ var canonicalSchemas = []schemaEntry{
 	{"ToolRecord", reflect.TypeOf(app.ToolRecord{})},
 	{"Approval", reflect.TypeOf(app.Approval{})},
 	{"ApprovalAnswer", reflect.TypeOf(app.ApprovalAnswer{})},
+	{"TodoItem", reflect.TypeOf(app.TodoItem{})},
+	{"MessageHit", reflect.TypeOf(app.MessageHit{})},
+	{"WorkspaceTrust", reflect.TypeOf(app.WorkspaceTrust{})},
 	{"UndoCheckpoint", reflect.TypeOf(app.UndoCheckpoint{})},
 	{"UndoResult", reflect.TypeOf(app.UndoResult{})},
 	{"RunInput", reflect.TypeOf(app.RunInput{})},
@@ -52,6 +55,8 @@ var canonicalSchemas = []schemaEntry{
 	{"MCPServerStatus", reflect.TypeOf(app.MCPServerStatus{})},
 	{"ExtensionCommand", reflect.TypeOf(app.ExtensionCommand{})},
 	{"ExtensionInfo", reflect.TypeOf(app.ExtensionInfo{})},
+	{"SkillInfo", reflect.TypeOf(app.SkillInfo{})},
+	{"ExpandedSkill", reflect.TypeOf(app.ExpandedSkill{})},
 	{"ToolPolicy", reflect.TypeOf(app.ToolPolicy{})},
 }
 

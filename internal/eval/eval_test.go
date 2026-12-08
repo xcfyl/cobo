@@ -26,14 +26,14 @@ func TestOfflineReliabilitySuitePasses100Percent(t *testing.T) {
 	}
 }
 
-func TestBenchmarkInitialStatesFailAndOraclePassesAll18Tasks(t *testing.T) {
+func TestBenchmarkInitialStatesFailAndOraclePassesAll24Tasks(t *testing.T) {
 	tasksDir := filepath.Join("..", "..", "evals", "tasks")
 	tasks, err := LoadBenchmarkTasks(tasksDir)
 	if err != nil {
 		t.Fatalf("LoadBenchmarkTasks: %v", err)
 	}
-	if len(tasks) != 18 {
-		t.Fatalf("expected 18 benchmark tasks, got %d", len(tasks))
+	if len(tasks) != 24 {
+		t.Fatalf("expected 24 benchmark tasks, got %d", len(tasks))
 	}
 
 	// Verify all 6 categories are covered.
@@ -71,7 +71,7 @@ func TestBenchmarkInitialStatesFailAndOraclePassesAll18Tasks(t *testing.T) {
 		return
 	}
 
-	// Run all 18 tasks through real agent.Loop + localtool.Factory with mock-oracle!
+	// Run all 24 tasks through real agent.Loop + localtool.Factory with mock-oracle!
 	report, err := RunBenchmarkSuite(context.Background(), BenchmarkOptions{
 		TasksDir:    tasksDir,
 		Label:       "oracle-verify",
@@ -81,7 +81,7 @@ func TestBenchmarkInitialStatesFailAndOraclePassesAll18Tasks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunBenchmarkSuite: %v", err)
 	}
-	if report.Metrics.Total != 18 || report.Metrics.Passed != 18 || report.Metrics.Failed != 0 {
+	if report.Metrics.Total != 24 || report.Metrics.Passed != 24 || report.Metrics.Failed != 0 {
 		t.Fatalf("benchmark oracle suite failed:\n%s", FormatReportMarkdown(report))
 	}
 	if report.Metrics.ToolErrorRate != 0 {

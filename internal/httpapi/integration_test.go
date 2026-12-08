@@ -78,7 +78,7 @@ func TestCodingAcrossProviders(t *testing.T) {
 			}
 			streamCall(w, "edit_file", `{"path":"status.txt","old":"broken","new":"ready"}`)
 		case 3:
-			streamCall(w, "run_command", `{"program":"sh","args":["check.sh"]}`)
+			streamCall(w, "shell", `{"command":"sh check.sh"}`)
 		case 4:
 			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"The test passed.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 		default:
@@ -152,7 +152,7 @@ func TestCodingAcrossProviders(t *testing.T) {
 		if record.State != "completed" {
 			t.Fatalf("tool %s: %s", record.Name, record.State)
 		}
-		if record.Name == "run_command" && (record.Execution == nil || record.Execution.ExitCode == nil || *record.Execution.ExitCode != 0) {
+		if record.Name == "shell" && (record.Execution == nil || record.Execution.ExitCode == nil || *record.Execution.ExitCode != 0) {
 			t.Fatalf("missing successful process exit: %+v", record)
 		}
 	}

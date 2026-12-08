@@ -25,8 +25,7 @@ import (
 func TestCommandOutputBeforeExitAndAfterReconnect(t *testing.T) {
 	workspace := t.TempDir()
 	args, err := json.Marshal(map[string]any{
-		"program": "sh",
-		"args":    []string{"-c", "printf 'first stdout\\n'; printf 'first stderr\\n' >&2; while [ ! -f release ]; do sleep 0.05; done; printf 'last stdout\\n'; exit 7"},
+		"command": "printf 'first stdout\\n'; printf 'first stderr\\n' >&2; while [ ! -f release ]; do sleep 0.05; done; printf 'last stdout\\n'; exit 7",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -35,7 +34,7 @@ func TestCommandOutputBeforeExitAndAfterReconnect(t *testing.T) {
 	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		if turns.Add(1) == 1 {
-			streamCall(w, "run_command", string(args))
+			streamCall(w, "shell", string(args))
 			return
 		}
 		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
@@ -143,8 +142,7 @@ func TestCommandOutputBeforeExitAndAfterReconnect(t *testing.T) {
 func TestSubagentCommandOutputIsLiveAndReplayable(t *testing.T) {
 	workspace := t.TempDir()
 	command, err := json.Marshal(map[string]any{
-		"program":        "sh",
-		"args":           []string{"-c", "printf 'child stdout\\n'; printf 'child stderr\\n' >&2; while [ ! -f release ]; do sleep 0.05; done; exit 7"},
+		"command":        "printf 'child stdout\\n'; printf 'child stderr\\n' >&2; while [ ! -f release ]; do sleep 0.05; done; exit 7",
 		"timeoutSeconds": 8,
 	})
 	if err != nil {
@@ -158,7 +156,7 @@ func TestSubagentCommandOutputIsLiveAndReplayable(t *testing.T) {
 		case 1:
 			streamCall(w, "run_subagent", `{"role":"task","task":"Run the fixture command","maxTurns":2}`)
 		case 2:
-			streamCall(w, "run_command", string(command))
+			streamCall(w, "shell", string(command))
 		case 3:
 			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Child report\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 		case 4:

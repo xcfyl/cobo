@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"cobo.local/agent/internal/app"
+	"cobo.local/agent/internal/config"
 	"cobo.local/agent/pkg/tui/text"
 )
 
@@ -54,19 +55,9 @@ type endpointEntry struct {
 	Token string `json:"token"`
 }
 
-// HomeDir resolves Cobo's application support directory ($COBO_HOME or macOS default).
+// HomeDir resolves Cobo's global directory (override > $COBO_HOME > ~/.cobo).
 func HomeDir(override string) (string, error) {
-	if d := strings.TrimSpace(override); d != "" {
-		return d, nil
-	}
-	if d := strings.TrimSpace(os.Getenv("COBO_HOME")); d != "" {
-		return d, nil
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(home, "Library", "Application Support", "Cobo"), nil
+	return config.HomeDir(override)
 }
 
 // NewClient constructs a cobod Client. When rawURL is empty, endpoint.json under homeDir
@@ -285,8 +276,16 @@ func (c *Client) CleanupWorktree(ctx context.Context, sessionID string) (app.Ses
 }
 
 func (c *Client) Compact(ctx context.Context, sessionID string) (map[string]any, error) {
+	return c.CompactWithInstructions(ctx, sessionID, "")
+}
+
+func (c *Client) CompactWithInstructions(ctx context.Context, sessionID, instructions string) (map[string]any, error) {
+	var body any
+	if strings.TrimSpace(instructions) != "" {
+		body = map[string]string{"instructions": strings.TrimSpace(instructions)}
+	}
 	var out map[string]any
-	return out, c.doJSON(ctx, http.MethodPost, "/sessions/"+url.PathEscape(sessionID)+"/compact", nil, &out)
+	return out, c.doJSON(ctx, http.MethodPost, "/sessions/"+url.PathEscape(sessionID)+"/compact", body, &out)
 }
 
 func (c *Client) UndoCheckpoints(ctx context.Context, sessionID string) ([]app.UndoCheckpoint, error) {
@@ -451,6 +450,32 @@ func (c *Client) Extensions(ctx context.Context, workspace, sessionID string) ([
 	return out, c.doJSON(ctx, http.MethodGet, path, nil, &out)
 }
 
+func (c *Client) Skills(ctx context.Context, workspace, sessionID string) ([]app.SkillInfo, error) {
+	q := url.Values{}
+	if workspace != "" {
+		q.Set("workspace", workspace)
+	}
+	if sessionID != "" {
+		q.Set("session", sessionID)
+	}
+	path := "/skills"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out []app.SkillInfo
+	return out, c.doJSON(ctx, http.MethodGet, path, nil, &out)
+}
+
+func (c *Client) ExpandSkill(ctx context.Context, workspace, sessionID, name, args string) (app.ExpandedSkill, error) {
+	var out app.ExpandedSkill
+	return out, c.doJSON(ctx, http.MethodPost, "/skills/expand", map[string]string{
+		"workspace": workspace,
+		"sessionId": sessionID,
+		"name":      name,
+		"args":      args,
+	}, &out)
+}
+
 func (c *Client) ToolPolicy(ctx context.Context) (app.ToolPolicy, error) {
 	var out app.ToolPolicy
 	return out, c.doJSON(ctx, http.MethodGet, "/tools/policy", nil, &out)
@@ -548,6 +573,41 @@ func (c *Client) streamEvents(ctx context.Context, basePath string, after int64,
 			return err
 		}
 	}
+}
+
+func (c *Client) Config(ctx context.Context, workspace, sessionID string) (config.Resolved, error) {
+	q := url.Values{}
+	if strings.TrimSpace(sessionID) != "" {
+		q.Set("session", sessionID)
+	} else if strings.TrimSpace(workspace) != "" {
+		q.Set("workspace", workspace)
+	}
+	var out config.Resolved
+	return out, c.doJSON(ctx, http.MethodGet, "/config?"+q.Encode(), nil, &out)
+}
+
+func (c *Client) PatchConfig(ctx context.Context, scope, workspace string, patch map[string]any) (config.Resolved, error) {
+	var out config.Resolved
+	return out, c.doJSON(ctx, http.MethodPatch, "/config", map[string]any{
+		"scope":     scope,
+		"workspace": workspace,
+		"patch":     patch,
+	}, &out)
+}
+
+func (c *Client) WorkspaceTrust(ctx context.Context, workspace string) (app.WorkspaceTrust, error) {
+	q := url.Values{}
+	q.Set("workspace", workspace)
+	var out app.WorkspaceTrust
+	return out, c.doJSON(ctx, http.MethodGet, "/workspaces/trust?"+q.Encode(), nil, &out)
+}
+
+func (c *Client) SetWorkspaceTrust(ctx context.Context, workspace string, trusted bool) (app.WorkspaceTrust, error) {
+	var out app.WorkspaceTrust
+	return out, c.doJSON(ctx, http.MethodPut, "/workspaces/trust", map[string]any{
+		"workspace": workspace,
+		"trusted":   trusted,
+	}, &out)
 }
 
 // CleanText strips ANSI escape sequences and C0/C1 control characters from external model/tool text.

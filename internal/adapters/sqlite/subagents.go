@@ -42,14 +42,36 @@ func (s *Store) SubagentEvent(r app.Run, status app.SubagentEvent) error {
 	return s.tx(func(tx *sql.Tx) error { return recordSubagentStatus(tx, r, status) })
 }
 
+type subagentExtraConfig struct {
+	Workspace    string   `json:"workspace,omitempty"`
+	Branch       string   `json:"branch,omitempty"`
+	RolePrompt   string   `json:"rolePrompt,omitempty"`
+	AllowedTools []string `json:"allowedTools,omitempty"`
+	DeniedTools  []string `json:"deniedTools,omitempty"`
+}
+
 func (s *Store) StartSubagent(r app.Run, status app.SubagentEvent, task agent.Entry, cfg run.SubagentConfig) error {
 	profile, err := json.Marshal(cfg.Profile)
 	if err != nil {
 		return err
 	}
+	extraRaw := ""
+	if cfg.Workspace != "" || cfg.Branch != "" || cfg.RolePrompt != "" || len(cfg.AllowedTools) > 0 || len(cfg.DeniedTools) > 0 {
+		raw, err := json.Marshal(subagentExtraConfig{
+			Workspace:    cfg.Workspace,
+			Branch:       cfg.Branch,
+			RolePrompt:   cfg.RolePrompt,
+			AllowedTools: cfg.AllowedTools,
+			DeniedTools:  cfg.DeniedTools,
+		})
+		if err != nil {
+			return err
+		}
+		extraRaw = string(raw)
+	}
 	return s.tx(func(tx *sql.Tx) error {
-		if _, err := tx.Exec(`INSERT INTO subagent_runs(id,run,state,profile,credential,mode,max_turns,allow_network)
-			VALUES(?,?,'active',?,?,?,?,?)`, status.ID, r.ID, string(profile), cfg.Profile.Credential, cfg.Mode, cfg.MaxTurns, cfg.AllowNetwork); err != nil {
+		if _, err := tx.Exec(`INSERT INTO subagent_runs(id,run,state,profile,credential,mode,max_turns,allow_network,extra)
+			VALUES(?,?,'active',?,?,?,?,?,?)`, status.ID, r.ID, string(profile), cfg.Profile.Credential, cfg.Mode, cfg.MaxTurns, cfg.AllowNetwork, extraRaw); err != nil {
 			return err
 		}
 		if err := recordSubagentStatus(tx, r, status); err != nil {

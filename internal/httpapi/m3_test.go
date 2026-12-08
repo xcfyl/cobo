@@ -73,8 +73,8 @@ async function main() {
 }
 main();
 `
-			args, _ := json.Marshal(map[string]any{"program": "node", "args": []string{"-e", verifyScript}})
-			streamCall(w, "run_command", string(args))
+			args, _ := json.Marshal(map[string]any{"command": "node <<'EOF'\n" + verifyScript + "\nEOF"})
+			streamCall(w, "shell", string(args))
 		case 3:
 			if !strings.Contains(body, "ok-from-dev-server") {
 				t.Errorf("verification command did not receive dev server response: %s", body)

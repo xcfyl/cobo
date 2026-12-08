@@ -60,7 +60,21 @@ func replayable(history []agent.Message) bool {
 
 func (m *model) chat(ctx context.Context, system string, history []agent.Message, specs []agent.Spec, delta func(agent.Fragment)) (agent.Reply, error) {
 	messages := []map[string]any{{"role": "system", "content": system}}
+	var pendingToolImages []map[string]any
+	flushToolImages := func() {
+		if len(pendingToolImages) == 0 {
+			return
+		}
+		parts := make([]map[string]any, 0, len(pendingToolImages)+1)
+		parts = append(parts, map[string]any{"type": "text", "text": "[Tool returned image attachment(s)]"})
+		parts = append(parts, pendingToolImages...)
+		messages = append(messages, map[string]any{"role": "user", "content": parts})
+		pendingToolImages = nil
+	}
 	for _, msg := range history {
+		if msg.Role != "tool" {
+			flushToolImages()
+		}
 		row := map[string]any{"role": msg.Role, "content": msg.Text}
 		if msg.Role == "user" && len(msg.Attachments) > 0 {
 			parts := make([]map[string]any, 0, len(msg.Attachments)+1)
@@ -94,9 +108,18 @@ func (m *model) chat(ctx context.Context, system string, history []agent.Message
 		}
 		if msg.Role == "tool" {
 			row["tool_call_id"] = msg.CallID
+			for _, att := range msg.Attachments {
+				if att.Kind == "image" && att.MimeType != "" && att.Data != "" {
+					pendingToolImages = append(pendingToolImages, map[string]any{
+						"type":      "image_url",
+						"image_url": map[string]any{"url": "data:" + att.MimeType + ";base64," + att.Data},
+					})
+				}
+			}
 		}
 		messages = append(messages, row)
 	}
+	flushToolImages()
 	req := map[string]any{
 		"model":          m.p.Model,
 		"messages":       messages,
@@ -108,11 +131,15 @@ func (m *model) chat(ctx context.Context, system string, history []agent.Message
 		// DeepSeek thinking is only safe once every past tool-call assistant
 		// message has reasoning that can be replayed. Older histories stay in
 		// non-thinking mode so they remain usable.
-		if replayable(history) {
+		if strings.EqualFold(strings.TrimSpace(m.p.ReasoningEffort), "off") {
+			req["thinking"] = map[string]string{"type": "disabled"}
+		} else if replayable(history) {
 			req["thinking"] = map[string]string{"type": "enabled"}
 		} else {
 			req["thinking"] = map[string]string{"type": "disabled"}
 		}
+	} else if mapped := mapOpenAIReasoningEffort(m.p.ReasoningEffort); mapped != "" {
+		req["reasoning_effort"] = mapped
 	}
 	if len(specs) > 0 {
 		tools := make([]map[string]any, 0, len(specs))
@@ -122,7 +149,7 @@ func (m *model) chat(ctx context.Context, system string, history []agent.Message
 		req["tools"] = tools
 	}
 	resp, err := m.request(ctx, http.MethodPost, "/chat/completions", req)
-	for range 3 {
+	for range 4 {
 		var rejected *agent.ModelError
 		if !errors.As(err, &rejected) || rejected.Status != http.StatusBadRequest {
 			break
@@ -138,6 +165,9 @@ func (m *model) chat(ctx context.Context, system string, history []agent.Message
 			changed = true
 		} else if _, has := req["thinking"]; has && strings.Contains(detail, "thinking") {
 			delete(req, "thinking")
+			changed = true
+		} else if _, has := req["reasoning_effort"]; has && (strings.Contains(detail, "reasoning_effort") || strings.Contains(detail, "reasoning effort")) {
+			delete(req, "reasoning_effort")
 			changed = true
 		}
 		if !changed {

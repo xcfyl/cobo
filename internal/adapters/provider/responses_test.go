@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/app"
+	appmodel "cobo.local/agent/internal/app/model"
 )
 
 func TestResponsesStreamingReasoningToolsAndReplay(t *testing.T) {
@@ -60,7 +60,7 @@ func TestResponsesStreamingReasoningToolsAndReplay(t *testing.T) {
 	})
 
 	factory := Factory{client: &http.Client{Transport: transport}}
-	m, err := factory.New(app.Profile{Protocol: "responses", URL: "https://api.openai.com/v1", Model: "gpt-5", Output: 4096}, "resp-key")
+	m, err := factory.New(appmodel.Profile{Protocol: "responses", URL: "https://api.openai.com/v1", Model: "gpt-5", Output: 4096}, "resp-key")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +117,7 @@ func TestResponsesNonStreamingIncompleteFallbackAndErrors(t *testing.T) {
 			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
 		})
 		factory := Factory{client: &http.Client{Transport: transport}}
-		m, err := factory.New(app.Profile{Protocol: "responses", URL: "https://gateway.example/v1", Model: "o3", Output: 100}, "k")
+		m, err := factory.New(appmodel.Profile{Protocol: "responses", URL: "https://gateway.example/v1", Model: "o3", Output: 100}, "k")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -133,7 +133,7 @@ func TestResponsesNonStreamingIncompleteFallbackAndErrors(t *testing.T) {
 			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(sse))}, nil
 		})
 		factory := Factory{client: &http.Client{Transport: transport}}
-		m, err := factory.New(app.Profile{Protocol: "responses", URL: "https://api.openai.com/v1", Model: "gpt-5", Output: 1024}, "k")
+		m, err := factory.New(appmodel.Profile{Protocol: "responses", URL: "https://api.openai.com/v1", Model: "gpt-5", Output: 1024}, "k")
 		if err != nil {
 			t.Fatal(err)
 		}

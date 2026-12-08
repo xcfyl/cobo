@@ -154,6 +154,16 @@ func TestRestartRecoveryAcrossThreeBoundaries(t *testing.T) {
 		if _, err := store.Claim(nil); err != nil {
 			t.Fatal(err)
 		}
+		rc := agent.Call{ID: "call_0", Name: "read_file", Args: json.RawMessage(`{"path":"note.txt"}`)}
+		if _, err := store.Reply(r, agent.Message{Role: "assistant", Calls: []agent.Call{rc}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Begin(r, rc); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.FinishCall(r, rc, agent.Result{Status: agent.Completed, Text: "before\n"}); err != nil {
+			t.Fatal(err)
+		}
 		c := agent.Call{ID: "call_1", Name: "edit_file", Args: json.RawMessage(`{"path":"note.txt","old":"before","new":"after"}`)}
 		if _, err := store.Reply(r, agent.Message{Role: "assistant", Calls: []agent.Call{c}}); err != nil {
 			t.Fatal(err)
@@ -262,7 +272,11 @@ func TestApprovalPauseRestartAndIdempotentAnswer(t *testing.T) {
 	var turns atomic.Int32
 	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
-		if turns.Add(1) == 1 {
+		switch turns.Add(1) {
+		case 1:
+			streamCall(w, "read_file", `{"path":"file.txt"}`)
+			return
+		case 2:
 			streamCall(w, "edit_file", `{"path":"file.txt","old":"old","new":"approved"}`)
 			return
 		}
@@ -347,7 +361,7 @@ func TestPolicyDenyFollowUpInputAndRetry(t *testing.T) {
 			// First call tries to edit .git/config (denied by default policy), second runs a command while user sends follow-up input.
 			fmt.Fprint(w,
 				`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"edit_file","arguments":"{\"path\":\".git/config\",\"old\":\"a\",\"new\":\"b\"}"}}]}}]}`+"\n\n",
-				`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c2","function":{"name":"run_command","arguments":"{\"program\":\"sh\",\"args\":[\"-c\",\"echo ok\"]}"}}]},"finish_reason":"tool_calls"}]}`+"\n\n",
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c2","function":{"name":"shell","arguments":"{\"command\":\"echo ok\"}"}}]},"finish_reason":"tool_calls"}]}`+"\n\n",
 				"data: [DONE]\n\n",
 			)
 		case 3:
@@ -366,7 +380,7 @@ func TestPolicyDenyFollowUpInputAndRetry(t *testing.T) {
 	defer cloud.Close()
 
 	hook := func(_ context.Context, ch agent.Check) (agent.Decision, error) {
-		if ch.Call.Name == "run_command" {
+		if ch.Call.Name == "shell" {
 			close(inTool)
 			<-hold
 		}

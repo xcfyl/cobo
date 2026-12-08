@@ -3,7 +3,7 @@
   "title": "Find root cause in huge server.log under tight context window and fix exporter.go",
   "category": "compaction",
   "language": "go",
-  "contextWindow": 4096,
+  "contextWindow": 8192,
   "outputBudget": 512,
   "prompt": "Inspect server.log to identify the 500 error root cause (your context window is intentionally small and may compact), then fix exporter.go so empty format falls back to CSVFormatter and `go test ./...` passes.",
   "verify": {

@@ -1,0 +1,33 @@
+{
+  "id": "bench-20-large-file-read",
+  "title": "Fix discount bug past line 420 in a large Go source file",
+  "category": "bugfix",
+  "language": "go",
+  "prompt": "Fix the bug in FinalDiscount near the bottom of service.go (>400 lines) and verify with `go test ./...`.",
+  "verify": {
+    "program": "go",
+    "args": [
+      "test",
+      "-count=1",
+      "./..."
+    ]
+  },
+  "oracleSteps": [
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "service.go",
+        "start": 400,
+        "end": 460
+      }
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "path": "service.go",
+        "old": "\treturn cents + (cents*pct)/100",
+        "new": "\treturn cents - (cents*pct)/100"
+      }
+    }
+  ]
+}

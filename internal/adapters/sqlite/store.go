@@ -8,13 +8,36 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app"
-	_ "github.com/mattn/go-sqlite3"
+	"cobo.local/agent/internal/config"
+	_ "modernc.org/sqlite"
 )
 
-type Store struct{ db *sql.DB }
+type Store struct {
+	db      *sql.DB
+	priceMu sync.RWMutex
+	pricing func() map[string]config.Price
+}
+
+// SetPricingProvider installs an optional callback returning per-model USD price overrides.
+func (s *Store) SetPricingProvider(fn func() map[string]config.Price) {
+	s.priceMu.Lock()
+	s.pricing = fn
+	s.priceMu.Unlock()
+}
+
+func (s *Store) pricingOverrides() map[string]config.Price {
+	s.priceMu.RLock()
+	fn := s.pricing
+	s.priceMu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
 
 const schema = `
 CREATE TABLE sessions (
@@ -95,13 +118,38 @@ ALTER TABLE run_inputs ADD COLUMN kind TEXT NOT NULL DEFAULT 'followup';
 PRAGMA user_version=7;`
 
 func Open(path string) (*Store, error) {
-	uri := (&url.URL{Scheme: "file", Path: path, RawQuery: "_foreign_keys=on&_journal_mode=WAL&_busy_timeout=5000&_synchronous=FULL"}).String()
-	db, err := sql.Open("sqlite3", uri)
+	uri := (&url.URL{
+		Scheme:   "file",
+		Path:     path,
+		RawQuery: "_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(FULL)",
+	}).String()
+	db, err := sql.Open("sqlite", uri)
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	s := &Store{db}
+	for _, pragma := range []string{
+		"PRAGMA foreign_keys = ON",
+		"PRAGMA journal_mode = WAL",
+		"PRAGMA busy_timeout = 5000",
+		"PRAGMA synchronous = FULL",
+	} {
+		if _, err := db.Exec(pragma); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("%s: %w", pragma, err)
+		}
+	}
+	var fk int
+	if err := db.QueryRow("PRAGMA foreign_keys").Scan(&fk); err != nil || fk != 1 {
+		db.Close()
+		return nil, fmt.Errorf("failed to enable SQLite foreign_keys (got %d, err=%v)", fk, err)
+	}
+	var ftsOK int
+	if err := db.QueryRow("SELECT sqlite_compileoption_used('ENABLE_FTS5')").Scan(&ftsOK); err != nil || ftsOK != 1 {
+		db.Close()
+		return nil, fmt.Errorf("SQLite driver missing FTS5 support (err=%v)", err)
+	}
+	s := &Store{db: db}
 	err = s.tx(func(tx *sql.Tx) error {
 		var version int
 		if err := tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
@@ -149,9 +197,13 @@ func Open(path string) (*Store, error) {
 			}
 			fallthrough
 		case 8:
-			_, err := tx.Exec(subagentInputMigration)
-			return err
+			if _, err := tx.Exec(subagentInputMigration); err != nil {
+				return err
+			}
+			fallthrough
 		case 9:
+			return migrateM65(tx)
+		case 10:
 			return nil
 		default:
 			return fmt.Errorf("unsupported database version %d", version)
@@ -515,9 +567,13 @@ func (s *Store) Snapshot(id string) (app.Snapshot, error) {
 		if err != nil {
 			return err
 		}
-		snap.Approvals, err = list(tx, "SELECT a.id,a.run,a.call,t.name,t.args,a.reason,a.answer,a.scope,a.rule,a.note,a.answered FROM approvals a JOIN tool_calls t ON t.id=a.call JOIN runs r ON r.id=a.run WHERE r.session=? ORDER BY a.rowid", readApproval, id)
+		snap.Approvals, err = list(tx, "SELECT a.id,a.run,a.call,t.name,a.kind,t.args,a.reason,a.answer,a.scope,a.rule,a.note,a.answered FROM approvals a JOIN tool_calls t ON t.id=a.call JOIN runs r ON r.id=a.run WHERE r.session=? ORDER BY a.rowid", readApproval, id)
 		if err != nil {
 			return err
+		}
+		var todoRaw string
+		if todoErr := tx.QueryRow("SELECT body FROM session_todos WHERE session=?", id).Scan(&todoRaw); todoErr == nil && strings.TrimSpace(todoRaw) != "" {
+			_ = json.Unmarshal([]byte(todoRaw), &snap.Todos)
 		}
 		snap.Undo, err = list(tx, "SELECT id,run,turn,seq,created FROM undo_checkpoints WHERE session=? AND undone=0 ORDER BY id", readUndoCheckpoint, id)
 		if err != nil {

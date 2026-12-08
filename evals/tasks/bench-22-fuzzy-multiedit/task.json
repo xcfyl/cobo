@@ -1,0 +1,62 @@
+{
+  "id": "bench-22-fuzzy-multiedit",
+  "title": "Rename FetchUser to LoadAccount across multiple call sites",
+  "category": "refactor",
+  "language": "go",
+  "prompt": "Rename FetchUser to LoadAccount across store.go and handler.go (keep FetchUserBatch unchanged) so `go test ./...` passes.",
+  "verify": {
+    "program": "go",
+    "args": [
+      "test",
+      "-count=1",
+      "./..."
+    ]
+  },
+  "oracleSteps": [
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "store.go"
+      }
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "path": "handler.go"
+      }
+    },
+    {
+      "tool": "apply_patch",
+      "args": {
+        "files": [
+          {
+            "path": "store.go",
+            "hunks": [
+              {
+                "old": "func FetchUser(id string) string {",
+                "new": "func LoadAccount(id string) string {"
+              },
+              {
+                "old": "out[i] = FetchUser(id)",
+                "new": "out[i] = LoadAccount(id)"
+              }
+            ]
+          },
+          {
+            "path": "handler.go",
+            "hunks": [
+              {
+                "old": "return \"profile=\" + FetchUser(id)",
+                "new": "return \"profile=\" + LoadAccount(id)"
+              },
+              {
+                "old": "return \"audit=\" + FetchUser(id)",
+                "new": "return \"audit=\" + LoadAccount(id)"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -30,8 +30,8 @@ func TestDefaultRegistryDescribeBadgeAndApproval(t *testing.T) {
 	}
 
 	cmdCall := CallInfo{
-		Name:   "run_command",
-		Args:   map[string]any{"program": "go", "args": []any{"test", "./..."}},
+		Name:   "shell",
+		Args:   map[string]any{"command": "go test ./..."},
 		Result: "ok 1\nok 2\n",
 	}
 	if got := reg.Describe(cmdCall); !strings.Contains(got, "go test ./...") {
@@ -42,8 +42,8 @@ func TestDefaultRegistryDescribeBadgeAndApproval(t *testing.T) {
 	}
 
 	wrappedShell := CallInfo{
-		Name: "run_command",
-		Args: map[string]any{"program": "bash", "args": []any{"-lc", "grep -n 'Scrim' -r pkg/tui | head -20"}},
+		Name: "shell",
+		Args: map[string]any{"command": "grep -n 'Scrim' -r pkg/tui | head -20"},
 	}
 	if got := reg.Describe(wrappedShell); got != "grep -n 'Scrim' -r pkg/tui | head -20" {
 		t.Fatalf("expected unwrapped shell script without escaped quotes, got %q", got)
@@ -93,8 +93,8 @@ func TestNarrativeSummaryVariants(t *testing.T) {
 	}
 
 	allCmd := []CallInfo{
-		{Name: "run_command", Args: map[string]any{"program": "gofmt", "args": []any{"-w", "."}}, DurationMs: 120},
-		{Name: "run_command", Args: map[string]any{"program": "go", "args": []any{"vet", "./..."}}, DurationMs: 900},
+		{Name: "shell", Args: map[string]any{"command": "gofmt -w ."}, DurationMs: 120},
+		{Name: "shell", Args: map[string]any{"command": "go vet ./..."}, DurationMs: 900},
 	}
 	s2 := reg.NarrativeSummary(allCmd, false)
 	if !strings.Contains(s2, "1.0s") {
@@ -105,7 +105,7 @@ func TestNarrativeSummaryVariants(t *testing.T) {
 		{Name: "read_file", Args: map[string]any{"path": "a.go"}, DurationMs: 20},
 		{Name: "read_file", Args: map[string]any{"path": "b.go"}, DurationMs: 30},
 		{Name: "edit_file", Args: map[string]any{"path": "a.go", "old": "1", "new": "2\n3"}, DurationMs: 50},
-		{Name: "run_command", Args: map[string]any{"program": "go", "args": []any{"test"}}, DurationMs: 700},
+		{Name: "shell", Args: map[string]any{"command": "go test"}, DurationMs: 700},
 	}
 	s3 := reg.NarrativeSummary(mixed, true)
 	if !strings.Contains(s3, "2") || !strings.Contains(s3, "a.go") || !strings.Contains(s3, "800ms") {

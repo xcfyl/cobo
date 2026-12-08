@@ -18,6 +18,9 @@
           "id": {
             "type": "string"
           },
+          "kind": {
+            "type": "string"
+          },
           "note": {
             "type": "string"
           },
@@ -215,6 +218,28 @@
           "durationMs",
           "outcome",
           "truncated"
+        ]
+      },
+      "ExpandedSkill": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "context": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "prompt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "prompt"
         ]
       },
       "ExtensionCommand": {
@@ -475,6 +500,42 @@
           "text"
         ]
       },
+      "MessageHit": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "role": {
+            "type": "string"
+          },
+          "runId": {
+            "type": "string"
+          },
+          "seq": {
+            "type": "integer"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "sessionTitle": {
+            "type": "string"
+          },
+          "snippet": {
+            "type": "string"
+          },
+          "workspace": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "runId",
+          "seq",
+          "sessionId",
+          "sessionTitle",
+          "snippet",
+          "workspace"
+        ]
+      },
       "OutputChunk": {
         "type": "object",
         "additionalProperties": false,
@@ -579,6 +640,12 @@
           },
           "protocol": {
             "type": "string"
+          },
+          "reasoningEffort": {
+            "type": "string"
+          },
+          "thinkingBudget": {
+            "type": "integer"
           },
           "url": {
             "type": "string"
@@ -686,11 +753,17 @@
           "cacheReadTokens": {
             "type": "integer"
           },
+          "cacheSavedUsd": {
+            "type": "number"
+          },
           "cacheWriteTokens": {
             "type": "integer"
           },
           "contextWindow": {
             "type": "integer"
+          },
+          "estimatedCostUsd": {
+            "type": "number"
           },
           "inputTokens": {
             "type": "integer"
@@ -761,6 +834,42 @@
           "workspace"
         ]
       },
+      "SkillInfo": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "argumentHint": {
+            "type": "string"
+          },
+          "context": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "disableModelInvocation": {
+            "type": "boolean"
+          },
+          "model": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "userInvocable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "description",
+          "name",
+          "source",
+          "userInvocable"
+        ]
+      },
       "Snapshot": {
         "type": "object",
         "additionalProperties": false,
@@ -802,6 +911,12 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/SubagentEvent"
+            }
+          },
+          "todos": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TodoItem"
             }
           },
           "tools": {
@@ -910,6 +1025,25 @@
           "partial"
         ]
       },
+      "TodoItem": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "content",
+          "status"
+        ]
+      },
       "ToolLog": {
         "type": "object",
         "additionalProperties": false,
@@ -968,6 +1102,12 @@
           },
           "allowNetwork": {
             "type": "boolean"
+          },
+          "deny": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           },
           "disabled": {
             "type": "array",
@@ -1101,6 +1241,32 @@
             "type": "integer"
           }
         }
+      },
+      "WorkspaceTrust": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "configHash": {
+            "type": "string"
+          },
+          "hasProject": {
+            "type": "boolean"
+          },
+          "trusted": {
+            "type": "boolean"
+          },
+          "trustedAt": {
+            "type": "string"
+          },
+          "workspace": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "hasProject",
+          "trusted",
+          "workspace"
+        ]
       }
     }
   },

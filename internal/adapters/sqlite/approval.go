@@ -12,7 +12,7 @@ import (
 func readApproval(row scan) (app.Approval, error) {
 	var a app.Approval
 	var args, ans string
-	if err := row.Scan(&a.ID, &a.RunID, &a.CallID, &a.Tool, &args, &a.Reason, &ans, &a.Scope, &a.Rule, &a.Note, &a.Answered); err != nil {
+	if err := row.Scan(&a.ID, &a.RunID, &a.CallID, &a.Tool, &a.Kind, &args, &a.Reason, &ans, &a.Scope, &a.Rule, &a.Note, &a.Answered); err != nil {
 		return a, missing(err)
 	}
 	if args != "" && args != "null" {
@@ -41,7 +41,7 @@ func (s *Store) Await(r app.Run, c agent.Call, req agent.ApprovalRequest) (strin
 			return app.ErrNotFound
 		}
 		id = "appr_" + agent.ID()
-		if _, err := tx.Exec("INSERT INTO approvals(id,run,call,reason) VALUES(?,?,?,?)", id, r.ID, c.ID, req.Reason); err != nil {
+		if _, err := tx.Exec("INSERT INTO approvals(id,run,call,kind,reason) VALUES(?,?,?,?,?)", id, r.ID, c.ID, req.Kind, req.Reason); err != nil {
 			return err
 		}
 		var args json.RawMessage
@@ -53,6 +53,7 @@ func (s *Store) Await(r app.Run, c agent.Call, req agent.ApprovalRequest) (strin
 			RunID:         r.ID,
 			CallID:        c.ID,
 			Tool:          c.Name,
+			Kind:          req.Kind,
 			Args:          args,
 			Reason:        req.Reason,
 			SuggestedRule: run.SuggestedRule(c.Name, args),
@@ -81,7 +82,7 @@ func (s *Store) AnswerApproval(id string, ans app.ApprovalAnswer) (app.Approval,
 	err := s.tx(func(tx *sql.Tx) error {
 		var err error
 		out, err = readApproval(tx.QueryRow(
-			"SELECT a.id,a.run,a.call,t.name,t.args,a.reason,a.answer,a.scope,a.rule,a.note,a.answered FROM approvals a JOIN tool_calls t ON t.id=a.call WHERE a.id=?",
+			"SELECT a.id,a.run,a.call,t.name,a.kind,t.args,a.reason,a.answer,a.scope,a.rule,a.note,a.answered FROM approvals a JOIN tool_calls t ON t.id=a.call WHERE a.id=?",
 			id,
 		))
 		if err != nil {

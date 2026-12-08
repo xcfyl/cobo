@@ -43,9 +43,15 @@ func TestEndToEndAgainstRealCobod(t *testing.T) {
 		raw, _ := io.ReadAll(r.Body)
 		body := string(raw)
 		w.Header().Set("Content-Type", "text/event-stream")
-		if turn.Add(1) == 1 && !strings.Contains(body, "Updated calc.go") {
-			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_edit\",\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"calc.go\\\",\\\"old\\\":\\\"return a - b\\\",\\\"new\\\":\\\"return a + b\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
+		switch turn.Add(1) {
+		case 1:
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_read\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"calc.go\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
 			return
+		case 2:
+			if !strings.Contains(body, "Updated calc.go") {
+				fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_edit\",\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"calc.go\\\",\\\"old\\\":\\\"return a - b\\\",\\\"new\\\":\\\"return a + b\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
+				return
+			}
 		}
 		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"已修复 `calc.go` 加法实现。\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":320,\"completion_tokens\":24}}\n\ndata: [DONE]\n\n")
 	}))

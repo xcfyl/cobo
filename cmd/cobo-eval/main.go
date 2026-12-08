@@ -17,6 +17,7 @@ import (
 	"cobo.local/agent/internal/adapters/sqlite"
 	"cobo.local/agent/internal/app"
 	"cobo.local/agent/internal/app/model"
+	"cobo.local/agent/internal/config"
 	"cobo.local/agent/internal/eval"
 )
 
@@ -94,16 +95,9 @@ func cmdList(args []string, stdout, stderr io.Writer) int {
 }
 
 func loadProfileFromHome(homeDir, ref string) (app.Profile, string, error) {
-	dir := strings.TrimSpace(homeDir)
-	if dir == "" {
-		dir = strings.TrimSpace(os.Getenv("COBO_HOME"))
-	}
-	if dir == "" {
-		h, err := os.UserHomeDir()
-		if err != nil {
-			return app.Profile{}, "", err
-		}
-		dir = filepath.Join(h, "Library", "Application Support", "Cobo")
+	dir, err := config.HomeDir(homeDir)
+	if err != nil {
+		return app.Profile{}, "", err
 	}
 	store, err := sqlite.Open(filepath.Join(dir, "state.sqlite"))
 	if err != nil {
