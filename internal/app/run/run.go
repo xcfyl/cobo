@@ -317,6 +317,7 @@ type Store interface {
 	BlobStore
 	Submit(session, submission string, input string, attachments []agent.Attachment, profile model.Profile) (Run, error)
 	AddInput(runID, submission, text, kind string, attachments []agent.Attachment) (Input, error)
+	WithdrawInput(runID string, inputID int64) (Input, error)
 	Run(string) (Run, error)
 	Claim(excludeWorkspaces []string) (Job, error)
 	SaveTools(runID string, snapshot ToolSnapshot) error
@@ -577,6 +578,13 @@ func (s *Service) AddInput(runID, submission, input, kind string, attachments []
 		return Input{}, model.InputError("select a supported input kind (followup or steering)")
 	}
 	return s.runs.AddInput(runID, submission, input, kind, attachments)
+}
+
+func (s *Service) WithdrawInput(runID string, inputID int64) (Input, error) {
+	if strings.TrimSpace(runID) == "" || inputID <= 0 {
+		return Input{}, model.InputError("provide a valid run ID and queued input ID")
+	}
+	return s.runs.WithdrawInput(runID, inputID)
 }
 
 func (s *Service) Run(id string) (Run, error) {

@@ -808,3 +808,159 @@ func TestM65DeferredSearchToolsOver20MCPTools(t *testing.T) {
 		t.Fatalf("expected completed run, got %+v", snap.Runs[0])
 	}
 }
+
+// TestM65WithdrawQueuedInput verifies S2 queued input visibility & withdrawal:
+// - Snapshot.PendingInputs exposes unconsumed inputs ordered steering-first then id
+// - DELETE /v1/runs/{run}/inputs/{input} withdraws an unconsumed input and emits input.withdrawn
+// - Repeating DELETE returns 404 Not Found
+// - Remaining unwithdrawn input is still delivered to the model (withdrawn one is NOT)
+// - Withdrawing an already-consumed input returns 409 Conflict
+func TestM65WithdrawQueuedInput(t *testing.T) {
+	home := t.TempDir()
+	ws := t.TempDir()
+
+	turn1Started := make(chan struct{})
+	releaseTurn1 := make(chan struct{})
+	var startOnce, releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseTurn1) }) }
+	defer release()
+	var turn atomic.Int32
+	var turn2Body string
+	var bodyMu sync.Mutex
+
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch turn.Add(1) {
+		case 1:
+			startOnce.Do(func() { close(turn1Started) })
+			<-releaseTurn1
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"turn-1-done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+		default:
+			bodyMu.Lock()
+			turn2Body = string(raw)
+			bodyMu.Unlock()
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"turn-2-done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+		}
+	}))
+	defer cloud.Close()
+
+	_, api, stop := startHomeBackend(t, home)
+	defer stop()
+	var prof app.Profile
+	call(t, api.URL, "PUT", "/providers", map[string]any{"profile": app.Profile{
+		Name: "p", Protocol: "chat-completions", URL: cloud.URL, Model: "deepseek-chat",
+	}}, &prof)
+	var sess app.Session
+	call(t, api.URL, "POST", "/sessions", map[string]string{"workspace": ws, "profileId": prof.ID}, &sess)
+	base := "/sessions/" + sess.ID
+
+	var run app.Run
+	call(t, api.URL, "POST", base+"/runs", map[string]string{"submissionId": "q-run", "input": "start"}, &run)
+	select {
+	case <-turn1Started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for turn 1 to start")
+	}
+
+	var follow, steer app.RunInput
+	call(t, api.URL, "POST", fmt.Sprintf("/runs/%s/inputs", run.ID), map[string]string{
+		"submissionId": "in-follow", "input": "KEEP_FOLLOWUP_INPUT", "kind": "followup",
+	}, &follow)
+	call(t, api.URL, "POST", fmt.Sprintf("/runs/%s/inputs", run.ID), map[string]string{
+		"submissionId": "in-steer", "input": "WITHDRAW_STEERING_INPUT", "kind": "steering",
+	}, &steer)
+
+	var mid app.Snapshot
+	call(t, api.URL, "GET", base, nil, &mid)
+	if len(mid.PendingInputs) != 2 {
+		t.Fatalf("expected 2 pending inputs, got %+v", mid.PendingInputs)
+	}
+	if mid.PendingInputs[0].ID != steer.ID || mid.PendingInputs[0].Kind != "steering" || mid.PendingInputs[1].ID != follow.ID {
+		t.Fatalf("expected steering ordered before followup, got %+v", mid.PendingInputs)
+	}
+
+	// Subscribe to SSE replay stream before releasing turn 1 to verify input.withdrawn event.
+	var withdrawn app.RunInput
+	call(t, api.URL, "DELETE", fmt.Sprintf("/runs/%s/inputs/%d", run.ID, steer.ID), nil, &withdrawn)
+	if withdrawn.ID != steer.ID || withdrawn.Text != "WITHDRAW_STEERING_INPUT" || withdrawn.Kind != "steering" {
+		t.Fatalf("unexpected withdrawn input: %+v", withdrawn)
+	}
+
+	// Second DELETE on already-withdrawn input returns 404.
+	req404, _ := http.NewRequest("DELETE", fmt.Sprintf("%s/v1/runs/%s/inputs/%d", api.URL, run.ID, steer.ID), nil)
+	req404.Header.Set("Authorization", "Bearer test-token")
+	resp404, err := http.DefaultClient.Do(req404)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp404.Body.Close()
+	if resp404.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on duplicate withdraw, got %d", resp404.StatusCode)
+	}
+
+	var afterDel app.Snapshot
+	call(t, api.URL, "GET", base, nil, &afterDel)
+	if len(afterDel.PendingInputs) != 1 || afterDel.PendingInputs[0].ID != follow.ID {
+		t.Fatalf("expected only followup pending after withdraw, got %+v", afterDel.PendingInputs)
+	}
+
+	// Verify input.withdrawn was recorded in event stream.
+	sseCtx, sseCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, "GET", fmt.Sprintf("%s/v1%s/events?after=%d", api.URL, base, mid.After), nil)
+	sseReq.Header.Set("Authorization", "Bearer test-token")
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sseBuf strings.Builder
+	chunk := make([]byte, 2048)
+	for sseBuf.Len() < 8192 {
+		n, rerr := sseResp.Body.Read(chunk)
+		if n > 0 {
+			sseBuf.Write(chunk[:n])
+			if strings.Contains(sseBuf.String(), "input.withdrawn") {
+				break
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	sseResp.Body.Close()
+	if !strings.Contains(sseBuf.String(), "input.withdrawn") {
+		t.Fatalf("expected input.withdrawn SSE event (status=%d), got %q", sseResp.StatusCode, sseBuf.String())
+	}
+
+	release()
+	done := wait(t, api.URL, base)
+	if done.Runs[0].State != "completed" {
+		t.Fatalf("expected completed run, got %+v", done.Runs[0])
+	}
+	if len(done.PendingInputs) != 0 {
+		t.Fatalf("expected 0 pending inputs after completion, got %+v", done.PendingInputs)
+	}
+
+	bodyMu.Lock()
+	t2 := turn2Body
+	bodyMu.Unlock()
+	if !strings.Contains(t2, "KEEP_FOLLOWUP_INPUT") {
+		t.Fatalf("expected followup input delivered to model on turn 2, got %q", t2)
+	}
+	if strings.Contains(t2, "WITHDRAW_STEERING_INPUT") {
+		t.Fatalf("withdrawn steering input must NOT be delivered to model, got %q", t2)
+	}
+
+	// Withdrawing an already-consumed input returns 409 Conflict.
+	req409, _ := http.NewRequest("DELETE", fmt.Sprintf("%s/v1/runs/%s/inputs/%d", api.URL, run.ID, follow.ID), nil)
+	req409.Header.Set("Authorization", "Bearer test-token")
+	resp409, err := http.DefaultClient.Do(req409)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp409.Body.Close()
+	if resp409.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 on withdrawing consumed input, got %d", resp409.StatusCode)
+	}
+}

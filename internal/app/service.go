@@ -361,6 +361,10 @@ func (s *Service) AddInput(runID, submission, input, kind string, attachments []
 	return s.runs.AddInput(runID, submission, input, kind, resolved)
 }
 
+func (s *Service) WithdrawInput(runID string, inputID int64) (RunInput, error) {
+	return s.runs.WithdrawInput(runID, inputID)
+}
+
 func (s *Service) AnswerApproval(id string, ans ApprovalAnswer) (Approval, error) {
 	return s.runs.AnswerApproval(id, ans)
 }

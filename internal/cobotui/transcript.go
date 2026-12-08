@@ -525,19 +525,48 @@ func buildToolGroupRows(
 	groupHit := cfg.Hits.allocGroup(groupKey)
 	expanded := cfg.Expanded[groupKey]
 
-	// Hot live state: render git-graph tree (completed steps + single pulsing active step + 3-line hot tail).
+	// Hot live state: render git-graph tree keeping ALL active calls visible (up to 8 parallel calls).
 	if anyActive {
-		// Show at most last 4 calls while active so long loops stay crisp.
-		start := max(0, len(m.Calls)-4)
-		for idx := start; idx < len(m.Calls); idx++ {
+		var indices []int
+		for i := range m.Calls {
+			if states[i] == "running" || states[i] == "pending" {
+				indices = append(indices, i)
+			}
+		}
+		if len(indices) < 4 {
+			start := max(0, len(m.Calls)-4)
+			seen := make(map[int]bool, len(indices))
+			for _, idx := range indices {
+				seen[idx] = true
+			}
+			for i := start; i < len(m.Calls); i++ {
+				if !seen[i] {
+					indices = append(indices, i)
+					seen[i] = true
+				}
+			}
+			// Keep chronological call order.
+			for a := 1; a < len(indices); a++ {
+				for b := a; b > 0 && indices[b] < indices[b-1]; b-- {
+					indices[b], indices[b-1] = indices[b-1], indices[b]
+				}
+			}
+		} else if len(indices) > 8 {
+			indices = indices[len(indices)-8:]
+		}
+		for pos, idx := range indices {
 			c := m.Calls[idx]
 			info := infos[idx]
 			st := states[idx]
 			rec := recs[idx]
-			isLast := idx == len(m.Calls)-1
+			isLast := pos == len(indices)-1
 			branch := "├─ "
 			if isLast {
 				branch = "└─ "
+			}
+			if sa, hasSub := subByCall[c.ID]; hasSub {
+				rows = append(rows, makeSubagentRow(sa, branch, cfg.Hits.allocSub(sa.ID), g))
+				continue
 			}
 			desc := stripWorkspaceCD(cfg.Tools.Describe(info), s.Snap.Session.Workspace)
 			badge := cfg.Tools.Badge(info)
@@ -648,10 +677,18 @@ func buildToolGroupRows(
 	})
 
 	if !expanded {
+		var subs []app.SubagentEvent
 		for _, c := range m.Calls {
 			if sa, ok := subByCall[c.ID]; ok {
-				rows = append(rows, makeSubagentRow(sa, cfg.Hits.allocSub(sa.ID), g))
+				subs = append(subs, sa)
 			}
+		}
+		for i, sa := range subs {
+			br := "├─ "
+			if i == len(subs)-1 {
+				br = "└─ "
+			}
+			rows = append(rows, makeSubagentRow(sa, br, cfg.Hits.allocSub(sa.ID), g))
 		}
 		return rows, false
 	}
@@ -721,7 +758,11 @@ func buildToolGroupRows(
 			},
 		})
 		if sa, ok := subByCall[c.ID]; ok {
-			rows = append(rows, makeSubagentRow(sa, cfg.Hits.allocSub(sa.ID), g))
+			subBr := "└─ "
+			if idx < len(m.Calls)-1 {
+				subBr = "├─ "
+			}
+			rows = append(rows, makeSubagentRow(sa, subBr, cfg.Hits.allocSub(sa.ID), g))
 		}
 		if c.Name == "edit_file" {
 			args := info.Args
@@ -900,13 +941,17 @@ func buildWelcomeRows(ctx *scene.Context, g tapeGrid, cfg TranscriptConfig) []wi
 	return append(out, content...)
 }
 
-func makeSubagentRow(sa app.SubagentEvent, hitID uint32, g tapeGrid) widget.ScrollRow {
+func makeSubagentRow(sa app.SubagentEvent, branch string, hitID uint32, g tapeGrid) widget.ScrollRow {
+	if branch == "" {
+		branch = "└─ "
+	}
 	return widget.ScrollRow{
 		HitID: hitID,
 		Paint: func(c *scene.Context, x, y, w int) {
 			t := c.Theme
 			bx := x + g.padX + g.spineOff
-			c.Buf.DrawText(bx, y, 3, "└─ ", t.Rail, color.None, 0)
+			rightX := x + g.padX + g.frameW
+			c.Buf.DrawText(bx, y, 3, branch, t.Rail, color.None, 0)
 			glyph, gCol := "✓ ", t.Success
 			if IsSubagentRunning(sa) {
 				glyph, gCol = "● ", widget.PulseColor(c.Now, t.Accent, t.TextMuted)
@@ -920,16 +965,36 @@ func makeSubagentRow(sa app.SubagentEvent, hitID uint32, g tapeGrid) widget.Scro
 			if role == "" {
 				role = "task"
 			}
+			meta := role
+			if sa.Turn > 0 {
+				meta += fmt.Sprintf(" · t%d", sa.Turn)
+			}
+			if mName := CleanText(sa.Model); mName != "" && g.frameW >= 68 {
+				meta += " · " + mName
+			}
 			detail := CleanText(sa.Summary)
 			if detail == "" {
 				detail = CleanText(sa.Detail)
 			}
-			label := fmt.Sprintf("子 Agent [%s] · %s", role, subagentPhaseZH(sa.Phase))
-			if detail != "" {
-				label += " · " + singleLineSnippet(detail, 48)
+			if detail == "" {
+				detail = CleanText(sa.Task)
 			}
-			label += " ›"
-			c.Buf.DrawTextTrunc(bx+5, y, max(0, g.frameW-g.spineOff-5), label, t.TextSecondary, color.None, 0)
+			label := fmt.Sprintf("[%s] %s", meta, subagentPhaseZH(sa.Phase))
+			if detail != "" {
+				snipCap := max(12, g.frameW-g.spineOff-len(label)-10)
+				label += " · " + singleLineSnippet(detail, snipCap)
+			}
+			lblCol := t.TextSecondary
+			if IsSubagentRunning(sa) {
+				lblCol = t.TextPrimary
+			} else if sa.Phase == "failed" {
+				lblCol = t.Danger
+			}
+			avail := max(0, rightX-(bx+5))
+			if avail > 2 {
+				c.Buf.DrawTextTrunc(bx+5, y, avail-2, label, lblCol, color.None, 0)
+				c.Buf.DrawText(rightX-2, y, 2, " ›", t.TextMuted, color.None, 0)
+			}
 		},
 	}
 }

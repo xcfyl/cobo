@@ -386,6 +386,22 @@ func (a *App) Post(fn func(*Context)) {
 	}
 }
 
+// DrainPosts executes all currently queued Post callbacks synchronously.
+// Primarily used by deterministic headless tests running outside App.Run.
+func (a *App) DrainPosts(now time.Time) int {
+	n := 0
+	for {
+		select {
+		case fn := <-a.postCh:
+			fn(a.makeCtx(now))
+			a.dirty = true
+			n++
+		default:
+			return n
+		}
+	}
+}
+
 func (a *App) makeCtx(now time.Time) *Context {
 	return &Context{
 		Buf:      a.buf,

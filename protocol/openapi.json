@@ -898,6 +898,12 @@
           "partial": {
             "$ref": "#/components/schemas/Partial"
           },
+          "pendingInputs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RunInput"
+            }
+          },
           "runs": {
             "type": "array",
             "items": {
@@ -1549,6 +1555,23 @@
           }
         },
         "summary": "Submit follow-up or steering input to an active run"
+      }
+    },
+    "/v1/runs/{run}/inputs/{input}": {
+      "delete": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunInput"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Withdraw an unconsumed queued input from an active run"
       }
     },
     "/v1/sessions": {

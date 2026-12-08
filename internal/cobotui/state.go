@@ -51,6 +51,42 @@ func (s *SessionState) ApplyEvent(ev app.Event) bool {
 			if msg.Role == "assistant" && s.Snap.Partial.RunID == ev.RunID {
 				s.Snap.Partial = app.Partial{Revision: s.Snap.Partial.Revision}
 			}
+			if msg.Role == "user" && len(s.Snap.PendingInputs) > 0 {
+				for i, pi := range s.Snap.PendingInputs {
+					if (ev.RunID == "" || pi.RunID == ev.RunID) && strings.TrimSpace(pi.Text) == strings.TrimSpace(msg.Text) {
+						s.Snap.PendingInputs = append(s.Snap.PendingInputs[:i], s.Snap.PendingInputs[i+1:]...)
+						break
+					}
+				}
+			}
+		}
+
+	case "input.accepted":
+		var inp app.RunInput
+		if json.Unmarshal(ev.Data, &inp) == nil && inp.ID > 0 {
+			exists := false
+			for i := range s.Snap.PendingInputs {
+				if s.Snap.PendingInputs[i].ID == inp.ID {
+					s.Snap.PendingInputs[i] = inp
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				s.Snap.PendingInputs = append(s.Snap.PendingInputs, inp)
+			}
+		}
+
+	case "input.withdrawn":
+		var inp app.RunInput
+		if json.Unmarshal(ev.Data, &inp) == nil && inp.ID > 0 {
+			kept := s.Snap.PendingInputs[:0]
+			for _, pi := range s.Snap.PendingInputs {
+				if pi.ID != inp.ID {
+					kept = append(kept, pi)
+				}
+			}
+			s.Snap.PendingInputs = kept
 		}
 
 	case "tool.pending", "tool.started", "tool.finished":
@@ -150,6 +186,17 @@ func (s *SessionState) ApplyEvent(ev app.Event) bool {
 			s.Snap.Runs = upsertRun(s.Snap.Runs, r)
 			if r.State != "queued" && r.State != "running" && s.Snap.Partial.RunID == r.ID {
 				s.Snap.Partial = app.Partial{Revision: s.Snap.Partial.Revision}
+			}
+			if r.State == "completed" || r.State == "failed" || r.State == "cancelled" || r.State == "interrupted" {
+				if len(s.Snap.PendingInputs) > 0 {
+					kept := s.Snap.PendingInputs[:0]
+					for _, pi := range s.Snap.PendingInputs {
+						if pi.RunID != r.ID {
+							kept = append(kept, pi)
+						}
+					}
+					s.Snap.PendingInputs = kept
+				}
 			}
 		}
 	}

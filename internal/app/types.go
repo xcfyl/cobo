@@ -79,9 +79,10 @@ type Snapshot struct {
 	Approvals   []Approval       `json:"approvals,omitempty"`
 	Compactions []Compaction     `json:"compactions"`
 	Undo        []UndoCheckpoint `json:"undo,omitempty"`
-	Subagents   []SubagentEvent  `json:"subagents,omitempty"`
-	Todos       []TodoItem       `json:"todos,omitempty"`
-	After       int64            `json:"after"`
+	Subagents     []SubagentEvent  `json:"subagents,omitempty"`
+	Todos         []TodoItem       `json:"todos,omitempty"`
+	PendingInputs []RunInput       `json:"pendingInputs,omitempty"`
+	After         int64            `json:"after"`
 	Partial     Partial          `json:"partial"`
 }
 

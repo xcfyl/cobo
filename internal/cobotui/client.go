@@ -323,6 +323,11 @@ func (c *Client) AddInput(ctx context.Context, runID, submissionID, input, kind 
 	return out, c.doJSON(ctx, http.MethodPost, "/runs/"+url.PathEscape(runID)+"/inputs", req, &out)
 }
 
+func (c *Client) WithdrawInput(ctx context.Context, runID string, inputID int64) (app.RunInput, error) {
+	var out app.RunInput
+	return out, c.doJSON(ctx, http.MethodDelete, fmt.Sprintf("/runs/%s/inputs/%d", url.PathEscape(runID), inputID), nil, &out)
+}
+
 func (c *Client) CancelRun(ctx context.Context, runID string) error {
 	return c.doJSON(ctx, http.MethodPost, "/runs/"+url.PathEscape(runID)+"/cancel", nil, nil)
 }

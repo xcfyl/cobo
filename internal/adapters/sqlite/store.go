@@ -627,6 +627,30 @@ func (s *Store) Snapshot(id string) (app.Snapshot, error) {
 				}
 			}
 		}
+		if len(snap.Runs) > 0 {
+			lastRun := snap.Runs[len(snap.Runs)-1]
+			if lastRun.State == "queued" || lastRun.State == "running" || lastRun.State == "waiting" {
+				pending, pErr := list(tx,
+					"SELECT id,run,submission,text,kind,attachments FROM run_inputs WHERE run=? AND seq IS NULL ORDER BY CASE WHEN kind='steering' THEN 0 ELSE 1 END, id",
+					func(row scan) (app.RunInput, error) {
+						var inp app.RunInput
+						var attRaw string
+						if err := row.Scan(&inp.ID, &inp.RunID, &inp.Submission, &inp.Text, &inp.Kind, &attRaw); err != nil {
+							return inp, err
+						}
+						if attRaw != "" {
+							_ = json.Unmarshal([]byte(attRaw), &inp.Attachments)
+						}
+						return inp, nil
+					}, lastRun.ID)
+				if pErr != nil {
+					return pErr
+				}
+				if len(pending) > 0 {
+					snap.PendingInputs = pending
+				}
+			}
+		}
 		return tx.QueryRow("SELECT coalesce(max(id),0) FROM events WHERE session=?", id).Scan(&snap.After)
 	})
 	return snap, err

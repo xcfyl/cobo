@@ -108,6 +108,45 @@ func (s *Store) AddInput(runID, submission, text, kind string, attachments []age
 	return out, err
 }
 
+// WithdrawInput deletes an unconsumed queued followup/steering input before the
+// model consumes it and records an `input.withdrawn` event so clients sync live.
+func (s *Store) WithdrawInput(runID string, inputID int64) (app.RunInput, error) {
+	var out app.RunInput
+	err := s.tx(func(tx *sql.Tx) error {
+		r, err := readRun(tx.QueryRow("SELECT "+runColumns+" FROM runs WHERE id=?", runID))
+		if err != nil {
+			return err
+		}
+		var attRaw string
+		var seq sql.NullInt64
+		err = tx.QueryRow("SELECT id,submission,text,kind,attachments,seq FROM run_inputs WHERE run=? AND id=?", runID, inputID).
+			Scan(&out.ID, &out.Submission, &out.Text, &out.Kind, &attRaw, &seq)
+		if err != nil {
+			return missing(err)
+		}
+		if seq.Valid {
+			return app.ErrConflict
+		}
+		res, err := tx.Exec("DELETE FROM run_inputs WHERE run=? AND id=? AND seq IS NULL", runID, inputID)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return app.ErrConflict
+		}
+		out.RunID = runID
+		if attRaw != "" {
+			_ = json.Unmarshal([]byte(attRaw), &out.Attachments)
+		}
+		return event(tx, r, "input.withdrawn", out)
+	})
+	return out, err
+}
+
 func (s *Store) HasSteering(r app.Run) (bool, error) {
 	var count int
 	err := s.db.QueryRow("SELECT count(*) FROM run_inputs WHERE run=? AND seq IS NULL AND kind='steering'", r.ID).Scan(&count)

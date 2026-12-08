@@ -516,6 +516,9 @@ func (r *Root) openPalette(ctx *scene.Context) {
 		{ID: "copy", Name: "复制最新回复 (/copy)", Description: "复制最后一条 AI 正文（/copy code 复制代码块）", Shortcut: "Ctrl+X y", Run: func(c *scene.Context) { r.execCopy(c, "") }},
 		{ID: "reasoning", Name: "展开/折叠思考过程", Description: "切换全部思考块显示状态", Shortcut: "Ctrl+R", Run: r.toggleReasoning},
 		{ID: "tools", Name: "展开/折叠全部工具组", Description: "一键切换会话内所有工具调用树", Shortcut: "Ctrl+X o", Run: r.toggleAllTools},
+		{ID: "todos", Name: "展开/折叠任务清单", Description: "在输入框上方就地切换 Todo 清单", Shortcut: "Ctrl+X u", Run: r.toggleTodosInline},
+		{ID: "withdraw", Name: "撤回排队消息", Description: "撤回最近一条未消费追问/转向并放回草稿", Shortcut: "Ctrl+X w", Run: r.withdrawLatestQueuedInput},
+		{ID: "trust", Name: "工作区信任设置 (/trust)", Description: "查看或信任 .cobo/ 配置、MCP 与扩展", Shortcut: "/trust", Run: func(c *scene.Context) { r.openTrust(c, "") }},
 		{ID: "diff", Name: "工作区 Git Diff (/diff)", Description: "双栏 Split / 统一 Unified 视图", Shortcut: "Ctrl+D", Run: func(c *scene.Context) { r.openDiff(c, "") }},
 		{ID: "agents", Name: "子 Agent (/agents)", Description: "查看状态、实时钻取与发送消息", Shortcut: "Ctrl+X a", Run: func(c *scene.Context) { r.openSubagents(c, "") }},
 		{ID: "logs", Name: "工具输出日志 (/logs)", Description: "懒加载完整 stdout/stderr", Shortcut: "Ctrl+L", Run: r.openLogs},
@@ -561,6 +564,7 @@ func (r *Root) openHelp(ctx *scene.Context) {
 		{Key: "Home / End", Desc: "跳到顶部 / 最新输出"},
 		{Key: "Tab / Shift+Tab", Desc: "转向 » / 切换执行模式"},
 		{Key: "Ctrl+X y / o", Desc: "复制回复 / 折叠全部工具"},
+		{Key: "Ctrl+X u / w", Desc: "展开Todo / 撤回排队消息"},
 		{Key: "Ctrl+X s / a / e", Desc: "会话 / 子Agent / $EDITOR"},
 		{Key: "Esc×2 / Ctrl+C×2", Desc: "取消任务 / 清空草稿或退出"},
 		{Key: "拖入图片 / !cmd", Desc: "自动附带图片 / 本地 Shell"},
@@ -1061,6 +1065,34 @@ func (r *Root) openToolLog(ctx *scene.Context, callID string) {
 			} else {
 				tv.meta = fmt.Sprintf("%d 行", len(tv.lines))
 			}
+			// Detect @spill/<file>.log marker from tool result and load full local spill file when available.
+			if r.state != nil {
+				if res, ok := r.state.ToolResultMap()[callID]; ok {
+					if spillName := extractSpillName(res.Text); spillName != "" {
+						tv.meta += " · @spill/" + spillName
+						if home, hErr := HomeDir(r.opts.HomeDir); hErr == nil {
+							runID := ""
+							if rec := r.state.ToolByID(callID); rec != nil {
+								runID = rec.RunID
+							}
+							if runID != "" {
+								p := filepath.Join(home, "tmp", "outputs", runID, spillName)
+								if raw, rErr := os.ReadFile(p); rErr == nil && len(raw) > 0 {
+									if len(raw) > 2<<20 {
+										raw = raw[len(raw)-(2<<20):]
+										tv.meta = fmt.Sprintf("溢写尾部 2 MiB · @spill/%s", spillName)
+									} else {
+										tv.lines = strings.Split(CleanText(strings.TrimRight(string(raw), "\n")), "\n")
+										tv.meta = fmt.Sprintf("完整溢写 %d 行 · @spill/%s", len(tv.lines), spillName)
+										return
+									}
+									tv.lines = strings.Split(CleanText(strings.TrimRight(string(raw), "\n")), "\n")
+								}
+							}
+						}
+					}
+				}
+			}
 		})
 	}()
 }
@@ -1275,10 +1307,15 @@ func (r *Root) openTrust(ctx *scene.Context, arg string) {
 					c.ShowToast("更新信任状态失败："+CleanText(err.Error()), scene.ToastError)
 					return
 				}
+				r.SetWorkspaceTrust(st)
 				if st.Trusted {
-					c.ShowToast("已信任当前工作区配置（下一次 Run 生效）", scene.ToastInfo)
+					c.ShowToast("已信任当前工作区配置（下一次 Run 生效）", scene.ToastOK)
 				} else {
 					c.ShowToast("已撤销当前工作区信任", scene.ToastInfo)
+				}
+				if r.state != nil {
+					sid := r.state.Snap.Session.ID
+					go r.refreshSessionMeta(r.appCtx, c, sid, ws)
 				}
 			})
 		}()
@@ -1380,6 +1417,83 @@ func (r *Root) execSkillCommand(ctx *scene.Context, name, args string) {
 				return
 			}
 			r.sendPrompt(c, exp.Prompt, "")
+		})
+	}()
+}
+
+func extractSpillName(text string) string {
+	idx := strings.Index(text, "@spill/")
+	if idx < 0 {
+		return ""
+	}
+	rest := text[idx+len("@spill/"):]
+	end := strings.IndexAny(rest, " \"'`)]},;\n\r\t，。；）")
+	if end >= 0 {
+		rest = rest[:end]
+	}
+	if rest == "" || !filepath.IsLocal(rest) || strings.ContainsAny(rest, `/\`) {
+		return ""
+	}
+	return rest
+}
+
+func (r *Root) toggleTodosInline(ctx *scene.Context) {
+	if r.state == nil || len(r.state.Snap.Todos) == 0 {
+		ctx.ShowToast("当前会话暂无任务清单", scene.ToastInfo)
+		return
+	}
+	r.todosExpanded = !r.todosExpanded
+}
+
+func (r *Root) withdrawLatestQueuedInput(ctx *scene.Context) {
+	if r.state == nil || len(r.state.Snap.PendingInputs) == 0 {
+		ctx.ShowToast("当前没有待消费的排队消息", scene.ToastInfo)
+		return
+	}
+	r.withdrawQueuedInput(ctx, len(r.state.Snap.PendingInputs)-1)
+}
+
+func (r *Root) withdrawQueuedInput(ctx *scene.Context, idx int) {
+	if r.state == nil || idx < 0 || idx >= len(r.state.Snap.PendingInputs) {
+		return
+	}
+	pi := r.state.Snap.PendingInputs[idx]
+	restore := func(c *scene.Context, inp app.RunInput) {
+		// Optimistically remove from local projection in case SSE lags behind HTTP response.
+		if r.state != nil {
+			kept := r.state.Snap.PendingInputs[:0]
+			for _, cur := range r.state.Snap.PendingInputs {
+				if cur.ID != inp.ID {
+					kept = append(kept, cur)
+				}
+			}
+			r.state.Snap.PendingInputs = kept
+			r.state.Version++
+		}
+		if strings.TrimSpace(inp.Text) != "" {
+			if r.composer.Buf.Empty() {
+				r.composer.Buf.SetText(inp.Text)
+			} else {
+				r.composer.Buf.Insert("\n"+inp.Text, c.Now)
+			}
+		}
+		if inp.Kind == "steering" {
+			r.composer.Steer = true
+		}
+		c.ShowToast("已撤回排队消息并放回输入框", scene.ToastOK)
+	}
+	if r.client == nil {
+		restore(ctx, pi)
+		return
+	}
+	go func() {
+		withdrawn, err := r.client.WithdrawInput(r.appCtx, pi.RunID, pi.ID)
+		ctx.Post(func(c *scene.Context) {
+			if err != nil {
+				c.ShowToast("撤回失败（可能已被模型读取）："+CleanText(err.Error()), scene.ToastWarn)
+				return
+			}
+			restore(c, withdrawn)
 		})
 	}()
 }

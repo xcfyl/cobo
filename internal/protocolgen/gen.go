@@ -323,6 +323,9 @@ func BuildOpenAPI() ([]byte, error) {
 			"/v1/runs/{run}/inputs": map[string]any{
 				"post": map[string]any{"summary": "Submit follow-up or steering input to an active run", "responses": jsonResp("RunInput")},
 			},
+			"/v1/runs/{run}/inputs/{input}": map[string]any{
+				"delete": map[string]any{"summary": "Withdraw an unconsumed queued input from an active run", "responses": jsonResp("RunInput")},
+			},
 			"/v1/approvals/{id}": map[string]any{
 				"post": map[string]any{"summary": "Answer a pending tool approval request", "responses": jsonResp("Approval")},
 			},

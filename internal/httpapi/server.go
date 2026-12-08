@@ -67,6 +67,7 @@ func New(s *app.Service, token string) http.Handler {
 		respond(w, map[string]bool{"ok": true}, s.Cancel(r.PathValue("run")))
 	})
 	mux.HandleFunc("POST /v1/runs/{run}/inputs", api.addInput)
+	mux.HandleFunc("DELETE /v1/runs/{run}/inputs/{input}", api.withdrawInput)
 	mux.HandleFunc("POST /v1/approvals/{id}", api.answerApproval)
 	mux.HandleFunc("GET /v1/providers", func(w http.ResponseWriter, _ *http.Request) {
 		items, id, err := s.Profiles()
@@ -370,6 +371,15 @@ func (a server) addInput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := a.s.AddInput(r.PathValue("run"), req.SubmissionID, req.Input, req.Kind, req.Attachments)
+	respond(w, result, err)
+}
+func (a server) withdrawInput(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("input"), 10, 64)
+	if err != nil || id <= 0 {
+		respond(w, nil, app.InputError("invalid queued input ID"))
+		return
+	}
+	result, err := a.s.WithdrawInput(r.PathValue("run"), id)
 	respond(w, result, err)
 }
 func (a server) addSubagentInput(w http.ResponseWriter, r *http.Request) {

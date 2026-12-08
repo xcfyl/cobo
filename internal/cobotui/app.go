@@ -76,13 +76,19 @@ type Root struct {
 	mdCache  *markdown.BlockCache
 	tools    *toolrender.Registry
 
-	txHits      *TranscriptHits
-	apprBase    uint32
-	hitModel    uint32
-	hitMode     uint32
-	hitDiff     uint32
-	hitSubagent uint32
-	hitCtx      uint32
+	txHits            *TranscriptHits
+	apprBase          uint32
+	qTabBase          uint32
+	qOptBase          uint32
+	hitModel          uint32
+	hitMode           uint32
+	hitDiff           uint32
+	hitSubagent       uint32
+	hitCtx            uint32
+	hitTodoStrip      uint32
+	hitTrustOpen      uint32
+	hitTrustDismiss   uint32
+	queueWithdrawBase uint32
 
 	// Live daemon state.
 	state          *SessionState
@@ -94,6 +100,8 @@ type Root struct {
 	extCmds        []app.ExtensionCommand
 	skills         []app.SkillInfo
 	filesCache     []string
+	wsTrust        app.WorkspaceTrust
+	trustDismissed bool
 	connState      string // "connecting" | "connected" | "reconnecting" | "error"
 	connErr        string
 
@@ -101,6 +109,7 @@ type Root struct {
 	expanded       map[string]bool
 	expandedVer    uint64
 	showReasoning  bool
+	todosExpanded  bool
 	sideOpen       bool // persisted preference for optional on-demand inspector drawer
 	splitDiff      bool
 	attachments    []stagedAttachment
@@ -119,11 +128,12 @@ type Root struct {
 	cachedRows     []widget.ScrollRow
 	cachedRowBySeq map[int64]int
 
-	// Active approval card state (bound to approvalID so new approvals reset selection).
+	// Active approval / multi-question ask_user card state (bound to approvalID).
 	approvalID      string
 	approvalSel     int
 	approvalSending bool
 	rejectNote      *edit.Buffer
+	qCard           *questionCard
 
 	// Set when user triggers Ctrl+X e / /edit so Run() suspends raw mode cleanly for $EDITOR.
 	wantEditor  bool
@@ -160,12 +170,18 @@ func NewRoot(client *Client, opts Options) *Root {
 		mdCache:     markdown.NewBlockCache(512),
 		tools:       toolrender.NewDefaultRegistry(),
 		txHits:      &TranscriptHits{Base: alloc.Range(4096), Max: 4096, GroupByID: map[uint32]string{}, LogByID: map[uint32]string{}, SubByID: map[uint32]string{}, SessionByID: map[uint32]string{}},
-		apprBase:    alloc.Range(4),
-		hitModel:    alloc.One(),
-		hitMode:     alloc.One(),
-		hitDiff:     alloc.One(),
-		hitSubagent: alloc.One(),
-		hitCtx:      alloc.One(),
+		apprBase:          alloc.Range(4),
+		qTabBase:          alloc.Range(maxQuestionTabs),
+		qOptBase:          alloc.Range(maxQuestionRows),
+		hitModel:          alloc.One(),
+		hitMode:           alloc.One(),
+		hitDiff:           alloc.One(),
+		hitSubagent:       alloc.One(),
+		hitCtx:            alloc.One(),
+		hitTodoStrip:      alloc.One(),
+		hitTrustOpen:      alloc.One(),
+		hitTrustDismiss:   alloc.One(),
+		queueWithdrawBase: alloc.Range(maxQueueVisible),
 		connState:   "connecting",
 		expanded:    map[string]bool{},
 		sideOpen:    sideOpen,
@@ -257,6 +273,8 @@ func BuildKeymap() *input.Keymap {
 	km.BindChord("f", "find")
 	km.BindChord("r", "toggle_reasoning")
 	km.BindChord("o", "toggle_tools")
+	km.BindChord("u", "toggle_todos")
+	km.BindChord("w", "withdraw_input")
 	km.BindChord("y", "copy_last")
 	km.BindChord("t", "themes")
 	km.BindChord("b", "sidebar")
@@ -500,6 +518,13 @@ func (r *Root) refreshSessionMeta(sctx context.Context, ui *scene.Context, sessi
 			r.skills = skills
 		})
 	}
+	if workspace != "" {
+		if st, err := r.client.WorkspaceTrust(sctx, workspace); err == nil {
+			ui.Post(func(*scene.Context) {
+				r.SetWorkspaceTrust(st)
+			})
+		}
+	}
 	hctx, cancel := context.WithTimeout(sctx, 8*time.Second)
 	defer cancel()
 	if statuses, err := r.client.MCPHealth(hctx, workspace, sessionID); err == nil {
@@ -575,6 +600,10 @@ func (r *Root) HandleAction(ctx *scene.Context, action string) {
 		r.toggleReasoning(ctx)
 	case "toggle_tools":
 		r.toggleAllTools(ctx)
+	case "toggle_todos":
+		r.toggleTodosInline(ctx)
+	case "withdraw_input":
+		r.withdrawLatestQueuedInput(ctx)
 	case "copy_last":
 		r.execCopy(ctx, "")
 	case "themes":
@@ -631,11 +660,20 @@ func (r *Root) HandleInterrupt(ctx *scene.Context) bool {
 		}
 		return true
 	}
-	if r.state != nil && r.state.PendingApproval() != nil && !r.rejectNote.Empty() {
-		r.rejectNote.Clear()
-		r.lastCtrlCAt = time.Time{}
-		ctx.ShowToast("已清空输入（再按 Ctrl+C 退出）", scene.ToastInfo)
-		return true
+	if appr := r.state.PendingApproval(); appr != nil {
+		if isQuestionApproval(appr) && r.qCard != nil && !r.qCard.onSummary() && r.qCard.step < len(r.qCard.answers) {
+			if buf := r.qCard.answers[r.qCard.step].custom; buf != nil && !buf.Empty() {
+				buf.Clear()
+				r.lastCtrlCAt = time.Time{}
+				ctx.ShowToast("已清空回答输入（再按 Ctrl+C 退出）", scene.ToastInfo)
+				return true
+			}
+		} else if !r.rejectNote.Empty() {
+			r.rejectNote.Clear()
+			r.lastCtrlCAt = time.Time{}
+			ctx.ShowToast("已清空输入（再按 Ctrl+C 退出）", scene.ToastInfo)
+			return true
+		}
 	}
 	if r.composer.DismissMenu() {
 		r.lastCtrlCAt = time.Time{}
@@ -667,6 +705,9 @@ func (r *Root) HandleInterrupt(ctx *scene.Context) bool {
 
 func (r *Root) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
 	if appr := r.state.PendingApproval(); appr != nil {
+		if isQuestionApproval(appr) {
+			return r.handleQuestionKey(ctx, appr, ev)
+		}
 		return r.handleApprovalKey(ctx, appr, ev)
 	}
 	if ev.Code == input.KeyTab && ev.Mod&input.ModShift != 0 {
@@ -774,21 +815,6 @@ func isQuestionApproval(appr *app.Approval) bool {
 	return appr != nil && (appr.Kind == "question" || appr.Tool == "ask_user")
 }
 
-func parseQuestionOptions(appr *app.Approval) []string {
-	if !isQuestionApproval(appr) {
-		return nil
-	}
-	var qdoc struct {
-		Questions []struct {
-			Options []string `json:"options"`
-		} `json:"questions"`
-	}
-	if json.Unmarshal(appr.Args, &qdoc) != nil || len(qdoc.Questions) == 0 {
-		return nil
-	}
-	return qdoc.Questions[0].Options
-}
-
 func (r *Root) sendApprovalCancel(ctx *scene.Context, appr *app.Approval) {
 	if r.approvalSending || r.client == nil {
 		return
@@ -819,31 +845,17 @@ func (r *Root) sendApproval(ctx *scene.Context, appr *app.Approval, choice int) 
 	rule := strings.TrimSpace(appr.SuggestedRule)
 	note := strings.TrimSpace(r.rejectNote.Text())
 	var ans app.ApprovalAnswer
-	if isQuestionApproval(appr) {
-		qOpts := parseQuestionOptions(appr)
-		if choice >= 0 && choice < 3 && choice < len(qOpts) {
-			ans = app.ApprovalAnswer{Approve: true, Scope: "allow_once", Note: qOpts[choice]}
-		} else if choice == 3 && note != "" {
-			ans = app.ApprovalAnswer{Approve: true, Scope: "allow_once", Note: note}
-		} else if choice == 0 && len(qOpts) == 0 {
-			ans = app.ApprovalAnswer{Approve: true, Scope: "allow_once", Note: note}
-		} else {
-			ans = app.ApprovalAnswer{Approve: false, Scope: "deny", Note: note}
-		}
-	} else {
-		switch choice {
-		case 0:
-			ans = app.ApprovalAnswer{Approve: true, Scope: "allow_once"}
-		case 1:
-			ans = app.ApprovalAnswer{Approve: true, Scope: "allow_session", Rule: rule}
-		case 2:
-			ans = app.ApprovalAnswer{Approve: true, Scope: "allow_always", Rule: rule}
-		default:
-			ans = app.ApprovalAnswer{Approve: false, Scope: "deny", Note: note}
-		}
+	switch choice {
+	case 0:
+		ans = app.ApprovalAnswer{Approve: true, Scope: "allow_once"}
+	case 1:
+		ans = app.ApprovalAnswer{Approve: true, Scope: "allow_session", Rule: rule}
+	case 2:
+		ans = app.ApprovalAnswer{Approve: true, Scope: "allow_always", Rule: rule}
+	default:
+		ans = app.ApprovalAnswer{Approve: false, Scope: "deny", Note: note}
 	}
 	id := appr.ID
-	isQ := isQuestionApproval(appr)
 	go func() {
 		_, err := r.client.AnswerApproval(r.appCtx, id, ans)
 		ctx.Post(func(c *scene.Context) {
@@ -853,13 +865,7 @@ func (r *Root) sendApproval(ctx *scene.Context, appr *app.Approval, choice int) 
 				return
 			}
 			r.rejectNote.Clear()
-			if isQ {
-				if ans.Approve {
-					c.ShowToast("已回复问题", scene.ToastOK)
-				} else {
-					c.ShowToast("已跳过提问", scene.ToastWarn)
-				}
-			} else if ans.Approve {
+			if ans.Approve {
 				c.ShowToast("已批准（"+ans.Scope+"）", scene.ToastOK)
 			} else if note != "" {
 				c.ShowToast("已拒绝并发送指导意见", scene.ToastWarn)
@@ -872,6 +878,15 @@ func (r *Root) sendApproval(ctx *scene.Context, appr *app.Approval, choice int) 
 
 func (r *Root) HandlePaste(ctx *scene.Context, ev input.PasteEvent) bool {
 	if appr := r.state.PendingApproval(); appr != nil {
+		if isQuestionApproval(appr) {
+			qc := r.ensureQuestionCard(appr)
+			if qc != nil && !qc.onSummary() && qc.questions[qc.step].customAllowed() {
+				a := &qc.answers[qc.step]
+				a.cursor = len(qc.questions[qc.step].Options)
+				a.custom.Insert(strings.ReplaceAll(ev.Text, "\n", " "), ctx.Now)
+			}
+			return true
+		}
 		if r.approvalID != appr.ID {
 			r.approvalID = appr.ID
 			r.rejectNote.Clear()
@@ -892,12 +907,30 @@ func (r *Root) HandlePaste(ctx *scene.Context, ev input.PasteEvent) bool {
 }
 
 func (r *Root) HandleMouse(ctx *scene.Context, ev input.MouseEvent, hitID uint32) bool {
+	if appr := r.state.PendingApproval(); appr != nil && isQuestionApproval(appr) {
+		if r.handleQuestionMouse(ctx, appr, ev, hitID) {
+			return true
+		}
+	}
 	if ev.Kind == input.MousePress && ev.Button == input.ButtonLeft {
-		if appr := r.state.PendingApproval(); appr != nil && hitID >= r.apprBase && hitID < r.apprBase+4 {
+		if appr := r.state.PendingApproval(); appr != nil && !isQuestionApproval(appr) && hitID >= r.apprBase && hitID < r.apprBase+4 {
 			r.sendApproval(ctx, appr, int(hitID-r.apprBase))
 			return true
 		}
+		if hitID >= r.queueWithdrawBase && hitID < r.queueWithdrawBase+maxQueueVisible {
+			r.withdrawQueuedInput(ctx, int(hitID-r.queueWithdrawBase))
+			return true
+		}
 		switch hitID {
+		case r.hitTrustOpen:
+			r.openTrust(ctx, "")
+			return true
+		case r.hitTrustDismiss:
+			r.trustDismissed = true
+			return true
+		case r.hitTodoStrip:
+			r.toggleTodosInline(ctx)
+			return true
 		case r.hitModel:
 			r.openModels(ctx)
 			return true
@@ -957,14 +990,23 @@ func (r *Root) Paint(ctx *scene.Context, screen buffer.Rect) {
 		r.approvalSel = 0
 		r.approvalSending = false
 		r.rejectNote.Clear()
+		r.qCard = nil
+	}
+	if appr == nil {
+		r.qCard = nil
 	}
 
-	// 2. Seamless full-width bottom dock (Borderless Prompt Dock OR Morphed 4-Tier Approval Dock).
-	var dockH int
+	// 2. Seamless full-width bottom dock (Borderless Prompt Dock OR Morphed Approval/Question Dock)
+	// plus optional ultra-quiet above-dock strips (untrusted warning, live status/todo, queued inputs).
+	var dockH, stripH int
 	attachRows := 0
 	airy := rest.H >= 14
 	if appr != nil {
-		dockH = min(13, max(7, rest.H/2))
+		if isQuestionApproval(appr) {
+			dockH = r.ensureQuestionCard(appr).desiredHeight(rest.H)
+		} else {
+			dockH = min(13, max(7, rest.H/2))
+		}
 	} else {
 		if len(r.attachments) > 0 {
 			attachRows = 1
@@ -975,10 +1017,16 @@ func (r *Root) Paint(ctx *scene.Context, screen buffer.Rect) {
 			padRows = 1 // subtle breathing gap between prompt and hint row
 		}
 		dockH = 1 + attachRows + inputRows + padRows + 1 // rule + attach + prompt + breath + hints
+		stripH = r.aboveDockStripHeight(max(0, rest.H-dockH))
 	}
 
-	feedArea, dockArea := layout.SplitBottom(rest, min(dockH, max(1, rest.H-2)), 0)
-	feedRect := buffer.Rect{X: screen.X, Y: feedArea.Y, W: screen.W, H: max(0, feedArea.H-1)}
+	topArea, dockArea := layout.SplitBottom(rest, min(dockH, max(1, rest.H-2)), 0)
+	feedArea, stripArea := layout.SplitBottom(topArea, min(stripH, max(0, topArea.H-2)), 0)
+	feedPad := 1
+	if stripH > 0 {
+		feedPad = 0
+	}
+	feedRect := buffer.Rect{X: screen.X, Y: feedArea.Y, W: screen.W, H: max(0, feedArea.H-feedPad)}
 
 	// 3. Full-width Chronicle Tape transcript stream (cached across idle/pulse frames).
 	var ws, modeID, wtBranch, sid string
@@ -1047,12 +1095,20 @@ func (r *Root) Paint(ctx *scene.Context, screen buffer.Rect) {
 	r.scroll.PaintRows(ctx, feedRect, rows)
 
 	if appr != nil {
-		r.paintApprovalDock(ctx, appr, dockArea, g)
+		if isQuestionApproval(appr) {
+			r.paintQuestionDock(ctx, appr, dockArea, g)
+		} else {
+			r.paintApprovalDock(ctx, appr, dockArea, g)
+		}
 		return
 	}
 
+	if !stripArea.Empty() {
+		r.paintAboveDockStrips(ctx, stripArea, g)
+	}
+
 	// Inline floating autocomplete popup directly above the graduated dock rule, locked to padX.
-	if mRows := r.composer.MenuRows(); mRows > 0 && feedArea.H >= mRows+1 {
+	if mRows := r.composer.MenuRows(); mRows > 0 && topArea.H >= mRows+1 {
 		menuR := buffer.Rect{X: g.padX, Y: dockArea.Y - mRows, W: min(g.frameW, 74), H: mRows}
 		r.composer.PaintMenu(ctx, menuR)
 	}
@@ -1111,7 +1167,7 @@ func (r *Root) paintTopBar(ctx *scene.Context, hdr buffer.Rect, g tapeGrid) {
 			cx += b.DrawText(cx, hdr.Y, max(0, limitX-cx), " / ", t.Rail, color.None, 0)
 			cx += b.DrawTextTrunc(cx, hdr.Y, max(0, limitX-cx), title, t.TextSecondary, color.None, 0)
 		}
-		if wsShort != "" && wsShort != title && cx+3+len(wsShort) <= limitX {
+		if wsShort != "" && wsShort != title && cx+2+text.StringWidth(wsShort, mode) <= limitX {
 			cx += b.DrawText(cx, hdr.Y, max(0, limitX-cx), "  "+wsShort, t.TextMuted, color.None, 0)
 		}
 		if sess.WorktreeBranch != "" && cx+5 < limitX {
@@ -1231,14 +1287,22 @@ func (r *Root) paintPromptDock(ctx *scene.Context, area buffer.Rect, g tapeGrid,
 			tCol = t.TextSecondary
 		}
 		leftBadges = append(leftBadges, widget.RuleBadge{
-			HitID:    r.hitCtx,
+			HitID:    r.hitTodoStrip,
 			Priority: 45,
 			Segs:     []widget.RuleSeg{{Text: fmt.Sprintf("%s%d/%d todo", icon, doneCnt, total), FG: tCol}},
 		})
 	}
 
-	// Single context readout on the entire screen (fine hairline meter, zero chunky blocks).
+	// Pure elapsed clock readout while a run is active (zero redundant spinner/status text).
 	var rightBadges []widget.RuleBadge
+	if el := formatElapsedCompact(r.runElapsed(ctx.Now)); el != "" && r.todoLiveStripRows() == 0 {
+		rightBadges = append(rightBadges, widget.RuleBadge{
+			Priority: 65,
+			Segs:     []widget.RuleSeg{{Text: el, FG: t.TextMuted}},
+		})
+	}
+
+	// Single context readout on the entire screen (fine hairline meter, zero chunky blocks).
 	cu := r.state.ComputeContextUsage(r.activeContextWindow())
 	if cu.HasData {
 		if cu.Compacted {
@@ -1326,15 +1390,17 @@ func (r *Root) paintPromptDock(ctx *scene.Context, area buffer.Rect, g tapeGrid,
 			widget.DrawHints(ctx, g.padX, hy, g.frameW, []widget.Hint{
 				{Key: "LEADER", Desc: ""},
 				{Key: "p", Desc: "面板"},
-				{Key: "t", Desc: "主题"},
-				{Key: "d", Desc: "Diff"},
 				{Key: "s", Desc: "会话"},
 				{Key: "a", Desc: "子Agent"},
+				{Key: "u", Desc: "Todo"},
+				{Key: "w", Desc: "撤回"},
+				{Key: "y", Desc: "复制"},
+				{Key: "o", Desc: "工具"},
+				{Key: "d", Desc: "Diff"},
 				{Key: "m", Desc: "模式"},
-				{Key: "l", Desc: "日志"},
-				{Key: "b", Desc: "概览"},
-				{Key: "e", Desc: "编辑器"},
+				{Key: "e", Desc: "编辑"},
 				{Key: "k", Desc: "取消"},
+				{Key: "q", Desc: "退出"},
 			})
 			return
 		}
@@ -1355,6 +1421,9 @@ func (r *Root) paintPromptDock(ctx *scene.Context, area buffer.Rect, g tapeGrid,
 				{Key: "Enter", Desc: "排队追问"},
 				{Key: "Tab", Desc: "立即转向 »"},
 				{Key: "Esc×2", Desc: "取消"},
+			}
+			if r.pendingQueueCount() > 0 && g.frameW >= 64 {
+				leftHints = append(leftHints, widget.Hint{Key: "Ctrl+X w", Desc: "撤回排队"})
 			}
 		} else {
 			leftHints = []widget.Hint{
@@ -1409,9 +1478,13 @@ func (r *Root) paintApprovalDock(ctx *scene.Context, appr *app.Approval, area bu
 		}
 	}
 	var rightBadges []widget.RuleBadge
-	if appr.Reason != "" {
+	if appr.Reason != "" && g.frameW >= 64 {
+		reasonMax := 28
+		if g.frameW < 80 {
+			reasonMax = 16
+		}
 		rightBadges = append(rightBadges, widget.RuleBadge{
-			Segs: []widget.RuleSeg{{Text: "原因：" + singleLineSnippet(CleanText(appr.Reason), 28), FG: t.TextMuted}},
+			Segs: []widget.RuleSeg{{Text: "原因：" + singleLineSnippet(CleanText(appr.Reason), reasonMax), FG: t.TextMuted}},
 		})
 	}
 	widget.DrawGraduatedRule(ctx, g.padX, area.Y, g.frameW, t.Warning.WithAlpha(180), leftBadges, rightBadges)
@@ -1432,26 +1505,6 @@ func (r *Root) paintApprovalDock(ctx *scene.Context, appr *app.Approval, area bu
 				diffview.PaintUnifiedRow(b, g.padX+2, y, max(0, g.frameW-2), ur, t)
 				y++
 			}
-		} else if appr.Kind == "question" || appr.Tool == "ask_user" {
-			var qdoc struct {
-				Questions []struct {
-					Question string   `json:"question"`
-					Options  []string `json:"options"`
-				} `json:"questions"`
-			}
-			if json.Unmarshal(appr.Args, &qdoc) == nil && len(qdoc.Questions) > 0 {
-				for _, q := range qdoc.Questions {
-					if y >= optStart {
-						break
-					}
-					b.DrawTextTrunc(g.padX+2, y, max(0, g.frameW-2), "? "+CleanText(q.Question), t.TextPrimary, color.None, buffer.AttrBold)
-					y++
-					if y < optStart && len(q.Options) > 0 {
-						b.DrawTextTrunc(g.padX+4, y, max(0, g.frameW-4), CleanText(strings.Join(q.Options, "  |  ")), t.TextSecondary, color.None, 0)
-						y++
-					}
-				}
-			}
 		} else if appr.Tool == "shell" || appr.Tool == "start_terminal" {
 			b.DrawTextTrunc(g.padX+2, y, max(0, g.frameW-2), "$ "+r.tools.Describe(info), t.TextSecondary, color.None, 0)
 			y++
@@ -1469,28 +1522,12 @@ func (r *Root) paintApprovalDock(ctx *scene.Context, appr *app.Approval, area bu
 	if appr.SuggestedRule != "" {
 		ruleTag = " (" + CleanText(appr.SuggestedRule) + ")"
 	}
-	var opts [4]string
 	notePlaceholder := "直接打字输入替代方案…"
-	if isQuestionApproval(appr) {
-		qOpts := parseQuestionOptions(appr)
-		for i := 0; i < 3; i++ {
-			if i < len(qOpts) {
-				opts[i] = fmt.Sprintf("%d  %s", i+1, CleanText(qOpts[i]))
-			} else if i == 0 {
-				opts[i] = "1  采用推荐方案继续"
-			} else {
-				opts[i] = fmt.Sprintf("%d  跳过此问题", i+1)
-			}
-		}
-		opts[3] = "4  自定义回答："
-		notePlaceholder = "直接打字输入你的回答…"
-	} else {
-		opts = [4]string{
-			"1  仅本次允许",
-			"2  本会话放行" + ruleTag,
-			"3  永久记住规则" + ruleTag,
-			"4  拒绝并附指导：",
-		}
+	opts := [4]string{
+		"1  仅本次允许",
+		"2  本会话放行" + ruleTag,
+		"3  永久记住规则" + ruleTag,
+		"4  拒绝并附指导：",
 	}
 	for i, lbl := range opts {
 		ry := optY + i
@@ -1507,7 +1544,7 @@ func (r *Root) paintApprovalDock(ctx *scene.Context, appr *app.Approval, area bu
 		if active {
 			prefix = "❯ "
 			attr = buffer.AttrBold
-			if i == 3 && !isQuestionApproval(appr) {
+			if i == 3 {
 				fg = t.Danger
 			} else {
 				fg = t.AccentSoft
