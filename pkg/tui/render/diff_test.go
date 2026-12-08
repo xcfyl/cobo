@@ -188,3 +188,169 @@ func BenchmarkDiff200x60SteadySingleSpinner(b *testing.B) {
 		_, _ = r.Render(io.Discard, buf, cur)
 	}
 }
+
+func TestDiffRendererRenderSwapTwoFrameDamage(t *testing.T) {
+	r := New(term.Capabilities{SyncOutput2026: true, TrueColor: true})
+	back := buffer.New(20, 4, nil)
+	bg := color.RGB(10, 12, 14)
+	fg := color.RGB(230, 235, 240)
+	back.Clear(bg)
+	back.DrawText(0, 0, 10, "header", fg, color.None, 0)
+
+	var out bytes.Buffer
+	origPtr := back
+	prev, st1, err := r.RenderSwap(&out, &back, CursorSpec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if back == origPtr || !st1.Full || !prev.All() {
+		t.Fatalf("expected pointer swap and full prevDamage on first frame: swapped=%v st=%+v", back != origPtr, st1)
+	}
+
+	// Next frame repaints union(prevDamage, curDamage) — here full since frame 1 was full.
+	back.Clear(bg)
+	back.DrawText(0, 0, 10, "header", fg, color.None, 0)
+	back.SetRune(0, 2, '1', fg, bg, 0)
+	out.Reset()
+	_, st2, err := r.RenderSwap(&out, &back, CursorSpec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.ChangedCells != 1 || !strings.Contains(out.String(), "1") {
+		t.Fatalf("expected 1 changed cell on frame 2, got %+v (%q)", st2, out.String())
+	}
+
+	// Frame 3 touches ONLY row 2 (replaying previous row 2 damage plus new value).
+	back.SetRune(0, 2, '2', fg, bg, 0)
+	out.Reset()
+	prev3, st3, err := r.RenderSwap(&out, &back, CursorSpec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st3.ChangedCells != 1 || prev3.DirtyRowCount() != 1 || !prev3.RowDirty(2) {
+		t.Fatalf("expected single-row swap damage on row 2, st=%+v dirty=%d", st3, prev3.DirtyRowCount())
+	}
+}
+
+func TestDiffRendererSelectiveSGRCursorAndREP(t *testing.T) {
+	fg := color.RGB(180, 220, 240)
+	bg := color.RGB(12, 18, 24)
+	// Turning off Bold while keeping TrueColor FG/BG should pick SGR 22 instead of 0;38;2;...;48;2;...
+	seq := string(appendSGRDelta(nil, true, buffer.AttrBold, fg, bg, color.None, 0, fg, bg, color.None, true))
+	if seq != "\x1b[22m" {
+		t.Fatalf("expected selective bold-off \\x1b[22m, got %q", seq)
+	}
+	// Turning off Bold while keeping Dim must emit 22;2 so Dim survives.
+	seqDim := string(appendSGRDelta(nil, true, buffer.AttrBold|buffer.AttrDim, fg, bg, color.None, buffer.AttrDim, fg, bg, color.None, true))
+	if seqDim != "\x1b[22;2m" {
+		t.Fatalf("expected \\x1b[22;2m, got %q", seqDim)
+	}
+	// Same-row col 0 uses single-byte CR; short forward jump uses CUF.
+	if mv := string(appendMoveCursor(nil, 12, 4, 0, 4)); mv != "\r" {
+		t.Fatalf("expected \\r for same-row col 0, got %q", mv)
+	}
+	if mv := string(appendMoveCursor(nil, 2, 4, 5, 4)); mv != "\x1b[3C" {
+		t.Fatalf("expected \\x1b[3C, got %q", mv)
+	}
+
+	// REP compresses a 120-column UTF-8 hairline rule dramatically.
+	b := buffer.New(120, 1, nil)
+	b.DrawHLine(0, 0, 120, '─', fg, bg)
+	var outNoRep, outRep bytes.Buffer
+	_, _ = New(term.Capabilities{TrueColor: true, RepeatChar: false}).Render(&outNoRep, b, CursorSpec{})
+	b.MarkAllDirty()
+	_, _ = New(term.Capabilities{TrueColor: true, RepeatChar: true}).Render(&outRep, b, CursorSpec{})
+	if !strings.Contains(outRep.String(), "─\x1b[119b") {
+		t.Fatalf("expected REP compression ─\\x1b[119b, got %q", outRep.String())
+	}
+	if outRep.Len() >= outNoRep.Len()/3 {
+		t.Fatalf("expected >66%% byte savings with REP: rep=%d raw=%d", outRep.Len(), outNoRep.Len())
+	}
+}
+
+func TestInlineRendererGrowShrinkFlushAboveAndFinish(t *testing.T) {
+	ir := NewInline(term.Capabilities{SyncOutput2026: true, TrueColor: true})
+	var out bytes.Buffer
+
+	b1 := buffer.New(20, 2, nil)
+	b1.DrawText(0, 0, 20, "line 0", color.RGB(220, 220, 220), color.None, 0)
+	b1.DrawText(0, 1, 20, "prompt>", color.RGB(100, 240, 160), color.None, 0)
+	st1, err := ir.Render(&out, b1, CursorSpec{X: 7, Y: 1, Visible: true, Style: CursorBar})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1 := out.String()
+	if strings.Contains(s1, "\x1b[1;1H") || strings.Contains(s1, "\x1b[H") {
+		t.Fatalf("InlineRenderer must never emit absolute CUP: %q", s1)
+	}
+	if ir.ActiveHeight() != 2 || st1.ChangedCells == 0 {
+		t.Fatalf("unexpected inline state: h=%d st=%+v", ir.ActiveHeight(), st1)
+	}
+
+	// Grow to 4 rows.
+	out.Reset()
+	b2 := buffer.New(20, 4, nil)
+	b2.DrawText(0, 3, 20, "grown", color.RGB(220, 220, 220), color.None, 0)
+	if _, err := ir.Render(&out, b2, CursorSpec{X: 5, Y: 3, Visible: true}); err != nil {
+		t.Fatal(err)
+	}
+	if ir.ActiveHeight() != 4 || !strings.Contains(out.String(), "\r\n\r\n") {
+		t.Fatalf("expected inline height growth to 4 with 2 newlines, h=%d out=%q", ir.ActiveHeight(), out.String())
+	}
+
+	// Shrink back to 2 rows (must erase trailing lines with CSI J).
+	out.Reset()
+	if _, err := ir.Render(&out, b1, CursorSpec{X: 7, Y: 1, Visible: true}); err != nil {
+		t.Fatal(err)
+	}
+	if ir.ActiveHeight() != 2 || !strings.Contains(out.String(), "\x1b[J") {
+		t.Fatalf("expected CSI J erase on shrink, h=%d out=%q", ir.ActiveHeight(), out.String())
+	}
+
+	// FlushAbove commits permanent scrollback lines and resets activeHeight.
+	out.Reset()
+	if err := ir.FlushAbove(&out, "committed turn 1"); err != nil {
+		t.Fatal(err)
+	}
+	if ir.ActiveHeight() != 0 || !strings.Contains(out.String(), "committed turn 1\r\n") {
+		t.Fatalf("unexpected FlushAbove output: h=%d out=%q", ir.ActiveHeight(), out.String())
+	}
+
+	// Re-render and Finish(erase=true).
+	_, _ = ir.Render(&out, b1, CursorSpec{})
+	out.Reset()
+	if err := ir.Finish(&out, true); err != nil {
+		t.Fatal(err)
+	}
+	if ir.ActiveHeight() != 0 || !strings.Contains(out.String(), "\x1b[J") || !strings.Contains(out.String(), "\x1b[?25h") {
+		t.Fatalf("unexpected Finish output: %q", out.String())
+	}
+}
+
+func BenchmarkDiff200x60SwapSingleRow(b *testing.B) {
+	caps := term.Capabilities{SyncOutput2026: true, Grapheme2027: true, TrueColor: true, RepeatChar: true}
+	r := New(caps)
+	buf := buffer.New(200, 60, nil)
+	bg := color.RGB(13, 17, 23)
+	fg := color.RGB(228, 235, 245)
+	buf.Clear(bg)
+	for y := range 60 {
+		buf.DrawText(2, y, 180, "func sanitizeLocalPath(raw string) (string, bool) // 中文注释测试性能", fg, color.None, 0)
+	}
+	cur := CursorSpec{X: 10, Y: 58, Visible: true, Style: CursorBar}
+	_, _, _ = r.RenderSwap(io.Discard, &buf, cur)
+	// Seed second frame buffer once.
+	buf.Clear(bg)
+	for y := range 60 {
+		buf.DrawText(2, y, 180, "func sanitizeLocalPath(raw string) (string, bool) // 中文注释测试性能", fg, color.None, 0)
+	}
+	_, _, _ = r.RenderSwap(io.Discard, &buf, cur)
+
+	frames := []rune{'⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		buf.SetRune(2, 57, frames[i%len(frames)], color.RGB(124, 196, 250), bg, 0)
+		_, _, _ = r.RenderSwap(io.Discard, &buf, cur)
+	}
+}

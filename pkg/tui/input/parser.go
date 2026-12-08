@@ -269,6 +269,16 @@ func (p *Parser) decodeCSI(body string, final byte, now time.Time) Event {
 		}
 		return nil
 	}
+	// DEC mode 2031 color scheme notification: CSI ? 997 ; 1 n (dark) | 2 n (light)
+	if final == 'n' && strings.HasPrefix(body, "?997;") {
+		switch body[5:] {
+		case "1":
+			return ThemeChangeEvent{Light: false}
+		case "2":
+			return ThemeChangeEvent{Light: true}
+		}
+		return nil
+	}
 	// Ignore stray DECRPM / DA1 replies after probe
 	if strings.HasPrefix(body, "?") && (final == 'y' || final == 'c' || final == 'u') {
 		return nil

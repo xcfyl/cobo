@@ -55,6 +55,7 @@ func (b *Buffer) FillRect(r Rect, bg color.RGBA) {
 			}
 		}
 	}
+	b.damage.MarkRect(clipped)
 }
 
 // Scrim alpha-blends tint over BOTH fg and bg of existing cells inside r while
@@ -84,6 +85,7 @@ func (b *Buffer) Scrim(r Rect, tint color.RGBA) {
 			}
 		}
 	}
+	b.damage.MarkRect(clipped)
 }
 
 // TintBackground blends tint over existing cell backgrounds without altering text
@@ -108,6 +110,7 @@ func (b *Buffer) TintBackground(r Rect, tint color.RGBA) {
 			}
 		}
 	}
+	b.damage.MarkRect(clipped)
 }
 
 // DrawDropShadow casts a subtle 2-col right and 1-row bottom translucent shadow

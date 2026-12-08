@@ -115,6 +115,12 @@ type InterruptHandler interface {
 	HandleInterrupt(ctx *Context) bool
 }
 
+// ThemeChangeHandler optionally receives reactive host terminal dark/light mode
+// transitions emitted via DEC mode 2031.
+type ThemeChangeHandler interface {
+	HandleThemeChange(ctx *Context, light bool) bool
+}
+
 // Root is the top-level application view hosted by App.
 type Root interface {
 	Widget
@@ -301,6 +307,7 @@ type App struct {
 
 	minFrameInterval time.Duration
 	onAction         func(ctx *Context, action string)
+	onThemeChange    func(ctx *Context, light bool)
 
 	cols, rows int
 	mouseOn    bool
@@ -357,6 +364,12 @@ func NewApp(backend term.Backend, root Root, initialTheme theme.Theme, km *input
 // OnAction installs a handler invoked when Keymap resolves a direct or <leader> chord action.
 func (a *App) OnAction(fn func(ctx *Context, action string)) {
 	a.onAction = fn
+}
+
+// OnThemeChange installs a callback invoked when the host terminal emits a DEC 2031
+// dark/light color scheme transition.
+func (a *App) OnThemeChange(fn func(ctx *Context, light bool)) {
+	a.onThemeChange = fn
 }
 
 // SetMinFrameInterval sets the coalescing window applied to burst background Post
@@ -550,6 +563,19 @@ func (a *App) Dispatch(ev input.Event, now time.Time) {
 
 	case input.FocusEvent:
 		a.focused = e.Focused
+
+	case input.ThemeChangeEvent:
+		a.caps.LightTheme = e.Light
+		ctx.Caps.LightTheme = e.Light
+		if a.onThemeChange != nil {
+			a.onThemeChange(ctx, e.Light)
+			a.dirty = true
+		}
+		if th, ok := a.root.(ThemeChangeHandler); ok {
+			if th.HandleThemeChange(ctx, e.Light) {
+				a.dirty = true
+			}
+		}
 
 	case input.KeyEvent:
 		if e.String() == "ctrl+c" {

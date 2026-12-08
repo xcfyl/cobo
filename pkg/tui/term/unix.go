@@ -29,6 +29,7 @@ type UnixTerminal struct {
 	caps         Capabilities
 	enabled2027  bool
 	enabled2048  bool
+	enabled2031  bool
 	enabledKitty bool
 	pending      []byte
 
@@ -39,6 +40,11 @@ type UnixTerminal struct {
 	wakeR       *os.File
 	wakeW       *os.File
 	closedRead  bool
+}
+
+// Open creates the platform-native TTY Backend (POSIX Unix PTY on Unix builds).
+func Open(in, out *os.File) (Backend, error) {
+	return NewUnix(in, out)
 }
 
 // NewUnix creates a Backend attached to in (stdin) and out (stdout).
@@ -105,6 +111,10 @@ func (t *UnixTerminal) Enter(opts Options) (Capabilities, error) {
 	if caps.InBandResize2048 {
 		seq.WriteString("\x1b[?2048h")
 		t.enabled2048 = true
+	}
+	if caps.ColorScheme2031 {
+		seq.WriteString("\x1b[?2031h")
+		t.enabled2031 = true
 	}
 	// Conservative Kitty keyboard disambiguation (flag 1 only — keeps CJK IME composition
 	// and normal text commits flowing cleanly across Ghostty, Kitty, and WezTerm).
@@ -229,6 +239,7 @@ func (t *UnixTerminal) Restore() error {
 		opts := t.opts
 		e2027 := t.enabled2027
 		e2048 := t.enabled2048
+		e2031 := t.enabled2031
 		eKitty := t.enabledKitty
 		sigCh := t.sigCh
 		stopSig := t.stopSig
@@ -236,6 +247,7 @@ func (t *UnixTerminal) Restore() error {
 		t.entered = false
 		t.enabled2027 = false
 		t.enabled2048 = false
+		t.enabled2031 = false
 		t.enabledKitty = false
 		t.sigCh = nil
 		t.stopSig = nil
@@ -262,6 +274,9 @@ func (t *UnixTerminal) Restore() error {
 		seq.WriteString("\x1b[?1006l")                       // Disable SGR mouse
 		seq.WriteString("\x1b[?1004l")                       // Disable focus events
 		seq.WriteString("\x1b[?2004l")                       // Disable bracketed paste
+		if e2031 {
+			seq.WriteString("\x1b[?2031l")
+		}
 		if e2048 {
 			seq.WriteString("\x1b[?2048l")
 		}

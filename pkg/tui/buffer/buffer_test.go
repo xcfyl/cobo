@@ -193,3 +193,55 @@ func TestUnderlineColorLazyAllocWideGlyphAndClear(t *testing.T) {
 		t.Fatal("expected underline color plane inactive after Clear")
 	}
 }
+
+func TestDamageBitsetMultiWordUnionAndClearRect(t *testing.T) {
+	b := New(40, 140, nil) // > 128 rows exercises 3 uint64 bitset words
+	b.ClearDamage()
+	if !b.Damage().Empty() || b.Damage().DirtyRowCount() != 0 {
+		t.Fatal("expected empty damage after ClearDamage")
+	}
+	b.SetRune(5, 2, 'A', color.RGB(255, 255, 255), color.None, 0)
+	b.SetRune(12, 2, 'B', color.RGB(255, 255, 255), color.None, 0)
+	b.SetRune(3, 131, 'Z', color.RGB(255, 255, 255), color.None, 0)
+
+	dmg := b.Damage()
+	if dmg.DirtyRowCount() != 2 {
+		t.Fatalf("DirtyRowCount = %d, want 2", dmg.DirtyRowCount())
+	}
+	if x0, x1, ok := dmg.RowSpan(2); !ok || x0 != 5 || x1 != 13 {
+		t.Fatalf("row 2 span = (%d,%d,%v), want (5,13,true)", x0, x1, ok)
+	}
+	if got := dmg.NextDirtyRow(0); got != 2 {
+		t.Fatalf("NextDirtyRow(0) = %d, want 2", got)
+	}
+	if got := dmg.NextDirtyRow(3); got != 131 {
+		t.Fatalf("NextDirtyRow(3) = %d, want 131", got)
+	}
+	if got := dmg.NextDirtyRow(132); got != -1 {
+		t.Fatalf("NextDirtyRow(132) = %d, want -1", got)
+	}
+	if !dmg.Intersects(Rect{X: 10, Y: 0, W: 5, H: 5}) || dmg.Intersects(Rect{X: 0, Y: 50, W: 40, H: 10}) {
+		t.Fatal("unexpected Intersects result")
+	}
+
+	var prev Damage
+	prev.Resize(40, 140)
+	prev.Clear()
+	prev.MarkSpan(70, 1, 9)
+	dmg.Union(&prev)
+	if dmg.DirtyRowCount() != 3 || !dmg.RowDirty(70) {
+		t.Fatalf("Union failed: count=%d row70=%v", dmg.DirtyRowCount(), dmg.RowDirty(70))
+	}
+
+	hg := hitgrid.New(40, 140)
+	b.AttachHitGrid(hg)
+	b.RegisterHit(Rect{X: 0, Y: 10, W: 20, H: 3}, 99)
+	b.ClearDamage()
+	b.ClearRect(Rect{X: 4, Y: 10, W: 6, H: 1}, color.RGB(1, 2, 3))
+	if hg.At(3, 10) != 99 || hg.At(5, 10) != 0 || hg.At(10, 10) != 99 {
+		t.Fatal("ClearRect failed to clear only target HitGrid slice")
+	}
+	if x0, x1, ok := b.Damage().RowSpan(10); !ok || x0 != 4 || x1 != 10 {
+		t.Fatalf("ClearRect damage span = (%d,%d,%v), want (4,10,true)", x0, x1, ok)
+	}
+}

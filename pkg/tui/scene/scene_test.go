@@ -194,3 +194,36 @@ func TestTuiPackagesHaveNoInternalImportsOrBrandEnvLeaks(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+type themeAwareRoot struct {
+	stubRoot
+	got []bool
+}
+
+func (r *themeAwareRoot) HandleThemeChange(_ *Context, light bool) bool {
+	r.got = append(r.got, light)
+	return true
+}
+
+func TestDEC2031ThemeChangeEventRouting(t *testing.T) {
+	mt := term.NewMemory(20, 2, term.Capabilities{})
+	root := &themeAwareRoot{}
+	app, err := NewApp(mt, root, theme.Builtins[0], nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cb []bool
+	app.OnThemeChange(func(_ *Context, light bool) { cb = append(cb, light) })
+
+	now := time.Unix(1, 0)
+	evs := app.Parser().Feed([]byte("\x1b[?997;2n\x1b[?997;1n"), now)
+	if len(evs) != 2 {
+		t.Fatalf("expected 2 ThemeChangeEvents, got %#v", evs)
+	}
+	for _, ev := range evs {
+		app.Dispatch(ev, now)
+	}
+	if fmt.Sprint(cb) != "[true false]" || fmt.Sprint(root.got) != "[true false]" {
+		t.Fatalf("unexpected theme callbacks: cb=%v root=%v", cb, root.got)
+	}
+}

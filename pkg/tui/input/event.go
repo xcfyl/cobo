@@ -206,3 +206,11 @@ type FocusEvent struct {
 }
 
 func (FocusEvent) isEvent() {}
+
+// ThemeChangeEvent is emitted by DEC mode 2031 (?2031h) when the host terminal
+// switches between dark (CSI ? 997 ; 1 n) and light (CSI ? 997 ; 2 n) color schemes.
+type ThemeChangeEvent struct {
+	Light bool
+}
+
+func (ThemeChangeEvent) isEvent() {}

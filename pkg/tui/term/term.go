@@ -46,11 +46,16 @@ type Capabilities struct {
 	SyncOutput2026   bool // DEC mode 2026 synchronized updates
 	Grapheme2027     bool // DEC mode 2027 extended grapheme clustering (VS16/ZWJ)
 	InBandResize2048 bool // DEC mode 2048 in-band window resize notifications
+	ColorScheme2031  bool // DEC mode 2031 reactive dark/light color scheme notifications
 	KittyKeyboard    bool // Kitty CSI-u progressive keyboard protocol detected
+	KittyGraphics    bool // Kitty APC graphics protocol supported
+	ITermImages      bool // iTerm2 OSC 1337 inline images supported
+	Sixel            bool // DEC SIXEL graphics supported
+	RepeatChar       bool // ECMA-48 REP (CSI Pn b) repeat-character compression safe
 	TrueColor        bool // 24-bit RGB SGR support
 	InTmux           bool // Running inside tmux multiplexer
 	InSSH            bool // Running over remote SSH session
-	LightTheme       bool // Terminal reports light background via COLORFGBG
+	LightTheme       bool // Terminal reports light background via OSC 11 / 2031 / COLORFGBG
 	TermProgram      string
 }
 
@@ -91,12 +96,25 @@ func DetectEnvCapabilities(lookup func(string) string) Capabilities {
 		trueColor = false
 	}
 
+	kittyWin := lookup("KITTY_WINDOW_ID") != ""
+	wezWin := termProg == "WezTerm" || lookup("WEZTERM_PANE") != ""
+	ghostty := strings.EqualFold(termProg, "ghostty")
+	iterm := termProg == "iTerm.app"
+	foot := strings.HasPrefix(termName, "foot")
+	wt := lookup("WT_SESSION") != ""
+	alacritty := strings.EqualFold(termProg, "alacritty") || strings.HasPrefix(termName, "alacritty")
+	vscode := termProg == "vscode"
+
 	return Capabilities{
-		TrueColor:   trueColor,
-		InTmux:      lookup("TMUX") != "",
-		InSSH:       lookup("SSH_CONNECTION") != "" || lookup("SSH_TTY") != "" || lookup("SSH_CLIENT") != "",
-		LightTheme:  DetectLightTheme(lookup),
-		TermProgram: termProg,
+		KittyGraphics: ghostty || kittyWin || wezWin,
+		ITermImages:   iterm || wezWin,
+		Sixel:         foot || wezWin || wt,
+		RepeatChar:    ghostty || kittyWin || wezWin || iterm || foot || wt || alacritty || vscode,
+		TrueColor:     trueColor,
+		InTmux:        lookup("TMUX") != "",
+		InSSH:         lookup("SSH_CONNECTION") != "" || lookup("SSH_TTY") != "" || lookup("SSH_CLIENT") != "",
+		LightTheme:    DetectLightTheme(lookup),
+		TermProgram:   termProg,
 	}
 }
 

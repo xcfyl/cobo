@@ -3,6 +3,7 @@ package term
 import (
 	"encoding/base64"
 	"io"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -19,36 +20,72 @@ func FormatOSC52(text string, inTmux bool) []byte {
 	return []byte("\x1bPtmux;\x1b\x1b]52;c;" + encoded + "\x07\x1b\\")
 }
 
-// CopyClipboard writes text using a dual-channel strategy that avoids silent tmux
-// drops when allow-passthrough is disabled:
-//   - Local macOS sessions run pbcopy first (100% reliable even inside tmux).
-//   - Remote SSH sessions (or when pbcopy is unavailable) emit OSC 52 to out.
+type clipboardTool struct {
+	name string
+	args []string
+}
+
+func nativeClipboardTools(goos string, lookup func(string) string) []clipboardTool {
+	switch goos {
+	case "darwin":
+		return []clipboardTool{{name: "pbcopy"}}
+	case "windows":
+		return []clipboardTool{{name: "clip.exe"}, {name: "clip"}}
+	case "linux", "freebsd", "openbsd", "netbsd":
+		var list []clipboardTool
+		if lookup != nil && lookup("WAYLAND_DISPLAY") != "" {
+			list = append(list, clipboardTool{name: "wl-copy"})
+		}
+		list = append(list,
+			clipboardTool{name: "xclip", args: []string{"-selection", "clipboard"}},
+			clipboardTool{name: "xsel", args: []string{"--clipboard", "--input"}},
+		)
+		return list
+	default:
+		return nil
+	}
+}
+
+func runNativeClipboard(text string) (string, bool) {
+	for _, tool := range nativeClipboardTools(runtime.GOOS, os.Getenv) {
+		path, err := exec.LookPath(tool.name)
+		if err != nil {
+			continue
+		}
+		cmd := exec.Command(path, tool.args...)
+		cmd.Stdin = strings.NewReader(text)
+		if err := cmd.Run(); err == nil {
+			return tool.name, true
+		}
+	}
+	return "", false
+}
+
+// CopyClipboard writes text using a dual-channel cross-platform strategy:
+//   - Local sessions prefer the OS clipboard helper (pbcopy on macOS, wl-copy / xclip /
+//     xsel on Linux, clip.exe on Windows) so tmux without allow-passthrough never drops copies.
+//   - Remote SSH sessions (or when no native helper exists) emit OSC 52 to out.
 //
-// Returns the method label ("pbcopy", "osc52", "pbcopy+osc52") for toast telemetry.
+// Returns a short telemetry label (e.g. "pbcopy", "wl-copy", "osc52", "osc52(tmux)").
 func CopyClipboard(out io.Writer, text string, caps Capabilities) (string, error) {
 	if text == "" {
 		return "", nil
 	}
+	nativeMethod := ""
 	copiedNative := false
-	if runtime.GOOS == "darwin" && !caps.InSSH {
-		if path, err := exec.LookPath("pbcopy"); err == nil {
-			cmd := exec.Command(path)
-			cmd.Stdin = strings.NewReader(text)
-			if err := cmd.Run(); err == nil {
-				copiedNative = true
-			}
-		}
+	if !caps.InSSH {
+		nativeMethod, copiedNative = runNativeClipboard(text)
 	}
 	if out != nil && (!copiedNative || caps.InSSH) {
 		seq := FormatOSC52(text, caps.InTmux)
 		if _, err := out.Write(seq); err != nil {
 			if copiedNative {
-				return "pbcopy", nil
+				return nativeMethod, nil
 			}
 			return "", err
 		}
 		if copiedNative {
-			return "pbcopy+osc52", nil
+			return nativeMethod + "+osc52", nil
 		}
 		if caps.InTmux {
 			return "osc52(tmux)", nil
@@ -56,7 +93,7 @@ func CopyClipboard(out io.Writer, text string, caps Capabilities) (string, error
 		return "osc52", nil
 	}
 	if copiedNative {
-		return "pbcopy", nil
+		return nativeMethod, nil
 	}
 	return "", nil
 }

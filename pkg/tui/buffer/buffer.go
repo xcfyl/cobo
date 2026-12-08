@@ -183,6 +183,7 @@ type Buffer struct {
 	hasLinks   bool
 	hasULColor bool
 	wrapped    []bool
+	damage     Damage
 
 	pool      *text.GraphemePool
 	linkPool  *LinkPool
@@ -270,6 +271,18 @@ func (b *Buffer) HasLinks() bool { return b.hasLinks }
 
 // SetHasLinks updates the fast-path hyperlink hint (used by DiffRenderer during front sync).
 func (b *Buffer) SetHasLinks(v bool) { b.hasLinks = v }
+
+// Damage returns the per-row dirty tracker updated automatically by Buffer mutations.
+func (b *Buffer) Damage() *Damage { return &b.damage }
+
+// ClearDamage resets all dirty flags after a frame has been flushed/synced.
+func (b *Buffer) ClearDamage() { b.damage.Clear() }
+
+// MarkAllDirty forces the next diff pass to inspect every row.
+func (b *Buffer) MarkAllDirty() { b.damage.MarkAll() }
+
+// MarkDirtyRect marks r dirty explicitly (e.g. after direct slice writes).
+func (b *Buffer) MarkDirtyRect(r Rect) { b.damage.MarkRect(r) }
 
 // UnderlineColors returns the optional per-cell underline color slice, or nil when
 // no cell in b has a custom underline color.
@@ -371,6 +384,7 @@ func (b *Buffer) Resize(w, h int) {
 		b.links[i] = 0
 	}
 	clear(b.wrapped)
+	b.damage.Resize(w, h)
 	if b.hit != nil {
 		b.hit.Resize(w, h)
 	}
@@ -399,8 +413,46 @@ func (b *Buffer) Clear(bg color.RGBA) {
 		b.hasULColor = false
 	}
 	clear(b.wrapped)
+	b.damage.MarkAll()
 	if b.hit != nil {
 		b.hit.Clear()
+	}
+}
+
+// ClearRect resets only cells inside r (clipped to bounds) to space on bg,
+// clearing hit-test IDs and marking r dirty for partial-damage double buffering.
+func (b *Buffer) ClearRect(r Rect, bg color.RGBA) {
+	cl := r.Intersect(b.Bounds())
+	if cl.Empty() {
+		return
+	}
+	if cl.X == 0 && cl.Y == 0 && cl.W == b.w && cl.H == b.h {
+		b.Clear(bg)
+		return
+	}
+	for y := cl.Y; y < cl.Bottom(); y++ {
+		off := y * b.w
+		for x := cl.X; x < cl.Right(); x++ {
+			b.clearOrphan(x, y)
+			idx := off + x
+			b.replaceGlyph(idx, text.SpaceGlyph)
+			b.widths[idx] = 1
+			b.uncertain[idx] = false
+			b.fg[idx] = color.None
+			b.bg[idx] = bg
+			b.attrs[idx] = 0
+			b.replaceLink(idx, 0)
+			if b.hasULColor {
+				b.ulColor[idx] = color.None
+			}
+		}
+		if cl.X == 0 && cl.W == b.w {
+			b.wrapped[y] = false
+		}
+	}
+	b.damage.MarkRect(cl)
+	if b.hit != nil {
+		b.hit.ClearRect(cl.X, cl.Y, cl.W, cl.H)
 	}
 }
 
@@ -502,6 +554,7 @@ func (b *Buffer) CopyFrom(src *Buffer) {
 	}
 	b.SyncUnderlineColors(src)
 	copy(b.wrapped, src.wrapped)
+	b.damage.MarkAll()
 }
 
 // PushScissor intersects r with the active clipping rectangle and pushes it.
@@ -626,6 +679,7 @@ func (b *Buffer) clearOrphan(x, y int) {
 			}
 			b.widths[idx-1] = 1
 			b.uncertain[idx-1] = false
+			b.damage.MarkSpan(y, x-1, x)
 		}
 	case 2: // overwriting the left half -> erase right half
 		if x+1 < b.w && b.widths[idx+1] == 0 {
@@ -636,6 +690,7 @@ func (b *Buffer) clearOrphan(x, y int) {
 			}
 			b.widths[idx+1] = 1
 			b.uncertain[idx+1] = false
+			b.damage.MarkSpan(y, x+1, x+2)
 		}
 	}
 }
@@ -707,6 +762,7 @@ func (b *Buffer) SetCell(x, y int, g text.Glyph, width uint8, uncertain bool, fg
 			b.ulColor[next] = color.None
 		}
 	}
+	b.damage.MarkSpan(y, x, x+int(width))
 }
 
 // SetUnderlineColor assigns an optional SGR 58 underline color to cell (x, y),
@@ -737,9 +793,12 @@ func (b *Buffer) SetUnderlineColor(x, y int, c color.RGBA) {
 		b.hasULColor = true
 	}
 	b.ulColor[idx] = eff
+	spanEnd := x + 1
 	if b.widths[idx] == 2 && x+1 < b.w {
 		b.ulColor[idx+1] = eff
+		spanEnd = x + 2
 	}
+	b.damage.MarkSpan(y, x, spanEnd)
 }
 
 // SetRune writes a single rune cell with width computed from the active WidthMode.

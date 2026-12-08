@@ -53,3 +53,51 @@ func TestDetectLightTheme(t *testing.T) {
 		t.Fatal("empty env should default to dark")
 	}
 }
+
+func TestParseProbeResponseOSC11AndDEC2031(t *testing.T) {
+	// Light background via OSC 11 (BEL terminated) + mode 2031 supported.
+	raw := []byte("\x1b[?2031;2$y\x1b]11;rgb:f4f4/f1f1/eaea\x07\x1b[?62;22c")
+	var caps Capabilities
+	done, left := ParseProbeResponse(raw, &caps)
+	if !done || len(left) != 0 || !caps.ColorScheme2031 || !caps.LightTheme {
+		t.Fatalf("expected 2031+light via OSC 11, done=%v left=%q caps=%+v", done, left, caps)
+	}
+
+	// Dark background via OSC 11 (ST terminated) split across two reads.
+	part1 := []byte("a\x1b]11;rgb:09/0c/")
+	part2 := []byte("0a\x1b\\\x1b[?62cb")
+	done1, rest1 := ParseProbeResponse(part1, &caps)
+	if done1 {
+		t.Fatal("incomplete OSC read must not report done")
+	}
+	done2, rest2 := ParseProbeResponse(append(rest1, part2...), &caps)
+	if !done2 || caps.LightTheme || string(rest2) != "ab" {
+		t.Fatalf("expected dark OSC 11 + preserved keys 'ab', done=%v light=%v left=%q", done2, caps.LightTheme, rest2)
+	}
+
+	// DEC 2031 DSR ?997;2n toggles light.
+	_, _ = ParseProbeResponse([]byte("\x1b[?997;2n"), &caps)
+	if !caps.LightTheme {
+		t.Fatal("expected ?997;2n to mark LightTheme=true")
+	}
+}
+
+func TestNativeClipboardToolSelection(t *testing.T) {
+	wl := nativeClipboardTools("linux", func(k string) string {
+		if k == "WAYLAND_DISPLAY" {
+			return "wayland-0"
+		}
+		return ""
+	})
+	if len(wl) == 0 || wl[0].name != "wl-copy" {
+		t.Fatalf("expected wl-copy first on Wayland, got %+v", wl)
+	}
+	x11 := nativeClipboardTools("linux", func(string) string { return "" })
+	if len(x11) == 0 || x11[0].name != "xclip" {
+		t.Fatalf("expected xclip first on X11, got %+v", x11)
+	}
+	win := nativeClipboardTools("windows", nil)
+	if len(win) == 0 || win[0].name != "clip.exe" {
+		t.Fatalf("expected clip.exe on Windows, got %+v", win)
+	}
+}

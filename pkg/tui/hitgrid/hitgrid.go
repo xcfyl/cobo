@@ -44,6 +44,24 @@ func (g *Grid) Clear() {
 	clear(g.cells)
 }
 
+// ClearRect resets cells inside [x, x+w) x [y, y+h) (clipped to bounds) to 0.
+func (g *Grid) ClearRect(x, y, w, h int) {
+	if g == nil || w <= 0 || h <= 0 {
+		return
+	}
+	x0 := max(0, x)
+	y0 := max(0, y)
+	x1 := min(g.w, x+w)
+	y1 := min(g.h, y+h)
+	if x0 >= x1 || y0 >= y1 {
+		return
+	}
+	for row := y0; row < y1; row++ {
+		off := row * g.w
+		clear(g.cells[off+x0 : off+x1])
+	}
+}
+
 // Fill writes id to all cells inside [x, x+w) x [y, y+h), clipped to bounds.
 func (g *Grid) Fill(x, y, w, h int, id uint32) {
 	if g == nil || id == 0 || w <= 0 || h <= 0 {
