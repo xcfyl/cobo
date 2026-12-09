@@ -63,9 +63,28 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap
-          if [ -f /etc/apparmor.d/bwrap-userns-restrict ]; then
-            sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true)" = 1 ]; then
+            if [ -f /etc/apparmor.d/bwrap-userns-restrict ]; then
+              sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+            elif [ -f /etc/apparmor.d/bwrap ]; then
+              sudo apparmor_parser -r /etc/apparmor.d/bwrap
+            else
+              # Grant user namespaces to Bubblewrap on this runner only.
+              sudo apparmor_parser -a <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          EOF
+            fi
           fi
+      - name: Verify Bubblewrap can start with isolation enabled
+        run: >-
+          /usr/bin/bwrap --unshare-all --unshare-user --disable-userns
+          --die-with-parent --cap-drop ALL --new-session --ro-bind / /
+          --proc /proc --remount-ro /proc --dev /dev --remount-ro /dev
+          --tmpfs /run --remount-ro /run --chdir / -- /bin/true
       - name: Build daemon and clients
         run: make build
       - name: Run Go race test suite with Linux sandbox and PTY checks
