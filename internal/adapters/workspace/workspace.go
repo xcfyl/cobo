@@ -1266,11 +1266,7 @@ func adjustIndent(matched, old, replacement string) string {
 	return out
 }
 
-func applyUniqueMatch(content, old, replacement string) (updated, tier string, count int) {
-	start, end, tier, count := findUniqueMatch(content, old)
-	if count != 1 {
-		return "", tier, count
-	}
+func applyMatchAt(content string, start, end int, old, replacement, tier string) string {
 	matched := content[start:end]
 	rep := replacement
 	if tier == "indent" {
@@ -1279,7 +1275,15 @@ func applyUniqueMatch(content, old, replacement string) (updated, tier string, c
 	if (tier == "whitespace" || tier == "indent") && strings.Contains(matched, "\r\n") && !strings.Contains(rep, "\r\n") {
 		rep = strings.ReplaceAll(rep, "\n", "\r\n")
 	}
-	return content[:start] + rep + content[end:], tier, 1
+	return content[:start] + rep + content[end:]
+}
+
+func applyUniqueMatch(content, old, replacement string) (updated, tier string, count int) {
+	start, end, tier, count := findUniqueMatch(content, old)
+	if count != 1 {
+		return "", tier, count
+	}
+	return applyMatchAt(content, start, end, old, replacement, tier), tier, 1
 }
 
 func lineNumberAt(content string, byteOffset int) int {

@@ -8,14 +8,20 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 
 	"cobo.local/agent/internal/agent"
 )
 
 type PatchHunk struct {
-	Old string `json:"old"`
-	New string `json:"new"`
+	Old       string   `json:"old"`
+	New       string   `json:"new"`
+	Context   []string `json:"-"` // optional stacked @@ anchor headers from unified patch text
+	StartLine int      `json:"-"` // optional 1-based source line from @@ -L,N +L,N @@
+	EOF       bool     `json:"-"` // hunk terminated by *** End of File
 }
 
 type FilePatch struct {
@@ -296,15 +302,17 @@ func (w *Workspace) preparePatch(files []FilePatch, requireRead bool) ([]prepare
 				return nil, err
 			}
 			updated := string(before)
+			cursorLine := 0
 			for idx, h := range fp.Hunks {
 				if h.Old == "" {
 					return nil, fmt.Errorf("%s: hunk %d requires non-empty old text", clean, idx+1)
 				}
-				next, tier, matches := applyUniqueMatch(updated, h.Old, h.New)
-				if matches != 1 {
-					return nil, fmt.Errorf("%s: hunk %d old text matched %d times (must match exactly once)%s", clean, idx+1, matches, matchFailureHint(updated, h.Old, tier, matches, false))
+				next, nextCursor, errMsg := applyPatchHunk(updated, h, cursorLine)
+				if errMsg != "" {
+					return nil, fmt.Errorf("%s: hunk %d %s", clean, idx+1, errMsg)
 				}
 				updated = next
+				cursorLine = nextCursor
 				if len(updated) > 1<<20 {
 					return nil, fmt.Errorf("%s: edited file exceeds size limit", clean)
 				}
@@ -641,9 +649,12 @@ func ParseUnifiedPatch(raw string) ([]FilePatch, error) {
 			}
 
 			var oldLines, newLines []string
+			var pendingCtx []string
+			pendingStart := 0
 			inHunk := false
 			sawBody := false
 			eofHunk := false
+			eofMarker := false
 			flushHunk := func(atLine int) error {
 				if !sawBody {
 					return nil
@@ -656,11 +667,20 @@ func ParseUnifiedPatch(raw string) ([]FilePatch, error) {
 				if len(newLines) == 0 && !eofHunk {
 					oldText += "\n"
 				}
-				fp.Hunks = append(fp.Hunks, PatchHunk{Old: oldText, New: newText})
+				fp.Hunks = append(fp.Hunks, PatchHunk{
+					Old:       oldText,
+					New:       newText,
+					Context:   slices.Clone(pendingCtx),
+					StartLine: pendingStart,
+					EOF:       eofMarker,
+				})
 				oldLines = nil
 				newLines = nil
+				pendingCtx = nil
+				pendingStart = 0
 				sawBody = false
 				eofHunk = false
+				eofMarker = false
 				return nil
 			}
 
@@ -677,12 +697,20 @@ func ParseUnifiedPatch(raw string) ([]FilePatch, error) {
 					if err := flushHunk(i + 1); err != nil {
 						return nil, err
 					}
+					anchor, startLine := parseHunkHeader(cur)
+					if anchor != "" {
+						pendingCtx = append(pendingCtx, anchor)
+					}
+					if startLine > 0 {
+						pendingStart = startLine
+					}
 					inHunk = true
 					i++
 					continue
 				}
 				if trimmed == patchEOFMarker {
 					eofHunk = true
+					eofMarker = true
 					if err := flushHunk(i + 1); err != nil {
 						return nil, err
 					}
@@ -763,4 +791,296 @@ func isNextNonEmptyAddLine(lines []string, idx int) bool {
 		return true
 	}
 	return false
+}
+
+var unifiedHunkHeaderRe = regexp.MustCompile(`^-([0-9]+)(?:,[0-9]+)?\s+\+[0-9]+(?:,[0-9]+)?\s+@@(.*)$`)
+
+func parseHunkHeader(line string) (anchor string, startLine int) {
+	rest := strings.TrimSpace(strings.TrimPrefix(line, "@@"))
+	if rest == "" {
+		return "", 0
+	}
+	if m := unifiedHunkHeaderRe.FindStringSubmatch(rest); len(m) == 3 {
+		n, _ := strconv.Atoi(m[1])
+		return strings.TrimSpace(m[2]), n
+	}
+	return rest, 0
+}
+
+func isIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func hasAnchorPrefix(trimmedLine, anchor string) bool {
+	if !strings.HasPrefix(trimmedLine, anchor) {
+		return false
+	}
+	if len(trimmedLine) == len(anchor) {
+		return true
+	}
+	if len(anchor) > 0 && isIdentByte(anchor[len(anchor)-1]) && isIdentByte(trimmedLine[len(anchor)]) {
+		return false
+	}
+	return true
+}
+
+func findAnchorLines(content string, spans []lineSpan, anchor string, startLine, endLine int) []int {
+	if startLine < 0 {
+		startLine = 0
+	}
+	if endLine > len(spans) {
+		endLine = len(spans)
+	}
+	var exact, prefixed []int
+	for i := startLine; i < endLine; i++ {
+		trimmed := strings.TrimSpace(content[spans[i].start:spans[i].textEnd])
+		if trimmed == anchor {
+			exact = append(exact, i)
+		} else if len(exact) == 0 && hasAnchorPrefix(trimmed, anchor) {
+			prefixed = append(prefixed, i)
+		}
+	}
+	if len(exact) > 0 {
+		return exact
+	}
+	return prefixed
+}
+
+func indentWidth(ws string) int {
+	w := 0
+	for i := 0; i < len(ws); i++ {
+		if ws[i] == '\t' {
+			w += 4
+		} else {
+			w++
+		}
+	}
+	return w
+}
+
+// scopeEndLine returns the exclusive line index ending the block opened at
+// anchorLine for both brace-delimited and indentation-delimited languages.
+func scopeEndLine(content string, spans []lineSpan, anchorLine int) int {
+	anchorRaw := content[spans[anchorLine].start:spans[anchorLine].textEnd]
+	baseIndent := indentWidth(leadingWS(anchorRaw))
+	for j := anchorLine + 1; j < len(spans); j++ {
+		raw := content[spans[j].start:spans[j].textEnd]
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if indentWidth(leadingWS(raw)) <= baseIndent {
+			if strings.HasPrefix(trimmed, "}") || strings.HasPrefix(trimmed, ")") || strings.HasPrefix(trimmed, "]") {
+				if strings.HasSuffix(trimmed, "{") {
+					continue
+				}
+				return j + 1
+			}
+			return j
+		}
+	}
+	return len(spans)
+}
+
+func lineRangeBytes(content string, spans []lineSpan, startLine, endLine int) (int, int) {
+	if startLine >= len(spans) || startLine >= endLine {
+		return len(content), len(content)
+	}
+	if endLine >= len(spans) {
+		return spans[startLine].start, len(content)
+	}
+	return spans[startLine].start, spans[endLine].start
+}
+
+type anchorMatch struct {
+	lines     []int
+	missing   string
+	ambiguous string
+}
+
+func resolveAnchorChain(content string, spans []lineSpan, anchors []string, startLine, endLine int) anchorMatch {
+	hits := findAnchorLines(content, spans, anchors[0], startLine, endLine)
+	if len(hits) == 0 {
+		return anchorMatch{missing: anchors[0]}
+	}
+	if len(anchors) == 1 {
+		if len(hits) > 1 {
+			return anchorMatch{lines: hits, ambiguous: anchors[0]}
+		}
+		return anchorMatch{lines: hits}
+	}
+	var resolved []int
+	var lastMissing string
+	for _, hit := range hits {
+		childStart := hit + 1
+		childEnd := scopeEndLine(content, spans, hit)
+		if childEnd <= childStart {
+			childEnd = endLine
+		}
+		sub := resolveAnchorChain(content, spans, anchors[1:], childStart, childEnd)
+		if len(sub.lines) > 0 {
+			resolved = append(resolved, sub.lines...)
+		} else if sub.missing != "" && lastMissing == "" {
+			lastMissing = sub.missing
+		}
+	}
+	if len(resolved) == 0 {
+		if lastMissing == "" {
+			lastMissing = anchors[1]
+		}
+		return anchorMatch{missing: lastMissing}
+	}
+	if len(resolved) > 1 {
+		return anchorMatch{lines: resolved, ambiguous: anchors[len(anchors)-1]}
+	}
+	return anchorMatch{lines: resolved}
+}
+
+type sliceHit struct {
+	start int
+	end   int
+	tier  string
+	count int
+	base  int
+}
+
+func matchWithinAnchor(content string, spans []lineSpan, anchorLine int, old string) sliceHit {
+	scopeEnd := scopeEndLine(content, spans, anchorLine)
+	tryLines := func(fromLine, toLine int) sliceHit {
+		bStart, bEnd := lineRangeBytes(content, spans, fromLine, toLine)
+		if bStart >= bEnd {
+			return sliceHit{base: bStart}
+		}
+		s, e, tier, count := findUniqueMatch(content[bStart:bEnd], old)
+		return sliceHit{start: bStart + s, end: bStart + e, tier: tier, count: count, base: bStart}
+	}
+	// Prefer the hunk body strictly after the anchor line inside its enclosing block.
+	if hit := tryLines(anchorLine+1, scopeEnd); hit.count > 0 {
+		return hit
+	}
+	// Accept hunks that repeat the anchor line itself as leading context.
+	if hit := tryLines(anchorLine, scopeEnd); hit.count > 0 {
+		return hit
+	}
+	// Fall back to the tail after section comments or single-line marker anchors.
+	return tryLines(anchorLine+1, len(spans))
+}
+
+func shiftedFailureHint(content string, baseOffset int, slice, old, tier string, count int) string {
+	if count > 1 {
+		relLines := findMatchLines(slice, old, tier, 5)
+		lineBias := lineNumberAt(content, baseOffset) - 1
+		for i := range relLines {
+			relLines[i] += lineBias
+		}
+		if len(relLines) > 0 {
+			return fmt.Sprintf(" at lines %s; include more surrounding context lines", formatLineNumbers(relLines, count))
+		}
+	}
+	return matchFailureHint(slice, old, tier, count, false)
+}
+
+func applyPatchHunk(content string, h PatchHunk, cursorLine int) (updated string, nextCursor int, errMsg string) {
+	spans := splitLineSpans(content)
+	commit := func(start, end int, tier string) (string, int, string) {
+		next := applyMatchAt(content, start, end, h.Old, h.New, tier)
+		delta := len(next) - len(content)
+		afterEnd := end + delta
+		return next, max(0, lineNumberAt(next, afterEnd)-1), ""
+	}
+
+	if len(h.Context) > 0 {
+		res := resolveAnchorChain(content, spans, h.Context, cursorLine, len(spans))
+		if len(res.lines) == 0 && cursorLine > 0 {
+			res = resolveAnchorChain(content, spans, h.Context, 0, len(spans))
+		}
+		if len(res.lines) == 0 {
+			if ws, we, wtier, wc := findUniqueMatch(content, h.Old); wc == 1 {
+				return commit(ws, we, wtier)
+			}
+			return "", 0, fmt.Sprintf("context anchor %q not found%s", res.missing, matchFailureHint(content, res.missing, "", 0, false))
+		}
+		if len(res.lines) == 1 {
+			anchorLine := res.lines[0]
+			anchorLabel := h.Context[len(h.Context)-1]
+			hit := matchWithinAnchor(content, spans, anchorLine, h.Old)
+			if hit.count == 1 {
+				return commit(hit.start, hit.end, hit.tier)
+			}
+			if hit.count == 0 {
+				if ws, we, wtier, wc := findUniqueMatch(content, h.Old); wc == 1 {
+					return commit(ws, we, wtier)
+				}
+			}
+			return "", 0, fmt.Sprintf("old text after anchor %q (line %d) matched %d times (must match exactly once)%s",
+				anchorLabel, anchorLine+1, hit.count, shiftedFailureHint(content, hit.base, content[hit.base:], h.Old, hit.tier, hit.count))
+		}
+		// Multiple anchor lines matched; succeed only if exactly one anchored scope uniquely matches old.
+		var uniqueHits []sliceHit
+		for _, aLine := range res.lines {
+			scopeEnd := scopeEndLine(content, spans, aLine)
+			bStart, bEnd := lineRangeBytes(content, spans, aLine, scopeEnd)
+			if bStart >= bEnd {
+				continue
+			}
+			s, e, tier, count := findUniqueMatch(content[bStart:bEnd], h.Old)
+			if count == 1 {
+				uniqueHits = append(uniqueHits, sliceHit{start: bStart + s, end: bStart + e, tier: tier, count: 1})
+			} else if count > 1 {
+				uniqueHits = append(uniqueHits, sliceHit{count: count}, sliceHit{count: count})
+			}
+		}
+		if len(uniqueHits) == 1 && uniqueHits[0].count == 1 {
+			return commit(uniqueHits[0].start, uniqueHits[0].end, uniqueHits[0].tier)
+		}
+		oneBased := make([]int, 0, min(len(res.lines), 5))
+		for i := 0; i < len(res.lines) && i < 5; i++ {
+			oneBased = append(oneBased, res.lines[i]+1)
+		}
+		return "", 0, fmt.Sprintf("context anchor %q matched %d times at lines %s; stack an outer @@ header to disambiguate",
+			res.ambiguous, len(res.lines), formatLineNumbers(oneBased, len(res.lines)))
+	}
+
+	start, end, tier, count := findUniqueMatch(content, h.Old)
+	if count == 1 {
+		return commit(start, end, tier)
+	}
+	if count > 1 && h.EOF {
+		oldLines := strings.Count(strings.TrimSuffix(strings.ReplaceAll(h.Old, "\r\n", "\n"), "\n"), "\n") + 1
+		effectiveLines := len(spans)
+		if effectiveLines > 0 && spans[effectiveLines-1].start == spans[effectiveLines-1].end {
+			effectiveLines--
+		}
+		tailStart := max(0, effectiveLines-oldLines)
+		bStart, bEnd := lineRangeBytes(content, spans, tailStart, len(spans))
+		if ts, te, ttier, tc := findUniqueMatch(content[bStart:bEnd], h.Old); tc == 1 {
+			return commit(bStart+ts, bStart+te, ttier)
+		}
+	}
+	if count > 1 && h.StartLine > 0 {
+		const maxLineDrift = 5
+		lines := findMatchLines(content, h.Old, tier, count)
+		nearLine := 0
+		nearCount := 0
+		for _, ln := range lines {
+			diff := ln - h.StartLine
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff <= maxLineDrift {
+				nearLine = ln
+				nearCount++
+			}
+		}
+		if nearCount == 1 {
+			oldLines := strings.Count(strings.TrimSuffix(strings.ReplaceAll(h.Old, "\r\n", "\n"), "\n"), "\n") + 1
+			from := max(0, nearLine-1)
+			to := min(len(spans), from+oldLines)
+			bStart, bEnd := lineRangeBytes(content, spans, from, to)
+			if ns, ne, ntier, nc := findUniqueMatch(content[bStart:bEnd], h.Old); nc == 1 {
+				return commit(bStart+ns, bStart+ne, ntier)
+			}
+		}
+	}
+	return "", 0, fmt.Sprintf("old text matched %d times (must match exactly once)%s", count, matchFailureHint(content, h.Old, tier, count, false))
 }

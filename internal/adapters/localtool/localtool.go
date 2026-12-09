@@ -188,12 +188,23 @@ func appendSubdirGuidance(text string, tracker *workspace.SubdirTracker, paths .
 	return text + "\n\n" + strings.Join(notes, "\n\n")
 }
 
-// Core returns the built-in local workspace tools.
-func Core(w *workspace.Workspace, cmdOpts workspace.CommandOptions, terms *workspace.TerminalManager) []agent.Tool {
-	return coreWithTracker(w, cmdOpts, terms, nil, false)
+func appendPostEditDiagnostics(ctx context.Context, mgr *lsp.Manager, text string, paths ...string) string {
+	if mgr == nil || len(paths) == 0 {
+		return text
+	}
+	diag := mgr.PostEditDiagnostics(ctx, paths)
+	if diag == "" {
+		return text
+	}
+	return text + "\n\n" + diag
 }
 
-func coreWithTracker(w *workspace.Workspace, cmdOpts workspace.CommandOptions, terms *workspace.TerminalManager, tracker *workspace.SubdirTracker, requireRead bool) []agent.Tool {
+// Core returns the built-in local workspace tools.
+func Core(w *workspace.Workspace, cmdOpts workspace.CommandOptions, terms *workspace.TerminalManager) []agent.Tool {
+	return coreWithTracker(w, cmdOpts, terms, nil, false, nil)
+}
+
+func coreWithTracker(w *workspace.Workspace, cmdOpts workspace.CommandOptions, terms *workspace.TerminalManager, tracker *workspace.SubdirTracker, requireRead bool, diagMgr *lsp.Manager) []agent.Tool {
 	readTool := tool{
 		spec: agent.Spec{
 			Name:        "read_file",
@@ -283,7 +294,8 @@ func coreWithTracker(w *workspace.Workspace, cmdOpts workspace.CommandOptions, t
 				if err != nil {
 					return out, err
 				}
-				return appendSubdirGuidance(out, tracker, a.Path), nil
+				out = appendSubdirGuidance(out, tracker, a.Path)
+				return appendPostEditDiagnostics(ctx, diagMgr, out, a.Path), nil
 			}),
 		defineChecked("apply_patch", agent.Writes, "Apply coordinated edits, creations, overwrites, deletions, or renames across up to 32 workspace files in one call. Provide either structured `files` array OR Codex-style unified `patch` text (*** Begin Patch ... *** End Patch).", `{"patch":{"type":"string","description":"Optional Codex-style unified patch text (*** Begin Patch ... *** End Patch)"},"files":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"path":{"type":"string"},"renameTo":{"type":"string"},"create":{"type":"boolean"},"overwrite":{"type":"boolean"},"delete":{"type":"boolean"},"content":{"type":"string"},"hunks":{"type":"array","items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"],"additionalProperties":false}}},"required":["path"],"additionalProperties":false}}}`, `[]`, patchArgsHint, patchFieldAliases, patchArgs.validate,
 			func(ctx context.Context, a patchArgs) (string, error) {
@@ -299,11 +311,20 @@ func coreWithTracker(w *workspace.Workspace, cmdOpts workspace.CommandOptions, t
 				if err != nil {
 					return out, err
 				}
-				var touched []string
+				var touched, written []string
 				for _, f := range files {
 					touched = append(touched, f.Path, f.RenameTo)
+					if f.Delete {
+						continue
+					}
+					if strings.TrimSpace(f.RenameTo) != "" {
+						written = append(written, f.RenameTo)
+					} else {
+						written = append(written, f.Path)
+					}
 				}
-				return appendSubdirGuidance(out, tracker, touched...), nil
+				out = appendSubdirGuidance(out, tracker, touched...)
+				return appendPostEditDiagnostics(ctx, diagMgr, out, written...), nil
 			}),
 		shellTool{dir: w.Dir(), opts: cmdOpts},
 		define("git_diff", agent.ReadOnly, "Show changes and untracked file names in the selected workspace.", `{}`, `[]`,
@@ -463,34 +484,62 @@ var lowFreqBuiltinTools = map[string]bool{
 	"memory":         true,
 }
 
+type lspToolArgs struct {
+	Action             string `json:"action"`
+	Path               string `json:"path"`
+	Line               int    `json:"line"`
+	Col                int    `json:"col"`
+	Query              string `json:"query"`
+	IncludeDeclaration *bool  `json:"includeDeclaration"`
+}
+
+func (a lspToolArgs) validate() error {
+	switch a.Action {
+	case "diagnostics", "documentSymbol":
+		if strings.TrimSpace(a.Path) == "" {
+			return fmt.Errorf("%s requires a workspace-relative path", a.Action)
+		}
+	case "definition", "references", "hover":
+		if strings.TrimSpace(a.Path) == "" {
+			return fmt.Errorf("%s requires a workspace-relative path", a.Action)
+		}
+		if a.Line < 1 || a.Col < 1 {
+			return fmt.Errorf("%s requires 1-based line and col >= 1", a.Action)
+		}
+	case "workspaceSymbol":
+		// query may be empty for servers supporting unfiltered workspace symbol listing;
+		// path is optional (file path or language/extension hint such as "go" or ".ts").
+	default:
+		return fmt.Errorf("unsupported lsp action %q (want diagnostics, definition, references, hover, documentSymbol, or workspaceSymbol)", a.Action)
+	}
+	return nil
+}
+
 func newLSPTool(mgr *lsp.Manager) agent.Tool {
-	return define("lsp", agent.ReadOnly,
-		"Query a local language server (gopls, typescript-language-server, pyright-langserver, rust-analyzer, or lsp.servers overrides) for file diagnostics, go-to-definition, or symbol references. Line and col are 1-based.",
-		`{"action":{"type":"string","enum":["diagnostics","definition","references"]},"path":{"type":"string","description":"Workspace-relative file path"},"line":{"type":"integer","minimum":1,"description":"1-based line (for definition/references)"},"col":{"type":"integer","minimum":1,"description":"1-based column (for definition/references)"},"includeDeclaration":{"type":"boolean","description":"Include declaration in references (default true)"}}`,
-		`["action","path"]`,
-		func(ctx context.Context, a struct {
-			Action             string `json:"action"`
-			Path               string `json:"path"`
-			Line               int    `json:"line"`
-			Col                int    `json:"col"`
-			IncludeDeclaration *bool  `json:"includeDeclaration"`
-		}) (string, error) {
+	return defineChecked("lsp", agent.ReadOnly,
+		"Query a local language server (gopls, typescript-language-server, pyright-langserver, rust-analyzer, or lsp.servers overrides) for file diagnostics, go-to-definition, symbol references, type/doc hover, file symbol outline (documentSymbol), or cross-workspace symbol search (workspaceSymbol). Line and col are 1-based.",
+		`{"action":{"type":"string","enum":["diagnostics","definition","references","hover","documentSymbol","workspaceSymbol"]},"path":{"type":"string","description":"Workspace-relative file path (required except for workspaceSymbol, where it is an optional file path or language/extension hint such as \"go\" or \".ts\")"},"line":{"type":"integer","minimum":1,"description":"1-based line (for definition/references/hover)"},"col":{"type":"integer","minimum":1,"description":"1-based column (for definition/references/hover)"},"query":{"type":"string","description":"Symbol name query substring (for workspaceSymbol)"},"includeDeclaration":{"type":"boolean","description":"Include declaration in references (default true)"}}`,
+		`["action"]`,
+		"",
+		nil,
+		lspToolArgs.validate,
+		func(ctx context.Context, a lspToolArgs) (string, error) {
 			switch a.Action {
 			case "diagnostics":
 				return mgr.Diagnostics(ctx, a.Path)
 			case "definition":
-				if a.Line < 1 || a.Col < 1 {
-					return "", errors.New("definition requires 1-based line and col >= 1")
-				}
 				return mgr.Definition(ctx, a.Path, a.Line, a.Col)
 			case "references":
-				if a.Line < 1 || a.Col < 1 {
-					return "", errors.New("references requires 1-based line and col >= 1")
-				}
 				inc := a.IncludeDeclaration == nil || *a.IncludeDeclaration
 				return mgr.References(ctx, a.Path, a.Line, a.Col, inc)
+			case "hover":
+				return mgr.Hover(ctx, a.Path, a.Line, a.Col)
+			case "documentSymbol":
+				return mgr.DocumentSymbol(ctx, a.Path)
+			case "workspaceSymbol":
+				return mgr.WorkspaceSymbol(ctx, a.Query, a.Path)
 			default:
-				return "", fmt.Errorf("unsupported lsp action %q (want diagnostics, definition, or references)", a.Action)
+				return "", fmt.Errorf("unsupported lsp action %q", a.Action)
 			}
 		})
 }
@@ -758,8 +807,28 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 	}
 	terms := workspace.NewTerminalManager(dir, cmdOpts)
 	closeResources = append(closeResources, terms.CloseAll)
+	// Lightweight lazy-started LSP manager (diagnostics / definition / references / hover / symbols).
+	var lspMgr, autoDiagMgr *lsp.Manager
+	lspEnabled := opts.LSP == nil || opts.LSP.Enabled == nil || *opts.LSP.Enabled
+	if lspEnabled {
+		var overrides map[string]lsp.ServerConfig
+		if opts.LSP != nil && len(opts.LSP.Servers) > 0 {
+			overrides = make(map[string]lsp.ServerConfig, len(opts.LSP.Servers))
+			for k, v := range opts.LSP.Servers {
+				overrides[k] = lsp.ServerConfig{Command: v.Command, Args: append([]string(nil), v.Args...)}
+			}
+		}
+		lspMgr = lsp.NewManager(dir, workspace.Environment(), overrides)
+		closeResources = append(closeResources, func() { _ = lspMgr.Close() })
+		if opts.LSP == nil || opts.LSP.AutoDiagnostics == nil || *opts.LSP.AutoDiagnostics {
+			autoDiagMgr = lspMgr
+		}
+	}
 	tracker := workspace.NewSubdirTracker(dir, f.HomeDir)
-	all := coreWithTracker(ws, cmdOpts, terms, tracker, opts.RequireReadBefore)
+	all := coreWithTracker(ws, cmdOpts, terms, tracker, opts.RequireReadBefore, autoDiagMgr)
+	if lspMgr != nil {
+		all = append(all, newLSPTool(lspMgr))
+	}
 
 	// Web tools (web_fetch out-of-the-box with SSRF protection; web_search hidden unless configured).
 	if ft := web.NewFetchTool(opts.WebFetch); ft != nil {
@@ -794,21 +863,6 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 	}
 	if skillsDir != "" || dir != "" {
 		all = append(all, skill.NewManageTool(dir, skillsDir, opts.TrustProject))
-	}
-
-	// Lightweight lazy-started LSP tool (diagnostics / definition / references).
-	lspEnabled := opts.LSP == nil || opts.LSP.Enabled == nil || *opts.LSP.Enabled
-	if lspEnabled {
-		var overrides map[string]lsp.ServerConfig
-		if opts.LSP != nil && len(opts.LSP.Servers) > 0 {
-			overrides = make(map[string]lsp.ServerConfig, len(opts.LSP.Servers))
-			for k, v := range opts.LSP.Servers {
-				overrides[k] = lsp.ServerConfig{Command: v.Command, Args: append([]string(nil), v.Args...)}
-			}
-		}
-		lspMgr := lsp.NewManager(dir, workspace.Environment(), overrides)
-		closeResources = append(closeResources, func() { _ = lspMgr.Close() })
-		all = append(all, newLSPTool(lspMgr))
 	}
 
 	// Project MCP servers load ONLY when workspace is explicitly trusted!

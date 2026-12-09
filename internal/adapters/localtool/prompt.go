@@ -49,7 +49,7 @@ func renderToolInstructions(opts toolPromptOptions, specs []agent.Spec) string {
 		nav = append(nav, `search (use outputMode="files_with_matches" for broad scans) for text lookup`)
 	}
 	if available["lsp"] {
-		nav = append(nav, "lsp for symbol diagnostics/definition/references")
+		nav = append(nav, "lsp for diagnostics/definition/references/hover/documentSymbol/workspaceSymbol")
 	}
 	if available["list_files"] {
 		nav = append(nav, "list_files for directory layout")

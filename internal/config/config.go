@@ -144,8 +144,9 @@ type LSPServerConfig struct {
 }
 
 type LSPConfig struct {
-	Enabled *bool                      `json:"enabled,omitempty"`
-	Servers map[string]LSPServerConfig `json:"servers,omitempty"`
+	Enabled         *bool                      `json:"enabled,omitempty"`
+	AutoDiagnostics *bool                      `json:"autoDiagnostics,omitempty"`
+	Servers         map[string]LSPServerConfig `json:"servers,omitempty"`
 }
 
 type Price struct {
@@ -251,7 +252,8 @@ func Defaults() Config {
 			MaxIndexBytes: intPtr(DefaultMemMaxByte),
 		},
 		LSP: &LSPConfig{
-			Enabled: boolPtr(true),
+			Enabled:         boolPtr(true),
+			AutoDiagnostics: boolPtr(true),
 		},
 		UI: &UIConfig{
 			Transparent: boolPtr(false),
@@ -777,6 +779,11 @@ func mergeToolConfig(dst *Config, src Config, layer string, sources map[string]s
 			v := *src.LSP.Enabled
 			dst.LSP.Enabled = &v
 			sources["lsp.enabled"] = layer
+		}
+		if src.LSP.AutoDiagnostics != nil {
+			v := *src.LSP.AutoDiagnostics
+			dst.LSP.AutoDiagnostics = &v
+			sources["lsp.autoDiagnostics"] = layer
 		}
 		if len(src.LSP.Servers) > 0 {
 			if dst.LSP.Servers == nil {

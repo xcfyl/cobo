@@ -121,10 +121,12 @@ type Manager struct {
 	baseCtx    context.Context
 	cancelBase context.CancelFunc
 
-	mu       sync.Mutex
-	closed   bool
-	servers  map[string]*client
-	starting map[string]chan struct{}
+	mu          sync.Mutex
+	closed      bool
+	servers     map[string]*client
+	starting    map[string]chan struct{}
+	unavailable map[string]bool
+	warmWG      sync.WaitGroup
 }
 
 // NewManager creates an LSP manager bound to workspace.
@@ -158,8 +160,9 @@ func NewManager(workspace string, env []string, overrides map[string]ServerConfi
 		overrides:  ovrCopy,
 		baseCtx:    ctx,
 		cancelBase: cancel,
-		servers:    make(map[string]*client),
-		starting:   make(map[string]chan struct{}),
+		servers:     make(map[string]*client),
+		starting:    make(map[string]chan struct{}),
+		unavailable: make(map[string]bool),
 	}
 }
 
@@ -181,6 +184,7 @@ func (m *Manager) Close() error {
 		for _, ch := range waitChs {
 			<-ch
 		}
+		m.warmWG.Wait()
 		return nil
 	}
 	m.closed = true
@@ -204,6 +208,7 @@ func (m *Manager) Close() error {
 	for _, ch := range waitChs {
 		<-ch
 	}
+	m.warmWG.Wait()
 	return errors.Join(errs...)
 }
 
@@ -436,6 +441,7 @@ func (m *Manager) getOrStartClient(ctx context.Context, rootReal string, srv res
 			close(startCh)
 			return nil, false, errManagerClosed
 		}
+		c.srv = srv
 		m.servers[srv.instanceKey] = c
 		close(startCh)
 		m.mu.Unlock()
@@ -484,6 +490,9 @@ func (m *Manager) startAndInitialize(ctx context.Context, rootReal string, cfg S
 		"capabilities": map[string]any{
 			"workspace": map[string]any{
 				"workspaceFolders": true,
+				"symbol": map[string]any{
+					"dynamicRegistration": false,
+				},
 			},
 			"textDocument": map[string]any{
 				"synchronization": map[string]any{
@@ -502,6 +511,14 @@ func (m *Manager) startAndInitialize(ctx context.Context, rootReal string, cfg S
 				},
 				"references": map[string]any{
 					"dynamicRegistration": false,
+				},
+				"hover": map[string]any{
+					"dynamicRegistration": false,
+					"contentFormat":       []string{"markdown", "plaintext"},
+				},
+				"documentSymbol": map[string]any{
+					"dynamicRegistration":               false,
+					"hierarchicalDocumentSymbolSupport": true,
 				},
 			},
 		},
@@ -586,31 +603,42 @@ func makeInstanceKey(group string, cfg ServerConfig) string {
 	return b.String()
 }
 
-func (m *Manager) resolveFilePath(relPath string) (rootReal, targetReal, displayRel string, err error) {
+func (m *Manager) resolveWorkspaceRoot() (string, error) {
 	if strings.TrimSpace(m.workspace) == "" {
-		return "", "", "", errors.New("workspace path is empty")
+		return "", errors.New("workspace path is empty")
 	}
+	rootAbs, err := filepath.Abs(m.workspace)
+	if err != nil {
+		return "", fmt.Errorf("resolve workspace path: %w", err)
+	}
+	rootReal, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		return "", fmt.Errorf("resolve workspace symlinks: %w", err)
+	}
+	rootInfo, err := os.Stat(rootReal)
+	if err != nil {
+		return "", fmt.Errorf("stat workspace: %w", err)
+	}
+	if !rootInfo.IsDir() {
+		return "", fmt.Errorf("workspace %q is not a directory", m.workspace)
+	}
+	return rootReal, nil
+}
+
+func (m *Manager) resolveFilePath(relPath string) (rootReal, targetReal, displayRel string, err error) {
 	if strings.TrimSpace(relPath) == "" {
 		return "", "", "", errors.New("file path is empty")
 	}
 	if strings.ContainsRune(relPath, 0) {
 		return "", "", "", errors.New("file path contains NUL byte")
 	}
-
 	rootAbs, err := filepath.Abs(m.workspace)
 	if err != nil {
 		return "", "", "", fmt.Errorf("resolve workspace path: %w", err)
 	}
-	rootReal, err = filepath.EvalSymlinks(rootAbs)
+	rootReal, err = m.resolveWorkspaceRoot()
 	if err != nil {
-		return "", "", "", fmt.Errorf("resolve workspace symlinks: %w", err)
-	}
-	rootInfo, err := os.Stat(rootReal)
-	if err != nil {
-		return "", "", "", fmt.Errorf("stat workspace: %w", err)
-	}
-	if !rootInfo.IsDir() {
-		return "", "", "", fmt.Errorf("workspace %q is not a directory", m.workspace)
+		return "", "", "", err
 	}
 
 	var candidateAbs string
@@ -875,6 +903,7 @@ type diagState struct {
 }
 
 type client struct {
+	srv    resolvedServer
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
 	stdout *bufio.Reader
@@ -1083,6 +1112,11 @@ func (c *client) diagSeq(normURI string) uint64 {
 }
 
 func (c *client) waitDiagnostics(ctx context.Context, normURI string, version int, syncedAtSeq uint64, maxWait time.Duration) ([]lspDiagnostic, error) {
+	diags, _, err := c.waitDiagnosticsFresh(ctx, normURI, version, syncedAtSeq, maxWait)
+	return diags, err
+}
+
+func (c *client) waitDiagnosticsFresh(ctx context.Context, normURI string, version int, syncedAtSeq uint64, maxWait time.Duration) ([]lspDiagnostic, bool, error) {
 	var timer *time.Timer
 	defer func() {
 		if timer != nil {
@@ -1097,7 +1131,7 @@ func (c *client) waitDiagnostics(ctx context.Context, normURI string, version in
 		c.diagMu.Unlock()
 
 		if isDiagFresh(st, version, syncedAtSeq) {
-			return slices.Clone(st.diagnostics), nil
+			return slices.Clone(st.diagnostics), true, nil
 		}
 
 		if timer == nil {
@@ -1110,11 +1144,11 @@ func (c *client) waitDiagnostics(ctx context.Context, normURI string, version in
 			c.diagMu.Lock()
 			latest := slices.Clone(c.diags[normURI].diagnostics)
 			c.diagMu.Unlock()
-			return latest, nil
+			return latest, false, nil
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		case <-c.done:
-			return nil, c.deadError()
+			return nil, false, c.deadError()
 		}
 	}
 }
