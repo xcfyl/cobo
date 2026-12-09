@@ -134,11 +134,12 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 	}
 	if !prep.resumed {
 		if err := s.runs.SaveTools(j.ID, ToolSnapshot{
-			Digests:    env.Tools.Digests(),
-			MCPServers: prep.build.MCPServers,
-			Policy:     prep.policy,
-			Mode:       prep.build.Mode,
-			StartSeq:   startSeq,
+			Digests:                   env.Tools.Digests(),
+			MCPServers:                prep.build.MCPServers,
+			Policy:                    prep.policy,
+			Mode:                      prep.build.Mode,
+			StartSeq:                  startSeq,
+			RestrictProjectExtensions: prep.build.RestrictProjectExtensions,
 		}); err != nil {
 			return agent.Outcome{}, env.Hooks, err
 		}

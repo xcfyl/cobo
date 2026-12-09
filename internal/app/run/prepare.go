@@ -8,6 +8,7 @@ import (
 
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app/model"
+	"cobo.local/agent/internal/config"
 )
 
 type runPreparation struct {
@@ -94,9 +95,20 @@ func (s *Service) prepareRun(j Job) (runPreparation, error) {
 		spillDir = filepath.Join(wsCfg.HomeDir, "tmp", "outputs", j.ID)
 	}
 	var writablePaths, extraReadDirs []string
+	restrictProjectExtensions := resumed && j.Tools.RestrictProjectExtensions
 	if eff.Sandbox != nil {
 		writablePaths = eff.Sandbox.WritablePaths
 		extraReadDirs = eff.Sandbox.ExtraReadDirs
+		restrictProjectExtensions = restrictProjectExtensions || eff.Sandbox.RestrictProjectExtensions
+	}
+	// Keep inherited restrictions for subagents and forked skills after a resume.
+	if restrictProjectExtensions && (eff.Sandbox == nil || !eff.Sandbox.RestrictProjectExtensions) {
+		var sandbox config.SandboxConfig
+		if eff.Sandbox != nil {
+			sandbox = *eff.Sandbox
+		}
+		sandbox.RestrictProjectExtensions = true
+		wsCfg.Resolved.Effective.Sandbox = &sandbox
 	}
 	memEnabled := eff.Memory == nil || eff.Memory.Enabled == nil || *eff.Memory.Enabled
 	memMaxBytes := 8192
@@ -112,27 +124,28 @@ func (s *Service) prepareRun(j Job) (runPreparation, error) {
 
 	deferBuiltins := eff.DeferBuiltinTools == nil || *eff.DeferBuiltinTools
 	buildOpts := BuildOptions{
-		RunID:               j.ID,
-		MCPServers:          mcpServers,
-		Disabled:            policy.Disabled,
-		Mode:                mode,
-		AllowNetwork:        policy.AllowNetwork,
-		Protocol:            profile.Protocol,
-		ModelName:           profile.Model,
-		Profiles:            profileLabels,
-		TrustProject:        wsCfg.Trusted,
-		HasProjectConfig:    wsCfg.HasProjectConfig,
-		IgnoredUntrusted:    wsCfg.Resolved.IgnoredUntrusted,
-		WritablePaths:       writablePaths,
-		ExtraReadDirs:       extraReadDirs,
-		SpillDir:            spillDir,
-		MemoryEnabled:       memEnabled,
-		MemoryMaxIndexBytes: memMaxBytes,
-		IncludeUserSkills:   wsCfg.HomeDir != "",
-		RequireReadBefore:   true,
-		PreReadPaths:        collectReadPaths(state),
-		DeferBuiltinTools:   deferBuiltins,
-		LSP:                 eff.LSP,
+		RunID:                     j.ID,
+		MCPServers:                mcpServers,
+		Disabled:                  policy.Disabled,
+		Mode:                      mode,
+		AllowNetwork:              policy.AllowNetwork,
+		Protocol:                  profile.Protocol,
+		ModelName:                 profile.Model,
+		Profiles:                  profileLabels,
+		TrustProject:              wsCfg.Trusted,
+		HasProjectConfig:          wsCfg.HasProjectConfig,
+		IgnoredUntrusted:          wsCfg.Resolved.IgnoredUntrusted,
+		WritablePaths:             writablePaths,
+		ExtraReadDirs:             extraReadDirs,
+		RestrictProjectExtensions: restrictProjectExtensions,
+		SpillDir:                  spillDir,
+		MemoryEnabled:             memEnabled,
+		MemoryMaxIndexBytes:       memMaxBytes,
+		IncludeUserSkills:         wsCfg.HomeDir != "",
+		RequireReadBefore:         true,
+		PreReadPaths:              collectReadPaths(state),
+		DeferBuiltinTools:         deferBuiltins,
+		LSP:                       eff.LSP,
 	}
 	if eff.Web != nil {
 		buildOpts.WebSearch = eff.Web.Search

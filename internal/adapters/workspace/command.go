@@ -318,6 +318,18 @@ func NewCommand(ctx context.Context, dir, program string, args ...string) *exec.
 	return cmd
 }
 
+// NewCommandWithOptions prepares a non-interactive process inside the workspace
+// sandbox. Call cleanup after the process exits or if it fails to start.
+func NewCommandWithOptions(ctx context.Context, root, dir, program string, args []string, opts CommandOptions) (*exec.Cmd, func(), error) {
+	prepared, err := prepareToolCommand(root, dir, program, args, opts, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	cmd := NewCommand(ctx, dir, prepared.program, prepared.args...)
+	cmd.Env = prepared.env
+	return cmd, prepared.cleanup, nil
+}
+
 func RunCommand(ctx context.Context, dir, program string, args ...string) (string, error) {
 	cmd := NewCommand(ctx, dir, program, args...)
 	var output bounded
@@ -547,14 +559,12 @@ func streamCommandExec(ctx context.Context, sandboxRoot, workDir, program string
 	defer cancel()
 
 	sandboxMode := opts.Sandbox
-	prepared, err := prepareToolCommand(sandboxRoot, workDir, program, args, opts, false)
+	cmd, cleanup, err := NewCommandWithOptions(execCtx, sandboxRoot, workDir, program, args, opts)
 	if err != nil {
 		info := &agent.Execution{Outcome: "start_failed", Sandbox: sandboxMode, Error: err.Error()}
 		return "", info, err
 	}
-	defer prepared.cleanup()
-	cmd := NewCommand(execCtx, workDir, prepared.program, prepared.args...)
-	cmd.Env = prepared.env
+	defer cleanup()
 
 	capture := newCommandCapture(opts.SpillDir, opts.CallID)
 	defer capture.closeSpill()

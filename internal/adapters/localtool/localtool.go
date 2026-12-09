@@ -824,7 +824,7 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 				overrides[k] = lsp.ServerConfig{Command: v.Command, Args: append([]string(nil), v.Args...)}
 			}
 		}
-		lspMgr = lsp.NewManager(dir, workspace.Environment(), overrides)
+		lspMgr = lsp.NewSandboxedManager(dir, overrides, cmdOpts)
 		closeResources = append(closeResources, func() { _ = lspMgr.Close() })
 		if opts.LSP == nil || opts.LSP.AutoDiagnostics == nil || *opts.LSP.AutoDiagnostics {
 			autoDiagMgr = lspMgr
@@ -906,7 +906,11 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 	}
 
 	// Project extensions load ONLY when workspace is explicitly trusted!
-	extBundle, err := extension.LoadWithOptions(dir, f.HomeDir, workspace.Environment(), opts.TrustProject)
+	var extensionSandbox workspace.CommandOptions
+	if opts.RestrictProjectExtensions {
+		extensionSandbox = cmdOpts
+	}
+	extBundle, err := extension.LoadWithSandbox(dir, f.HomeDir, workspace.Environment(), opts.TrustProject, extensionSandbox)
 	if err != nil {
 		return app.Environment{}, err
 	}

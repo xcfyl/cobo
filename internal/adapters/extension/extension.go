@@ -8,14 +8,13 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
+	"cobo.local/agent/internal/adapters/workspace"
 	"cobo.local/agent/internal/agent"
 )
 
@@ -114,9 +113,10 @@ type boundHook struct {
 	extDir  string
 	spec    HookSpec
 	matcher *regexp.Regexp
+	sandbox workspace.CommandOptions
 }
 
-func makeBoundHook(extName, extDir string, spec HookSpec) boundHook {
+func makeBoundHook(extName, extDir string, spec HookSpec, sandbox workspace.CommandOptions) boundHook {
 	var re *regexp.Regexp
 	if m := strings.TrimSpace(spec.Matcher); m != "" {
 		compiled, err := regexp.Compile(m)
@@ -126,7 +126,7 @@ func makeBoundHook(extName, extDir string, spec HookSpec) boundHook {
 			re = compiled
 		}
 	}
-	return boundHook{extName: extName, extDir: extDir, spec: spec, matcher: re}
+	return boundHook{extName: extName, extDir: extDir, spec: spec, matcher: re, sandbox: sandbox}
 }
 
 func (b boundHook) matches(tool string) bool {
@@ -281,13 +281,19 @@ func Load(workspace, homeDir string, env []string) (*Bundle, error) {
 
 // LoadWithOptions loads global extensions and, only when trustProject is true,
 // project extensions from <workspace>/.cobo/extensions.
-func LoadWithOptions(workspace, homeDir string, env []string, trustProject bool) (*Bundle, error) {
+func LoadWithOptions(workDir, homeDir string, env []string, trustProject bool) (*Bundle, error) {
+	return LoadWithSandbox(workDir, homeDir, env, trustProject, workspace.CommandOptions{})
+}
+
+// LoadWithSandbox runs project extensions under the workspace's policy. Global
+// extensions are installed by the user and may reference their files in Cobo home.
+func LoadWithSandbox(workDir, homeDir string, env []string, trustProject bool, sandbox workspace.CommandOptions) (*Bundle, error) {
 	var globalRoot, projectRoot string
 	if strings.TrimSpace(homeDir) != "" {
 		globalRoot = filepath.Join(homeDir, "extensions")
 	}
-	if trustProject && strings.TrimSpace(workspace) != "" {
-		projectRoot = filepath.Join(workspace, ".cobo", "extensions")
+	if trustProject && strings.TrimSpace(workDir) != "" {
+		projectRoot = filepath.Join(workDir, ".cobo", "extensions")
 	}
 	globalExts, err := scanDir(globalRoot, "global")
 	if err != nil {
@@ -312,13 +318,17 @@ func LoadWithOptions(workspace, homeDir string, env []string, trustProject bool)
 	bundle := &Bundle{
 		Info: make([]Info, 0, len(merged)),
 		Hooks: &Hooks{
-			workspace: workspace,
+			workspace: workDir,
 			env:       append([]string(nil), env...),
 		},
 	}
 
 	for _, ext := range merged {
 		m := ext.manifest
+		var opts workspace.CommandOptions
+		if ext.source == "project" {
+			opts = sandbox
+		}
 		info := Info{
 			Name:        m.Name,
 			Version:     m.Version,
@@ -368,33 +378,33 @@ func LoadWithOptions(workspace, homeDir string, env []string, trustProject bool)
 			qname := QualifiedToolName(m.Name, ts.Name)
 			info.Tools = append(info.Tools, qname)
 			if m.IsEnabled() {
-				bundle.Tools = append(bundle.Tools, buildTool(ext.dir, workspace, env, m.Name, qname, ts))
+				bundle.Tools = append(bundle.Tools, buildTool(ext.dir, workDir, env, m.Name, qname, ts, opts))
 			}
 		}
 		if m.IsEnabled() {
 			if m.Hooks.BeforeToolCall != nil && strings.TrimSpace(m.Hooks.BeforeToolCall.Command) != "" {
-				bundle.Hooks.beforeCall = append(bundle.Hooks.beforeCall, makeBoundHook(m.Name, ext.dir, *m.Hooks.BeforeToolCall))
+				bundle.Hooks.beforeCall = append(bundle.Hooks.beforeCall, makeBoundHook(m.Name, ext.dir, *m.Hooks.BeforeToolCall, opts))
 			}
 			if m.Hooks.AfterToolCall != nil && strings.TrimSpace(m.Hooks.AfterToolCall.Command) != "" {
-				bundle.Hooks.afterCall = append(bundle.Hooks.afterCall, makeBoundHook(m.Name, ext.dir, *m.Hooks.AfterToolCall))
+				bundle.Hooks.afterCall = append(bundle.Hooks.afterCall, makeBoundHook(m.Name, ext.dir, *m.Hooks.AfterToolCall, opts))
 			}
 			if m.Hooks.OnCompaction != nil && strings.TrimSpace(m.Hooks.OnCompaction.Command) != "" {
-				bundle.Hooks.compaction = append(bundle.Hooks.compaction, makeBoundHook(m.Name, ext.dir, *m.Hooks.OnCompaction))
+				bundle.Hooks.compaction = append(bundle.Hooks.compaction, makeBoundHook(m.Name, ext.dir, *m.Hooks.OnCompaction, opts))
 			}
 			if m.Hooks.OnRunFinish != nil && strings.TrimSpace(m.Hooks.OnRunFinish.Command) != "" {
-				bundle.Hooks.runFinish = append(bundle.Hooks.runFinish, makeBoundHook(m.Name, ext.dir, *m.Hooks.OnRunFinish))
+				bundle.Hooks.runFinish = append(bundle.Hooks.runFinish, makeBoundHook(m.Name, ext.dir, *m.Hooks.OnRunFinish, opts))
 			}
 			if m.Hooks.Stop != nil && strings.TrimSpace(m.Hooks.Stop.Command) != "" {
-				bundle.Hooks.stop = append(bundle.Hooks.stop, makeBoundHook(m.Name, ext.dir, *m.Hooks.Stop))
+				bundle.Hooks.stop = append(bundle.Hooks.stop, makeBoundHook(m.Name, ext.dir, *m.Hooks.Stop, opts))
 			}
 			if m.Hooks.UserPromptSubmit != nil && strings.TrimSpace(m.Hooks.UserPromptSubmit.Command) != "" {
-				bundle.Hooks.userPromptSubmit = append(bundle.Hooks.userPromptSubmit, makeBoundHook(m.Name, ext.dir, *m.Hooks.UserPromptSubmit))
+				bundle.Hooks.userPromptSubmit = append(bundle.Hooks.userPromptSubmit, makeBoundHook(m.Name, ext.dir, *m.Hooks.UserPromptSubmit, opts))
 			}
 			if m.Hooks.SessionStart != nil && strings.TrimSpace(m.Hooks.SessionStart.Command) != "" {
-				bundle.Hooks.sessionStart = append(bundle.Hooks.sessionStart, makeBoundHook(m.Name, ext.dir, *m.Hooks.SessionStart))
+				bundle.Hooks.sessionStart = append(bundle.Hooks.sessionStart, makeBoundHook(m.Name, ext.dir, *m.Hooks.SessionStart, opts))
 			}
 			if m.Hooks.ContextTransform != nil && strings.TrimSpace(m.Hooks.ContextTransform.Command) != "" {
-				bundle.Hooks.contextTransform = append(bundle.Hooks.contextTransform, makeBoundHook(m.Name, ext.dir, *m.Hooks.ContextTransform))
+				bundle.Hooks.contextTransform = append(bundle.Hooks.contextTransform, makeBoundHook(m.Name, ext.dir, *m.Hooks.ContextTransform, opts))
 			}
 		}
 		bundle.Info = append(bundle.Info, info)
@@ -433,48 +443,43 @@ func fileExists(path string) bool {
 	return err == nil && !info.IsDir()
 }
 
-func runSubprocess(ctx context.Context, workspace, extDir string, baseEnv []string, command string, args []string, stdin []byte, timeout time.Duration, extraEnv ...string) (string, string, error) {
+func runSubprocess(ctx context.Context, workDir, extDir string, baseEnv []string, sandbox workspace.CommandOptions, command string, args []string, stdin []byte, timeout time.Duration, extraEnv ...string) (string, string, error) {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	prog, argv := resolveCommand(extDir, command, args)
-	cmd := exec.Command(prog, argv...)
-	cmd.Dir = workspace
-	if cmd.Dir == "" {
-		cmd.Dir = extDir
+	dir := workDir
+	if dir == "" {
+		dir = extDir
 	}
-	env := append([]string(nil), baseEnv...)
-	if len(env) == 0 {
-		env = os.Environ()
+	cmd, cleanup, err := workspace.NewCommandWithOptions(runCtx, dir, dir, prog, argv, sandbox)
+	if err != nil {
+		return "", "", err
+	}
+	defer cleanup()
+	env := cmd.Env
+	if sandbox.Sandbox == "" {
+		env = append([]string(nil), baseEnv...)
+		if len(env) == 0 {
+			env = os.Environ()
+		}
 	}
 	env = append(env,
-		"COBO_WORKSPACE="+workspace,
+		"COBO_WORKSPACE="+workDir,
 		"COBO_EXTENSION_DIR="+extDir,
 	)
 	env = append(env, extraEnv...)
 	cmd.Env = env
 	cmd.Stdin = bytes.NewReader(stdin)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return "", "", err
+	err = cmd.Run()
+	if runCtx.Err() != nil {
+		err = runCtx.Err()
 	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-
-	select {
-	case err := <-done:
-		return stdout.String(), stderr.String(), err
-	case <-runCtx.Done():
-		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-		<-done
-		return stdout.String(), stderr.String(), runCtx.Err()
-	}
+	return stdout.String(), stderr.String(), err
 }
 
 type extTool struct {
@@ -487,7 +492,7 @@ func (t extTool) Run(ctx context.Context, inv agent.Invocation) (agent.Result, e
 	return t.run(ctx, inv)
 }
 
-func buildTool(extDir, workspace string, baseEnv []string, extName, qualifiedName string, ts ToolSpec) agent.Tool {
+func buildTool(extDir, workDir string, baseEnv []string, extName, qualifiedName string, ts ToolSpec, sandbox workspace.CommandOptions) agent.Tool {
 	schema := ts.Schema
 	if len(bytes.TrimSpace(schema)) == 0 {
 		schema = json.RawMessage(`{"type":"object","properties":{},"additionalProperties":true}`)
@@ -509,14 +514,14 @@ func buildTool(extDir, workspace string, baseEnv []string, extName, qualifiedNam
 				"extension": extName,
 				"tool":      ts.Name,
 				"callId":    inv.CallID,
-				"workspace": workspace,
+				"workspace": workDir,
 				"args":      json.RawMessage(inv.Args),
 			})
 			if err != nil {
 				return agent.Result{Status: agent.Failed}, err
 			}
 			out, errOut, runErr := runSubprocess(
-				ctx, workspace, extDir, baseEnv, ts.Command, ts.Args, payload, timeout,
+				ctx, workDir, extDir, baseEnv, sandbox, ts.Command, ts.Args, payload, timeout,
 				"COBO_EXTENSION_NAME="+extName,
 				"COBO_TOOL_NAME="+ts.Name,
 			)
@@ -586,7 +591,7 @@ func (h *Hooks) BeforeToolCall(ctx context.Context, ev BeforeToolCallEvent) (age
 			timeout = 10 * time.Second
 		}
 		failOpen := strings.EqualFold(strings.TrimSpace(hook.spec.FailMode), "open")
-		out, errOut, runErr := runSubprocess(ctx, h.workspace, hook.extDir, h.env, hook.spec.Command, hook.spec.Args, raw, timeout,
+		out, errOut, runErr := runSubprocess(ctx, h.workspace, hook.extDir, h.env, hook.sandbox, hook.spec.Command, hook.spec.Args, raw, timeout,
 			"COBO_EXTENSION_NAME="+hook.extName, "COBO_HOOK_EVENT=before_tool_call")
 		if runErr != nil {
 			slog.Warn("extension beforeToolCall hook failed", "extension", hook.extName, "stderr", strings.TrimSpace(errOut), "error", runErr)
@@ -678,7 +683,7 @@ func (h *Hooks) AfterToolCall(ctx context.Context, ev AfterToolCallEvent) string
 		if timeout <= 0 {
 			timeout = 10 * time.Second
 		}
-		out, errOut, runErr := runSubprocess(ctx, h.workspace, hook.extDir, h.env, hook.spec.Command, hook.spec.Args, raw, timeout,
+		out, errOut, runErr := runSubprocess(ctx, h.workspace, hook.extDir, h.env, hook.sandbox, hook.spec.Command, hook.spec.Args, raw, timeout,
 			"COBO_EXTENSION_NAME="+hook.extName, "COBO_HOOK_EVENT=after_tool_call")
 		if runErr != nil {
 			slog.Warn("extension lifecycle hook failed", "extension", hook.extName, "event", "after_tool_call", "stderr", strings.TrimSpace(errOut), "error", runErr)
@@ -716,7 +721,7 @@ func (h *Hooks) Stop(ctx context.Context, ev StopEvent) string {
 		if timeout <= 0 {
 			timeout = 10 * time.Second
 		}
-		out, errOut, runErr := runSubprocess(ctx, h.workspace, hook.extDir, h.env, hook.spec.Command, hook.spec.Args, raw, timeout,
+		out, errOut, runErr := runSubprocess(ctx, h.workspace, hook.extDir, h.env, hook.sandbox, hook.spec.Command, hook.spec.Args, raw, timeout,
 			"COBO_EXTENSION_NAME="+hook.extName, "COBO_HOOK_EVENT=stop")
 		if runErr != nil {
 			slog.Warn("extension stop hook failed", "extension", hook.extName, "stderr", strings.TrimSpace(errOut), "error", runErr)
@@ -787,7 +792,7 @@ func (h *Hooks) ContextTransform(ctx context.Context, ev ContextTransformEvent) 
 		if timeout <= 0 {
 			timeout = 10 * time.Second
 		}
-		out, errOut, runErr := runSubprocess(ctx, h.workspace, hook.extDir, h.env, hook.spec.Command, hook.spec.Args, raw, timeout,
+		out, errOut, runErr := runSubprocess(ctx, h.workspace, hook.extDir, h.env, hook.sandbox, hook.spec.Command, hook.spec.Args, raw, timeout,
 			"COBO_EXTENSION_NAME="+hook.extName, "COBO_HOOK_EVENT=context_transform")
 		if runErr != nil {
 			slog.Warn("extension contextTransform hook failed", "extension", hook.extName, "stderr", strings.TrimSpace(errOut), "error", runErr)
@@ -851,7 +856,7 @@ func (h *Hooks) fireNotification(ctx context.Context, hooks []boundHook, eventNa
 		if timeout <= 0 {
 			timeout = 10 * time.Second
 		}
-		_, errOut, runErr := runSubprocess(ctx, h.workspace, hook.extDir, h.env, hook.spec.Command, hook.spec.Args, raw, timeout,
+		_, errOut, runErr := runSubprocess(ctx, h.workspace, hook.extDir, h.env, hook.sandbox, hook.spec.Command, hook.spec.Args, raw, timeout,
 			"COBO_EXTENSION_NAME="+hook.extName, "COBO_HOOK_EVENT="+eventName)
 		if runErr != nil {
 			slog.Warn("extension lifecycle hook failed", "extension", hook.extName, "event", eventName, "stderr", strings.TrimSpace(errOut), "error", runErr)

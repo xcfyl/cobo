@@ -104,9 +104,10 @@ type PolicyConfig struct {
 }
 
 type SandboxConfig struct {
-	AllowNetwork  *bool    `json:"allowNetwork,omitempty"`
-	WritablePaths []string `json:"writablePaths,omitempty"`
-	ExtraReadDirs []string `json:"extraReadDirs,omitempty"`
+	AllowNetwork              *bool    `json:"allowNetwork,omitempty"`
+	WritablePaths             []string `json:"writablePaths,omitempty"`
+	ExtraReadDirs             []string `json:"extraReadDirs,omitempty"`
+	RestrictProjectExtensions bool     `json:"restrictProjectExtensions,omitempty"`
 }
 
 type WebSearchConfig struct {
@@ -712,6 +713,10 @@ func mergePermissions(dst *Config, src Config, layer string, sources map[string]
 		if len(src.Sandbox.ExtraReadDirs) > 0 {
 			dst.Sandbox.ExtraReadDirs = unionStrings(dst.Sandbox.ExtraReadDirs, src.Sandbox.ExtraReadDirs)
 			sources["sandbox.extraReadDirs"] = layer
+		}
+		if src.Sandbox.RestrictProjectExtensions {
+			dst.Sandbox.RestrictProjectExtensions = true
+			sources["sandbox.restrictProjectExtensions"] = layer
 		}
 	}
 }

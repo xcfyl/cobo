@@ -1,17 +1,14 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"cobo.local/agent/internal/agent"
@@ -20,10 +17,14 @@ import (
 
 const (
 	minTriggerInterval  = 10 * time.Second
-	maxPreflightBytes   = 32 << 10
-	preflightTimeout    = 30 * time.Second
 	maxTriggerNameBytes = 120
 )
+
+type TriggerPreflightOptions struct {
+	Mode          string
+	AllowNetwork  bool
+	WritablePaths []string
+}
 
 type cacheResetter interface {
 	ResetCaches()
@@ -366,9 +367,29 @@ func (s *Service) evaluateTrigger(ctx context.Context, tr Trigger, now time.Time
 		tr.NextRun = next.UTC().Format(time.RFC3339)
 	}
 	outText := ""
+	cfgRes, cfgErr := s.Config(tr.Workspace, "")
 	if cmdStr := strings.TrimSpace(tr.PreflightCmd); cmdStr != "" {
-		out, ok, errMsg := runPreflight(ctx, tr.Workspace, cmdStr)
-		outText = out
+		var ok bool
+		var errMsg string
+		if cfgErr != nil {
+			errMsg = "load trigger sandbox policy: " + cfgErr.Error()
+		} else {
+			opts := TriggerPreflightOptions{
+				Mode:         tr.Mode,
+				AllowNetwork: cfgRes.Effective.AllowNetwork(),
+			}
+			if opts.Mode == "" {
+				opts.Mode = "workspace-write"
+			}
+			if cfgRes.Effective.Sandbox != nil {
+				opts.WritablePaths = cfgRes.Effective.Sandbox.WritablePaths
+			}
+			var err error
+			outText, ok, err = s.tools.RunPreflight(ctx, tr.Workspace, cmdStr, opts)
+			if err != nil {
+				errMsg = err.Error()
+			}
+		}
 		if !ok {
 			if errMsg != "" {
 				tr.LastStatus = "error"
@@ -384,7 +405,7 @@ func (s *Service) evaluateTrigger(ctx context.Context, tr Trigger, now time.Time
 	}
 
 	// Enforce maxDailyCostUSD before creating a session or submitting an LLM run (0 tokens!).
-	if cfgRes, cErr := s.Config(tr.Workspace, tr.SessionID); cErr == nil {
+	if cfgErr == nil {
 		if cfgRes.Effective.MaxDailyCostUSD != nil && *cfgRes.Effective.MaxDailyCostUSD > 0 {
 			if spent, dErr := s.DailyCostUSD(); dErr == nil && spent >= *cfgRes.Effective.MaxDailyCostUSD {
 				tr.LastStatus = "budget_blocked"
@@ -440,65 +461,4 @@ func (s *Service) evaluateTrigger(ctx context.Context, tr Trigger, now time.Time
 		SessionID: sessID,
 		RunID:     r.ID,
 	}
-}
-
-type limitedWriter struct {
-	buf bytes.Buffer
-	max int
-}
-
-func (l *limitedWriter) Write(p []byte) (int, error) {
-	rem := l.max - l.buf.Len()
-	if rem > 0 {
-		if len(p) > rem {
-			l.buf.Write(p[:rem])
-		} else {
-			l.buf.Write(p)
-		}
-	}
-	return len(p), nil
-}
-
-// runPreflight executes a local preflight shell command without invoking any model.
-// Semantics:
-//   - Exit 0 with non-empty trimmed stdout -> fire (ok=true)
-//   - Exit 0 with empty trimmed stdout OR exit 1 (conventional grep/diff/test "no match") -> skip cleanly (ok=false, err="")
-//   - Timeout or other non-zero error (exit >= 2 or exec failure) -> skip with error recorded
-func runPreflight(ctx context.Context, workspace, command string) (output string, shouldFire bool, errMsg string) {
-	tctx, cancel := context.WithTimeout(ctx, preflightTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(tctx, "/bin/sh", "-c", command)
-	cmd.Dir = workspace
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-		return nil
-	}
-	var outW, errW limitedWriter
-	outW.max = maxPreflightBytes
-	errW.max = 4096
-	cmd.Stdout = &outW
-	cmd.Stderr = &errW
-	err := cmd.Run()
-	trimmed := strings.TrimSpace(outW.buf.String())
-	if err == nil {
-		if trimmed == "" {
-			return "", false, ""
-		}
-		return trimmed, true, ""
-	}
-	if errors.Is(tctx.Err(), context.DeadlineExceeded) {
-		return "", false, "preflight command timed out after 30s"
-	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && strings.TrimSpace(errW.buf.String()) == "" {
-		return "", false, ""
-	}
-	detail := strings.TrimSpace(errW.buf.String())
-	if detail == "" {
-		detail = err.Error()
-	}
-	return "", false, detail
 }

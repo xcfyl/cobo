@@ -380,40 +380,42 @@ type ToolPolicy struct {
 // ToolSnapshot captures the exact tool definitions, MCP config, policy, and
 // execution mode bound to a run on its first execution so resumes preserve them.
 type ToolSnapshot struct {
-	Digests      map[string]string `json:"digests"`
-	MCP          MCPConfig         `json:"mcp,omitempty"`
-	MCPServers   []MCPServer       `json:"mcpServers,omitempty"`
-	Policy       ToolPolicy        `json:"policy,omitempty"`
-	Mode         string            `json:"mode,omitempty"`
-	StartSeq     int64             `json:"startSeq,omitempty"`
-	ActiveSkills []SkillGrant      `json:"activeSkills,omitempty"`
+	Digests                   map[string]string `json:"digests"`
+	MCP                       MCPConfig         `json:"mcp,omitempty"`
+	MCPServers                []MCPServer       `json:"mcpServers,omitempty"`
+	Policy                    ToolPolicy        `json:"policy,omitempty"`
+	Mode                      string            `json:"mode,omitempty"`
+	StartSeq                  int64             `json:"startSeq,omitempty"`
+	ActiveSkills              []SkillGrant      `json:"activeSkills,omitempty"`
+	RestrictProjectExtensions bool              `json:"restrictProjectExtensions,omitempty"`
 }
 
 type BuildOptions struct {
-	RunID               string
-	MCP                 MCPConfig
-	MCPServers          []MCPServer
-	Disabled            []string
-	Mode                string
-	AllowNetwork        bool
-	Protocol            string
-	ModelName           string
-	Profiles            []string
-	TrustProject        bool
-	HasProjectConfig    bool
-	IgnoredUntrusted    []string
-	WritablePaths       []string
-	ExtraReadDirs       []string
-	SpillDir            string
-	WebSearch           *config.WebSearchConfig
-	WebFetch            *config.WebFetchConfig
-	MemoryEnabled       bool
-	MemoryMaxIndexBytes int
-	IncludeUserSkills   bool
-	RequireReadBefore   bool
-	PreReadPaths        []string
-	DeferBuiltinTools   bool
-	LSP                 *config.LSPConfig
+	RunID                     string
+	MCP                       MCPConfig
+	MCPServers                []MCPServer
+	Disabled                  []string
+	Mode                      string
+	AllowNetwork              bool
+	Protocol                  string
+	ModelName                 string
+	Profiles                  []string
+	TrustProject              bool
+	HasProjectConfig          bool
+	IgnoredUntrusted          []string
+	WritablePaths             []string
+	ExtraReadDirs             []string
+	RestrictProjectExtensions bool
+	SpillDir                  string
+	WebSearch                 *config.WebSearchConfig
+	WebFetch                  *config.WebFetchConfig
+	MemoryEnabled             bool
+	MemoryMaxIndexBytes       int
+	IncludeUserSkills         bool
+	RequireReadBefore         bool
+	PreReadPaths              []string
+	DeferBuiltinTools         bool
+	LSP                       *config.LSPConfig
 }
 
 type BlobStore interface {

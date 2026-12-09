@@ -15,6 +15,7 @@ import (
 
 type ToolFactory interface {
 	run.ToolFactory
+	RunPreflight(ctx context.Context, workspace, command string, opts TriggerPreflightOptions) (string, bool, error)
 	Diff(ctx context.Context, workspace string) (string, error)
 	ListFiles(ctx context.Context, workspace, query string, limit int) ([]string, error)
 	RestoreSnapshot(workspace, manifest string, blobs BlobStore) (restored []string, removed []string, err error)

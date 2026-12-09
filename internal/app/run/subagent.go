@@ -35,9 +35,10 @@ type SubagentConfig struct {
 	Mode                          string
 	MaxTurns                      int
 	AllowNetwork                  bool
-	Workspace                     string     // optional isolated worktree path
-	Branch                        string     // optional isolated worktree branch
-	RolePrompt                    string     // optional custom agent prompt
+	RestrictProjectExtensions     bool   `json:"restrictProjectExtensions,omitempty"`
+	Workspace                     string // optional isolated worktree path
+	Branch                        string // optional isolated worktree branch
+	RolePrompt                    string // optional custom agent prompt
 	AllowedTools                  []string
 	InheritedAllowedSets          [][]string `json:"inheritedAllowedSets,omitempty"`
 	DeniedTools                   []string
@@ -327,13 +328,14 @@ func (t subagentTool) Run(ctx context.Context, inv agent.Invocation) (agent.Resu
 	}
 
 	cfg := SubagentConfig{
-		Profile:              profile,
-		Mode:                 mode,
-		MaxTurns:             maxTurns,
-		AllowNetwork:         t.policy.AllowNetwork,
-		Workspace:            targetWS,
-		Branch:               branch,
-		InheritedAllowedSets: t.skillRT.inheritedAllowedSets(),
+		Profile:                   profile,
+		Mode:                      mode,
+		MaxTurns:                  maxTurns,
+		AllowNetwork:              t.policy.AllowNetwork,
+		RestrictProjectExtensions: eff.Sandbox != nil && eff.Sandbox.RestrictProjectExtensions,
+		Workspace:                 targetWS,
+		Branch:                    branch,
+		InheritedAllowedSets:      t.skillRT.inheritedAllowedSets(),
 	}
 	if isCustom {
 		cfg.RolePrompt = customDef.Prompt
@@ -370,6 +372,7 @@ func (t subagentTool) Run(ctx context.Context, inv agent.Invocation) (agent.Resu
 	if eff.Sandbox != nil {
 		buildOpts.WritablePaths = eff.Sandbox.WritablePaths
 		buildOpts.ExtraReadDirs = eff.Sandbox.ExtraReadDirs
+		buildOpts.RestrictProjectExtensions = eff.Sandbox.RestrictProjectExtensions
 	}
 	if eff.Web != nil {
 		buildOpts.WebSearch = eff.Web.Search
@@ -426,19 +429,20 @@ func (s *Service) resumeSubagent(ctx context.Context, job Job) {
 	state.History = completeHistory(state.History, nil)
 	eff := wsCfg.Resolved.Effective
 	buildOpts := BuildOptions{
-		RunID:             child.Parent.ID,
-		MCPServers:        servers,
-		Disabled:          policy.Disabled,
-		Mode:              mode,
-		AllowNetwork:      cfg.AllowNetwork && policy.AllowNetwork,
-		Protocol:          cfg.Profile.Protocol,
-		ModelName:         cfg.Profile.Model,
-		TrustProject:      wsCfg.Trusted,
-		HasProjectConfig:  wsCfg.HasProjectConfig,
-		IncludeUserSkills: wsCfg.HomeDir != "",
-		MemoryEnabled:     false,
-		RequireReadBefore: true,
-		PreReadPaths:      collectReadPaths(state),
+		RunID:                     child.Parent.ID,
+		MCPServers:                servers,
+		Disabled:                  policy.Disabled,
+		Mode:                      mode,
+		AllowNetwork:              cfg.AllowNetwork && policy.AllowNetwork,
+		RestrictProjectExtensions: cfg.RestrictProjectExtensions,
+		Protocol:                  cfg.Profile.Protocol,
+		ModelName:                 cfg.Profile.Model,
+		TrustProject:              wsCfg.Trusted,
+		HasProjectConfig:          wsCfg.HasProjectConfig,
+		IncludeUserSkills:         wsCfg.HomeDir != "",
+		MemoryEnabled:             false,
+		RequireReadBefore:         true,
+		PreReadPaths:              collectReadPaths(state),
 	}
 	if wsCfg.HomeDir != "" {
 		buildOpts.SpillDir = filepath.Join(wsCfg.HomeDir, "tmp", "outputs", child.Parent.ID+"_"+child.Status.ID)
@@ -446,6 +450,7 @@ func (s *Service) resumeSubagent(ctx context.Context, job Job) {
 	if eff.Sandbox != nil {
 		buildOpts.WritablePaths = eff.Sandbox.WritablePaths
 		buildOpts.ExtraReadDirs = eff.Sandbox.ExtraReadDirs
+		buildOpts.RestrictProjectExtensions = buildOpts.RestrictProjectExtensions || eff.Sandbox.RestrictProjectExtensions
 	}
 	if eff.Web != nil {
 		buildOpts.WebSearch = eff.Web.Search

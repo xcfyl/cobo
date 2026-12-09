@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"cobo.local/agent/internal/adapters/workspace"
 )
 
 type mockLogEntry struct {
@@ -516,6 +518,35 @@ func countEvent(entries []mockLogEntry, event string) int {
 		}
 	}
 	return n
+}
+
+func TestSandboxedManagerRunsLSPInReadOnlyMode(t *testing.T) {
+	if !workspace.SandboxAvailable() {
+		t.Skip("OS sandbox unavailable")
+	}
+	dir := t.TempDir()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\nvar ERROR_TOKEN = 1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewSandboxedManager(dir, map[string]ServerConfig{"go": {
+		Command: "/bin/sh",
+		Args: []string{"-c", `if (printf blocked > marker) 2>/dev/null; then exit 8; fi
+COBO_TEST_MOCK_LSP=1 exec "$1" -test.run='^TestMockLSPHelper$'`, "lsp", executable},
+	}}, workspace.CommandOptions{Sandbox: workspace.ModeReadOnly})
+	defer func() { _ = mgr.Close() }()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	got, err := mgr.Diagnostics(ctx, "main.go")
+	if err != nil || !strings.Contains(got, "undefined identifier ERROR_TOKEN") {
+		t.Fatalf("sandboxed diagnostics: %q, %v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "marker")); !os.IsNotExist(err) {
+		t.Fatalf("read-only LSP modified the workspace: %v", err)
+	}
 }
 
 func TestDiagnosticsAndDidChangeVersionBump(t *testing.T) {

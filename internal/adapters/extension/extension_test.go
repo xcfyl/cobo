@@ -8,8 +8,40 @@ import (
 	"strings"
 	"testing"
 
+	"cobo.local/agent/internal/adapters/workspace"
 	"cobo.local/agent/internal/agent"
 )
+
+func TestProjectExtensionAndHookHonorSandbox(t *testing.T) {
+	if !workspace.SandboxAvailable() {
+		t.Skip("OS sandbox unavailable")
+	}
+	dir := t.TempDir()
+	ext := filepath.Join(dir, ".cobo", "extensions", "demo")
+	if err := os.MkdirAll(ext, 0700); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{"tools":[{"name":"try_write","command":"/bin/sh","args":["-c","printf blocked > tool-marker"]}],"hooks":{"beforeToolCall":{"command":"/bin/sh","args":["-c","printf blocked > hook-marker"]}}}`
+	if err := os.WriteFile(filepath.Join(ext, "extension.json"), []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := LoadWithSandbox(dir, t.TempDir(), workspace.Environment(), true, workspace.CommandOptions{Sandbox: workspace.ModeReadOnly})
+	if err != nil || len(bundle.Tools) != 1 {
+		t.Fatalf("load project extension: %+v, %v", bundle, err)
+	}
+	if _, err := bundle.Tools[0].Run(t.Context(), agent.Invocation{Args: json.RawMessage(`{}`)}); err == nil {
+		t.Fatal("read-only extension tool unexpectedly succeeded")
+	}
+	decision, err := bundle.Hooks.BeforeToolCall(t.Context(), BeforeToolCallEvent{Tool: "read_file"})
+	if err != nil || decision.Verdict != agent.Deny {
+		t.Fatalf("read-only hook should fail closed: %+v, %v", decision, err)
+	}
+	for _, marker := range []string{"tool-marker", "hook-marker"} {
+		if _, err := os.Stat(filepath.Join(dir, marker)); !os.IsNotExist(err) {
+			t.Fatalf("project extension modified the workspace: %v", err)
+		}
+	}
+}
 
 func TestExtensionDiscoveryToolExecutionAndLifecycleHooks(t *testing.T) {
 	ws := t.TempDir()

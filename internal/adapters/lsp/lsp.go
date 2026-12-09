@@ -22,6 +22,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf16"
+
+	"cobo.local/agent/internal/adapters/workspace"
 )
 
 const (
@@ -117,6 +119,7 @@ type Manager struct {
 	workspace string
 	env       []string
 	overrides map[string]ServerConfig
+	sandbox   *workspace.CommandOptions
 
 	baseCtx    context.Context
 	cancelBase context.CancelFunc
@@ -155,15 +158,22 @@ func NewManager(workspace string, env []string, overrides map[string]ServerConfi
 	}
 
 	return &Manager{
-		workspace:  workspace,
-		env:        envCopy,
-		overrides:  ovrCopy,
-		baseCtx:    ctx,
-		cancelBase: cancel,
+		workspace:   workspace,
+		env:         envCopy,
+		overrides:   ovrCopy,
+		baseCtx:     ctx,
+		cancelBase:  cancel,
 		servers:     make(map[string]*client),
 		starting:    make(map[string]chan struct{}),
 		unavailable: make(map[string]bool),
 	}
+}
+
+// NewSandboxedManager applies the run's subprocess policy to its language servers.
+func NewSandboxedManager(dir string, overrides map[string]ServerConfig, opts workspace.CommandOptions) *Manager {
+	m := NewManager(dir, workspace.Environment(), overrides)
+	m.sandbox = &opts
+	return m
 }
 
 // Close gracefully shuts down all running language server subprocesses.
@@ -449,6 +459,18 @@ func (m *Manager) getOrStartClient(ctx context.Context, rootReal string, srv res
 	}
 }
 
+func (m *Manager) serverCommand(program string, args []string, dir string) (*exec.Cmd, func(), error) {
+	if m.sandbox != nil {
+		return workspace.NewCommandWithOptions(context.Background(), m.workspace, dir, program, args, *m.sandbox)
+	}
+	cmd := exec.Command(program, args...)
+	cmd.Dir = dir
+	if len(m.env) > 0 {
+		cmd.Env = slices.Clone(m.env)
+	}
+	return cmd, func() {}, nil
+}
+
 func (m *Manager) startAndInitialize(ctx context.Context, rootReal string, cfg ServerConfig) (*client, error) {
 	binPath, err := lookPathWithEnv(cfg.Command, m.env)
 	if err != nil {
@@ -466,7 +488,11 @@ func (m *Manager) startAndInitialize(ctx context.Context, rootReal string, cfg S
 	stopWatch := context.AfterFunc(m.baseCtx, cancelMerged)
 	defer stopWatch()
 
-	c, err := spawnClient(binPath, cfg.Args, rootReal, m.env)
+	cmd, cleanup, err := m.serverCommand(binPath, cfg.Args, rootReal)
+	if err != nil {
+		return nil, fmt.Errorf("prepare LSP server %q: %w", cfg.Command, err)
+	}
+	c, err := spawnClient(cmd, cleanup)
 	if err != nil {
 		return nil, fmt.Errorf("start LSP server %q: %w", cfg.Command, err)
 	}
@@ -935,20 +961,16 @@ type client struct {
 	closeErr  error
 }
 
-func spawnClient(binPath string, args []string, dir string, env []string) (*client, error) {
-	cmd := exec.Command(binPath, args...)
-	cmd.Dir = dir
-	if len(env) > 0 {
-		cmd.Env = slices.Clone(env)
-	}
-
+func spawnClient(cmd *exec.Cmd, cleanup func()) (*client, error) {
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		cleanup()
 		return nil, err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = stdin.Close()
+		cleanup()
 		return nil, err
 	}
 	stderr := newTailBuffer(maxStderrTailBytes)
@@ -957,6 +979,7 @@ func spawnClient(binPath string, args []string, dir string, env []string) (*clie
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()
+		cleanup()
 		return nil, err
 	}
 
@@ -972,7 +995,7 @@ func spawnClient(binPath string, args []string, dir string, env []string) (*clie
 		done:    make(chan struct{}),
 		exited:  make(chan struct{}),
 	}
-	go c.readLoop()
+	go c.readLoop(cleanup)
 	return c, nil
 }
 
@@ -998,7 +1021,7 @@ func (c *client) deadError() error {
 	return &transportError{err: fmt.Errorf("LSP server disconnected (%w)", err)}
 }
 
-func (c *client) readLoop() {
+func (c *client) readLoop(cleanup func()) {
 	var loopErr error
 	for {
 		body, err := readLSPMessage(c.stdout)
@@ -1025,6 +1048,7 @@ func (c *client) readLoop() {
 	}
 
 	_ = c.cmd.Wait()
+	cleanup()
 	close(c.exited)
 }
 
@@ -1326,7 +1350,11 @@ func (c *client) close() error {
 		case <-c.exited:
 		case <-timer.C:
 			if c.cmd.Process != nil {
-				if err := c.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+				kill := c.cmd.Process.Kill
+				if c.cmd.Cancel != nil {
+					kill = c.cmd.Cancel
+				}
+				if err := kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
 					c.closeErr = err
 				}
 			}
