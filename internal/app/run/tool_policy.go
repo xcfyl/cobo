@@ -80,6 +80,10 @@ func (s *Service) beforeHookWithGuard(sessionID, runID, mode string, policy Tool
 		if matchesAny(policy.RequireApproval, check) {
 			return withArgs(ask), nil
 		}
+		destructiveAsk := agent.Decision{Verdict: agent.Ask, Reason: "Approval required because this tool is marked destructive."}
+		if check.Spec.Destructive {
+			return withArgs(destructiveAsk), nil
+		}
 		if custom == nil {
 			return withArgs(agent.Decision{Verdict: agent.Allow}), nil
 		}
@@ -90,8 +94,12 @@ func (s *Service) beforeHookWithGuard(sessionID, runID, mode string, policy Tool
 		if guarded, err := applyRewrite(decision.UpdatedArgs); err != nil || guarded.Verdict != agent.Allow {
 			return guarded, err
 		}
-		if decision.Verdict == agent.Allow && matchesAny(policy.RequireApproval, check) && !s.isAllowed(sessionID, policy, check) {
-			decision = ask
+		if decision.Verdict == agent.Allow && !s.isAllowed(sessionID, policy, check) {
+			if matchesAny(policy.RequireApproval, check) {
+				decision = ask
+			} else if check.Spec.Destructive {
+				decision = destructiveAsk
+			}
 		}
 		return withArgs(decision), nil
 	}

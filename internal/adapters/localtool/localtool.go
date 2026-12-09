@@ -616,13 +616,16 @@ func toClientServers(list []app.MCPServer) []mcpclient.Server {
 		var oauth *mcpclient.OAuthConfig
 		if s.OAuth != nil {
 			oauth = &mcpclient.OAuthConfig{
-				TokenURL:     s.OAuth.TokenURL,
-				ClientID:     s.OAuth.ClientID,
-				ClientSecret: s.OAuth.ClientSecret,
-				RefreshToken: s.OAuth.RefreshToken,
-				Scopes:       s.OAuth.Scopes,
-				AccessToken:  s.OAuth.AccessToken,
-				ExpiresAt:    s.OAuth.ExpiresAt,
+				AuthorizationURL: s.OAuth.AuthorizationURL,
+				TokenURL:         s.OAuth.TokenURL,
+				RegistrationURL:  s.OAuth.RegistrationURL,
+				Resource:         s.OAuth.Resource,
+				ClientID:         s.OAuth.ClientID,
+				ClientSecret:     s.OAuth.ClientSecret,
+				RefreshToken:     s.OAuth.RefreshToken,
+				Scopes:           s.OAuth.Scopes,
+				AccessToken:      s.OAuth.AccessToken,
+				ExpiresAt:        s.OAuth.ExpiresAt,
 			}
 		}
 		out = append(out, mcpclient.Server{
@@ -647,13 +650,16 @@ func fromClientServers(list []mcpclient.Server) []app.MCPServer {
 		var oauth *app.MCPOAuth
 		if s.OAuth != nil {
 			oauth = &app.MCPOAuth{
-				TokenURL:     s.OAuth.TokenURL,
-				ClientID:     s.OAuth.ClientID,
-				ClientSecret: s.OAuth.ClientSecret,
-				RefreshToken: s.OAuth.RefreshToken,
-				Scopes:       s.OAuth.Scopes,
-				AccessToken:  s.OAuth.AccessToken,
-				ExpiresAt:    s.OAuth.ExpiresAt,
+				AuthorizationURL: s.OAuth.AuthorizationURL,
+				TokenURL:         s.OAuth.TokenURL,
+				RegistrationURL:  s.OAuth.RegistrationURL,
+				Resource:         s.OAuth.Resource,
+				ClientID:         s.OAuth.ClientID,
+				ClientSecret:     s.OAuth.ClientSecret,
+				RefreshToken:     s.OAuth.RefreshToken,
+				Scopes:           s.OAuth.Scopes,
+				AccessToken:      s.OAuth.AccessToken,
+				ExpiresAt:        s.OAuth.ExpiresAt,
 			}
 		}
 		out = append(out, app.MCPServer{
@@ -875,14 +881,25 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 	}
 	mergedMCP := mcpclient.Merge(toClientServers(app.EffectiveMCPServers(opts.MCP, opts.MCPServers)), projMCP)
 	var (
+		mcpBundle   *mcpclient.Bundle
 		external    []agent.Tool
 		mcpWarnings []string
 		closeMCP    func()
 	)
+	tokenStore := f.mcpTokenStore()
 	if f.MCPPool != nil {
-		external, mcpWarnings, closeMCP = f.MCPPool.AcquireAll(ctx, dir, workspace.Environment(), mergedMCP)
+		if tokenStore != nil {
+			f.MCPPool.SetTokenStore(tokenStore)
+		}
+		mcpBundle, mcpWarnings, closeMCP = f.MCPPool.AcquireBundle(ctx, dir, workspace.Environment(), mergedMCP)
 	} else {
-		external, mcpWarnings, closeMCP = mcpclient.ConnectAllBestEffort(ctx, dir, workspace.Environment(), mergedMCP)
+		mcpBundle, mcpWarnings, closeMCP = mcpclient.ConnectBundleBestEffort(ctx, dir, workspace.Environment(), mergedMCP, tokenStore)
+	}
+	if mcpBundle != nil {
+		external = mcpBundle.Tools
+		if mcpBundle.HasResources {
+			all = append(all, newMCPResourceTools(mcpBundle)...)
+		}
 	}
 	if closeMCP != nil {
 		closeResources = append(closeResources, closeMCP)
@@ -1066,20 +1083,23 @@ func (f Factory) MCPHealth(ctx context.Context, dir string, global []app.MCPServ
 		toCheck = mcpclient.Merge(toCheck, proj)
 		blocked = nil
 	}
-	raw := mcpclient.HealthCheck(ctx, dir, workspace.Environment(), toCheck)
+	raw := mcpclient.HealthCheckWithTokens(ctx, dir, workspace.Environment(), toCheck, f.mcpTokenStore())
 	out := make([]app.MCPServerStatus, 0, len(raw)+len(blocked))
 	seen := make(map[string]bool, len(raw))
 	for _, s := range raw {
 		seen[s.Name] = true
 		out = append(out, app.MCPServerStatus{
-			Name:      s.Name,
-			Transport: s.Transport,
-			Source:    s.Source,
-			Enabled:   s.Enabled,
-			Healthy:   s.Healthy,
-			Tools:     s.Tools,
-			Error:     s.Error,
-			LatencyMs: s.LatencyMs,
+			Name:          s.Name,
+			Transport:     s.Transport,
+			Source:        s.Source,
+			Enabled:       s.Enabled,
+			Healthy:       s.Healthy,
+			Tools:         s.Tools,
+			ResourceCount: s.ResourceCount,
+			PromptCount:   s.PromptCount,
+			Authenticated: s.Authenticated,
+			Error:         s.Error,
+			LatencyMs:     s.LatencyMs,
 		})
 	}
 	for _, p := range blocked {

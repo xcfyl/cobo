@@ -157,13 +157,16 @@ type Price struct {
 }
 
 type MCPOAuthConfig struct {
-	TokenURL     string   `json:"tokenUrl"`
-	ClientID     string   `json:"clientId"`
-	ClientSecret string   `json:"clientSecret,omitempty"`
-	RefreshToken string   `json:"refreshToken,omitempty"`
-	Scopes       []string `json:"scopes,omitempty"`
-	AccessToken  string   `json:"accessToken,omitempty"`
-	ExpiresAt    string   `json:"expiresAt,omitempty"`
+	AuthorizationURL string   `json:"authorizationUrl,omitempty"`
+	TokenURL         string   `json:"tokenUrl,omitempty"`
+	RegistrationURL  string   `json:"registrationUrl,omitempty"`
+	Resource         string   `json:"resource,omitempty"`
+	ClientID         string   `json:"clientId,omitempty"`
+	ClientSecret     string   `json:"clientSecret,omitempty"`
+	RefreshToken     string   `json:"refreshToken,omitempty"`
+	Scopes           []string `json:"scopes,omitempty"`
+	AccessToken      string   `json:"accessToken,omitempty"`
+	ExpiresAt        string   `json:"expiresAt,omitempty"`
 }
 
 type MCPServerConfig struct {

@@ -30,13 +30,16 @@ var (
 )
 
 type OAuthConfig struct {
-	TokenURL     string   `json:"tokenUrl"`
-	ClientID     string   `json:"clientId"`
-	ClientSecret string   `json:"clientSecret,omitempty"`
-	RefreshToken string   `json:"refreshToken,omitempty"`
-	Scopes       []string `json:"scopes,omitempty"`
-	AccessToken  string   `json:"accessToken,omitempty"`
-	ExpiresAt    string   `json:"expiresAt,omitempty"`
+	AuthorizationURL string   `json:"authorizationUrl,omitempty"`
+	TokenURL         string   `json:"tokenUrl,omitempty"`
+	RegistrationURL  string   `json:"registrationUrl,omitempty"`
+	Resource         string   `json:"resource,omitempty"`
+	ClientID         string   `json:"clientId,omitempty"`
+	ClientSecret     string   `json:"clientSecret,omitempty"`
+	RefreshToken     string   `json:"refreshToken,omitempty"`
+	Scopes           []string `json:"scopes,omitempty"`
+	AccessToken      string   `json:"accessToken,omitempty"`
+	ExpiresAt        string   `json:"expiresAt,omitempty"`
 }
 
 type Server struct {
@@ -80,8 +83,20 @@ func (s Server) Validate() error {
 			return fmt.Errorf("MCP server %q requires a valid http(s) URL", name)
 		}
 		if s.OAuth != nil {
-			if strings.TrimSpace(s.OAuth.TokenURL) == "" || strings.TrimSpace(s.OAuth.ClientID) == "" {
-				return fmt.Errorf("MCP server %q OAuth requires tokenUrl and clientId", name)
+			for _, pair := range []struct {
+				label string
+				val   string
+			}{
+				{"authorizationUrl", s.OAuth.AuthorizationURL},
+				{"tokenUrl", s.OAuth.TokenURL},
+				{"registrationUrl", s.OAuth.RegistrationURL},
+			} {
+				if strings.TrimSpace(pair.val) == "" {
+					continue
+				}
+				if err := validateOAuthURL(pair.val); err != nil {
+					return fmt.Errorf("MCP server %q OAuth %s: %w", name, pair.label, err)
+				}
 			}
 		}
 	default:
@@ -93,14 +108,17 @@ func (s Server) Validate() error {
 }
 
 type Status struct {
-	Name      string   `json:"name"`
-	Transport string   `json:"transport"`
-	Source    string   `json:"source,omitempty"`
-	Enabled   bool     `json:"enabled"`
-	Healthy   bool     `json:"healthy"`
-	Tools     []string `json:"tools,omitempty"`
-	Error     string   `json:"error,omitempty"`
-	LatencyMs int64    `json:"latencyMs,omitempty"`
+	Name          string   `json:"name"`
+	Transport     string   `json:"transport"`
+	Source        string   `json:"source,omitempty"`
+	Enabled       bool     `json:"enabled"`
+	Healthy       bool     `json:"healthy"`
+	Tools         []string `json:"tools,omitempty"`
+	ResourceCount int      `json:"resourceCount,omitempty"`
+	PromptCount   int      `json:"promptCount,omitempty"`
+	Authenticated bool     `json:"authenticated,omitempty"`
+	Error         string   `json:"error,omitempty"`
+	LatencyMs     int64    `json:"latencyMs,omitempty"`
 }
 
 // SanitizeServerName produces the underscore-free server segment used in
@@ -259,9 +277,11 @@ func expandHeaderValue(v string) string {
 }
 
 type authTransport struct {
-	base    http.RoundTripper
-	headers map[string]string
-	oauth   *OAuthConfig
+	base       http.RoundTripper
+	serverName string
+	headers    map[string]string
+	oauth      *OAuthConfig
+	onRefresh  func(OAuthConfig)
 
 	mu           sync.Mutex
 	accessToken  string
@@ -269,11 +289,13 @@ type authTransport struct {
 	expiresAt    time.Time
 }
 
-func newAuthTransport(headers map[string]string, oauth *OAuthConfig) *authTransport {
+func newAuthTransport(serverName string, headers map[string]string, oauth *OAuthConfig, onRefresh func(OAuthConfig)) *authTransport {
 	t := &authTransport{
-		base:    http.DefaultTransport,
-		headers: headers,
-		oauth:   oauth,
+		base:       http.DefaultTransport,
+		serverName: serverName,
+		headers:    headers,
+		oauth:      cloneOAuth(oauth),
+		onRefresh:  onRefresh,
 	}
 	if oauth != nil {
 		t.accessToken = strings.TrimSpace(oauth.AccessToken)
@@ -289,25 +311,41 @@ func newAuthTransport(headers map[string]string, oauth *OAuthConfig) *authTransp
 
 func (t *authTransport) token(ctx context.Context, forceRefresh bool) (string, error) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	if !forceRefresh && t.accessToken != "" && (t.expiresAt.IsZero() || time.Now().Add(30*time.Second).Before(t.expiresAt)) {
-		return t.accessToken, nil
+		tok := t.accessToken
+		t.mu.Unlock()
+		return tok, nil
+	}
+	authURL := strings.TrimSpace(t.oauth.AuthorizationURL)
+	tokenURL := strings.TrimSpace(t.oauth.TokenURL)
+	clientID := strings.TrimSpace(t.oauth.ClientID)
+	clientSecret := strings.TrimSpace(t.oauth.ClientSecret)
+	refreshTok := t.refreshToken
+	resource := strings.TrimSpace(t.oauth.Resource)
+	scopes := append([]string(nil), t.oauth.Scopes...)
+	t.mu.Unlock()
+
+	if tokenURL == "" || clientID == "" || (refreshTok == "" && clientSecret == "" && authURL != "") {
+		return "", fmt.Errorf("MCP server %q requires OAuth sign-in (run: cobo mcp login %s)", t.serverName, t.serverName)
 	}
 	form := url.Values{}
-	if t.refreshToken != "" {
+	if refreshTok != "" {
 		form.Set("grant_type", "refresh_token")
-		form.Set("refresh_token", t.refreshToken)
+		form.Set("refresh_token", refreshTok)
 	} else {
 		form.Set("grant_type", "client_credentials")
 	}
-	form.Set("client_id", t.oauth.ClientID)
-	if t.oauth.ClientSecret != "" {
-		form.Set("client_secret", expandHeaderValue(t.oauth.ClientSecret))
+	form.Set("client_id", clientID)
+	if clientSecret != "" {
+		form.Set("client_secret", expandHeaderValue(clientSecret))
 	}
-	if len(t.oauth.Scopes) > 0 {
-		form.Set("scope", strings.Join(t.oauth.Scopes, " "))
+	if len(scopes) > 0 {
+		form.Set("scope", strings.Join(scopes, " "))
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.oauth.TokenURL, strings.NewReader(form.Encode()))
+	if resource != "" {
+		form.Set("resource", resource)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return "", err
 	}
@@ -336,16 +374,33 @@ func (t *authTransport) token(ctx context.Context, forceRefresh bool) (string, e
 	if strings.TrimSpace(parsed.AccessToken) == "" {
 		return "", errors.New("oauth token response missing access_token")
 	}
+
+	t.mu.Lock()
 	t.accessToken = strings.TrimSpace(parsed.AccessToken)
 	if strings.TrimSpace(parsed.RefreshToken) != "" {
 		t.refreshToken = strings.TrimSpace(parsed.RefreshToken)
 	}
 	if parsed.ExpiresIn > 0 {
-		t.expiresAt = time.Now().Add(time.Duration(parsed.ExpiresIn) * time.Second)
+		t.expiresAt = time.Now().UTC().Add(time.Duration(parsed.ExpiresIn) * time.Second)
 	} else {
 		t.expiresAt = time.Time{}
 	}
-	return t.accessToken, nil
+	updated := *cloneOAuth(t.oauth)
+	updated.AccessToken = t.accessToken
+	updated.RefreshToken = t.refreshToken
+	if !t.expiresAt.IsZero() {
+		updated.ExpiresAt = t.expiresAt.Format(time.RFC3339)
+	} else {
+		updated.ExpiresAt = ""
+	}
+	tok := t.accessToken
+	onRefresh := t.onRefresh
+	t.mu.Unlock()
+
+	if onRefresh != nil {
+		onRefresh(updated)
+	}
+	return tok, nil
 }
 
 func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -394,8 +449,133 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.base.RoundTrip(retry)
 }
 
+type connectOptions struct {
+	enablePush         bool
+	onToolsChanged     func()
+	onResourcesChanged func()
+	onPromptsChanged   func()
+	onTokenRefresh     func(OAuthConfig)
+}
+
+func renderMCPContent(items []mcp.Content) (string, []agent.Attachment) {
+	var b strings.Builder
+	var attachments []agent.Attachment
+	for _, c := range items {
+		switch item := c.(type) {
+		case *mcp.TextContent:
+			b.WriteString(item.Text)
+			if !strings.HasSuffix(item.Text, "\n") {
+				b.WriteByte('\n')
+			}
+		case *mcp.ImageContent:
+			if len(item.Data) > 0 && len(item.Data) <= maxMCPResourceImageBytes && item.MIMEType != "" {
+				attachments = append(attachments, agent.Attachment{
+					Kind:     "image",
+					MimeType: item.MIMEType,
+					Data:     base64.StdEncoding.EncodeToString(item.Data),
+				})
+				fmt.Fprintf(&b, "[image returned: %s (%d bytes)]\n", item.MIMEType, len(item.Data))
+			}
+		case *mcp.EmbeddedResource:
+			if item.Resource == nil {
+				continue
+			}
+			text, atts := renderResourceContents([]*mcp.ResourceContents{item.Resource})
+			if text != "" {
+				fmt.Fprintf(&b, "[resource: %s]\n%s", item.Resource.URI, text)
+				if !strings.HasSuffix(text, "\n") {
+					b.WriteByte('\n')
+				}
+			}
+			attachments = append(attachments, atts...)
+		}
+	}
+	return b.String(), attachments
+}
+
+func listSessionTools(ctx context.Context, serverName string, session *mcp.ClientSession) ([]string, []agent.Tool, error) {
+	var toolNames []string
+	var tools []agent.Tool
+	for found, err := range session.Tools(ctx, nil) {
+		if err != nil {
+			return nil, nil, fmt.Errorf("MCP %s list tools: %w", serverName, err)
+		}
+		schema, err := json.Marshal(found.InputSchema)
+		if err != nil {
+			return nil, nil, err
+		}
+		original := found.Name
+		toolNames = append(toolNames, original)
+		qualified := QualifiedToolName(serverName, original)
+		effect := agent.External
+		destructive := false
+		if found.Annotations != nil {
+			if found.Annotations.ReadOnlyHint {
+				effect = agent.ReadOnly
+			} else if found.Annotations.DestructiveHint != nil && *found.Annotations.DestructiveHint {
+				destructive = true
+			}
+		}
+		desc := found.Description
+		if destructive && !strings.Contains(strings.ToLower(desc), "destructive") {
+			if strings.TrimSpace(desc) == "" {
+				desc = "[destructive]"
+			} else {
+				desc = strings.TrimSpace(desc) + " [destructive]"
+			}
+		}
+		spec := agent.Spec{
+			Name:        qualified,
+			Description: desc,
+			Schema:      schema,
+			Effect:      effect,
+			Destructive: destructive,
+		}
+		tools = append(tools, remoteTool{spec: spec, run: func(ctx context.Context, inv agent.Invocation) (agent.Result, error) {
+			callCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+			defer cancel()
+			res, err := session.CallTool(callCtx, &mcp.CallToolParams{Name: original, Arguments: inv.Args})
+			if err != nil {
+				return agent.Result{}, err
+			}
+			text, attachments := renderMCPContent(res.Content)
+			var b strings.Builder
+			b.WriteString(text)
+			if res.StructuredContent != nil {
+				data, err := json.Marshal(res.StructuredContent)
+				if err != nil {
+					return agent.Result{Text: b.String(), Attachments: attachments}, err
+				}
+				b.Write(data)
+			}
+			if res.IsError {
+				return agent.Result{Text: b.String(), Attachments: attachments}, fmt.Errorf("MCP tool reported an error")
+			}
+			return agent.Result{Text: b.String(), Attachments: attachments}, nil
+		}})
+	}
+	return toolNames, tools, nil
+}
+
 func connectOne(ctx context.Context, dir string, env []string, cfg Server) (*mcp.ClientSession, []string, []agent.Tool, error) {
-	client := mcp.NewClient(&mcp.Implementation{Name: "cobo", Version: "0.2.0"}, nil)
+	return connectOneWithOptions(ctx, dir, env, cfg, connectOptions{})
+}
+
+func connectOneWithOptions(ctx context.Context, dir string, env []string, cfg Server, copts connectOptions) (*mcp.ClientSession, []string, []agent.Tool, error) {
+	clientOpts := &mcp.ClientOptions{}
+	if copts.onToolsChanged != nil {
+		cb := copts.onToolsChanged
+		clientOpts.ToolListChangedHandler = func(context.Context, *mcp.ToolListChangedRequest) { cb() }
+	}
+	if copts.onResourcesChanged != nil {
+		cb := copts.onResourcesChanged
+		clientOpts.ResourceListChangedHandler = func(context.Context, *mcp.ResourceListChangedRequest) { cb() }
+	}
+	if copts.onPromptsChanged != nil {
+		cb := copts.onPromptsChanged
+		clientOpts.PromptListChangedHandler = func(context.Context, *mcp.PromptListChangedRequest) { cb() }
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "cobo", Version: "0.2.0"}, clientOpts)
 	dial, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
@@ -403,12 +583,12 @@ func connectOne(ctx context.Context, dir string, env []string, cfg Server) (*mcp
 	switch cfg.EffectiveTransport() {
 	case "http":
 		httpClient := &http.Client{
-			Transport: newAuthTransport(cfg.Headers, cfg.OAuth),
+			Transport: newAuthTransport(cfg.Name, cfg.Headers, cfg.OAuth, copts.onTokenRefresh),
 		}
 		transport = &mcp.StreamableClientTransport{
 			Endpoint:             strings.TrimSpace(cfg.URL),
 			HTTPClient:           httpClient,
-			DisableStandaloneSSE: true,
+			DisableStandaloneSSE: !copts.enablePush,
 		}
 	default:
 		cmd := exec.Command(cfg.Command, cfg.Args...)
@@ -422,65 +602,19 @@ func connectOne(ctx context.Context, dir string, env []string, cfg Server) (*mcp
 
 	session, err := client.Connect(dial, transport, nil)
 	if err != nil {
+		if cfg.EffectiveTransport() == "http" && strings.Contains(strings.ToLower(err.Error()), "401") {
+			return nil, nil, nil, fmt.Errorf("MCP %s: unauthorized — run `cobo mcp login %s` to sign in (%w)", cfg.Name, cfg.Name, err)
+		}
 		return nil, nil, nil, fmt.Errorf("MCP %s: %w", cfg.Name, err)
 	}
 	var toolNames []string
 	var tools []agent.Tool
-	for found, err := range session.Tools(dial, nil) {
-		if err != nil {
-			_ = session.Close()
-			return nil, nil, nil, fmt.Errorf("MCP %s list tools: %w", cfg.Name, err)
-		}
-		schema, err := json.Marshal(found.InputSchema)
+	if initRes := session.InitializeResult(); initRes == nil || initRes.Capabilities == nil || initRes.Capabilities.Tools != nil {
+		toolNames, tools, err = listSessionTools(dial, cfg.Name, session)
 		if err != nil {
 			_ = session.Close()
 			return nil, nil, nil, err
 		}
-		original := found.Name
-		toolNames = append(toolNames, original)
-		qualified := QualifiedToolName(cfg.Name, original)
-		effect := agent.External
-		if found.Annotations != nil && found.Annotations.ReadOnlyHint {
-			effect = agent.ReadOnly
-		}
-		spec := agent.Spec{Name: qualified, Description: found.Description, Schema: schema, Effect: effect}
-		tools = append(tools, remoteTool{spec: spec, run: func(ctx context.Context, inv agent.Invocation) (agent.Result, error) {
-			callCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-			defer cancel()
-			res, err := session.CallTool(callCtx, &mcp.CallToolParams{Name: original, Arguments: inv.Args})
-			if err != nil {
-				return agent.Result{}, err
-			}
-			var b strings.Builder
-			var attachments []agent.Attachment
-			for _, c := range res.Content {
-				switch item := c.(type) {
-				case *mcp.TextContent:
-					b.WriteString(item.Text)
-					b.WriteByte('\n')
-				case *mcp.ImageContent:
-					if len(item.Data) > 0 && len(item.Data) <= 5<<20 && item.MIMEType != "" {
-						attachments = append(attachments, agent.Attachment{
-							Kind:     "image",
-							MimeType: item.MIMEType,
-							Data:     base64.StdEncoding.EncodeToString(item.Data),
-						})
-						fmt.Fprintf(&b, "[image returned: %s (%d bytes)]\n", item.MIMEType, len(item.Data))
-					}
-				}
-			}
-			if res.StructuredContent != nil {
-				data, err := json.Marshal(res.StructuredContent)
-				if err != nil {
-					return agent.Result{Text: b.String(), Attachments: attachments}, err
-				}
-				b.Write(data)
-			}
-			if res.IsError {
-				return agent.Result{Text: b.String(), Attachments: attachments}, fmt.Errorf("MCP tool reported an error")
-			}
-			return agent.Result{Text: b.String(), Attachments: attachments}, nil
-		}})
 	}
 	return session, toolNames, tools, nil
 }
@@ -538,28 +672,48 @@ func ConnectAll(ctx context.Context, dir string, env []string, servers []Server)
 }
 
 // HealthCheck probes each configured MCP server and reports connectivity,
-// latency, and discovered tool names.
+// latency, and discovered tool/resource/prompt counts.
 func HealthCheck(ctx context.Context, dir string, env []string, servers []Server) []Status {
+	return HealthCheckWithTokens(ctx, dir, env, servers, nil)
+}
+
+// HealthCheckWithTokens probes each configured MCP server while overlaying any
+// stored OAuth tokens from store (and persisting rotated refresh tokens).
+func HealthCheckWithTokens(ctx context.Context, dir string, env []string, servers []Server, store *TokenStore) []Status {
 	statuses := make([]Status, 0, len(servers))
-	for _, cfg := range servers {
+	for _, rawCfg := range servers {
+		cfg := rawCfg
+		var onRefresh func(OAuthConfig)
+		if store != nil {
+			cfg = store.Overlay(rawCfg)
+			name, rawURL := rawCfg.Name, rawCfg.URL
+			onRefresh = func(tok OAuthConfig) { _ = store.Save(name, rawURL, tok) }
+		}
 		st := Status{
-			Name:      cfg.Name,
-			Transport: cfg.EffectiveTransport(),
-			Source:    cfg.Source,
-			Enabled:   cfg.IsEnabled(),
+			Name:          cfg.Name,
+			Transport:     cfg.EffectiveTransport(),
+			Source:        cfg.Source,
+			Enabled:       cfg.IsEnabled(),
+			Authenticated: cfg.OAuth != nil && (strings.TrimSpace(cfg.OAuth.AccessToken) != "" || strings.TrimSpace(cfg.OAuth.RefreshToken) != ""),
 		}
 		if !cfg.IsEnabled() {
 			statuses = append(statuses, st)
 			continue
 		}
 		start := time.Now()
-		session, names, _, err := connectOne(ctx, dir, env, cfg)
+		session, names, _, err := connectOneWithOptions(ctx, dir, env, cfg, connectOptions{onTokenRefresh: onRefresh})
 		st.LatencyMs = time.Since(start).Milliseconds()
 		if err != nil {
 			st.Error = err.Error()
 		} else {
 			st.Healthy = true
 			st.Tools = names
+			if resList, _, rErr := listSessionResources(ctx, cfg.Name, session); rErr == nil {
+				st.ResourceCount = len(resList)
+			}
+			if promptList, pErr := listSessionPrompts(ctx, cfg.Name, session); pErr == nil {
+				st.PromptCount = len(promptList)
+			}
 			_ = session.Close()
 		}
 		statuses = append(statuses, st)

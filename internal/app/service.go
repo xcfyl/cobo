@@ -23,6 +23,13 @@ type ToolFactory interface {
 	RemoveWorktree(ctx context.Context, repoRoot, worktreePath, branch string) error
 	MCPHealth(ctx context.Context, workspace string, global []MCPServer, trustProject bool) ([]MCPServerStatus, error)
 	ListMCPServers(workspace string, global []MCPServer) ([]MCPServer, error)
+	ListMCPResources(ctx context.Context, workspace string, global []MCPServer, trustProject bool, serverFilter string) (MCPResourceList, error)
+	ReadMCPResource(ctx context.Context, workspace string, global []MCPServer, trustProject bool, serverName, uri string) (MCPResourceContent, error)
+	ListMCPPrompts(ctx context.Context, workspace string, global []MCPServer, trustProject bool, serverFilter string) (MCPPromptList, error)
+	ExpandMCPPrompt(ctx context.Context, workspace string, global []MCPServer, trustProject bool, serverName, promptName string, args map[string]string, rawArgs string) (ExpandedMCPPrompt, error)
+	StartMCPOAuth(ctx context.Context, workspace string, global []MCPServer, trustProject bool, name string) (MCPOAuthStart, error)
+	WaitMCPOAuth(ctx context.Context, name, state string) (MCPOAuthStatus, error)
+	LogoutMCPOAuth(workspace string, global []MCPServer, trustProject bool, name string) error
 	ListExtensions(workspace string) ([]ExtensionInfo, error)
 	ListSkills(workspace string, trustProject bool) ([]SkillInfo, error)
 	ExpandSkill(workspace, name, args string, trustProject bool) (ExpandedSkill, error)
@@ -404,6 +411,12 @@ func (s *Service) Submit(sessionID, submission, input string, attachments []Atta
 				return Run{}, InputError("skill " + name + " model " + ref + ": " + err.Error())
 			}
 		}
+	}
+	if expanded, isMCPPrompt, err := s.expandSlashMCPPrompt(entry.Workspace, sessionID, input); isMCPPrompt {
+		if err != nil {
+			return Run{}, err
+		}
+		input = expanded
 	}
 	return s.runs.Submit(entry.Workspace, sessionID, submission, input, resolved, p)
 }

@@ -25,8 +25,14 @@ func MergedSlashCommands(extra []app.ExtensionCommand) []edit.SlashCommand {
 // MergedSlashCommandsWithSkills merges canonical commands, loaded extension commands,
 // and user-invocable /skill:<name> entries.
 func MergedSlashCommandsWithSkills(extra []app.ExtensionCommand, skills []app.SkillInfo) []edit.SlashCommand {
+	return MergedSlashCommandsAll(extra, skills, nil)
+}
+
+// MergedSlashCommandsAll merges canonical commands, loaded extension commands,
+// user-invocable /skill:<name> entries, and /mcp:<server>:<prompt> entries.
+func MergedSlashCommandsAll(extra []app.ExtensionCommand, skills []app.SkillInfo, mcpPrompts []app.MCPPrompt) []edit.SlashCommand {
 	seen := make(map[string]bool, len(tuiCommands))
-	out := make([]edit.SlashCommand, 0, len(tuiCommands)+len(extra)+len(skills))
+	out := make([]edit.SlashCommand, 0, len(tuiCommands)+len(extra)+len(skills)+len(mcpPrompts))
 	for _, command := range tuiCommands {
 		if command.name == "" {
 			continue
@@ -66,6 +72,37 @@ func MergedSlashCommandsWithSkills(extra []app.ExtensionCommand, skills []app.Sk
 		out = append(out, edit.SlashCommand{
 			Name:        cmd,
 			Description: "[skill] " + CleanText(sk.Description),
+			Hint:        hint,
+		})
+	}
+	for _, mp := range mcpPrompts {
+		if mp.Server == "" || mp.Name == "" {
+			continue
+		}
+		cmd := "/mcp:" + mp.Server + ":" + mp.Name
+		if seen[cmd] {
+			continue
+		}
+		seen[cmd] = true
+		var hintParts []string
+		for _, a := range mp.Arguments {
+			if a.Required {
+				hintParts = append(hintParts, "<"+a.Name+">")
+			} else {
+				hintParts = append(hintParts, "["+a.Name+"]")
+			}
+		}
+		hint := mp.Server
+		if len(hintParts) > 0 {
+			hint = strings.Join(hintParts, " ")
+		}
+		desc := mp.Description
+		if desc == "" {
+			desc = mp.Title
+		}
+		out = append(out, edit.SlashCommand{
+			Name:        cmd,
+			Description: "[mcp:" + CleanText(mp.Server) + "] " + CleanText(desc),
 			Hint:        hint,
 		})
 	}

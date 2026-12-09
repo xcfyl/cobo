@@ -220,6 +220,29 @@
           "truncated"
         ]
       },
+      "ExpandedMCPPrompt": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "server": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "server",
+          "text"
+        ]
+      },
       "ExpandedSkill": {
         "type": "object",
         "additionalProperties": false,
@@ -342,6 +365,9 @@
           "accessToken": {
             "type": "string"
           },
+          "authorizationUrl": {
+            "type": "string"
+          },
           "clientId": {
             "type": "string"
           },
@@ -354,6 +380,12 @@
           "refreshToken": {
             "type": "string"
           },
+          "registrationUrl": {
+            "type": "string"
+          },
+          "resource": {
+            "type": "string"
+          },
           "scopes": {
             "type": "array",
             "items": {
@@ -363,10 +395,235 @@
           "tokenUrl": {
             "type": "string"
           }
+        }
+      },
+      "MCPOAuthStart": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "authUrl": {
+            "type": "string"
+          },
+          "expiresAt": {
+            "type": "string"
+          },
+          "redirectUri": {
+            "type": "string"
+          },
+          "server": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
         },
         "required": [
-          "clientId",
-          "tokenUrl"
+          "authUrl",
+          "expiresAt",
+          "redirectUri",
+          "server",
+          "state"
+        ]
+      },
+      "MCPOAuthStatus": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "server": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "server",
+          "state",
+          "status"
+        ]
+      },
+      "MCPPrompt": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MCPPromptArgument"
+            }
+          },
+          "description": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "server": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "server"
+        ]
+      },
+      "MCPPromptArgument": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "required": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "MCPPromptList": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "prompts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MCPPrompt"
+            }
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "prompts"
+        ]
+      },
+      "MCPResource": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "mimeType": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "server": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "uri": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "server",
+          "uri"
+        ]
+      },
+      "MCPResourceContent": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "mimeType": {
+            "type": "string"
+          },
+          "server": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "uri": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "server",
+          "text",
+          "uri"
+        ]
+      },
+      "MCPResourceList": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "resources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MCPResource"
+            }
+          },
+          "templates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MCPResourceTemplate"
+            }
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "resources"
+        ]
+      },
+      "MCPResourceTemplate": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "mimeType": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "server": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "uriTemplate": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "server",
+          "uriTemplate"
         ]
       },
       "MCPServer": {
@@ -421,6 +678,9 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "authenticated": {
+            "type": "boolean"
+          },
           "enabled": {
             "type": "boolean"
           },
@@ -435,6 +695,12 @@
           },
           "name": {
             "type": "string"
+          },
+          "promptCount": {
+            "type": "integer"
+          },
+          "resourceCount": {
+            "type": "integer"
           },
           "source": {
             "type": "string"

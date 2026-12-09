@@ -27,6 +27,7 @@ type Spec struct {
 	Schema      json.RawMessage
 	Effect      Effect
 	Deferred    bool // hidden from model prompt until activated via Toolset.Activate
+	Destructive bool // optional hint (e.g. MCP destructiveHint=true) requiring approval unless explicitly allowed
 }
 
 // Digest identifies a tool definition for resume verification.
@@ -39,6 +40,9 @@ func (s Spec) Digest() string {
 	h.Write([]byte(strconv.Itoa(int(s.Effect))))
 	h.Write([]byte{0})
 	h.Write(s.Schema)
+	if s.Destructive {
+		h.Write([]byte("\x00destructive=1"))
+	}
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 

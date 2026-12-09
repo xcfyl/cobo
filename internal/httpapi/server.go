@@ -109,6 +109,70 @@ func New(s *app.Service, token string) http.Handler {
 		statuses, err := s.MCPHealth(r.Context(), r.URL.Query().Get("workspace"), r.URL.Query().Get("session"))
 		respond(w, statuses, err)
 	})
+	mux.HandleFunc("GET /v1/mcp/resources", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		list, err := s.MCPResources(r.Context(), q.Get("workspace"), q.Get("session"), q.Get("server"))
+		respond(w, list, err)
+	})
+	mux.HandleFunc("POST /v1/mcp/resources/read", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Workspace string `json:"workspace"`
+			SessionID string `json:"sessionId"`
+			Server    string `json:"server"`
+			URI       string `json:"uri"`
+		}
+		if parse(w, r, &req) {
+			content, err := s.ReadMCPResource(r.Context(), req.Workspace, req.SessionID, req.Server, req.URI)
+			respond(w, content, err)
+		}
+	})
+	mux.HandleFunc("GET /v1/mcp/prompts", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		list, err := s.MCPPrompts(r.Context(), q.Get("workspace"), q.Get("session"), q.Get("server"))
+		respond(w, list, err)
+	})
+	mux.HandleFunc("POST /v1/mcp/prompts/expand", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Workspace string            `json:"workspace"`
+			SessionID string            `json:"sessionId"`
+			Server    string            `json:"server"`
+			Name      string            `json:"name"`
+			Args      map[string]string `json:"args"`
+			RawArgs   string            `json:"rawArgs"`
+		}
+		if parse(w, r, &req) {
+			exp, err := s.ExpandMCPPrompt(r.Context(), req.Workspace, req.SessionID, req.Server, req.Name, req.Args, req.RawArgs)
+			respond(w, exp, err)
+		}
+	})
+	mux.HandleFunc("POST /v1/mcp/servers/{name}/oauth/start", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Workspace string `json:"workspace"`
+			SessionID string `json:"sessionId"`
+		}
+		if parse(w, r, &req) {
+			started, err := s.StartMCPOAuth(r.Context(), req.Workspace, req.SessionID, r.PathValue("name"))
+			respond(w, started, err)
+		}
+	})
+	mux.HandleFunc("POST /v1/mcp/servers/{name}/oauth/wait", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			State string `json:"state"`
+		}
+		if parse(w, r, &req) {
+			status, err := s.WaitMCPOAuth(r.Context(), r.PathValue("name"), req.State)
+			respond(w, status, err)
+		}
+	})
+	mux.HandleFunc("POST /v1/mcp/servers/{name}/oauth/logout", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Workspace string `json:"workspace"`
+			SessionID string `json:"sessionId"`
+		}
+		if parse(w, r, &req) {
+			respond(w, map[string]bool{"ok": true}, s.LogoutMCPOAuth(req.Workspace, req.SessionID, r.PathValue("name")))
+		}
+	})
 	mux.HandleFunc("GET /v1/extensions", func(w http.ResponseWriter, r *http.Request) {
 		items, err := s.Extensions(r.URL.Query().Get("workspace"), r.URL.Query().Get("session"))
 		respond(w, items, err)

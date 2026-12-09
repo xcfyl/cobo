@@ -3,6 +3,8 @@ package cobotui
 import (
 	"context"
 	"fmt"
+	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 
@@ -126,7 +128,7 @@ func (r *Root) openMCP(ctx *scene.Context) {
 		ws = r.state.Snap.Session.Workspace
 		sid = r.state.Snap.Session.ID
 	}
-	d := newListDialog(r.alloc, "MCP 服务与健康状态", "Enter/Space 启停 · r 刷新健康 · Esc 关闭", 32)
+	d := newListDialog(r.alloc, "MCP 服务与健康状态", "Enter/Space 启停 · l OAuth 登录 · r 刷新健康 · Esc 关闭", 32)
 	d.list.EmptyText = "加载中…"
 
 	var servers []app.MCPServer
@@ -203,11 +205,53 @@ func (r *Root) openMCP(ctx *scene.Context) {
 			})
 		}()
 	}
+	login := func(c *scene.Context) {
+		it, ok := d.list.Current()
+		if !ok {
+			return
+		}
+		s := it.Data.(app.MCPServer)
+		if strings.TrimSpace(s.URL) == "" {
+			c.ShowToast("仅远程 HTTP MCP 服务支持浏览器 OAuth 登录", scene.ToastInfo)
+			return
+		}
+		c.ShowToast("正在启动 "+s.Name+" OAuth 登录…", scene.ToastInfo)
+		go func() {
+			sctx, cancel := context.WithTimeout(r.appCtx, 20*time.Second)
+			started, err := r.client.StartMCPOAuth(sctx, ws, sid, s.Name)
+			cancel()
+			if err != nil {
+				c.Post(func(uc *scene.Context) { uc.ShowToast("OAuth 启动失败："+err.Error(), scene.ToastError) })
+				return
+			}
+			_ = launchBrowser(started.AuthURL)
+			c.Post(func(uc *scene.Context) { uc.ShowToast("请在浏览器完成 "+s.Name+" 授权…", scene.ToastInfo) })
+			wctx, wcancel := context.WithTimeout(r.appCtx, 3*time.Minute)
+			st, werr := r.client.WaitMCPOAuth(wctx, s.Name, started.State)
+			wcancel()
+			c.Post(func(uc *scene.Context) {
+				if werr != nil {
+					uc.ShowToast("OAuth 等待失败："+werr.Error(), scene.ToastError)
+					return
+				}
+				if st.Status != "completed" {
+					uc.ShowToast("OAuth 未完成："+st.Error, scene.ToastError)
+					return
+				}
+				uc.ShowToast("已完成 "+s.Name+" OAuth 授权", scene.ToastInfo)
+				reload(true)
+			})
+		}()
+	}
 	d.list.OnConfirm = func(c *scene.Context, _ int, _ widget.ListItem) { toggle(c) }
 	d.onKey = func(c *scene.Context, ev input.KeyEvent) bool {
 		if ev.Code == input.KeyText && ev.Mod == 0 {
 			if ev.Text == " " {
 				toggle(c)
+				return true
+			}
+			if ev.Text == "l" {
+				login(c)
 				return true
 			}
 			if ev.Text == "r" {
@@ -220,6 +264,19 @@ func (r *Root) openMCP(ctx *scene.Context) {
 	}
 	ctx.PushOverlay(d)
 	reload(true)
+}
+
+func launchBrowser(raw string) error {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", raw)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", raw)
+	default:
+		cmd = exec.Command("xdg-open", raw)
+	}
+	return cmd.Start()
 }
 
 func (r *Root) openExtensions(ctx *scene.Context) {

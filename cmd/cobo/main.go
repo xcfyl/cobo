@@ -252,7 +252,7 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	case "run":
 		return runExisting(ctx, args[1:], stdin, stdout, stderr)
 	case "mcp":
-		return runMCP(ctx, args[1:], stdout, stderr)
+		return runMCPCommand(ctx, args[1:], stdout, stderr)
 	case "extensions":
 		return runExtensions(ctx, args[1:], stdout, stderr)
 	case "config":
@@ -317,7 +317,7 @@ func printUsage(w io.Writer) {
   cobo [tui] [flags]                   Launch the interactive pure-Go TUI (default)
   cobo exec [flags] "<prompt>"         Create a session and execute a headless run
   cobo run --session ID|last "<p>"     Continue an existing (or latest) session headlessly
-  cobo mcp health [flags]              Check health of global + project MCP servers
+  cobo mcp <subcmd> [flags]            Manage MCP health, OAuth login/logout, resources, and prompts
   cobo extensions [flags]              List discovered global + project extensions
   cobo config <subcommand> [flags]     Inspect, edit, or validate ~/.cobo/config.json and .cobo/config.json
   cobo reload [flags]                  Hot-reload config, skills, extensions, roles, and idle MCP sessions
@@ -865,62 +865,6 @@ func watchRun(ctx context.Context, c client, sessionID, runID string, after int6
 		return finish(ExitDaemon, "error", err.Error())
 	}
 	return finish(ExitFailed, "unknown", "event stream ended before run reached terminal state")
-}
-
-func runMCP(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 || args[0] != "health" {
-		fmt.Fprintln(stderr, "usage: cobo mcp health [--workspace DIR] [--session ID] [--json]")
-		return ExitUsage
-	}
-	fs := flag.NewFlagSet("mcp health", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	cwd, _ := os.Getwd()
-	workspace := fs.String("workspace", cwd, "Workspace directory")
-	sessionID := fs.String("session", "", "Optional session ID")
-	jsonOut := fs.Bool("json", false, "Output JSON")
-	home := fs.String("home", "", "Override COBO_HOME directory")
-	daemonURL := fs.String("url", "", "Direct cobod base URL")
-	token := fs.String("token", "", "Direct cobod bearer token")
-	if err := fs.Parse(args[1:]); err != nil {
-		return ExitUsage
-	}
-	c, err := resolveEndpoint(*home, *daemonURL, *token)
-	if err != nil {
-		fmt.Fprintln(stderr, "error:", err)
-		return ExitDaemon
-	}
-	q := url.Values{}
-	if *sessionID != "" {
-		q.Set("session", *sessionID)
-	} else if *workspace != "" {
-		q.Set("workspace", *workspace)
-	}
-	var statuses []app.MCPServerStatus
-	if err := c.doJSON(ctx, http.MethodGet, "/mcp/health?"+q.Encode(), nil, &statuses); err != nil {
-		fmt.Fprintln(stderr, "error:", err)
-		return mapErrExit(err)
-	}
-	if *jsonOut {
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(statuses)
-	} else {
-		for _, s := range statuses {
-			state := "ok"
-			if !s.Enabled {
-				state = "disabled"
-			} else if !s.Healthy {
-				state = "error: " + s.Error
-			}
-			fmt.Fprintf(stdout, "%-16s %-6s %-8s %s (%d tools)\n", s.Name, s.Transport, s.Source, state, len(s.Tools))
-		}
-	}
-	for _, s := range statuses {
-		if s.Enabled && !s.Healthy {
-			return ExitFailed
-		}
-	}
-	return ExitCompleted
 }
 
 func runExtensions(ctx context.Context, args []string, stdout, stderr io.Writer) int {

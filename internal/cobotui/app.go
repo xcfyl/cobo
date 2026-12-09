@@ -89,6 +89,7 @@ type Root struct {
 	defaultProfID  string
 	recentSessions []app.Session
 	mcpHealth      []app.MCPServerStatus
+	mcpPrompts     []app.MCPPrompt
 	extensions     []app.ExtensionInfo
 	extCmds        []app.ExtensionCommand
 	skills         []app.SkillInfo
@@ -154,7 +155,7 @@ func NewRoot(client *Client, opts Options) *Root {
 
 	slash := &edit.SlashProvider{
 		Commands: func() []edit.SlashCommand {
-			return MergedSlashCommandsWithSkills(r.extCmds, r.skills)
+			return MergedSlashCommandsAll(r.extCmds, r.skills, r.mcpPrompts)
 		},
 	}
 	atFiles := &edit.AtFileProvider{
@@ -791,6 +792,9 @@ func (r *Root) refreshSessionMeta(sctx context.Context, uiCtx *scene.Context, se
 	defer cancel()
 	if statuses, err := r.client.MCPHealth(hctx, workspace, sessionID); err == nil {
 		uiCtx.Post(func(*scene.Context) { r.mcpHealth = statuses })
+	}
+	if plist, err := r.client.MCPPrompts(hctx, workspace, sessionID); err == nil {
+		uiCtx.Post(func(*scene.Context) { r.mcpPrompts = plist.Prompts })
 	}
 }
 

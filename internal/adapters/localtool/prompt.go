@@ -51,6 +51,9 @@ func renderToolInstructions(opts toolPromptOptions, specs []agent.Spec) string {
 	if available["lsp"] {
 		nav = append(nav, "lsp for diagnostics/definition/references/hover/documentSymbol/workspaceSymbol")
 	}
+	if available["list_mcp_resources"] {
+		nav = append(nav, "list_mcp_resources/read_mcp_resource for MCP server resources")
+	}
 	if available["list_files"] {
 		nav = append(nav, "list_files for directory layout")
 	}

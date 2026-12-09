@@ -309,13 +309,16 @@ func toConfigMCP(list []MCPServer) []config.MCPServerConfig {
 		var oauth *config.MCPOAuthConfig
 		if m.OAuth != nil {
 			oauth = &config.MCPOAuthConfig{
-				TokenURL:     m.OAuth.TokenURL,
-				ClientID:     m.OAuth.ClientID,
-				ClientSecret: m.OAuth.ClientSecret,
-				RefreshToken: m.OAuth.RefreshToken,
-				Scopes:       m.OAuth.Scopes,
-				AccessToken:  m.OAuth.AccessToken,
-				ExpiresAt:    m.OAuth.ExpiresAt,
+				AuthorizationURL: m.OAuth.AuthorizationURL,
+				TokenURL:         m.OAuth.TokenURL,
+				RegistrationURL:  m.OAuth.RegistrationURL,
+				Resource:         m.OAuth.Resource,
+				ClientID:         m.OAuth.ClientID,
+				ClientSecret:     m.OAuth.ClientSecret,
+				RefreshToken:     m.OAuth.RefreshToken,
+				Scopes:           m.OAuth.Scopes,
+				AccessToken:      m.OAuth.AccessToken,
+				ExpiresAt:        m.OAuth.ExpiresAt,
 			}
 		}
 		out = append(out, config.MCPServerConfig{
@@ -340,13 +343,16 @@ func fromConfigMCP(list []config.MCPServerConfig) []MCPServer {
 		var oauth *MCPOAuth
 		if m.OAuth != nil {
 			oauth = &MCPOAuth{
-				TokenURL:     m.OAuth.TokenURL,
-				ClientID:     m.OAuth.ClientID,
-				ClientSecret: m.OAuth.ClientSecret,
-				RefreshToken: m.OAuth.RefreshToken,
-				Scopes:       m.OAuth.Scopes,
-				AccessToken:  m.OAuth.AccessToken,
-				ExpiresAt:    m.OAuth.ExpiresAt,
+				AuthorizationURL: m.OAuth.AuthorizationURL,
+				TokenURL:         m.OAuth.TokenURL,
+				RegistrationURL:  m.OAuth.RegistrationURL,
+				Resource:         m.OAuth.Resource,
+				ClientID:         m.OAuth.ClientID,
+				ClientSecret:     m.OAuth.ClientSecret,
+				RefreshToken:     m.OAuth.RefreshToken,
+				Scopes:           m.OAuth.Scopes,
+				AccessToken:      m.OAuth.AccessToken,
+				ExpiresAt:        m.OAuth.ExpiresAt,
 			}
 		}
 		out = append(out, MCPServer{

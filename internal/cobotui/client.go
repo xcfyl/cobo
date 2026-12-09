@@ -511,6 +511,48 @@ func (c *Client) MCPHealth(ctx context.Context, workspace, sessionID string) ([]
 	return out, c.doJSON(ctx, http.MethodGet, path, nil, &out)
 }
 
+func (c *Client) MCPPrompts(ctx context.Context, workspace, sessionID string) (app.MCPPromptList, error) {
+	q := url.Values{}
+	if workspace != "" {
+		q.Set("workspace", workspace)
+	}
+	if sessionID != "" {
+		q.Set("session", sessionID)
+	}
+	path := "/mcp/prompts"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out app.MCPPromptList
+	return out, c.doJSON(ctx, http.MethodGet, path, nil, &out)
+}
+
+func (c *Client) ExpandMCPPrompt(ctx context.Context, workspace, sessionID, serverName, name, rawArgs string) (app.ExpandedMCPPrompt, error) {
+	var out app.ExpandedMCPPrompt
+	return out, c.doJSON(ctx, http.MethodPost, "/mcp/prompts/expand", map[string]any{
+		"workspace": workspace,
+		"sessionId": sessionID,
+		"server":    serverName,
+		"name":      name,
+		"rawArgs":   rawArgs,
+	}, &out)
+}
+
+func (c *Client) StartMCPOAuth(ctx context.Context, workspace, sessionID, name string) (app.MCPOAuthStart, error) {
+	var out app.MCPOAuthStart
+	return out, c.doJSON(ctx, http.MethodPost, "/mcp/servers/"+url.PathEscape(name)+"/oauth/start", map[string]string{
+		"workspace": workspace,
+		"sessionId": sessionID,
+	}, &out)
+}
+
+func (c *Client) WaitMCPOAuth(ctx context.Context, name, state string) (app.MCPOAuthStatus, error) {
+	var out app.MCPOAuthStatus
+	return out, c.doJSON(ctx, http.MethodPost, "/mcp/servers/"+url.PathEscape(name)+"/oauth/wait", map[string]string{
+		"state": state,
+	}, &out)
+}
+
 func (c *Client) Extensions(ctx context.Context, workspace, sessionID string) ([]app.ExtensionInfo, error) {
 	q := url.Values{}
 	if workspace != "" {

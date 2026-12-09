@@ -1,12 +1,14 @@
 package cobotui
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app"
@@ -41,6 +43,10 @@ func (r *Root) handleSubmit(ctx *scene.Context, value string) {
 		}
 		if skill, ok := strings.CutPrefix(name, "/skill:"); ok {
 			r.execSkillCommand(ctx, strings.TrimSpace(skill), args)
+			return
+		}
+		if rest, ok := strings.CutPrefix(name, "/mcp:"); ok {
+			r.execMCPPromptCommand(ctx, strings.TrimSpace(rest), args)
 			return
 		}
 		if expanded, ok := ExpandExtensionCommand(trimmed, r.extCmds); ok {
@@ -455,6 +461,38 @@ func (r *Root) execSkillCommand(ctx *scene.Context, name, args string) {
 				directive += " " + trimmed
 			}
 			r.sendPrompt(c, directive, "")
+		})
+	}()
+}
+
+func (r *Root) execMCPPromptCommand(ctx *scene.Context, target, rawArgs string) {
+	if r.state == nil {
+		ctx.ShowToast("请先选择或创建会话", scene.ToastInfo)
+		return
+	}
+	serverName, promptName, ok := strings.Cut(target, ":")
+	serverName = strings.TrimSpace(serverName)
+	promptName = strings.TrimSpace(promptName)
+	if !ok || serverName == "" || promptName == "" {
+		ctx.ShowToast("用法：/mcp:<服务名>:<提示词> [参数]", scene.ToastInfo)
+		return
+	}
+	sid := r.state.Snap.Session.ID
+	ws := r.state.Snap.Session.Workspace
+	go func() {
+		pctx, cancel := context.WithTimeout(r.appCtx, 15*time.Second)
+		defer cancel()
+		exp, err := r.client.ExpandMCPPrompt(pctx, ws, sid, serverName, promptName, rawArgs)
+		ctx.Post(func(c *scene.Context) {
+			if err != nil {
+				c.ShowToast("展开 MCP prompt 失败："+err.Error(), scene.ToastError)
+				return
+			}
+			if strings.TrimSpace(exp.Text) == "" {
+				c.ShowToast("MCP prompt 返回内容为空", scene.ToastInfo)
+				return
+			}
+			r.sendPrompt(c, exp.Text, "")
 		})
 	}()
 }

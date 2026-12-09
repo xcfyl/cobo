@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/url"
 	"strings"
+	"time"
 
 	"cobo.local/agent/internal/config"
 )
@@ -41,8 +42,27 @@ func validateMCPServer(s MCPServer) (MCPServer, error) {
 			return s, InputError("HTTP MCP server requires a valid http(s) URL")
 		}
 		if s.OAuth != nil {
-			if strings.TrimSpace(s.OAuth.TokenURL) == "" || strings.TrimSpace(s.OAuth.ClientID) == "" {
-				return s, InputError("MCP OAuth requires tokenUrl and clientId")
+			for _, pair := range []struct {
+				label string
+				raw   string
+			}{
+				{"authorizationUrl", s.OAuth.AuthorizationURL},
+				{"tokenUrl", s.OAuth.TokenURL},
+				{"registrationUrl", s.OAuth.RegistrationURL},
+			} {
+				v := strings.TrimSpace(pair.raw)
+				if v == "" {
+					continue
+				}
+				u, uErr := url.Parse(v)
+				host := ""
+				if u != nil {
+					host = strings.ToLower(strings.Trim(u.Hostname(), "[]"))
+				}
+				loopback := host == "localhost" || host == "127.0.0.1" || host == "::1"
+				if uErr != nil || host == "" || (u.Scheme != "https" && !(u.Scheme == "http" && loopback)) {
+					return s, InputError("MCP OAuth " + pair.label + " must use https (or loopback http)")
+				}
 			}
 		}
 	} else if enabled && s.Command == "" {
@@ -173,13 +193,127 @@ func (s *Service) MCPHealth(ctx context.Context, workspace, sessionID string) ([
 	if err != nil {
 		return nil, err
 	}
-	trustProject := false
-	if ws != "" {
-		if st, tErr := s.WorkspaceTrustStatus(ws); tErr == nil {
-			trustProject = st.Trusted
-		}
+	return s.tools.MCPHealth(ctx, ws, global, s.workspaceTrusted(ws))
+}
+
+func (s *Service) MCPResources(ctx context.Context, workspace, sessionID, serverFilter string) (MCPResourceList, error) {
+	global, err := s.MCPServers()
+	if err != nil {
+		return MCPResourceList{}, err
 	}
-	return s.tools.MCPHealth(ctx, ws, global, trustProject)
+	ws, err := s.resolveWorkspace(workspace, sessionID)
+	if err != nil {
+		return MCPResourceList{}, err
+	}
+	return s.tools.ListMCPResources(ctx, ws, global, s.workspaceTrusted(ws), serverFilter)
+}
+
+func (s *Service) ReadMCPResource(ctx context.Context, workspace, sessionID, serverName, uri string) (MCPResourceContent, error) {
+	if strings.TrimSpace(serverName) == "" || strings.TrimSpace(uri) == "" {
+		return MCPResourceContent{}, InputError("server and uri are required")
+	}
+	global, err := s.MCPServers()
+	if err != nil {
+		return MCPResourceContent{}, err
+	}
+	ws, err := s.resolveWorkspace(workspace, sessionID)
+	if err != nil {
+		return MCPResourceContent{}, err
+	}
+	return s.tools.ReadMCPResource(ctx, ws, global, s.workspaceTrusted(ws), serverName, uri)
+}
+
+func (s *Service) MCPPrompts(ctx context.Context, workspace, sessionID, serverFilter string) (MCPPromptList, error) {
+	global, err := s.MCPServers()
+	if err != nil {
+		return MCPPromptList{}, err
+	}
+	ws, err := s.resolveWorkspace(workspace, sessionID)
+	if err != nil {
+		return MCPPromptList{}, err
+	}
+	return s.tools.ListMCPPrompts(ctx, ws, global, s.workspaceTrusted(ws), serverFilter)
+}
+
+func (s *Service) ExpandMCPPrompt(ctx context.Context, workspace, sessionID, serverName, promptName string, args map[string]string, rawArgs string) (ExpandedMCPPrompt, error) {
+	if strings.TrimSpace(serverName) == "" || strings.TrimSpace(promptName) == "" {
+		return ExpandedMCPPrompt{}, InputError("server and name are required")
+	}
+	global, err := s.MCPServers()
+	if err != nil {
+		return ExpandedMCPPrompt{}, err
+	}
+	ws, err := s.resolveWorkspace(workspace, sessionID)
+	if err != nil {
+		return ExpandedMCPPrompt{}, err
+	}
+	return s.tools.ExpandMCPPrompt(ctx, ws, global, s.workspaceTrusted(ws), serverName, promptName, args, rawArgs)
+}
+
+func (s *Service) StartMCPOAuth(ctx context.Context, workspace, sessionID, name string) (MCPOAuthStart, error) {
+	if strings.TrimSpace(name) == "" {
+		return MCPOAuthStart{}, InputError("provide an MCP server name")
+	}
+	global, err := s.MCPServers()
+	if err != nil {
+		return MCPOAuthStart{}, err
+	}
+	ws, err := s.resolveWorkspace(workspace, sessionID)
+	if err != nil {
+		return MCPOAuthStart{}, err
+	}
+	return s.tools.StartMCPOAuth(ctx, ws, global, s.workspaceTrusted(ws), name)
+}
+
+func (s *Service) WaitMCPOAuth(ctx context.Context, name, state string) (MCPOAuthStatus, error) {
+	if strings.TrimSpace(state) == "" {
+		return MCPOAuthStatus{}, InputError("oauth state is required")
+	}
+	st, err := s.tools.WaitMCPOAuth(ctx, name, state)
+	if err != nil && st.Status == "" {
+		return st, InputError(err.Error())
+	}
+	return st, err
+}
+
+func (s *Service) LogoutMCPOAuth(workspace, sessionID, name string) error {
+	if strings.TrimSpace(name) == "" {
+		return InputError("provide an MCP server name")
+	}
+	global, err := s.MCPServers()
+	if err != nil {
+		return err
+	}
+	ws, err := s.resolveWorkspace(workspace, sessionID)
+	if err != nil {
+		return err
+	}
+	return s.tools.LogoutMCPOAuth(ws, global, s.workspaceTrusted(ws), name)
+}
+
+func (s *Service) expandSlashMCPPrompt(ws, sessionID, input string) (string, bool, error) {
+	trimmed := strings.TrimSpace(input)
+	rest, ok := strings.CutPrefix(trimmed, "/mcp:")
+	if !ok || rest == "" {
+		return "", false, nil
+	}
+	head, rawArgs, _ := strings.Cut(rest, " ")
+	serverName, promptName, hasColon := strings.Cut(head, ":")
+	serverName = strings.TrimSpace(serverName)
+	promptName = strings.TrimSpace(promptName)
+	if !hasColon || serverName == "" || promptName == "" {
+		return "", true, InputError("usage: /mcp:<server>:<prompt> [args]")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	exp, err := s.ExpandMCPPrompt(ctx, ws, sessionID, serverName, promptName, nil, strings.TrimSpace(rawArgs))
+	if err != nil {
+		return "", true, err
+	}
+	if strings.TrimSpace(exp.Text) == "" {
+		return "", true, InputError("MCP prompt returned empty content")
+	}
+	return exp.Text, true, nil
 }
 
 func (s *Service) Extensions(workspace, sessionID string) ([]ExtensionInfo, error) {

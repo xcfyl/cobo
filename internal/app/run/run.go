@@ -145,13 +145,16 @@ type MCPConfig struct {
 }
 
 type MCPOAuth struct {
-	TokenURL     string   `json:"tokenUrl"`
-	ClientID     string   `json:"clientId"`
-	ClientSecret string   `json:"clientSecret,omitempty"`
-	RefreshToken string   `json:"refreshToken,omitempty"`
-	Scopes       []string `json:"scopes,omitempty"`
-	AccessToken  string   `json:"accessToken,omitempty"`
-	ExpiresAt    string   `json:"expiresAt,omitempty"`
+	AuthorizationURL string   `json:"authorizationUrl,omitempty"`
+	TokenURL         string   `json:"tokenUrl,omitempty"`
+	RegistrationURL  string   `json:"registrationUrl,omitempty"`
+	Resource         string   `json:"resource,omitempty"`
+	ClientID         string   `json:"clientId,omitempty"`
+	ClientSecret     string   `json:"clientSecret,omitempty"`
+	RefreshToken     string   `json:"refreshToken,omitempty"`
+	Scopes           []string `json:"scopes,omitempty"`
+	AccessToken      string   `json:"accessToken,omitempty"`
+	ExpiresAt        string   `json:"expiresAt,omitempty"`
 }
 
 type MCPServer struct {
@@ -168,14 +171,90 @@ type MCPServer struct {
 }
 
 type MCPServerStatus struct {
-	Name      string   `json:"name"`
-	Transport string   `json:"transport"`
-	Source    string   `json:"source,omitempty"`
-	Enabled   bool     `json:"enabled"`
-	Healthy   bool     `json:"healthy"`
-	Tools     []string `json:"tools,omitempty"`
-	Error     string   `json:"error,omitempty"`
-	LatencyMs int64    `json:"latencyMs,omitempty"`
+	Name          string   `json:"name"`
+	Transport     string   `json:"transport"`
+	Source        string   `json:"source,omitempty"`
+	Enabled       bool     `json:"enabled"`
+	Healthy       bool     `json:"healthy"`
+	Tools         []string `json:"tools,omitempty"`
+	ResourceCount int      `json:"resourceCount,omitempty"`
+	PromptCount   int      `json:"promptCount,omitempty"`
+	Authenticated bool     `json:"authenticated,omitempty"`
+	Error         string   `json:"error,omitempty"`
+	LatencyMs     int64    `json:"latencyMs,omitempty"`
+}
+
+type MCPResource struct {
+	Server      string `json:"server"`
+	URI         string `json:"uri"`
+	Name        string `json:"name"`
+	Title       string `json:"title,omitempty"`
+	Description string `json:"description,omitempty"`
+	MIMEType    string `json:"mimeType,omitempty"`
+	Size        int64  `json:"size,omitempty"`
+}
+
+type MCPResourceTemplate struct {
+	Server      string `json:"server"`
+	URITemplate string `json:"uriTemplate"`
+	Name        string `json:"name"`
+	Title       string `json:"title,omitempty"`
+	Description string `json:"description,omitempty"`
+	MIMEType    string `json:"mimeType,omitempty"`
+}
+
+type MCPResourceList struct {
+	Resources []MCPResource         `json:"resources"`
+	Templates []MCPResourceTemplate `json:"templates,omitempty"`
+	Warnings  []string              `json:"warnings,omitempty"`
+}
+
+type MCPResourceContent struct {
+	Server   string `json:"server"`
+	URI      string `json:"uri"`
+	MIMEType string `json:"mimeType,omitempty"`
+	Text     string `json:"text"`
+}
+
+type MCPPromptArgument struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Required    bool   `json:"required,omitempty"`
+}
+
+type MCPPrompt struct {
+	Server      string              `json:"server"`
+	Name        string              `json:"name"`
+	Title       string              `json:"title,omitempty"`
+	Description string              `json:"description,omitempty"`
+	Arguments   []MCPPromptArgument `json:"arguments,omitempty"`
+}
+
+type MCPPromptList struct {
+	Prompts  []MCPPrompt `json:"prompts"`
+	Warnings []string    `json:"warnings,omitempty"`
+}
+
+type ExpandedMCPPrompt struct {
+	Server      string `json:"server"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Text        string `json:"text"`
+}
+
+type MCPOAuthStart struct {
+	Server      string `json:"server"`
+	AuthURL     string `json:"authUrl"`
+	RedirectURI string `json:"redirectUri"`
+	State       string `json:"state"`
+	ExpiresAt   string `json:"expiresAt"`
+}
+
+type MCPOAuthStatus struct {
+	Server string `json:"server"`
+	State  string `json:"state"`
+	Status string `json:"status"` // "pending", "completed", "failed", "expired"
+	Error  string `json:"error,omitempty"`
 }
 
 type ExtensionCommand struct {
@@ -715,14 +794,10 @@ func defaultBeforeToolCall(_ context.Context, ch agent.Check) (agent.Decision, e
 			return agent.Decision{Verdict: agent.Deny, Reason: "Editing Git metadata (.git) is not permitted."}, nil
 		}
 	case "apply_patch":
-		var args struct {
-			Files []struct{ Path string } `json:"files"`
-		}
-		if err := json.Unmarshal(ch.Call.Args, &args); err == nil {
-			for _, f := range args.Files {
-				if containsGitSegment(f.Path) {
-					return agent.Decision{Verdict: agent.Deny, Reason: "Editing Git metadata (.git) is not permitted."}, nil
-				}
+		paths, _ := extractApplyPatchPaths(ch.Call.Args, true)
+		for _, p := range paths {
+			if containsGitSegment(p) {
+				return agent.Decision{Verdict: agent.Deny, Reason: "Editing Git metadata (.git) is not permitted."}, nil
 			}
 		}
 	}
