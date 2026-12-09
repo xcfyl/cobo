@@ -6,10 +6,10 @@ import (
 	"strings"
 	"testing"
 
-	"cobo.local/agent/pkg/tui/buffer"
-	"cobo.local/agent/pkg/tui/color"
-	"cobo.local/agent/pkg/tui/text"
-	"cobo.local/agent/pkg/tui/theme"
+	"github.com/xcfyl/cobo/pkg/tui/buffer"
+	"github.com/xcfyl/cobo/pkg/tui/color"
+	"github.com/xcfyl/cobo/pkg/tui/text"
+	"github.com/xcfyl/cobo/pkg/tui/theme"
 )
 
 func TestComputeLCSAndInlineSpan(t *testing.T) {

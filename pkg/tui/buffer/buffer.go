@@ -3,9 +3,9 @@ package buffer
 import (
 	"strings"
 
-	"cobo.local/agent/pkg/tui/color"
-	"cobo.local/agent/pkg/tui/hitgrid"
-	"cobo.local/agent/pkg/tui/text"
+	"github.com/xcfyl/cobo/pkg/tui/color"
+	"github.com/xcfyl/cobo/pkg/tui/hitgrid"
+	"github.com/xcfyl/cobo/pkg/tui/text"
 )
 
 // Point represents a 0-based terminal cell coordinate.

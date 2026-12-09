@@ -11,10 +11,13 @@ import (
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app"
 	"cobo.local/agent/internal/cobotui"
-	"cobo.local/agent/pkg/tui/input"
-	"cobo.local/agent/pkg/tui/scene"
-	"cobo.local/agent/pkg/tui/term"
-	"cobo.local/agent/pkg/tui/theme"
+	"github.com/xcfyl/cobo/pkg/tui"
+	"github.com/xcfyl/cobo/pkg/tui/gallery"
+	"github.com/xcfyl/cobo/pkg/tui/input"
+	"github.com/xcfyl/cobo/pkg/tui/scene"
+	"github.com/xcfyl/cobo/pkg/tui/term"
+	"github.com/xcfyl/cobo/pkg/tui/testkit"
+	"github.com/xcfyl/cobo/pkg/tui/theme"
 )
 
 func mustRaw(v any) json.RawMessage {
@@ -186,6 +189,7 @@ func resolveDemoTheme(id string, transparent bool) theme.Theme {
 
 func main() {
 	demo := flag.Bool("demo", false, "run offline Chronicle Tape interactive preview")
+	showGallery := flag.Bool("gallery", false, "run standalone pkg/tui v2 Storybook component gallery")
 	sessionID := flag.String("session", "", "attach directly to an existing cobod session ID")
 	workspace := flag.String("workspace", "", "workspace directory when creating/selecting a session")
 	homeDir := flag.String("home", "", "override COBO_HOME directory")
@@ -194,10 +198,45 @@ func main() {
 	themeID := flag.String("theme", "", "theme id (phosphor-moss, paper-draft, graphite-amber, titanium-mono, vesper-ember, obsidian-lens)")
 	transparent := flag.Bool("transparent", false, "enable transparent glass canvas")
 	dump := flag.Bool("dump", false, "render one deterministic plain-text frame to stdout and exit")
+	svgOut := flag.String("svg", "", "write a vector SVG screenshot to this path (with --dump or --gallery)")
 	dumpCols := flag.Int("cols", 120, "columns for --dump")
 	dumpRows := flag.Int("rows", 30, "rows for --dump")
 	dumpOverlay := flag.String("overlay", "", "optional state/overlay for --dump (welcome|running|approval|palette|themes|help|inspector)")
 	flag.Parse()
+
+	if *showGallery {
+		th := resolveDemoTheme(*themeID, *transparent)
+		gRoot := gallery.New(th)
+		if *dump || *svgOut != "" {
+			rt := tui.NewRuntime(gRoot, th)
+			defer rt.Close()
+			h := testkit.New(*dumpCols, *dumpRows, rt, th, nil)
+			stats, _ := h.App.StepFrame(h.Now.Add(250*time.Millisecond), true)
+			if *svgOut != "" {
+				svg := h.RenderSVG(testkit.SVGOptions{Title: "Cobo TUI v2 Gallery — " + th.Name, Chrome: true})
+				if err := os.WriteFile(*svgOut, []byte(svg), 0o644); err != nil {
+					fmt.Fprintf(os.Stderr, "write svg error: %v\n", err)
+					os.Exit(1)
+				}
+				fmt.Fprintf(os.Stderr, "[gallery-svg] %s (%dx%d theme=%s bytes=%d)\n", *svgOut, *dumpCols, *dumpRows, th.ID, len(svg))
+			}
+			if *dump {
+				fmt.Println(h.PlainText())
+				fmt.Fprintf(os.Stderr, "[gallery-dump] %dx%d theme=%s changed=%d bytes=%d dur=%s\n",
+					*dumpCols, *dumpRows, th.ID, stats.ChangedCells, stats.Bytes, stats.Duration)
+			}
+			return
+		}
+		if err := tui.Run(gRoot,
+			tui.WithTitle("Cobo TUI v2 Gallery"),
+			tui.WithTheme(th),
+			tui.WithDevTools(true),
+		); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	var transOverride *bool
 	flag.Visit(func(f *flag.Flag) {
@@ -207,7 +246,7 @@ func main() {
 		}
 	})
 
-	if !*demo && !*dump {
+	if !*demo && !*dump && *svgOut == "" {
 		err := cobotui.Run(cobotui.Options{
 			HomeDir:     *homeDir,
 			URL:         *rawURL,
@@ -230,7 +269,7 @@ func main() {
 	root.SetSnapshot(buildDemoSnapshot(*dumpOverlay))
 	km := cobotui.BuildKeymap()
 
-	if *dump {
+	if *dump || *svgOut != "" {
 		caps := term.Capabilities{SyncOutput2026: true, Grapheme2027: true, InBandResize2048: true, TrueColor: true}
 		mem := term.NewMemory(*dumpCols, *dumpRows, caps)
 		_, _ = mem.Enter(term.DefaultOptions())
@@ -252,12 +291,28 @@ func main() {
 			appInst.Dispatch(input.KeyEvent{Code: input.KeyText, Text: "b", Mod: input.ModCtrl}, now)
 		}
 		stats, _ := appInst.StepFrame(now.Add(250*time.Millisecond), true)
-		for _, line := range appInst.Buffer().PlainLines() {
-			fmt.Println(line)
+		if *svgOut != "" {
+			curTh := appInst.Theme()
+			svg := testkit.RenderBufferSVG(appInst.Buffer(), testkit.SVGOptions{
+				Title:     "cobo-tui — " + curTh.Name,
+				Chrome:    true,
+				DefaultBG: curTh.Canvas,
+				DefaultFG: curTh.TextPrimary,
+			})
+			if err := os.WriteFile(*svgOut, []byte(svg), 0o644); err != nil {
+				fmt.Fprintf(os.Stderr, "write svg error: %v\n", err)
+				os.Exit(1)
+			}
+			fmt.Fprintf(os.Stderr, "[svg] %s (%dx%d theme=%s bytes=%d)\n", *svgOut, *dumpCols, *dumpRows, curTh.ID, len(svg))
 		}
-		cur := appInst.LastCursor()
-		fmt.Fprintf(os.Stderr, "[dump] %dx%d theme=%s changed=%d bytes=%d dur=%s cursor=(%d,%d,vis=%v)\n",
-			*dumpCols, *dumpRows, appInst.Theme().ID, stats.ChangedCells, stats.Bytes, stats.Duration, cur.X, cur.Y, cur.Visible)
+		if *dump {
+			for _, line := range appInst.Buffer().PlainLines() {
+				fmt.Println(line)
+			}
+			cur := appInst.LastCursor()
+			fmt.Fprintf(os.Stderr, "[dump] %dx%d theme=%s changed=%d bytes=%d dur=%s cursor=(%d,%d,vis=%v)\n",
+				*dumpCols, *dumpRows, appInst.Theme().ID, stats.ChangedCells, stats.Bytes, stats.Duration, cur.X, cur.Y, cur.Visible)
+		}
 		return
 	}
 

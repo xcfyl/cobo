@@ -5,8 +5,8 @@ import (
 	"sort"
 	"time"
 
-	"cobo.local/agent/pkg/tui/input"
-	"cobo.local/agent/pkg/tui/render"
+	"github.com/xcfyl/cobo/pkg/tui/input"
+	"github.com/xcfyl/cobo/pkg/tui/render"
 )
 
 // NavMode configures keyboard traversal semantics inside a FocusScope.

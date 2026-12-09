@@ -20,8 +20,8 @@ import (
 	"cobo.local/agent/internal/app"
 	"cobo.local/agent/internal/cobotui"
 	"cobo.local/agent/internal/httpapi"
-	"cobo.local/agent/pkg/tui/testkit"
-	"cobo.local/agent/pkg/tui/theme"
+	"github.com/xcfyl/cobo/pkg/tui/testkit"
+	"github.com/xcfyl/cobo/pkg/tui/theme"
 )
 
 type noopCreds struct{}

@@ -1,6 +1,6 @@
 package layout
 
-import "cobo.local/agent/pkg/tui/buffer"
+import "github.com/xcfyl/cobo/pkg/tui/buffer"
 
 // Direction specifies the primary axis and ordering of a Flex container.
 type Direction uint8

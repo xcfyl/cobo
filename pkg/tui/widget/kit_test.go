@@ -7,17 +7,17 @@ import (
 	"strings"
 	"testing"
 
-	"cobo.local/agent/pkg/tui/buffer"
-	"cobo.local/agent/pkg/tui/color"
-	"cobo.local/agent/pkg/tui/diffview"
-	"cobo.local/agent/pkg/tui/i18n"
-	"cobo.local/agent/pkg/tui/input"
-	"cobo.local/agent/pkg/tui/layout"
-	"cobo.local/agent/pkg/tui/state"
-	"cobo.local/agent/pkg/tui/testkit"
-	"cobo.local/agent/pkg/tui/theme"
-	"cobo.local/agent/pkg/tui/ui"
-	"cobo.local/agent/pkg/tui/widget"
+	"github.com/xcfyl/cobo/pkg/tui/buffer"
+	"github.com/xcfyl/cobo/pkg/tui/color"
+	"github.com/xcfyl/cobo/pkg/tui/diffview"
+	"github.com/xcfyl/cobo/pkg/tui/i18n"
+	"github.com/xcfyl/cobo/pkg/tui/input"
+	"github.com/xcfyl/cobo/pkg/tui/layout"
+	"github.com/xcfyl/cobo/pkg/tui/state"
+	"github.com/xcfyl/cobo/pkg/tui/testkit"
+	"github.com/xcfyl/cobo/pkg/tui/theme"
+	"github.com/xcfyl/cobo/pkg/tui/ui"
+	"github.com/xcfyl/cobo/pkg/tui/widget"
 )
 
 type varItem struct {

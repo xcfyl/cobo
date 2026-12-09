@@ -4,12 +4,12 @@ import (
 	"strings"
 	"time"
 
-	"cobo.local/agent/pkg/tui/buffer"
-	"cobo.local/agent/pkg/tui/input"
-	"cobo.local/agent/pkg/tui/render"
-	"cobo.local/agent/pkg/tui/scene"
-	"cobo.local/agent/pkg/tui/term"
-	"cobo.local/agent/pkg/tui/theme"
+	"github.com/xcfyl/cobo/pkg/tui/buffer"
+	"github.com/xcfyl/cobo/pkg/tui/input"
+	"github.com/xcfyl/cobo/pkg/tui/render"
+	"github.com/xcfyl/cobo/pkg/tui/scene"
+	"github.com/xcfyl/cobo/pkg/tui/term"
+	"github.com/xcfyl/cobo/pkg/tui/theme"
 )
 
 // Harness drives a scene.App headlessly over a deterministic MemoryTerminal

@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"cobo.local/agent/pkg/tui/text"
+	"github.com/xcfyl/cobo/pkg/tui/text"
 )
 
 func TestGapBufferCJKAndZWJEmoji(t *testing.T) {

@@ -5,8 +5,8 @@ import (
 	"sort"
 	"time"
 
-	"cobo.local/agent/pkg/tui/anim"
-	"cobo.local/agent/pkg/tui/buffer"
+	"github.com/xcfyl/cobo/pkg/tui/anim"
+	"github.com/xcfyl/cobo/pkg/tui/buffer"
 )
 
 // Placement selects preferred positioning of an anchored Popover relative to its anchor.

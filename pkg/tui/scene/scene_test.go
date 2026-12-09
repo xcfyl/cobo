@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"cobo.local/agent/pkg/tui/buffer"
-	"cobo.local/agent/pkg/tui/color"
-	"cobo.local/agent/pkg/tui/input"
-	"cobo.local/agent/pkg/tui/term"
-	"cobo.local/agent/pkg/tui/theme"
+	"github.com/xcfyl/cobo/pkg/tui/buffer"
+	"github.com/xcfyl/cobo/pkg/tui/color"
+	"github.com/xcfyl/cobo/pkg/tui/input"
+	"github.com/xcfyl/cobo/pkg/tui/term"
+	"github.com/xcfyl/cobo/pkg/tui/theme"
 )
 
 type stubRoot struct {

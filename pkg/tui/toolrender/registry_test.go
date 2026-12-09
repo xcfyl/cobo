@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"cobo.local/agent/pkg/tui/i18n"
+	"github.com/xcfyl/cobo/pkg/tui/i18n"
 )
 
 type customRenderer struct{}

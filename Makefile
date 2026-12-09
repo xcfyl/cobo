@@ -1,6 +1,12 @@
-.PHONY: build test bench-tui demo proto-gen proto-check eval-offline eval-bench install-agent uninstall-agent install-cli uninstall-cli
+.PHONY: build test bench-tui gallery demo proto-gen proto-check eval-offline eval-bench install-agent uninstall-agent install-cli uninstall-cli
 
 BINDIR ?= $(HOME)/.local/bin
+
+# Go workspace mode (go.work) forbids -mod=mod; downgrade only that flag to -mod=readonly.
+RAW_GOFLAGS := $(shell go env GOFLAGS)
+ifneq (,$(filter -mod=mod,$(RAW_GOFLAGS)))
+export GOFLAGS := $(patsubst -mod=mod,-mod=readonly,$(RAW_GOFLAGS))
+endif
 
 build:
 	CGO_ENABLED=0 go build -o build/cobod ./cmd/cobod
@@ -21,10 +27,13 @@ eval-bench:
 	go run ./cmd/cobo-eval run --suite benchmark --oracle --concurrency 4 --fail-on-fail
 
 test:
-	go test -race ./...
+	go test -race ./... ./pkg/tui/...
 
 bench-tui:
-	go test -run='^$$' -bench=. -benchmem ./pkg/tui/render ./pkg/tui/markdown
+	go test -run='^$$' -bench=. -benchmem ./pkg/tui/render ./pkg/tui/markdown ./pkg/tui/diffview ./pkg/tui/widget ./pkg/tui/agentkit
+
+gallery: build
+	./build/cobo-tui --gallery
 
 demo: build
 	node scripts/demo.mjs

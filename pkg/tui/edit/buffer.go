@@ -7,7 +7,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"cobo.local/agent/pkg/tui/text"
+	"github.com/xcfyl/cobo/pkg/tui/text"
 )
 
 const (

@@ -6,7 +6,7 @@ import (
 	"io"
 	"strings"
 
-	"cobo.local/agent/pkg/tui/color"
+	"github.com/xcfyl/cobo/pkg/tui/color"
 )
 
 type jsonThemeDoc struct {

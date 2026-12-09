@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"cobo.local/agent/pkg/tui/text"
+	"github.com/xcfyl/cobo/pkg/tui/text"
 )
 
 func TestDeltaUndoMemory500KBPasteAnd200Edits(t *testing.T) {

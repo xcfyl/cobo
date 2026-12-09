@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"cobo.local/agent/internal/app"
-	"cobo.local/agent/pkg/tui/edit"
+	"github.com/xcfyl/cobo/pkg/tui/edit"
 )
 
 const (

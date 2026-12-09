@@ -7,15 +7,15 @@ package ui
 import (
 	"time"
 
-	"cobo.local/agent/pkg/tui/anim"
-	"cobo.local/agent/pkg/tui/buffer"
-	"cobo.local/agent/pkg/tui/color"
-	"cobo.local/agent/pkg/tui/i18n"
-	"cobo.local/agent/pkg/tui/layout"
-	"cobo.local/agent/pkg/tui/render"
-	"cobo.local/agent/pkg/tui/state"
-	"cobo.local/agent/pkg/tui/text"
-	"cobo.local/agent/pkg/tui/theme"
+	"github.com/xcfyl/cobo/pkg/tui/anim"
+	"github.com/xcfyl/cobo/pkg/tui/buffer"
+	"github.com/xcfyl/cobo/pkg/tui/color"
+	"github.com/xcfyl/cobo/pkg/tui/i18n"
+	"github.com/xcfyl/cobo/pkg/tui/layout"
+	"github.com/xcfyl/cobo/pkg/tui/render"
+	"github.com/xcfyl/cobo/pkg/tui/state"
+	"github.com/xcfyl/cobo/pkg/tui/text"
+	"github.com/xcfyl/cobo/pkg/tui/theme"
 )
 
 // NodeID uniquely identifies a mounted Node inside a Runtime. HitGrid stores
@@ -94,6 +94,13 @@ type MountCtx struct {
 type Element interface {
 	Measure(ctx *MeasureCtx, availW, availH int) (w, h int)
 	Paint(ctx *PaintCtx, rect buffer.Rect)
+}
+
+// ContainerMeasurer is optionally implemented by decorative container Elements
+// (such as Card or Panel) that paint chrome around child Nodes and should auto-size
+// from their in-flow children via Flexbox measurement instead of calling Measure.
+type ContainerMeasurer interface {
+	MeasureFromChildren() bool
 }
 
 // Lifecycle is optionally implemented by Elements needing mount/unmount hooks.

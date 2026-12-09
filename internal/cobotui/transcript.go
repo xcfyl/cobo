@@ -8,16 +8,16 @@ import (
 
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app"
-	"cobo.local/agent/pkg/tui/agentkit"
-	"cobo.local/agent/pkg/tui/buffer"
-	"cobo.local/agent/pkg/tui/color"
-	"cobo.local/agent/pkg/tui/diffview"
-	"cobo.local/agent/pkg/tui/markdown"
-	"cobo.local/agent/pkg/tui/scene"
-	"cobo.local/agent/pkg/tui/text"
-	"cobo.local/agent/pkg/tui/theme"
-	"cobo.local/agent/pkg/tui/toolrender"
-	"cobo.local/agent/pkg/tui/widget"
+	"github.com/xcfyl/cobo/pkg/tui/agentkit"
+	"github.com/xcfyl/cobo/pkg/tui/buffer"
+	"github.com/xcfyl/cobo/pkg/tui/color"
+	"github.com/xcfyl/cobo/pkg/tui/diffview"
+	"github.com/xcfyl/cobo/pkg/tui/markdown"
+	"github.com/xcfyl/cobo/pkg/tui/scene"
+	"github.com/xcfyl/cobo/pkg/tui/text"
+	"github.com/xcfyl/cobo/pkg/tui/theme"
+	"github.com/xcfyl/cobo/pkg/tui/toolrender"
+	"github.com/xcfyl/cobo/pkg/tui/widget"
 )
 
 // TranscriptHits records clickable group/call/subagent/session targets for the current frame.

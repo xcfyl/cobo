@@ -16,13 +16,13 @@ import (
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app"
 	"cobo.local/agent/internal/config"
-	"cobo.local/agent/pkg/tui/diffview"
-	"cobo.local/agent/pkg/tui/i18n"
-	"cobo.local/agent/pkg/tui/input"
-	"cobo.local/agent/pkg/tui/scene"
-	"cobo.local/agent/pkg/tui/theme"
-	"cobo.local/agent/pkg/tui/toolrender"
-	"cobo.local/agent/pkg/tui/widget"
+	"github.com/xcfyl/cobo/pkg/tui/diffview"
+	"github.com/xcfyl/cobo/pkg/tui/i18n"
+	"github.com/xcfyl/cobo/pkg/tui/input"
+	"github.com/xcfyl/cobo/pkg/tui/scene"
+	"github.com/xcfyl/cobo/pkg/tui/theme"
+	"github.com/xcfyl/cobo/pkg/tui/toolrender"
+	"github.com/xcfyl/cobo/pkg/tui/widget"
 )
 
 func (r *Root) handleSubmit(ctx *scene.Context, value string) {

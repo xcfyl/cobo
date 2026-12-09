@@ -6,11 +6,11 @@ import (
 	"time"
 
 	"cobo.local/agent/internal/app"
-	"cobo.local/agent/pkg/tui/buffer"
-	"cobo.local/agent/pkg/tui/color"
-	"cobo.local/agent/pkg/tui/scene"
-	"cobo.local/agent/pkg/tui/text"
-	"cobo.local/agent/pkg/tui/widget"
+	"github.com/xcfyl/cobo/pkg/tui/buffer"
+	"github.com/xcfyl/cobo/pkg/tui/color"
+	"github.com/xcfyl/cobo/pkg/tui/scene"
+	"github.com/xcfyl/cobo/pkg/tui/text"
+	"github.com/xcfyl/cobo/pkg/tui/widget"
 )
 
 const (

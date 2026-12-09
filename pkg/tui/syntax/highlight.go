@@ -4,9 +4,9 @@ import (
 	"strings"
 	"sync"
 
-	"cobo.local/agent/pkg/tui/buffer"
-	"cobo.local/agent/pkg/tui/color"
-	"cobo.local/agent/pkg/tui/theme"
+	"github.com/xcfyl/cobo/pkg/tui/buffer"
+	"github.com/xcfyl/cobo/pkg/tui/color"
+	"github.com/xcfyl/cobo/pkg/tui/theme"
 )
 
 // Kind identifies a semantic token class mapped cleanly onto theme tokens.

@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"cobo.local/agent/pkg/tui/color"
+	"github.com/xcfyl/cobo/pkg/tui/color"
 )
 
 func TestBuiltinThemesPassWCAGContrast(t *testing.T) {

@@ -6,18 +6,18 @@ import (
 	"sort"
 	"time"
 
-	"cobo.local/agent/pkg/tui/anim"
-	"cobo.local/agent/pkg/tui/buffer"
-	"cobo.local/agent/pkg/tui/color"
-	"cobo.local/agent/pkg/tui/i18n"
-	"cobo.local/agent/pkg/tui/input"
-	"cobo.local/agent/pkg/tui/layout"
-	"cobo.local/agent/pkg/tui/render"
-	"cobo.local/agent/pkg/tui/scene"
-	"cobo.local/agent/pkg/tui/state"
-	"cobo.local/agent/pkg/tui/term"
-	"cobo.local/agent/pkg/tui/text"
-	"cobo.local/agent/pkg/tui/theme"
+	"github.com/xcfyl/cobo/pkg/tui/anim"
+	"github.com/xcfyl/cobo/pkg/tui/buffer"
+	"github.com/xcfyl/cobo/pkg/tui/color"
+	"github.com/xcfyl/cobo/pkg/tui/i18n"
+	"github.com/xcfyl/cobo/pkg/tui/input"
+	"github.com/xcfyl/cobo/pkg/tui/layout"
+	"github.com/xcfyl/cobo/pkg/tui/render"
+	"github.com/xcfyl/cobo/pkg/tui/scene"
+	"github.com/xcfyl/cobo/pkg/tui/state"
+	"github.com/xcfyl/cobo/pkg/tui/term"
+	"github.com/xcfyl/cobo/pkg/tui/text"
+	"github.com/xcfyl/cobo/pkg/tui/theme"
 )
 
 type hitSpanEntry struct {
@@ -397,9 +397,13 @@ func syncLayoutTree(n *Node, mctx *MeasureCtx) {
 	ln.ID = n.name
 	ln.Style = n.style
 	if n.element != nil {
-		el := n.element
-		ln.Intrinsic = func(aw, ah int) (int, int) {
-			return el.Measure(mctx, aw, ah)
+		if cm, ok := n.element.(ContainerMeasurer); ok && cm.MeasureFromChildren() {
+			ln.Intrinsic = nil
+		} else {
+			el := n.element
+			ln.Intrinsic = func(aw, ah int) (int, int) {
+				return el.Measure(mctx, aw, ah)
+			}
 		}
 	} else {
 		ln.Intrinsic = nil

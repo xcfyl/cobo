@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"cobo.local/agent/pkg/tui/diffview"
-	"cobo.local/agent/pkg/tui/i18n"
-	"cobo.local/agent/pkg/tui/toolrender"
-	"cobo.local/agent/pkg/tui/widget"
+	"github.com/xcfyl/cobo/pkg/tui/diffview"
+	"github.com/xcfyl/cobo/pkg/tui/i18n"
+	"github.com/xcfyl/cobo/pkg/tui/toolrender"
+	"github.com/xcfyl/cobo/pkg/tui/widget"
 )
 
 // BlockKind classifies one incremental entry inside TranscriptView.

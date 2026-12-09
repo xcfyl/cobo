@@ -11,7 +11,7 @@ import (
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app"
 	"cobo.local/agent/internal/config"
-	"cobo.local/agent/pkg/tui/diffview"
+	"github.com/xcfyl/cobo/pkg/tui/diffview"
 )
 
 const maxToolPreviewBytes = 4096

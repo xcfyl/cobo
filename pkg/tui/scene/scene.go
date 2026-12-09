@@ -7,15 +7,15 @@ import (
 	"syscall"
 	"time"
 
-	"cobo.local/agent/pkg/tui/anim"
-	"cobo.local/agent/pkg/tui/buffer"
-	"cobo.local/agent/pkg/tui/color"
-	"cobo.local/agent/pkg/tui/hitgrid"
-	"cobo.local/agent/pkg/tui/input"
-	"cobo.local/agent/pkg/tui/render"
-	"cobo.local/agent/pkg/tui/term"
-	"cobo.local/agent/pkg/tui/text"
-	"cobo.local/agent/pkg/tui/theme"
+	"github.com/xcfyl/cobo/pkg/tui/anim"
+	"github.com/xcfyl/cobo/pkg/tui/buffer"
+	"github.com/xcfyl/cobo/pkg/tui/color"
+	"github.com/xcfyl/cobo/pkg/tui/hitgrid"
+	"github.com/xcfyl/cobo/pkg/tui/input"
+	"github.com/xcfyl/cobo/pkg/tui/render"
+	"github.com/xcfyl/cobo/pkg/tui/term"
+	"github.com/xcfyl/cobo/pkg/tui/text"
+	"github.com/xcfyl/cobo/pkg/tui/theme"
 )
 
 // HitID reserved sentinel for overlay backdrop scrim clicks.

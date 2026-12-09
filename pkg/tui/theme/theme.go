@@ -1,6 +1,6 @@
 package theme
 
-import "cobo.local/agent/pkg/tui/color"
+import "github.com/xcfyl/cobo/pkg/tui/color"
 
 // Theme encodes Cobo's Chronicle Tape darkroom-instrument visual grammar:
 // pure neutral or deep-phosphor base canvas, restrained luminance bands (no wireframe cages),

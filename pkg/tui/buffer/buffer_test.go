@@ -3,9 +3,9 @@ package buffer
 import (
 	"testing"
 
-	"cobo.local/agent/pkg/tui/color"
-	"cobo.local/agent/pkg/tui/hitgrid"
-	"cobo.local/agent/pkg/tui/text"
+	"github.com/xcfyl/cobo/pkg/tui/color"
+	"github.com/xcfyl/cobo/pkg/tui/hitgrid"
+	"github.com/xcfyl/cobo/pkg/tui/text"
 )
 
 func TestWideGlyphOrphanCleanup(t *testing.T) {

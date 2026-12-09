@@ -4,7 +4,7 @@ import (
 	"strconv"
 	"strings"
 
-	"cobo.local/agent/pkg/tui/color"
+	"github.com/xcfyl/cobo/pkg/tui/color"
 )
 
 // StyleAttr mirrors cell attribute bits for parsed ANSI spans.

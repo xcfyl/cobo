@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strings"
 
-	"cobo.local/agent/pkg/tui/diffview"
-	"cobo.local/agent/pkg/tui/i18n"
+	"github.com/xcfyl/cobo/pkg/tui/diffview"
+	"github.com/xcfyl/cobo/pkg/tui/i18n"
 )
 
 // Category classifies tool calls for Cobo's cool-state NarrativeSummary.

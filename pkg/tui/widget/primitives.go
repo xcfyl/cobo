@@ -6,14 +6,14 @@ import (
 	"strings"
 	"time"
 
-	"cobo.local/agent/pkg/tui/buffer"
-	"cobo.local/agent/pkg/tui/color"
-	"cobo.local/agent/pkg/tui/input"
-	"cobo.local/agent/pkg/tui/layout"
-	"cobo.local/agent/pkg/tui/state"
-	"cobo.local/agent/pkg/tui/text"
-	"cobo.local/agent/pkg/tui/theme"
-	"cobo.local/agent/pkg/tui/ui"
+	"github.com/xcfyl/cobo/pkg/tui/buffer"
+	"github.com/xcfyl/cobo/pkg/tui/color"
+	"github.com/xcfyl/cobo/pkg/tui/input"
+	"github.com/xcfyl/cobo/pkg/tui/layout"
+	"github.com/xcfyl/cobo/pkg/tui/state"
+	"github.com/xcfyl/cobo/pkg/tui/text"
+	"github.com/xcfyl/cobo/pkg/tui/theme"
+	"github.com/xcfyl/cobo/pkg/tui/ui"
 )
 
 // Tone classifies semantic emphasis across declarative UI widgets.
@@ -135,6 +135,7 @@ func Card(title string, body *ui.Node, tone ...Tone) *ui.Node {
 		SetDebugName("Card").
 		Direction(layout.Column).
 		Padding(layout.Insets{Top: 1, Right: 2, Bottom: 1, Left: 2}).
+		MinSize(4, 3).
 		Gap(1)
 	if title != "" {
 		hdr := Text(title).Bold()
@@ -152,6 +153,8 @@ func Card(title string, body *ui.Node, tone ...Tone) *ui.Node {
 type cardElement struct {
 	tone Tone
 }
+
+func (c *cardElement) MeasureFromChildren() bool { return true }
 
 func (c *cardElement) Measure(_ *ui.MeasureCtx, availW, availH int) (int, int) {
 	return max(4, availW), max(3, availH)

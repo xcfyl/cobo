@@ -20,7 +20,7 @@ import (
 
 	"cobo.local/agent/internal/app"
 	"cobo.local/agent/internal/config"
-	"cobo.local/agent/pkg/tui/text"
+	"github.com/xcfyl/cobo/pkg/tui/text"
 )
 
 const (

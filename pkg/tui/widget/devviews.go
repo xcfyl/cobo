@@ -6,16 +6,16 @@ import (
 	"regexp"
 	"strings"
 
-	"cobo.local/agent/pkg/tui/buffer"
-	"cobo.local/agent/pkg/tui/color"
-	"cobo.local/agent/pkg/tui/diffview"
-	tuiimg "cobo.local/agent/pkg/tui/image"
-	"cobo.local/agent/pkg/tui/input"
-	"cobo.local/agent/pkg/tui/markdown"
-	"cobo.local/agent/pkg/tui/state"
-	"cobo.local/agent/pkg/tui/syntax"
-	"cobo.local/agent/pkg/tui/text"
-	"cobo.local/agent/pkg/tui/ui"
+	"github.com/xcfyl/cobo/pkg/tui/buffer"
+	"github.com/xcfyl/cobo/pkg/tui/color"
+	"github.com/xcfyl/cobo/pkg/tui/diffview"
+	tuiimg "github.com/xcfyl/cobo/pkg/tui/image"
+	"github.com/xcfyl/cobo/pkg/tui/input"
+	"github.com/xcfyl/cobo/pkg/tui/markdown"
+	"github.com/xcfyl/cobo/pkg/tui/state"
+	"github.com/xcfyl/cobo/pkg/tui/syntax"
+	"github.com/xcfyl/cobo/pkg/tui/text"
+	"github.com/xcfyl/cobo/pkg/tui/ui"
 )
 
 // MarkdownView renders Markdown using an incremental BlockCache with optional

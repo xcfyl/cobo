@@ -3,7 +3,7 @@ package layout
 import (
 	"testing"
 
-	"cobo.local/agent/pkg/tui/buffer"
+	"github.com/xcfyl/cobo/pkg/tui/buffer"
 )
 
 func TestFlexAndAbsoluteSolve(t *testing.T) {

@@ -4,13 +4,13 @@ import (
 	"strings"
 	"time"
 
-	"cobo.local/agent/pkg/tui/buffer"
-	"cobo.local/agent/pkg/tui/color"
-	"cobo.local/agent/pkg/tui/i18n"
-	"cobo.local/agent/pkg/tui/input"
-	"cobo.local/agent/pkg/tui/scene"
-	"cobo.local/agent/pkg/tui/selection"
-	"cobo.local/agent/pkg/tui/text"
+	"github.com/xcfyl/cobo/pkg/tui/buffer"
+	"github.com/xcfyl/cobo/pkg/tui/color"
+	"github.com/xcfyl/cobo/pkg/tui/i18n"
+	"github.com/xcfyl/cobo/pkg/tui/input"
+	"github.com/xcfyl/cobo/pkg/tui/scene"
+	"github.com/xcfyl/cobo/pkg/tui/selection"
+	"github.com/xcfyl/cobo/pkg/tui/text"
 )
 
 // ScrollRow is a virtualized line painted lazily only when inside the viewport.

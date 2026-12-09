@@ -6,9 +6,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"cobo.local/agent/pkg/tui/buffer"
-	"cobo.local/agent/pkg/tui/color"
-	"cobo.local/agent/pkg/tui/term"
+	"github.com/xcfyl/cobo/pkg/tui/buffer"
+	"github.com/xcfyl/cobo/pkg/tui/color"
+	"github.com/xcfyl/cobo/pkg/tui/term"
 )
 
 // CursorStyle maps directly to DECSCUSR (CSI Ps SP q) terminal cursor shapes.

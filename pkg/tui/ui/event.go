@@ -3,8 +3,9 @@ package ui
 import (
 	"time"
 
-	"cobo.local/agent/pkg/tui/input"
-	"cobo.local/agent/pkg/tui/scene"
+	"github.com/xcfyl/cobo/pkg/tui/input"
+	"github.com/xcfyl/cobo/pkg/tui/scene"
+	"github.com/xcfyl/cobo/pkg/tui/theme"
 )
 
 // EventPhase identifies the current stage of DOM-style event propagation.
@@ -168,6 +169,30 @@ func (c *EventCtx) ReleasePointer() {
 func (c *EventCtx) ShowToast(msg string, tone scene.ToastTone) {
 	if c.sceneCtx != nil {
 		c.sceneCtx.ShowToast(msg, tone)
+	}
+}
+
+// SetTheme swaps the active theme on both the Runtime and host scene.App,
+// forcing a full repaint so every retained subtree reflects the new palette.
+func (c *EventCtx) SetTheme(th theme.Theme) {
+	var transChanged bool
+	if c.Runtime != nil {
+		transChanged = c.Runtime.theme.Transparent != th.Transparent
+		c.Runtime.theme = th
+		if c.Runtime.root != nil {
+			c.Runtime.markSubtreeDirty(c.Runtime.root, DirtyPaint)
+		}
+		for _, ov := range c.Runtime.overlays.entries {
+			c.Runtime.markSubtreeDirty(ov.node, DirtyPaint)
+		}
+		c.Runtime.markAllDamage()
+		c.Runtime.invalidate()
+	}
+	if c.sceneCtx != nil {
+		c.sceneCtx.SetTheme(th)
+		if transChanged {
+			c.sceneCtx.ForceFull()
+		}
 	}
 }
 

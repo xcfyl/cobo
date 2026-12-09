@@ -4,15 +4,15 @@ import (
 	"fmt"
 	"strings"
 
-	"cobo.local/agent/pkg/tui/buffer"
-	"cobo.local/agent/pkg/tui/color"
-	"cobo.local/agent/pkg/tui/diffview"
-	"cobo.local/agent/pkg/tui/markdown"
-	"cobo.local/agent/pkg/tui/text"
-	"cobo.local/agent/pkg/tui/theme"
-	"cobo.local/agent/pkg/tui/toolrender"
-	"cobo.local/agent/pkg/tui/ui"
-	"cobo.local/agent/pkg/tui/widget"
+	"github.com/xcfyl/cobo/pkg/tui/buffer"
+	"github.com/xcfyl/cobo/pkg/tui/color"
+	"github.com/xcfyl/cobo/pkg/tui/diffview"
+	"github.com/xcfyl/cobo/pkg/tui/markdown"
+	"github.com/xcfyl/cobo/pkg/tui/text"
+	"github.com/xcfyl/cobo/pkg/tui/theme"
+	"github.com/xcfyl/cobo/pkg/tui/toolrender"
+	"github.com/xcfyl/cobo/pkg/tui/ui"
+	"github.com/xcfyl/cobo/pkg/tui/widget"
 )
 
 // CustomBlockRenderer extends TranscriptView with domain-specific BlockCustom types.

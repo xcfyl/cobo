@@ -1,6 +1,6 @@
 package layout
 
-import "cobo.local/agent/pkg/tui/buffer"
+import "github.com/xcfyl/cobo/pkg/tui/buffer"
 
 // TrackKind classifies a 2D Grid column or row track sizing rule.
 type TrackKind uint8

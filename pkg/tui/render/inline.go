@@ -5,9 +5,9 @@ import (
 	"strconv"
 	"time"
 
-	"cobo.local/agent/pkg/tui/buffer"
-	"cobo.local/agent/pkg/tui/color"
-	"cobo.local/agent/pkg/tui/term"
+	"github.com/xcfyl/cobo/pkg/tui/buffer"
+	"github.com/xcfyl/cobo/pkg/tui/color"
+	"github.com/xcfyl/cobo/pkg/tui/term"
 )
 
 // InlineRenderer renders a height-adaptive live viewport directly in the terminal's

@@ -4,12 +4,12 @@ import (
 	"sort"
 	"strings"
 
-	"cobo.local/agent/pkg/tui/buffer"
-	"cobo.local/agent/pkg/tui/color"
-	"cobo.local/agent/pkg/tui/input"
-	"cobo.local/agent/pkg/tui/layout"
-	"cobo.local/agent/pkg/tui/text"
-	"cobo.local/agent/pkg/tui/ui"
+	"github.com/xcfyl/cobo/pkg/tui/buffer"
+	"github.com/xcfyl/cobo/pkg/tui/color"
+	"github.com/xcfyl/cobo/pkg/tui/input"
+	"github.com/xcfyl/cobo/pkg/tui/layout"
+	"github.com/xcfyl/cobo/pkg/tui/text"
+	"github.com/xcfyl/cobo/pkg/tui/ui"
 )
 
 // TableColumn defines one column in a virtualized Table[T].

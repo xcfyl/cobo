@@ -3,7 +3,7 @@ package text
 import (
 	"testing"
 
-	"cobo.local/agent/pkg/tui/color"
+	"github.com/xcfyl/cobo/pkg/tui/color"
 )
 
 func TestGraphemePoolZeroLeakAndReuse(t *testing.T) {

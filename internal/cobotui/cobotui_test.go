@@ -16,9 +16,9 @@ import (
 
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app"
-	"cobo.local/agent/pkg/tui/input"
-	"cobo.local/agent/pkg/tui/testkit"
-	"cobo.local/agent/pkg/tui/theme"
+	"github.com/xcfyl/cobo/pkg/tui/input"
+	"github.com/xcfyl/cobo/pkg/tui/testkit"
+	"github.com/xcfyl/cobo/pkg/tui/theme"
 )
 
 type fixtureBundle struct {
