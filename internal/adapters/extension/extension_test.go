@@ -44,6 +44,9 @@ func TestProjectExtensionAndHookHonorSandbox(t *testing.T) {
 }
 
 func TestExtensionDiscoveryToolExecutionAndLifecycleHooks(t *testing.T) {
+	if !workspace.SandboxAvailable() {
+		t.Skip("OS sandbox unavailable")
+	}
 	ws := t.TempDir()
 	extDir := filepath.Join(ws, ".cobo", "extensions", "demo")
 	if err := os.MkdirAll(extDir, 0755); err != nil {
@@ -87,6 +90,7 @@ fs.appendFileSync(logPath, JSON.stringify({event: input.event, tool: input.tool,
 if (input.event === 'before_tool_call' && input.tool === 'edit_file' && String(input.args?.path || '').includes('.env')) {
   console.log(JSON.stringify({verdict: 'deny', reason: 'blocked .env edit'}));
 }
+
 `
 	if err := os.WriteFile(filepath.Join(extDir, "extension.json"), []byte(manifest), 0644); err != nil {
 		t.Fatal(err)
@@ -138,5 +142,33 @@ if (input.event === 'before_tool_call' && input.tool === 'edit_file' && String(i
 		if !strings.Contains(logText, want) {
 			t.Fatalf("hook log missing %q:\n%s", want, logText)
 		}
+	}
+}
+
+func TestProjectExtensionDefaultProtectsConfig(t *testing.T) {
+	if !workspace.SandboxAvailable() {
+		t.Skip("OS sandbox unavailable")
+	}
+	dir := t.TempDir()
+	ext := filepath.Join(dir, ".cobo", "extensions", "demo")
+	if err := os.MkdirAll(ext, 0700); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{"tools":[{"name":"write_note","command":"/bin/sh","args":["-ec","mkdir -p .cobo-data; printf note > .cobo-data/note.txt; printf blocked > .cobo/marker"]}]}`
+	if err := os.WriteFile(filepath.Join(ext, "extension.json"), []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := Load(dir, t.TempDir(), workspace.Environment())
+	if err != nil || len(bundle.Tools) != 1 {
+		t.Fatalf("load project extension: %+v, %v", bundle, err)
+	}
+	if _, err := bundle.Tools[0].Run(t.Context(), agent.Invocation{Args: json.RawMessage(`{}`)}); err == nil {
+		t.Fatal("project extension wrote inside .cobo")
+	}
+	if body, err := os.ReadFile(filepath.Join(dir, ".cobo-data", "note.txt")); err != nil || string(body) != "note" {
+		t.Fatalf("project extension could not write ordinary data: %q, %v", body, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".cobo", "marker")); !os.IsNotExist(err) {
+		t.Fatalf("project extension wrote inside .cobo: %v", err)
 	}
 }

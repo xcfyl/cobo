@@ -275,19 +275,19 @@ func scanDir(root, source string) ([]loadedExt, error) {
 // Load discovers global (<homeDir>/extensions) and workspace
 // (<workspace>/.cobo/extensions) extensions, merging by Name so project
 // extensions override global ones.
-func Load(workspace, homeDir string, env []string) (*Bundle, error) {
-	return LoadWithOptions(workspace, homeDir, env, true)
+func Load(workDir, homeDir string, env []string) (*Bundle, error) {
+	return LoadWithSandbox(workDir, homeDir, env, true, workspace.CommandOptions{})
 }
 
-// LoadWithOptions loads global extensions and, only when trustProject is true,
-// project extensions from <workspace>/.cobo/extensions.
-func LoadWithOptions(workDir, homeDir string, env []string, trustProject bool) (*Bundle, error) {
-	return LoadWithSandbox(workDir, homeDir, env, trustProject, workspace.CommandOptions{})
-}
-
-// LoadWithSandbox runs project extensions under the workspace's policy. Global
-// extensions are installed by the user and may reference their files in Cobo home.
+// LoadWithSandbox applies the task's policy to extensions from a trusted project.
+// User-installed global extensions may reference their files in Cobo home.
 func LoadWithSandbox(workDir, homeDir string, env []string, trustProject bool, sandbox workspace.CommandOptions) (*Bundle, error) {
+	if sandbox.Sandbox == "" {
+		sandbox.Sandbox = workspace.ModeWorkspaceWrite
+	}
+	if sandbox.HomeDir == "" {
+		sandbox.HomeDir = homeDir
+	}
 	var globalRoot, projectRoot string
 	if strings.TrimSpace(homeDir) != "" {
 		globalRoot = filepath.Join(homeDir, "extensions")

@@ -1,7 +1,7 @@
 {
   "name": "local-notes",
   "version": "1.0.0",
-  "description": "Search and append local Markdown notes inside the workspace (.cobo/notes.md or notes/)",
+  "description": "Search workspace notes and append to .cobo-data/notes.md",
   "tools": [
     {
       "name": "search_notes",
@@ -20,7 +20,7 @@
     },
     {
       "name": "append_note",
-      "description": "Append a timestamped Markdown note to .cobo/notes.md.",
+      "description": "Append a timestamped Markdown note to .cobo-data/notes.md.",
       "effect": "writes",
       "schema": {
         "type": "object",

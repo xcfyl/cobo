@@ -75,6 +75,7 @@ func copyDir(t *testing.T, src, dst string) {
 //   - a Streamable HTTP MCP server tool (project .cobo/mcp.json + OAuth refresh + approval policy)
 //   - a custom extension tool (examples/extensions/local-notes)
 //   - a guardrail-blocked edit (.env blocked by examples/extensions/guardrails beforeToolCall)
+//
 // All sharing unified tool logging, approval pause/resume, afterToolCall audit, and onRunFinish hooks.
 func TestM5UnifiedLocalStdioHTTPMCPAndExtensionWithPolicyAndHooks(t *testing.T) {
 	ws := t.TempDir()
@@ -89,6 +90,11 @@ func TestM5UnifiedLocalStdioHTTPMCPAndExtensionWithPolicyAndHooks(t *testing.T) 
 	examplesRoot := filepath.Join("..", "..", "examples", "extensions")
 	for _, name := range []string{"local-notes", "daily-digest", "guardrails"} {
 		copyDir(t, filepath.Join(examplesRoot, name), filepath.Join(ws, ".cobo", "extensions", name))
+	}
+	legacyNotes := filepath.Join(ws, ".cobo", "notes.md")
+	legacyNote := "unified runtime legacy note\n"
+	if err := os.WriteFile(legacyNotes, []byte(legacyNote), 0600); err != nil {
+		t.Fatal(err)
 	}
 
 	// Start mock OAuth token endpoint + Streamable HTTP MCP server.
@@ -180,8 +186,10 @@ func TestM5UnifiedLocalStdioHTTPMCPAndExtensionWithPolicyAndHooks(t *testing.T) 
 			}
 			streamCall(w, "ext_local-notes_search_notes", `{"query":"unified runtime"}`)
 		case 3:
-			if !strings.Contains(body, "unified runtime works") {
-				t.Errorf("search_notes did not find appended note: %s", body)
+			for _, want := range []string{"unified runtime works", strings.TrimSpace(legacyNote)} {
+				if !strings.Contains(body, want) {
+					t.Errorf("search_notes did not find %q: %s", want, body)
+				}
 			}
 			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"all four tool sources verified\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 		default:
@@ -285,8 +293,11 @@ func TestM5UnifiedLocalStdioHTTPMCPAndExtensionWithPolicyAndHooks(t *testing.T) 
 	if string(envData) != "API_KEY=secret\n" {
 		t.Fatalf(".env was unexpectedly modified: %q", envData)
 	}
+	if body, err := os.ReadFile(legacyNotes); err != nil || string(body) != legacyNote {
+		t.Fatalf("legacy notes changed: %q, %v", body, err)
+	}
 	// Verify afterToolCall audit log & onRunFinish digest hook fired!
-	auditRaw, err := os.ReadFile(filepath.Join(ws, ".cobo", "tool-audit.jsonl"))
+	auditRaw, err := os.ReadFile(filepath.Join(ws, ".cobo-data", "tool-audit.jsonl"))
 	if err != nil {
 		t.Fatalf("guardrails afterToolCall audit log missing: %v", err)
 	}
@@ -297,7 +308,7 @@ func TestM5UnifiedLocalStdioHTTPMCPAndExtensionWithPolicyAndHooks(t *testing.T) 
 		}
 	}
 	// Wait briefly for onRunFinish hook (runs right after finalizeRun).
-	digestPath := filepath.Join(ws, ".cobo", "run-digest.jsonl")
+	digestPath := filepath.Join(ws, ".cobo-data", "run-digest.jsonl")
 	var digestRaw []byte
 	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(25 * time.Millisecond) {
 		digestRaw, err = os.ReadFile(digestPath)

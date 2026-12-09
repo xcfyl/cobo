@@ -906,11 +906,7 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 	}
 
 	// Project extensions load ONLY when workspace is explicitly trusted!
-	var extensionSandbox workspace.CommandOptions
-	if opts.RestrictProjectExtensions {
-		extensionSandbox = cmdOpts
-	}
-	extBundle, err := extension.LoadWithSandbox(dir, f.HomeDir, workspace.Environment(), opts.TrustProject, extensionSandbox)
+	extBundle, err := extension.LoadWithSandbox(dir, f.HomeDir, workspace.Environment(), opts.TrustProject, cmdOpts)
 	if err != nil {
 		return app.Environment{}, err
 	}

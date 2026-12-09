@@ -346,7 +346,6 @@ func (r *skillRuntime) RunFork(ctx context.Context, act SkillActivation) (agent.
 		Mode:                          r.mode,
 		MaxTurns:                      14,
 		AllowNetwork:                  r.policy.AllowNetwork,
-		RestrictProjectExtensions:     eff.Sandbox != nil && eff.Sandbox.RestrictProjectExtensions,
 		Workspace:                     r.workspace,
 		RolePrompt:                    fmt.Sprintf("You are executing the isolated skill %q. Follow its instructions strictly using only your available tools, and return a concise, factual report.", act.Spec.Name),
 		AllowedTools:                  allowed,
@@ -389,7 +388,6 @@ func (r *skillRuntime) RunFork(ctx context.Context, act SkillActivation) (agent.
 	if eff.Sandbox != nil {
 		buildOpts.WritablePaths = eff.Sandbox.WritablePaths
 		buildOpts.ExtraReadDirs = eff.Sandbox.ExtraReadDirs
-		buildOpts.RestrictProjectExtensions = eff.Sandbox.RestrictProjectExtensions
 	}
 	if eff.Web != nil {
 		buildOpts.WebSearch = eff.Web.Search
