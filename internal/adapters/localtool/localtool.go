@@ -879,7 +879,7 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 			return app.Environment{}, err
 		}
 	}
-	mergedMCP := mcpclient.Merge(toClientServers(app.EffectiveMCPServers(opts.MCP, opts.MCPServers)), projMCP)
+	mergedMCP := withMCPSandbox(mcpclient.Merge(toClientServers(app.EffectiveMCPServers(opts.MCP, opts.MCPServers)), projMCP), cmdOpts)
 	var (
 		mcpBundle   *mcpclient.Bundle
 		external    []agent.Tool
@@ -891,9 +891,9 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 		if tokenStore != nil {
 			f.MCPPool.SetTokenStore(tokenStore)
 		}
-		mcpBundle, mcpWarnings, closeMCP = f.MCPPool.AcquireBundle(ctx, dir, workspace.Environment(), mergedMCP)
+		mcpBundle, mcpWarnings, closeMCP = f.MCPPool.AcquireBundle(ctx, dir, mergedMCP)
 	} else {
-		mcpBundle, mcpWarnings, closeMCP = mcpclient.ConnectBundleBestEffort(ctx, dir, workspace.Environment(), mergedMCP, tokenStore)
+		mcpBundle, mcpWarnings, closeMCP = mcpclient.ConnectBundleBestEffort(ctx, dir, mergedMCP, tokenStore)
 	}
 	if mcpBundle != nil {
 		external = mcpBundle.Tools
@@ -906,7 +906,7 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 	}
 
 	// Project extensions load ONLY when workspace is explicitly trusted!
-	extBundle, err := extension.LoadWithSandbox(dir, f.HomeDir, workspace.Environment(), opts.TrustProject, cmdOpts)
+	extBundle, err := extension.Load(dir, f.HomeDir, opts.TrustProject, cmdOpts)
 	if err != nil {
 		return app.Environment{}, err
 	}
@@ -1083,7 +1083,8 @@ func (f Factory) MCPHealth(ctx context.Context, dir string, global []app.MCPServ
 		toCheck = mcpclient.Merge(toCheck, proj)
 		blocked = nil
 	}
-	raw := mcpclient.HealthCheckWithTokens(ctx, dir, workspace.Environment(), toCheck, f.mcpTokenStore())
+	toCheck = withMCPSandbox(toCheck, workspace.CommandOptions{Sandbox: workspace.ModeReadOnly, HomeDir: f.HomeDir})
+	raw := mcpclient.HealthCheckWithTokens(ctx, dir, toCheck, f.mcpTokenStore())
 	out := make([]app.MCPServerStatus, 0, len(raw)+len(blocked))
 	seen := make(map[string]bool, len(raw))
 	for _, s := range raw {
@@ -1131,7 +1132,7 @@ func (f Factory) MCPHealth(ctx context.Context, dir string, global []app.MCPServ
 }
 
 func (f Factory) ListExtensions(dir string) ([]app.ExtensionInfo, error) {
-	bundle, err := extension.Load(dir, f.HomeDir, workspace.Environment())
+	bundle, err := extension.Load(dir, f.HomeDir, true, workspace.CommandOptions{})
 	if err != nil {
 		return nil, err
 	}

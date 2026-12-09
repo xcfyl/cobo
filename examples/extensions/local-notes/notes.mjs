@@ -5,7 +5,6 @@ const input = JSON.parse(fs.readFileSync(0, 'utf8'));
 const ws = input.workspace || process.env.COBO_WORKSPACE || process.cwd();
 const notesPath = '.cobo-data/notes.md';
 const coboNotes = path.join(ws, notesPath);
-const legacyNotes = path.join(ws, '.cobo', 'notes.md');
 
 function collectMarkdownFiles(dir, out = []) {
   if (!fs.existsSync(dir)) return out;
@@ -32,7 +31,6 @@ if (input.tool === 'append_note') {
   const query = String(input.args?.query ?? '').trim().toLowerCase();
   const files = [];
   if (fs.existsSync(coboNotes)) files.push(coboNotes);
-  if (fs.existsSync(legacyNotes)) files.push(legacyNotes);
   collectMarkdownFiles(path.join(ws, 'notes'), files);
   const hits = [];
   for (const file of files) {

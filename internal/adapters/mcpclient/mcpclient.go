@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -20,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"cobo.local/agent/internal/adapters/workspace"
 	"cobo.local/agent/internal/agent"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -43,16 +43,25 @@ type OAuthConfig struct {
 }
 
 type Server struct {
-	Name      string            `json:"name"`
-	Transport string            `json:"transport,omitempty"` // "stdio" (default) or "http"
-	Enabled   *bool             `json:"enabled,omitempty"`   // nil or true = enabled
-	Command   string            `json:"command,omitempty"`
-	Args      []string          `json:"args,omitempty"`
-	Env       map[string]string `json:"env,omitempty"`
-	URL       string            `json:"url,omitempty"`
-	Headers   map[string]string `json:"headers,omitempty"`
-	OAuth     *OAuthConfig      `json:"oauth,omitempty"`
-	Source    string            `json:"source,omitempty"`
+	Name      string                   `json:"name"`
+	Transport string                   `json:"transport,omitempty"` // "stdio" (default) or "http"
+	Enabled   *bool                    `json:"enabled,omitempty"`   // nil or true = enabled
+	Command   string                   `json:"command,omitempty"`
+	Args      []string                 `json:"args,omitempty"`
+	Env       map[string]string        `json:"env,omitempty"`
+	URL       string                   `json:"url,omitempty"`
+	Headers   map[string]string        `json:"headers,omitempty"`
+	OAuth     *OAuthConfig             `json:"oauth,omitempty"`
+	Source    string                   `json:"source,omitempty"`
+	Sandbox   workspace.CommandOptions `json:"-"`
+}
+
+func (s Server) sandboxOptions() workspace.CommandOptions {
+	opts := s.Sandbox
+	if opts.Sandbox == "" {
+		opts.Sandbox = workspace.ModeWorkspaceWrite
+	}
+	return opts
 }
 
 func (s Server) IsEnabled() bool {
@@ -557,11 +566,11 @@ func listSessionTools(ctx context.Context, serverName string, session *mcp.Clien
 	return toolNames, tools, nil
 }
 
-func connectOne(ctx context.Context, dir string, env []string, cfg Server) (*mcp.ClientSession, []string, []agent.Tool, error) {
-	return connectOneWithOptions(ctx, dir, env, cfg, connectOptions{})
+func connectOne(ctx context.Context, dir string, cfg Server) (*mcp.ClientSession, []string, []agent.Tool, error) {
+	return connectOneWithOptions(ctx, dir, cfg, connectOptions{})
 }
 
-func connectOneWithOptions(ctx context.Context, dir string, env []string, cfg Server, copts connectOptions) (*mcp.ClientSession, []string, []agent.Tool, error) {
+func connectOneWithOptions(ctx context.Context, dir string, cfg Server, copts connectOptions) (*mcp.ClientSession, []string, []agent.Tool, error) {
 	clientOpts := &mcp.ClientOptions{}
 	if copts.onToolsChanged != nil {
 		cb := copts.onToolsChanged
@@ -591,13 +600,11 @@ func connectOneWithOptions(ctx context.Context, dir string, env []string, cfg Se
 			DisableStandaloneSSE: !copts.enablePush,
 		}
 	default:
-		cmd := exec.Command(cfg.Command, cfg.Args...)
-		mergedEnv := append([]string(nil), env...)
-		for k, v := range cfg.Env {
-			mergedEnv = append(mergedEnv, k+"="+expandHeaderValue(v))
+		var err error
+		transport, err = stdioTransport(dir, cfg)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("MCP %s: %w", cfg.Name, err)
 		}
-		cmd.Dir, cmd.Env, cmd.Stderr = dir, mergedEnv, io.Discard
-		transport = &mcp.CommandTransport{Command: cmd}
 	}
 
 	session, err := client.Connect(dial, transport, nil)
@@ -619,9 +626,67 @@ func connectOneWithOptions(ctx context.Context, dir string, env []string, cfg Se
 	return session, toolNames, tools, nil
 }
 
+func stdioTransport(dir string, cfg Server) (mcp.Transport, error) {
+	removeDir := func() {}
+	if dir == "" {
+		tmp, err := os.MkdirTemp("", "cobo-mcp-*")
+		if err != nil {
+			return nil, err
+		}
+		dir = tmp
+		removeDir = func() { _ = os.RemoveAll(tmp) }
+	}
+	opts := cfg.sandboxOptions()
+	opts.Env = make(map[string]string, len(cfg.Env))
+	for key, value := range cfg.Env {
+		if cfg.Source != "project" {
+			value = expandHeaderValue(value)
+		}
+		opts.Env[key] = value
+	}
+	// The connection, not the initialization timeout, owns the subprocess.
+	cmd, cleanup, err := workspace.NewCommandWithOptions(context.Background(), dir, dir, cfg.Command, cfg.Args, opts)
+	if err != nil {
+		removeDir()
+		return nil, err
+	}
+	cmd.Stderr = io.Discard
+	return &stdioSandboxTransport{
+		CommandTransport: &mcp.CommandTransport{Command: cmd},
+		cleanup: func() {
+			cleanup()
+			removeDir()
+		},
+	}, nil
+}
+
+type stdioSandboxTransport struct {
+	*mcp.CommandTransport
+	cleanup func()
+}
+
+func (t *stdioSandboxTransport) Connect(ctx context.Context) (mcp.Connection, error) {
+	conn, err := t.CommandTransport.Connect(ctx)
+	if err != nil {
+		t.cleanup()
+		return nil, err
+	}
+	return stdioSandboxConnection{Connection: conn, close: sync.OnceValue(func() error {
+		defer t.cleanup()
+		return conn.Close()
+	})}, nil
+}
+
+type stdioSandboxConnection struct {
+	mcp.Connection
+	close func() error
+}
+
+func (c stdioSandboxConnection) Close() error { return c.close() }
+
 // Connect starts one MCP server (stdio or HTTP), discovers its tools under the
 // service namespace, and returns them together with a cleanup closure.
-func Connect(ctx context.Context, dir string, env []string, cfg Server) ([]agent.Tool, func(), error) {
+func Connect(ctx context.Context, dir string, cfg Server) ([]agent.Tool, func(), error) {
 	if !cfg.IsEnabled() {
 		return nil, nil, nil
 	}
@@ -631,7 +696,7 @@ func Connect(ctx context.Context, dir string, env []string, cfg Server) ([]agent
 	if cfg.EffectiveTransport() == "http" && strings.TrimSpace(cfg.URL) == "" {
 		return nil, nil, nil
 	}
-	session, _, tools, err := connectOne(ctx, dir, env, cfg)
+	session, _, tools, err := connectOne(ctx, dir, cfg)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -640,7 +705,7 @@ func Connect(ctx context.Context, dir string, env []string, cfg Server) ([]agent
 
 // ConnectAll connects to every enabled MCP server in servers and returns all
 // discovered tools plus a combined cleanup closure.
-func ConnectAll(ctx context.Context, dir string, env []string, servers []Server) ([]agent.Tool, func(), error) {
+func ConnectAll(ctx context.Context, dir string, servers []Server) ([]agent.Tool, func(), error) {
 	var allTools []agent.Tool
 	var closers []func()
 	cleanup := func() {
@@ -658,7 +723,7 @@ func ConnectAll(ctx context.Context, dir string, env []string, servers []Server)
 		if cfg.EffectiveTransport() == "http" && strings.TrimSpace(cfg.URL) == "" {
 			continue
 		}
-		tools, closeOne, err := Connect(ctx, dir, env, cfg)
+		tools, closeOne, err := Connect(ctx, dir, cfg)
 		if err != nil {
 			cleanup()
 			return nil, nil, err
@@ -673,13 +738,13 @@ func ConnectAll(ctx context.Context, dir string, env []string, servers []Server)
 
 // HealthCheck probes each configured MCP server and reports connectivity,
 // latency, and discovered tool/resource/prompt counts.
-func HealthCheck(ctx context.Context, dir string, env []string, servers []Server) []Status {
-	return HealthCheckWithTokens(ctx, dir, env, servers, nil)
+func HealthCheck(ctx context.Context, dir string, servers []Server) []Status {
+	return HealthCheckWithTokens(ctx, dir, servers, nil)
 }
 
 // HealthCheckWithTokens probes each configured MCP server while overlaying any
 // stored OAuth tokens from store (and persisting rotated refresh tokens).
-func HealthCheckWithTokens(ctx context.Context, dir string, env []string, servers []Server, store *TokenStore) []Status {
+func HealthCheckWithTokens(ctx context.Context, dir string, servers []Server, store *TokenStore) []Status {
 	statuses := make([]Status, 0, len(servers))
 	for _, rawCfg := range servers {
 		cfg := rawCfg
@@ -701,7 +766,7 @@ func HealthCheckWithTokens(ctx context.Context, dir string, env []string, server
 			continue
 		}
 		start := time.Now()
-		session, names, _, err := connectOneWithOptions(ctx, dir, env, cfg, connectOptions{onTokenRefresh: onRefresh})
+		session, names, _, err := connectOneWithOptions(ctx, dir, cfg, connectOptions{onTokenRefresh: onRefresh})
 		st.LatencyMs = time.Since(start).Milliseconds()
 		if err != nil {
 			st.Error = err.Error()

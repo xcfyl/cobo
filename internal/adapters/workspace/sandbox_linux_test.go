@@ -68,7 +68,7 @@ func TestLinuxSandboxMounts(t *testing.T) {
 			selected = append(selected, m)
 		}
 	}
-	want := []linuxMount{{data, linuxCoboWorktreeRoot}, {ws, linuxWritable}, {gitdir, linuxReadOnly}}
+	want := []linuxMount{{data, linuxMaskedCoboRoot}, {ws, linuxWritable}, {gitdir, linuxReadOnly}}
 	if len(selected) != len(want) {
 		t.Fatalf("mounts = %v, want %v", selected, want)
 	}

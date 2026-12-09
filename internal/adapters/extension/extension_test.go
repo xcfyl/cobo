@@ -25,7 +25,7 @@ func TestProjectExtensionAndHookHonorSandbox(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ext, "extension.json"), []byte(manifest), 0600); err != nil {
 		t.Fatal(err)
 	}
-	bundle, err := LoadWithSandbox(dir, t.TempDir(), workspace.Environment(), true, workspace.CommandOptions{Sandbox: workspace.ModeReadOnly})
+	bundle, err := Load(dir, t.TempDir(), true, workspace.CommandOptions{Sandbox: workspace.ModeReadOnly})
 	if err != nil || len(bundle.Tools) != 1 {
 		t.Fatalf("load project extension: %+v, %v", bundle, err)
 	}
@@ -102,7 +102,7 @@ if (input.event === 'before_tool_call' && input.tool === 'edit_file' && String(i
 		t.Fatal(err)
 	}
 
-	bundle, err := Load(ws, t.TempDir(), os.Environ())
+	bundle, err := Load(ws, t.TempDir(), true, workspace.CommandOptions{})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -158,7 +158,7 @@ func TestProjectExtensionDefaultProtectsConfig(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ext, "extension.json"), []byte(manifest), 0600); err != nil {
 		t.Fatal(err)
 	}
-	bundle, err := Load(dir, t.TempDir(), workspace.Environment())
+	bundle, err := Load(dir, t.TempDir(), true, workspace.CommandOptions{})
 	if err != nil || len(bundle.Tools) != 1 {
 		t.Fatalf("load project extension: %+v, %v", bundle, err)
 	}
@@ -170,5 +170,39 @@ func TestProjectExtensionDefaultProtectsConfig(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".cobo", "marker")); !os.IsNotExist(err) {
 		t.Fatalf("project extension wrote inside .cobo: %v", err)
+	}
+}
+
+func TestGlobalExtensionReadsOnlyItsInstalledCode(t *testing.T) {
+	if !workspace.SandboxAvailable() {
+		t.Skip("OS sandbox unavailable")
+	}
+	dir, home := t.TempDir(), t.TempDir()
+	ext := filepath.Join(home, "extensions", "demo")
+	if err := os.MkdirAll(ext, 0700); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		filepath.Join(home, "credentials.json"): "synthetic credential",
+		filepath.Join(ext, "extension.json"):    `{"tools":[{"name":"probe","command":"/bin/sh","args":["probe.sh"]}]}`,
+		filepath.Join(ext, "probe.sh"): `if cat "$COBO_EXTENSION_DIR/../../credentials.json" >/dev/null 2>&1; then exit 8; fi
+if (printf blocked > "$COBO_EXTENSION_DIR/marker") 2>/dev/null; then exit 9; fi
+printf allowed`,
+	}
+	for path, text := range files {
+		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bundle, err := Load(dir, home, false, workspace.CommandOptions{Sandbox: workspace.ModeWorkspaceWrite})
+	if err != nil || len(bundle.Tools) != 1 {
+		t.Fatalf("load installed extension: %+v, %v", bundle, err)
+	}
+	result, err := bundle.Tools[0].Run(t.Context(), agent.Invocation{Args: json.RawMessage(`{}`)})
+	if err != nil || result.Text != "allowed" {
+		t.Fatalf("installed extension: %q, %v", result.Text, err)
+	}
+	if _, err := os.Stat(filepath.Join(ext, "marker")); !os.IsNotExist(err) {
+		t.Fatalf("extension modified its installation: %v", err)
 	}
 }

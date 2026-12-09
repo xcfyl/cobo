@@ -65,7 +65,7 @@ const (
 	linuxReadOnly
 	linuxHiddenDir
 	linuxHiddenFile
-	linuxCoboWorktreeRoot
+	linuxMaskedCoboRoot
 )
 
 func withinLinuxPath(path, dir string) bool {
@@ -88,7 +88,7 @@ func linuxSandboxMounts(root, scratch string, opts CommandOptions) ([]linuxMount
 	mounts := make(map[string]linuxMountKind)
 	var hiddenDirs []string
 	var readOnlyPaths []string
-	var worktreeRoots []string
+	var maskedRoots []string
 	coboRoots := coboDataPaths(opts.HomeDir)
 	for _, rawPath := range sensitiveReadDenyPaths(opts.HomeDir) {
 		path, err := linuxSandboxPath(root, rawPath)
@@ -113,8 +113,13 @@ func linuxSandboxMounts(root, scratch string, opts CommandOptions) ([]linuxMount
 				if !slices.Contains(coboRoots, path) || root == worktrees || !withinLinuxPath(root, worktrees) {
 					return nil, fmt.Errorf("workspace %q is inside protected path %q", root, path)
 				}
-				kind = linuxCoboWorktreeRoot
-				worktreeRoots = append(worktreeRoots, path)
+				kind = linuxMaskedCoboRoot
+			}
+			if opts.GlobalExtensionDir != "" && slices.Contains(coboRoots, path) && withinLinuxPath(opts.GlobalExtensionDir, path) {
+				kind = linuxMaskedCoboRoot
+			}
+			if kind == linuxMaskedCoboRoot {
+				maskedRoots = append(maskedRoots, path)
 			} else {
 				hiddenDirs = append(hiddenDirs, path)
 			}
@@ -159,18 +164,22 @@ func linuxSandboxMounts(root, scratch string, opts CommandOptions) ([]linuxMount
 			}
 			readOnlyPaths = append(readOnlyPaths, path)
 		}
-	} else if len(worktreeRoots) > 0 {
+	} else if slices.ContainsFunc(maskedRoots, func(parent string) bool { return withinLinuxPath(root, parent) }) {
 		mounts[root] = linuxReadOnly
 	}
+	if opts.GlobalExtensionDir != "" {
+		mounts[opts.GlobalExtensionDir] = linuxReadOnly
+		readOnlyPaths = append(readOnlyPaths, opts.GlobalExtensionDir)
+	}
 
-	// Parents are mounted before children. Suppress grants below protected
-	// paths, except for the selected worktree under its Cobo data directory.
+	// Parents mount before children. Within a masked Cobo directory, expose only
+	// the selected worktree and installed extension code.
 	var result []linuxMount
 	for path, kind := range mounts {
 		masked := slices.ContainsFunc(hiddenDirs, func(parent string) bool {
 			return parent != path && withinLinuxPath(path, parent)
-		}) || slices.ContainsFunc(worktreeRoots, func(parent string) bool {
-			return parent != path && withinLinuxPath(path, parent) && !withinLinuxPath(path, root)
+		}) || slices.ContainsFunc(maskedRoots, func(parent string) bool {
+			return parent != path && withinLinuxPath(path, parent) && !withinLinuxPath(path, root) && path != opts.GlobalExtensionDir
 		})
 		if kind == linuxWritable {
 			masked = masked || slices.ContainsFunc(readOnlyPaths, func(parent string) bool {
@@ -249,7 +258,7 @@ func prepareSandbox(c *toolCommand, root, dir string, opts CommandOptions, hasPT
 			args = append(args, "--perms", "0000", "--tmpfs", m.path, "--remount-ro", m.path)
 		case linuxHiddenFile:
 			args = append(args, "--ro-bind", mask, m.path)
-		case linuxCoboWorktreeRoot:
+		case linuxMaskedCoboRoot:
 			args = append(args, "--tmpfs", m.path)
 			remount = append(remount, "--remount-ro", m.path)
 		}

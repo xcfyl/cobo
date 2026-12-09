@@ -3,6 +3,7 @@ package mcpclient
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,10 +11,78 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"cobo.local/agent/internal/adapters/workspace"
 	"cobo.local/agent/internal/agent"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+func TestSandboxedStdioHelper(t *testing.T) {
+	if os.Getenv("COBO_TEST_SANDBOXED_MCP") != "1" {
+		return
+	}
+	srv := mcp.NewServer(&mcp.Implementation{Name: "sandboxed-helper", Version: "1"}, nil)
+	type args struct {
+		Path string `json:"path"`
+	}
+	mcp.AddTool(srv, &mcp.Tool{Name: "probe"}, func(_ context.Context, _ *mcp.CallToolRequest, a args) (*mcp.CallToolResult, any, error) {
+		writeErr := os.WriteFile(a.Path, []byte("probe"), 0600)
+		_, readErr := os.ReadFile(os.Getenv("COBO_TEST_MCP_PRIVATE_FILE"))
+		result := fmt.Sprintf("write=%t read=%t env=%s", writeErr == nil, readErr == nil, os.Getenv("COBO_TEST_MCP_VALUE"))
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: result}}}, nil, nil
+	})
+	if err := srv.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+		t.Fatal(err)
+	}
+	os.Exit(0)
+}
+
+func TestStdioPoolSeparatesSandboxPolicies(t *testing.T) {
+	if !workspace.SandboxAvailable() {
+		t.Skip("OS sandbox unavailable")
+	}
+	ws, home := t.TempDir(), t.TempDir()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateFile := filepath.Join(home, "credentials.json")
+	if err := os.WriteFile(privateFile, []byte("synthetic credential"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const literal = "literal $HOME with 'quotes' and an = sign\non two lines"
+	srv := Server{
+		Name:    "local-probe",
+		Command: executable,
+		Args:    []string{"-test.run=^TestSandboxedStdioHelper$"},
+		Env: map[string]string{
+			"COBO_TEST_SANDBOXED_MCP":    "1",
+			"COBO_TEST_MCP_PRIVATE_FILE": privateFile,
+			"COBO_TEST_MCP_VALUE":        literal,
+		},
+		Sandbox: workspace.CommandOptions{Sandbox: workspace.ModeWorkspaceWrite, HomeDir: home},
+	}
+	pool := NewPool(time.Minute)
+	defer pool.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for _, mode := range []string{workspace.ModeWorkspaceWrite, workspace.ModeReadOnly} {
+		srv.Sandbox.Sandbox = mode
+		bundle, warnings, release := pool.AcquireBundle(ctx, ws, []Server{srv})
+		defer release()
+		if len(warnings) != 0 || len(bundle.Tools) != 1 {
+			t.Fatalf("mode %s: expected one sandboxed tool, warnings: %v", mode, warnings)
+		}
+		path := filepath.Join(ws, mode)
+		args, _ := json.Marshal(map[string]string{"path": path})
+		result, err := bundle.Tools[0].Run(ctx, agent.Invocation{Args: args})
+		want := fmt.Sprintf("write=%t read=false env=%s", mode == workspace.ModeWorkspaceWrite, literal)
+		if err != nil || result.Text != want+"\n" {
+			t.Fatalf("mode %s: got %q, %v; want %q", mode, result.Text, err, want)
+		}
+	}
+}
 
 func TestStreamableHTTPWithOAuthRefreshAndProjectMerge(t *testing.T) {
 	// Mock OAuth token server that issues v1 (rejected by MCP server with 401)
@@ -105,7 +174,7 @@ func TestStreamableHTTPWithOAuthRefreshAndProjectMerge(t *testing.T) {
 	}
 
 	// HealthCheck verifies disabled server is skipped and remote HTTP server passes with OAuth refresh.
-	statuses := HealthCheck(context.Background(), ws, os.Environ(), merged)
+	statuses := HealthCheck(context.Background(), ws, merged)
 	if len(statuses) != 2 || statuses[0].Enabled || !statuses[1].Healthy || len(statuses[1].Tools) != 1 || statuses[1].Tools[0] != "ping_remote" {
 		t.Fatalf("unexpected health statuses: %+v", statuses)
 	}
@@ -114,7 +183,7 @@ func TestStreamableHTTPWithOAuthRefreshAndProjectMerge(t *testing.T) {
 	}
 
 	// ConnectAll invokes tool end-to-end.
-	tools, cleanup, err := ConnectAll(context.Background(), ws, os.Environ(), merged)
+	tools, cleanup, err := ConnectAll(context.Background(), ws, merged)
 	if err != nil {
 		t.Fatalf("ConnectAll: %v", err)
 	}

@@ -95,7 +95,7 @@ func TestPoolListChangedHotRefreshAnnotationsResourcesAndPrompts(t *testing.T) {
 	servers := []Server{{Name: "dyn", Transport: "http", URL: httpSrv.URL}}
 	ctx := context.Background()
 
-	bundle, warnings, release := pool.AcquireBundle(ctx, ws, nil, servers)
+	bundle, warnings, release := pool.AcquireBundle(ctx, ws, servers)
 	if len(warnings) != 0 {
 		t.Fatalf("unexpected warnings: %v", warnings)
 	}
@@ -131,11 +131,11 @@ func TestPoolListChangedHotRefreshAnnotationsResourcesAndPrompts(t *testing.T) {
 	}
 
 	// Prime prompt cache & expand with positional args.
-	plist := pool.ListPrompts(ctx, ws, nil, servers, "")
+	plist := pool.ListPrompts(ctx, ws, servers, "")
 	if len(plist.Prompts) != 1 || plist.Prompts[0].Name != "summarize" {
 		t.Fatalf("unexpected prompts: %+v", plist)
 	}
-	exp, err := pool.GetPrompt(ctx, ws, nil, servers, "dyn", "summarize", nil, "quorum consensus")
+	exp, err := pool.GetPrompt(ctx, ws, servers, "dyn", "summarize", nil, "quorum consensus")
 	if err != nil || exp.Text != "Summarize quorum consensus" {
 		t.Fatalf("unexpected expanded prompt: %+v err=%v", exp, err)
 	}
@@ -155,7 +155,7 @@ func TestPoolListChangedHotRefreshAnnotationsResourcesAndPrompts(t *testing.T) {
 	deadline := time.Now().Add(4 * time.Second)
 	refreshedTools := false
 	for time.Now().Before(deadline) {
-		b2, _, rel2 := pool.AcquireBundle(ctx, ws, nil, servers)
+		b2, _, rel2 := pool.AcquireBundle(ctx, ws, servers)
 		n := len(b2.Tools)
 		rel2()
 		if n == 3 {
@@ -167,11 +167,11 @@ func TestPoolListChangedHotRefreshAnnotationsResourcesAndPrompts(t *testing.T) {
 	if !refreshedTools {
 		t.Fatal("expected pooled MCP session to hot-refresh tools after notifications/tools/list_changed")
 	}
-	rlist2 := pool.ListResources(ctx, ws, nil, servers, "")
+	rlist2 := pool.ListResources(ctx, ws, servers, "")
 	if len(rlist2.Resources) != 3 {
 		t.Fatalf("expected 3 resources after resource list_changed, got %+v", rlist2.Resources)
 	}
-	plist2 := pool.ListPrompts(ctx, ws, nil, servers, "")
+	plist2 := pool.ListPrompts(ctx, ws, servers, "")
 	if len(plist2.Prompts) != 2 {
 		t.Fatalf("expected 2 prompts after prompt list_changed, got %+v", plist2.Prompts)
 	}
@@ -199,10 +199,10 @@ func TestOAuthDiscoveryDCRPKCEAndTokenRotationPersistence(t *testing.T) {
 			})
 		case "/.well-known/oauth-authorization-server/issuer":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"issuer":                        baseURL + "/issuer",
-				"authorization_endpoint":        baseURL + "/authorize",
-				"token_endpoint":                baseURL + "/token",
-				"registration_endpoint":         baseURL + "/register",
+				"issuer":                           baseURL + "/issuer",
+				"authorization_endpoint":           baseURL + "/authorize",
+				"token_endpoint":                   baseURL + "/token",
+				"registration_endpoint":            baseURL + "/register",
 				"code_challenge_methods_supported": []string{"S256"},
 			})
 		case "/register":

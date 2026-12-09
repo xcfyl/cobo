@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 )
 
@@ -17,12 +19,14 @@ const (
 
 // CommandOptions controls OS-level sandboxing and output spilling for subprocess execution.
 type CommandOptions struct {
-	Sandbox       string // "", "read-only", "workspace-write", "full-access"
-	AllowNetwork  bool
-	HomeDir       string   // Cobo data dir (~/.cobo) protected from sandboxed reads
-	WritablePaths []string // optional additional writable paths in workspace-write mode
-	SpillDir      string   // optional directory to spill full untruncated command logs
-	CallID        string   // tool call ID used as spill filename
+	Sandbox            string // "", "read-only", "workspace-write", "full-access"
+	AllowNetwork       bool
+	HomeDir            string            // Cobo data dir (~/.cobo) protected from sandboxed reads
+	WritablePaths      []string          // optional additional writable paths in workspace-write mode
+	SpillDir           string            // optional directory to spill full untruncated command logs
+	CallID             string            // tool call ID used as spill filename
+	GlobalExtensionDir string            // read-only code for one installed extension
+	Env                map[string]string // command environment overrides applied inside the sandbox
 }
 
 func ValidMode(mode string) bool {
@@ -47,16 +51,92 @@ func (c toolCommand) cleanup() {
 func prepareToolCommand(root, dir, program string, args []string, opts CommandOptions, hasPTY bool) (toolCommand, error) {
 	c := toolCommand{program: program, args: args, env: Environment()}
 	if opts.Sandbox == "" || opts.Sandbox == ModeFullAccess {
+		for key, value := range opts.Env {
+			c.env = withEnvOverride(c.env, key, value)
+		}
 		return c, nil
 	}
 	if !sandboxed(opts.Sandbox) {
 		return toolCommand{}, fmt.Errorf("invalid sandbox mode %q", opts.Sandbox)
+	}
+	if err := addSandboxEnvironment(&c, opts.Env); err != nil {
+		return toolCommand{}, err
+	}
+	var err error
+	opts.GlobalExtensionDir, err = globalExtensionPath(opts.HomeDir, opts.GlobalExtensionDir)
+	if err != nil {
+		return toolCommand{}, err
 	}
 	if err := prepareSandbox(&c, root, dir, opts, hasPTY); err != nil {
 		c.cleanup()
 		return toolCommand{}, err
 	}
 	return c, nil
+}
+
+const sandboxEnvPrefix = "__COBO_SANDBOX_ENV_"
+
+var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// The shell resolves only numbered variables created by Cobo. User-supplied
+// keys and values are exported after the sandbox has been entered.
+const sandboxEnvScript = `
+__COBO_SANDBOX_ENV_INDEX=0
+while [ "$1" != -- ]; do
+  eval '__COBO_SANDBOX_ENV_VALUE=${__COBO_SANDBOX_ENV_'"$__COBO_SANDBOX_ENV_INDEX"'}'
+  unset "__COBO_SANDBOX_ENV_$__COBO_SANDBOX_ENV_INDEX"
+  export "$1=$__COBO_SANDBOX_ENV_VALUE" || exit 1
+  __COBO_SANDBOX_ENV_INDEX=$((__COBO_SANDBOX_ENV_INDEX + 1))
+  shift
+done
+unset __COBO_SANDBOX_ENV_INDEX __COBO_SANDBOX_ENV_VALUE
+shift
+exec "$@"
+`
+
+func addSandboxEnvironment(c *toolCommand, overrides map[string]string) error {
+	if len(overrides) == 0 {
+		return nil
+	}
+	if strings.HasPrefix(c.program, "-") {
+		return errors.New("invalid program for sandbox environment setup")
+	}
+	keys := make([]string, 0, len(overrides))
+	for key, value := range overrides {
+		if !envName.MatchString(key) || strings.HasPrefix(key, sandboxEnvPrefix) || strings.ContainsRune(value, 0) {
+			return fmt.Errorf("invalid sandbox environment entry %q", key)
+		}
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for i, key := range keys {
+		c.env = append(c.env, fmt.Sprintf("%s%d=%s", sandboxEnvPrefix, i, overrides[key]))
+	}
+	args := append([]string{"-c", sandboxEnvScript, "cobo-env"}, keys...)
+	args = append(args, "--", c.program)
+	c.program, c.args = "/bin/sh", append(args, c.args...)
+	return nil
+}
+
+func globalExtensionPath(homeDir, dir string) (string, error) {
+	if dir == "" {
+		return "", nil
+	}
+	if homeDir == "" {
+		return "", errors.New("an installed extension requires a Cobo data directory")
+	}
+	home, err := filepath.EvalSymlinks(homeDir)
+	if err != nil {
+		return "", err
+	}
+	path, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(path) || filepath.Dir(path) != filepath.Join(home, "extensions") {
+		return "", fmt.Errorf("installed extension %q must resolve inside the Cobo extensions directory", dir)
+	}
+	return path, nil
 }
 
 func sbplString(path string) (string, error) {
@@ -226,6 +306,20 @@ func SeatbeltPolicyWithOptions(workspaceDir, cmdTmpDir string, opts CommandOptio
 		}
 		b.WriteString(")\n")
 	}
+	if opts.GlobalExtensionDir != "" {
+		code, err := sbplString(opts.GlobalExtensionDir)
+		if err != nil {
+			return "", err
+		}
+		b.WriteString("(allow file-read* (subpath " + code + "))\n")
+		for _, parent := range []string{filepath.Dir(opts.GlobalExtensionDir), filepath.Dir(filepath.Dir(opts.GlobalExtensionDir))} {
+			path, err := sbplString(parent)
+			if err != nil {
+				return "", err
+			}
+			b.WriteString("(allow file-read-metadata (literal " + path + "))\n")
+		}
+	}
 
 	b.WriteString("(deny file-write*)\n")
 	b.WriteString(`(allow file-write*
@@ -259,6 +353,7 @@ func SeatbeltPolicyWithOptions(workspaceDir, cmdTmpDir string, opts CommandOptio
 		protected := uniquePaths([]string{
 			filepath.Join(absWS, ".git"),
 			filepath.Join(absWS, ".cobo"),
+			opts.GlobalExtensionDir,
 		})
 		b.WriteString("(deny file-write*\n")
 		for _, p := range protected {

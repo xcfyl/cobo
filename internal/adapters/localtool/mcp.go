@@ -30,7 +30,23 @@ func (f Factory) mergedMCPServers(dir string, global []app.MCPServer, trustProje
 			return nil, err
 		}
 	}
-	return mcpclient.Merge(toClientServers(global), proj), nil
+	servers := mcpclient.Merge(toClientServers(global), proj)
+	return withMCPSandbox(servers, workspace.CommandOptions{Sandbox: workspace.ModeReadOnly, HomeDir: f.HomeDir}), nil
+}
+
+func withMCPSandbox(servers []mcpclient.Server, opts workspace.CommandOptions) []mcpclient.Server {
+	sandbox := workspace.CommandOptions{
+		Sandbox:       opts.Sandbox,
+		HomeDir:       opts.HomeDir,
+		AllowNetwork:  opts.AllowNetwork,
+		WritablePaths: opts.WritablePaths,
+	}
+	for i := range servers {
+		if servers[i].EffectiveTransport() == "stdio" {
+			servers[i].Sandbox = sandbox
+		}
+	}
+	return servers
 }
 
 func (f Factory) ensureMCPPool() (*mcpclient.Pool, func()) {
@@ -102,7 +118,7 @@ func (f Factory) ListMCPResources(ctx context.Context, dir string, global []app.
 	}
 	pool, done := f.ensureMCPPool()
 	defer done()
-	raw := pool.ListResources(ctx, dir, workspace.Environment(), merged, serverFilter)
+	raw := pool.ListResources(ctx, dir, merged, serverFilter)
 	out := app.MCPResourceList{
 		Resources: make([]app.MCPResource, len(raw.Resources)),
 		Templates: make([]app.MCPResourceTemplate, len(raw.Templates)),
@@ -139,7 +155,7 @@ func (f Factory) ReadMCPResource(ctx context.Context, dir string, global []app.M
 	}
 	pool, done := f.ensureMCPPool()
 	defer done()
-	text, mime, _, err := pool.ReadResource(ctx, dir, workspace.Environment(), merged, serverName, uri)
+	text, mime, _, err := pool.ReadResource(ctx, dir, merged, serverName, uri)
 	if err != nil {
 		return app.MCPResourceContent{}, err
 	}
@@ -158,7 +174,7 @@ func (f Factory) ListMCPPrompts(ctx context.Context, dir string, global []app.MC
 	}
 	pool, done := f.ensureMCPPool()
 	defer done()
-	raw := pool.ListPrompts(ctx, dir, workspace.Environment(), merged, serverFilter)
+	raw := pool.ListPrompts(ctx, dir, merged, serverFilter)
 	out := app.MCPPromptList{
 		Prompts:  make([]app.MCPPrompt, len(raw.Prompts)),
 		Warnings: raw.Warnings,
@@ -190,7 +206,7 @@ func (f Factory) ExpandMCPPrompt(ctx context.Context, dir string, global []app.M
 	}
 	pool, done := f.ensureMCPPool()
 	defer done()
-	exp, err := pool.GetPrompt(ctx, dir, workspace.Environment(), merged, serverName, promptName, args, rawArgs)
+	exp, err := pool.GetPrompt(ctx, dir, merged, serverName, promptName, args, rawArgs)
 	if err != nil {
 		return app.ExpandedMCPPrompt{}, err
 	}

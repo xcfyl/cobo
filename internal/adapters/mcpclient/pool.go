@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"cobo.local/agent/internal/adapters/workspace"
 	"cobo.local/agent/internal/agent"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -184,9 +185,10 @@ func serverKey(dir string, cfg Server) string {
 		norm.OAuth = &o
 	}
 	raw, _ := json.Marshal(struct {
-		Dir    string `json:"dir"`
-		Server Server `json:"server"`
-	}{Dir: dir, Server: norm})
+		Dir     string                   `json:"dir"`
+		Server  Server                   `json:"server"`
+		Sandbox workspace.CommandOptions `json:"sandbox"`
+	}{Dir: dir, Server: norm, Sandbox: norm.sandboxOptions()})
 	sum := sha256.Sum256(raw)
 	return cfg.Name + ":" + hex.EncodeToString(sum[:8])
 }
@@ -204,7 +206,7 @@ func serverRunnable(cfg Server) bool {
 	return true
 }
 
-func (p *Pool) acquireSessions(ctx context.Context, dir string, env []string, servers []Server, needFreshTools bool) ([]leasedSession, map[string][]agent.Tool, []string, func()) {
+func (p *Pool) acquireSessions(ctx context.Context, dir string, servers []Server, needFreshTools bool) ([]leasedSession, map[string][]agent.Tool, []string, func()) {
 	var leased []leasedSession
 	toolsByKey := map[string][]agent.Tool{}
 	var warnings []string
@@ -236,7 +238,7 @@ func (p *Pool) acquireSessions(ctx context.Context, dir string, env []string, se
 				} else {
 					p.releaseKeys([]string{key})
 					p.evictSession(key, sess)
-					ls, freshTools, cErr := p.connectAndInsert(ctx, dir, env, key, rawCfg, store)
+					ls, freshTools, cErr := p.connectAndInsert(ctx, dir, key, rawCfg, store)
 					if cErr != nil {
 						warnings = append(warnings, cErr.Error())
 						continue
@@ -252,7 +254,7 @@ func (p *Pool) acquireSessions(ctx context.Context, dir string, env []string, se
 		}
 		p.mu.Unlock()
 
-		ls, tools, err := p.connectAndInsert(ctx, dir, env, key, rawCfg, store)
+		ls, tools, err := p.connectAndInsert(ctx, dir, key, rawCfg, store)
 		if err != nil {
 			warnings = append(warnings, err.Error())
 			continue
@@ -269,7 +271,7 @@ func (p *Pool) acquireSessions(ctx context.Context, dir string, env []string, se
 	return leased, toolsByKey, warnings, release
 }
 
-func (p *Pool) connectAndInsert(ctx context.Context, dir string, env []string, key string, rawCfg Server, store *TokenStore) (leasedSession, []agent.Tool, error) {
+func (p *Pool) connectAndInsert(ctx context.Context, dir string, key string, rawCfg Server, store *TokenStore) (leasedSession, []agent.Tool, error) {
 	cfg := rawCfg
 	var onRefresh func(OAuthConfig)
 	if store != nil {
@@ -309,7 +311,7 @@ func (p *Pool) connectAndInsert(ctx context.Context, dir string, env []string, k
 		},
 	}
 
-	session, _, tools, err := connectOneWithOptions(ctx, dir, env, cfg, copts)
+	session, _, tools, err := connectOneWithOptions(ctx, dir, cfg, copts)
 	if err != nil {
 		return leasedSession{}, nil, err
 	}
@@ -509,8 +511,8 @@ func (p *Pool) listEntryPrompts(ctx context.Context, key, serverName string, ses
 // AcquireBundle connects (or reuses warm sessions) for all enabled servers,
 // refreshing any entries flagged by notifications/tools/list_changed and returning
 // tools plus leased resource accessors.
-func (p *Pool) AcquireBundle(ctx context.Context, dir string, env []string, servers []Server) (*Bundle, []string, func()) {
-	leased, toolsByKey, warnings, release := p.acquireSessions(ctx, dir, env, servers, true)
+func (p *Pool) AcquireBundle(ctx context.Context, dir string, servers []Server) (*Bundle, []string, func()) {
+	leased, toolsByKey, warnings, release := p.acquireSessions(ctx, dir, servers, true)
 	b := &Bundle{pool: p, sessions: leased}
 	for _, ls := range leased {
 		b.Tools = append(b.Tools, toolsByKey[ls.key]...)
@@ -522,15 +524,15 @@ func (p *Pool) AcquireBundle(ctx context.Context, dir string, env []string, serv
 }
 
 // AcquireAll connects (or reuses warm sessions) for all enabled servers.
-func (p *Pool) AcquireAll(ctx context.Context, dir string, env []string, servers []Server) ([]agent.Tool, []string, func()) {
-	b, warnings, release := p.AcquireBundle(ctx, dir, env, servers)
+func (p *Pool) AcquireAll(ctx context.Context, dir string, servers []Server) ([]agent.Tool, []string, func()) {
+	b, warnings, release := p.AcquireBundle(ctx, dir, servers)
 	return b.Tools, warnings, release
 }
 
 // ListResources enumerates resources and templates across warm pooled sessions.
-func (p *Pool) ListResources(ctx context.Context, dir string, env []string, servers []Server, serverFilter string) ResourceList {
+func (p *Pool) ListResources(ctx context.Context, dir string, servers []Server, serverFilter string) ResourceList {
 	filtered := filterServersByName(servers, serverFilter)
-	leased, _, warnings, release := p.acquireSessions(ctx, dir, env, filtered, false)
+	leased, _, warnings, release := p.acquireSessions(ctx, dir, filtered, false)
 	defer release()
 	b := &Bundle{pool: p, sessions: leased}
 	out := b.ListResources(ctx, serverFilter)
@@ -539,12 +541,12 @@ func (p *Pool) ListResources(ctx context.Context, dir string, env []string, serv
 }
 
 // ReadResource reads uri from serverName via the warm pooled session.
-func (p *Pool) ReadResource(ctx context.Context, dir string, env []string, servers []Server, serverName, uri string) (string, string, []agent.Attachment, error) {
+func (p *Pool) ReadResource(ctx context.Context, dir string, servers []Server, serverName, uri string) (string, string, []agent.Attachment, error) {
 	filtered := filterServersByName(servers, serverName)
 	if len(filtered) == 0 {
 		return "", "", nil, fmt.Errorf("MCP server %q not found or disabled", serverName)
 	}
-	leased, _, warnings, release := p.acquireSessions(ctx, dir, env, filtered, false)
+	leased, _, warnings, release := p.acquireSessions(ctx, dir, filtered, false)
 	defer release()
 	if len(leased) == 0 {
 		if len(warnings) > 0 {
@@ -557,9 +559,9 @@ func (p *Pool) ReadResource(ctx context.Context, dir string, env []string, serve
 }
 
 // ListPrompts enumerates prompts across warm pooled sessions.
-func (p *Pool) ListPrompts(ctx context.Context, dir string, env []string, servers []Server, serverFilter string) PromptList {
+func (p *Pool) ListPrompts(ctx context.Context, dir string, servers []Server, serverFilter string) PromptList {
 	filtered := filterServersByName(servers, serverFilter)
-	leased, _, warnings, release := p.acquireSessions(ctx, dir, env, filtered, false)
+	leased, _, warnings, release := p.acquireSessions(ctx, dir, filtered, false)
 	defer release()
 	out := PromptList{Warnings: warnings}
 	for _, ls := range leased {
@@ -583,12 +585,12 @@ func (p *Pool) ListPrompts(ctx context.Context, dir string, env []string, server
 }
 
 // GetPrompt fetches and renders promptName from serverName via the warm pooled session.
-func (p *Pool) GetPrompt(ctx context.Context, dir string, env []string, servers []Server, serverName, promptName string, args map[string]string, rawArgs string) (ExpandedPrompt, error) {
+func (p *Pool) GetPrompt(ctx context.Context, dir string, servers []Server, serverName, promptName string, args map[string]string, rawArgs string) (ExpandedPrompt, error) {
 	filtered := filterServersByName(servers, serverName)
 	if len(filtered) == 0 {
 		return ExpandedPrompt{}, fmt.Errorf("MCP server %q not found or disabled", serverName)
 	}
-	leased, _, warnings, release := p.acquireSessions(ctx, dir, env, filtered, false)
+	leased, _, warnings, release := p.acquireSessions(ctx, dir, filtered, false)
 	defer release()
 	if len(leased) == 0 {
 		if len(warnings) > 0 {
@@ -733,7 +735,7 @@ func wrapPooledTools(p *Pool, key string, sess *mcp.ClientSession, raw []agent.T
 
 // ConnectBundleBestEffort connects without pooling, degrading individual server
 // failures into warnings and returning tools plus leased resource accessors.
-func ConnectBundleBestEffort(ctx context.Context, dir string, env []string, servers []Server, store *TokenStore) (*Bundle, []string, func()) {
+func ConnectBundleBestEffort(ctx context.Context, dir string, servers []Server, store *TokenStore) (*Bundle, []string, func()) {
 	b := &Bundle{}
 	var warnings []string
 	var closers []func()
@@ -748,7 +750,7 @@ func ConnectBundleBestEffort(ctx context.Context, dir string, env []string, serv
 			name, rawURL := rawCfg.Name, rawCfg.URL
 			onRefresh = func(tok OAuthConfig) { _ = store.Save(name, rawURL, tok) }
 		}
-		session, _, tools, err := connectOneWithOptions(ctx, dir, env, cfg, connectOptions{onTokenRefresh: onRefresh})
+		session, _, tools, err := connectOneWithOptions(ctx, dir, cfg, connectOptions{onTokenRefresh: onRefresh})
 		if err != nil {
 			warnings = append(warnings, err.Error())
 			continue
@@ -770,8 +772,8 @@ func ConnectBundleBestEffort(ctx context.Context, dir string, env []string, serv
 }
 
 // ConnectAllBestEffort connects without pooling, degrading individual server failures to warnings.
-func ConnectAllBestEffort(ctx context.Context, dir string, env []string, servers []Server) ([]agent.Tool, []string, func()) {
-	b, warnings, cleanup := ConnectBundleBestEffort(ctx, dir, env, servers, nil)
+func ConnectAllBestEffort(ctx context.Context, dir string, servers []Server) ([]agent.Tool, []string, func()) {
+	b, warnings, cleanup := ConnectBundleBestEffort(ctx, dir, servers, nil)
 	return b.Tools, warnings, cleanup
 }
 
