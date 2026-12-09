@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -23,10 +25,10 @@ import (
 
 // TestM3DevServerTerminalVerifyAndZeroOrphanCleanup verifies the M3 PTY
 // acceptance criterion:
-// - Start a local HTTP server in a persistent terminal session during a Run
-// - Query the live HTTP server with a separate run_command in the same Run
-// - When the Run ends (without explicit close_terminal), the server process
-//   group is automatically reaped with zero orphan processes left behind.
+//   - Start a local HTTP server in a persistent terminal session during a Run
+//   - Query the live HTTP server with a separate run_command in the same Run
+//   - When the Run ends (without explicit close_terminal), the server process
+//     group is automatically reaped with zero orphan processes left behind.
 func TestM3DevServerTerminalVerifyAndZeroOrphanCleanup(t *testing.T) {
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node unavailable")
@@ -89,6 +91,7 @@ main();
 
 	_, api, stop := startBackend(t, filepath.Join(t.TempDir(), "state.sqlite"), nil)
 	defer stop()
+	call(t, api.URL, "PUT", "/tools/policy", app.ToolPolicy{AllowNetwork: true}, nil)
 	var profile app.Profile
 	call(t, api.URL, "PUT", "/providers", map[string]any{"profile": app.Profile{
 		Name: "p", Protocol: "chat-completions", URL: cloud.URL, Model: "m",
@@ -110,6 +113,24 @@ main();
 	pid, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
 	if err != nil || pid <= 0 {
 		t.Fatalf("invalid server.pid %q", rawPID)
+	}
+	if runtime.GOOS == "linux" {
+		// The PID in server.pid is local to the sandbox's PID namespace.
+		port, err := os.ReadFile(filepath.Join(ws, "server.port"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := net.JoinHostPort("127.0.0.1", strings.TrimSpace(string(port)))
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("dev server at %s outlived the Run", addr)
 	}
 	// Verify server process was cleanly reaped after Run ended!
 	deadline := time.Now().Add(2 * time.Second)

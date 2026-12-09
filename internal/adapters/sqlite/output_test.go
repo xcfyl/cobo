@@ -19,8 +19,13 @@ func TestMigrateRetainsHistoryAndReopensCommandOutput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := old.Exec(schema + `
-		INSERT INTO sessions(id,title,workspace,profile) VALUES('s','existing','/private/tmp','p');
+	if _, err := old.Exec(schema); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Exec(`INSERT INTO sessions(id,title,workspace,profile) VALUES('s','existing',?,'p')`, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Exec(`
 		INSERT INTO runs(id,session,submission,state,provider,model,snapshot,credential) VALUES('old','s','a','completed','p','m','{}','');
 		INSERT INTO tool_calls(id,run,name,state) VALUES('old-call','old','shell','completed');
 		INSERT INTO messages(session,run,body) VALUES('s','old','{"role":"user","text":"old history"}');

@@ -31,13 +31,13 @@ type TerminalSnapshot struct {
 }
 
 type terminalSession struct {
-	id        string
-	cmd       *exec.Cmd
-	pid       int
-	pty       bool
-	stdin     io.WriteCloser
-	master    *os.File
-	cmdTmpDir string
+	id      string
+	cmd     *exec.Cmd
+	pid     int
+	pty     bool
+	stdin   io.WriteCloser
+	reader  io.ReadCloser
+	command toolCommand
 
 	mu        sync.Mutex
 	buf       []byte
@@ -101,122 +101,76 @@ func (m *TerminalManager) Start(ctx context.Context, program string, args []stri
 	}
 	m.mu.Unlock()
 
-	var cmd *exec.Cmd
-	var cmdTmpDir string
-	sandboxMode := m.opts.Sandbox
-	if sandboxMode == ModeReadOnly || sandboxMode == ModeWorkspaceWrite {
-		if !SandboxAvailable() {
-			return TerminalSnapshot{}, errSandboxUnavailable
+	master, slave, ptyErr := openPTY(cols, rows)
+	isPTY := ptyErr == nil
+	prepared, err := prepareToolCommand(m.dir, m.dir, program, args, m.opts, isPTY)
+	if err != nil {
+		if isPTY {
+			_ = slave.Close()
+			_ = master.Close()
 		}
-		if sandboxMode == ModeWorkspaceWrite {
-			if tmp, err := os.MkdirTemp("/private/tmp", "cobo-term-*"); err == nil {
-				cmdTmpDir = tmp
-			}
-		}
-		policy, err := SeatbeltPolicyWithOptions(m.dir, cmdTmpDir, m.opts)
-		if err != nil {
-			if cmdTmpDir != "" {
-				_ = os.RemoveAll(cmdTmpDir)
-			}
-			return TerminalSnapshot{}, err
-		}
-		sbArgs := make([]string, 0, len(args)+4)
-		sbArgs = append(sbArgs, "-p", policy, "--", program)
-		sbArgs = append(sbArgs, args...)
-		cmd = exec.Command("/usr/bin/sandbox-exec", sbArgs...)
-		cmd.Dir, cmd.Env = m.dir, Environment()
-		if cmdTmpDir != "" {
-			cmd.Env = withEnvOverride(cmd.Env, "TMPDIR", cmdTmpDir)
-		}
-	} else {
-		cmd = exec.Command(program, args...)
-		cmd.Dir, cmd.Env = m.dir, Environment()
+		return TerminalSnapshot{}, err
 	}
+	cmd := exec.Command(prepared.program, prepared.args...)
+	cmd.Dir, cmd.Env = m.dir, prepared.env
 
-	var (
-		master, slave *os.File
-		stdinPipe     io.WriteCloser
-		outReader     io.ReadCloser
-		outWriter     *os.File
-		isPTY         bool
-	)
-	if mFile, sFile, err := openPTY(cols, rows); err == nil {
-		master, slave, isPTY = mFile, sFile, true
+	var reader io.ReadCloser
+	var writer io.WriteCloser
+	childIO := slave
+	started := false
+	defer func() {
+		if !started {
+			if childIO != nil {
+				_ = childIO.Close()
+			}
+			if reader != nil {
+				_ = reader.Close()
+			}
+			if writer != nil && !isPTY {
+				_ = writer.Close()
+			}
+			prepared.cleanup()
+		}
+	}()
+	if isPTY {
+		reader, writer = master, master
 		cmd.Stdin = slave
 		cmd.Stdout = slave
 		cmd.Stderr = slave
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
 	} else {
-		var rPipe *os.File
-		rPipe, outWriter, err = os.Pipe()
+		rPipe, outWriter, err := os.Pipe()
 		if err != nil {
-			if cmdTmpDir != "" {
-				_ = os.RemoveAll(cmdTmpDir)
-			}
 			return TerminalSnapshot{}, err
 		}
-		stdinPipe, err = cmd.StdinPipe()
+		reader = rPipe
+		childIO = outWriter
+		writer, err = cmd.StdinPipe()
 		if err != nil {
-			_ = rPipe.Close()
-			_ = outWriter.Close()
-			if cmdTmpDir != "" {
-				_ = os.RemoveAll(cmdTmpDir)
-			}
 			return TerminalSnapshot{}, err
 		}
-		outReader = rPipe
 		cmd.Stdout = outWriter
 		cmd.Stderr = outWriter
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	}
 
 	if err := cmd.Start(); err != nil {
-		if slave != nil {
-			_ = slave.Close()
-		}
-		if master != nil {
-			_ = master.Close()
-		}
-		if outWriter != nil {
-			_ = outWriter.Close()
-		}
-		if outReader != nil {
-			_ = outReader.Close()
-		}
-		if stdinPipe != nil {
-			_ = stdinPipe.Close()
-		}
-		if cmdTmpDir != "" {
-			_ = os.RemoveAll(cmdTmpDir)
-		}
 		return TerminalSnapshot{}, err
 	}
-
-	if slave != nil {
-		_ = slave.Close()
-	}
-	if outWriter != nil {
-		_ = outWriter.Close()
-	}
-
-	reader := outReader
-	writer := stdinPipe
-	if isPTY {
-		reader = master
-		writer = master
-	}
+	started = true
+	_ = childIO.Close()
 
 	sess := &terminalSession{
-		id:        "term_" + agent.ID()[:12],
-		cmd:       cmd,
-		pid:       cmd.Process.Pid,
-		pty:       isPTY,
-		stdin:     writer,
-		master:    master,
-		cmdTmpDir: cmdTmpDir,
-		notify:    make(chan struct{}, 1),
-		done:      make(chan struct{}),
-		waitDone:  make(chan struct{}),
+		id:       "term_" + agent.ID()[:12],
+		cmd:      cmd,
+		pid:      cmd.Process.Pid,
+		pty:      isPTY,
+		stdin:    writer,
+		reader:   reader,
+		command:  prepared,
+		notify:   make(chan struct{}, 1),
+		done:     make(chan struct{}),
+		waitDone: make(chan struct{}),
 	}
 
 	go sess.readLoop(reader)
@@ -242,8 +196,9 @@ func (s *terminalSession) signalUpdate() {
 	}
 }
 
-func (s *terminalSession) readLoop(r io.Reader) {
+func (s *terminalSession) readLoop(r io.ReadCloser) {
 	defer close(s.done)
+	defer r.Close()
 	buf := make([]byte, 4096)
 	for {
 		n, err := r.Read(buf)
@@ -270,6 +225,10 @@ func (s *terminalSession) readLoop(r io.Reader) {
 func (s *terminalSession) waitLoop() {
 	defer close(s.waitDone)
 	_ = s.cmd.Wait()
+	select {
+	case <-s.done:
+	case <-time.After(50 * time.Millisecond):
+	}
 	var code *int
 	if s.cmd.ProcessState != nil {
 		c := s.cmd.ProcessState.ExitCode()
@@ -310,7 +269,7 @@ func (s *terminalSession) readIncremental(ctx context.Context, wait time.Duratio
 		defer timer.Stop()
 		for {
 			s.mu.Lock()
-			ready := len(s.buf) > 0 || s.exited
+			ready := len(s.buf) > 0
 			s.mu.Unlock()
 			if ready {
 				break
@@ -318,11 +277,6 @@ func (s *terminalSession) readIncremental(ctx context.Context, wait time.Duratio
 			select {
 			case <-s.notify:
 			case <-s.waitDone:
-				// Let reader flush remaining pipe/PTY bytes briefly.
-				select {
-				case <-s.done:
-				case <-time.After(50 * time.Millisecond):
-				}
 				return s.drain()
 			case <-ctx.Done():
 				return s.drain()
@@ -353,8 +307,6 @@ func (s *terminalSession) terminate() TerminalSnapshot {
 	alreadyClosed := s.closed
 	s.closed = true
 	pid := s.pid
-	master := s.master
-	stdin := s.stdin
 	s.mu.Unlock()
 
 	if !alreadyClosed {
@@ -372,18 +324,15 @@ func (s *terminalSession) terminate() TerminalSnapshot {
 			case <-time.After(2 * time.Second):
 			}
 		}
-		if master != nil {
-			_ = master.Close()
-		} else if stdin != nil {
-			_ = stdin.Close()
-		}
 		select {
 		case <-s.done:
 		case <-time.After(500 * time.Millisecond):
 		}
-		if s.cmdTmpDir != "" {
-			_ = os.RemoveAll(s.cmdTmpDir)
+		_ = s.reader.Close()
+		if !s.pty {
+			_ = s.stdin.Close()
 		}
+		s.command.cleanup()
 	}
 	return s.drain()
 }

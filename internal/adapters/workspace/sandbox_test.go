@@ -36,16 +36,16 @@ func TestSeatbeltPolicyGeneration(t *testing.T) {
 	}
 }
 
-func TestSeatbeltBlocksHostWriteAndAllowsWorkspaceBuild(t *testing.T) {
+func TestSandboxBlocksHostWriteAndAllowsWorkspaceBuild(t *testing.T) {
 	if !SandboxAvailable() {
-		t.Skip("sandbox-exec unavailable")
+		t.Skip("OS sandbox unavailable")
 	}
-	// Put workspace and an outside target in distinct directories outside /tmp.
+	// Put workspace and an outside target in distinct directories.
 	ws := t.TempDir()
 	outsideDir := t.TempDir()
 	outsideFile := filepath.Join(outsideDir, "blocked.txt")
 
-	// 1) Attempting to write outside workspace and /tmp must be denied by Seatbelt.
+	// 1) Attempting to write to the outside target must be denied.
 	out, info, err := StreamCommandWithOptions(context.Background(), ws, "sh", []string{"-c", "echo evil > " + outsideFile}, CommandOptions{
 		Sandbox: ModeWorkspaceWrite,
 	}, nil)
@@ -61,8 +61,8 @@ func TestSeatbeltBlocksHostWriteAndAllowsWorkspaceBuild(t *testing.T) {
 
 	// 2) Writing inside workspace and running `go test ./...` must succeed under workspace-write.
 	for name, body := range map[string]string{
-		"go.mod":     "module example.org/sbtest\n\ngo 1.25.0\n",
-		"sum.go":     "package sbtest\n\nfunc Sum(a, b int) int { return a + b }\n",
+		"go.mod":      "module example.org/sbtest\n\ngo 1.25.0\n",
+		"sum.go":      "package sbtest\n\nfunc Sum(a, b int) int { return a + b }\n",
 		"sum_test.go": "package sbtest\n\nimport \"testing\"\n\nfunc TestSum(t *testing.T) { if Sum(2, 3) != 5 { t.Fatal(\"bad\") } }\n",
 	} {
 		if err := os.WriteFile(filepath.Join(ws, name), []byte(body), 0644); err != nil {
@@ -85,7 +85,7 @@ func TestSeatbeltBlocksHostWriteAndAllowsWorkspaceBuild(t *testing.T) {
 	}
 }
 
-func TestSeatbeltDeniesCredentialsWorktreeAndProtectedDirs(t *testing.T) {
+func TestSandboxDeniesCredentialsWorktreeAndProtectedDirs(t *testing.T) {
 	home := t.TempDir()
 	ws := t.TempDir()
 	wt := filepath.Join(home, "worktrees", "wt-1")
@@ -120,7 +120,7 @@ func TestSeatbeltDeniesCredentialsWorktreeAndProtectedDirs(t *testing.T) {
 	}
 
 	if !SandboxAvailable() {
-		t.Skip("sandbox-exec unavailable")
+		t.Skip("OS sandbox unavailable")
 	}
 
 	// 1. Normal workspace cannot read COBO_HOME/credentials.json.
@@ -140,8 +140,15 @@ func TestSeatbeltDeniesCredentialsWorktreeAndProtectedDirs(t *testing.T) {
 		Sandbox: ModeWorkspaceWrite,
 		HomeDir: home,
 	}, nil)
-	if err == nil || strings.Contains(out, "top-secret-token") || info == nil || !info.SandboxDenied {
+	if err == nil || strings.Contains(out, "top-secret-token") || info == nil || info.Outcome != "exited" {
 		t.Fatalf("expected credentials.json read blocked from managed worktree: out=%q info=%+v err=%v", out, info, err)
+	}
+	out, info, err = StreamShellWithOptions(context.Background(), wt, "", "echo run > visible.txt", CommandOptions{
+		Sandbox: ModeWorkspaceWrite,
+		HomeDir: home,
+	}, nil)
+	if err != nil {
+		t.Fatalf("expected managed worktree write to succeed: out=%q info=%+v err=%v", out, info, err)
 	}
 
 	// 3. Cannot write into <ws>/.git/hooks/evil or <ws>/.cobo/evil.

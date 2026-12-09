@@ -547,34 +547,14 @@ func streamCommandExec(ctx context.Context, sandboxRoot, workDir, program string
 	defer cancel()
 
 	sandboxMode := opts.Sandbox
-	var cmd *exec.Cmd
-	var cmdTmpDir string
-	if sandboxMode == ModeReadOnly || sandboxMode == ModeWorkspaceWrite {
-		if !SandboxAvailable() {
-			info := &agent.Execution{Outcome: "start_failed", Sandbox: sandboxMode, Error: errSandboxUnavailable.Error()}
-			return "", info, errSandboxUnavailable
-		}
-		if sandboxMode == ModeWorkspaceWrite {
-			if tmp, err := os.MkdirTemp("/private/tmp", "cobo-cmd-*"); err == nil {
-				cmdTmpDir = tmp
-				defer os.RemoveAll(cmdTmpDir)
-			}
-		}
-		policy, err := SeatbeltPolicyWithOptions(sandboxRoot, cmdTmpDir, opts)
-		if err != nil {
-			info := &agent.Execution{Outcome: "start_failed", Sandbox: sandboxMode, Error: err.Error()}
-			return "", info, err
-		}
-		sbArgs := make([]string, 0, len(args)+4)
-		sbArgs = append(sbArgs, "-p", policy, "--", program)
-		sbArgs = append(sbArgs, args...)
-		cmd = NewCommand(execCtx, workDir, "/usr/bin/sandbox-exec", sbArgs...)
-		if cmdTmpDir != "" {
-			cmd.Env = withEnvOverride(cmd.Env, "TMPDIR", cmdTmpDir)
-		}
-	} else {
-		cmd = NewCommand(execCtx, workDir, program, args...)
+	prepared, err := prepareToolCommand(sandboxRoot, workDir, program, args, opts, false)
+	if err != nil {
+		info := &agent.Execution{Outcome: "start_failed", Sandbox: sandboxMode, Error: err.Error()}
+		return "", info, err
 	}
+	defer prepared.cleanup()
+	cmd := NewCommand(execCtx, workDir, prepared.program, prepared.args...)
+	cmd.Env = prepared.env
 
 	capture := newCommandCapture(opts.SpillDir, opts.CallID)
 	defer capture.closeSpill()
@@ -640,10 +620,15 @@ wait:
 	case errors.Is(runErr, exec.ErrWaitDelay):
 		info.Outcome = "output_error"
 	}
+	text := capture.modelOutput.format(capture.spillRef)
+	if runtime.GOOS == "linux" && sandboxed(sandboxMode) && info.Outcome == "exited" &&
+		runErr != nil && strings.HasPrefix(text, "bwrap:") {
+		info.Outcome = "start_failed"
+		runErr = fmt.Errorf("start Bubblewrap sandbox: %s: %w", strings.TrimSpace(text), runErr)
+	}
 	if runErr != nil {
 		info.Error = runErr.Error()
 	}
-	text := capture.modelOutput.format(capture.spillRef)
 	if detectSandboxDenial(sandboxMode, text, runErr) {
 		info.SandboxDenied = true
 		hint := sandboxErrorHint(sandboxMode, opts.AllowNetwork)

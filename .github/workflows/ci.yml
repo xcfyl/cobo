@@ -39,3 +39,34 @@ jobs:
         run: make eval-offline
       - name: Run deterministic coding benchmarks
         run: make eval-bench
+
+  linux:
+    name: Build and test on Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GOTOOLCHAIN: local
+      COBO_REQUIRE_LINUX_SANDBOX: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Install Bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          if [ -f /etc/apparmor.d/bwrap-userns-restrict ]; then
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+          fi
+      - name: Build daemon and clients
+        run: make build
+      - name: Run Go race test suite with Linux sandbox and PTY checks
+        run: make test

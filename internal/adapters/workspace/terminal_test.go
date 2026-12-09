@@ -75,9 +75,9 @@ func TestTerminalManagerInteractiveAndCleanupReapsProcessGroup(t *testing.T) {
 	t.Fatalf("orphan child process %d survived TerminalManager.CloseAll()", childPID)
 }
 
-func TestTerminalManagerSeatbeltUsesOptions(t *testing.T) {
+func TestTerminalManagerSandboxUsesOptions(t *testing.T) {
 	if !SandboxAvailable() {
-		t.Skip("sandbox-exec unavailable")
+		t.Skip("OS sandbox unavailable")
 	}
 	ws := t.TempDir()
 	coboHome := t.TempDir()

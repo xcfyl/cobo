@@ -24,14 +24,13 @@ import (
 )
 
 // TestM2SandboxAndExecutionModes verifies M2 acceptance criterion #1:
-// - workspace-write blocks writes outside workspace & /tmp at the OS level
-//   while allowing workspace builds/tests without approval
-// - read-only (Plan Mode) blocks edit_file by policy and blocks workspace
-//   writes at the OS level
-// - full-access disables the Seatbelt sandbox
+//   - workspace-write blocks writes outside authorized paths at the OS level
+//     while allowing workspace builds/tests without approval
+//   - read-only (Plan Mode) blocks edit_file by policy and blocks workspace
+//     writes at the OS level
 func TestM2SandboxAndExecutionModes(t *testing.T) {
 	if !workspace.SandboxAvailable() {
-		t.Skip("macOS sandbox-exec unavailable")
+		t.Skip("OS sandbox unavailable")
 	}
 	ws := t.TempDir()
 	outsideDir := t.TempDir()
@@ -127,11 +126,11 @@ func TestM2SandboxAndExecutionModes(t *testing.T) {
 }
 
 // TestM2GradedApprovalRulesAndRestart verifies M2 acceptance criterion #2:
-// - Approving `git status` with allow_session skips prompts for subsequent
-//   `git status` commands in the same session, while still asking for `git diff`
-// - Approving `git diff` with allow_always persists across daemon restart
-// - After restart, the session-scoped `git status` rule expires and prompts again,
-//   while the permanent `git diff` rule remains auto-allowed.
+//   - Approving `git status` with allow_session skips prompts for subsequent
+//     `git status` commands in the same session, while still asking for `git diff`
+//   - Approving `git diff` with allow_always persists across daemon restart
+//   - After restart, the session-scoped `git status` rule expires and prompts again,
+//     while the permanent `git diff` rule remains auto-allowed.
 func TestM2GradedApprovalRulesAndRestart(t *testing.T) {
 	ws := t.TempDir()
 	db := filepath.Join(t.TempDir(), "state.sqlite")
@@ -251,9 +250,9 @@ func TestM2GradedApprovalRulesAndRestart(t *testing.T) {
 }
 
 // TestM2TwoRoundEditsAndUndoByteExactRollback verifies M2 acceptance criterion #3:
-// - Two consecutive rounds of file edits (modifying and creating files)
-// - /undo restores the workspace byte-for-byte to its pre-edit state without
-//   touching Git staging/HEAD and emits workspace.undone.
+//   - Two consecutive rounds of file edits (modifying and creating files)
+//   - /undo restores the workspace byte-for-byte to its pre-edit state without
+//     touching Git staging/HEAD and emits workspace.undone.
 func TestM2TwoRoundEditsAndUndoByteExactRollback(t *testing.T) {
 	ws := t.TempDir()
 	original := "package app\n\nconst Version = \"v1\"\n"

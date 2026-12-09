@@ -2,7 +2,7 @@
 
 Cobo 是一个本机运行的个人与软件工程 Agent。纯 Go 后台（`cobod`）持有会话、模型、耐久执行与 SQLite（`modernc.org/sqlite`，内置 FTS5）状态；纯 Go 单二进制客户端（`cobo`）内建自研终端光学引擎 `pkg/tui/` 与无头 CLI（`exec` / `run` / `config` / `mcp` / `extensions`）。关闭终端后，只要后台进程还在，任务就能继续运行。
 
-需要 macOS 与 **Go 1.26+**。`make build` 使用 **`CGO_ENABLED=0`** 全纯 Go 编译，无需 Xcode Command Line Tools / C 编译器，也无需 Node.js（仅运行 `make demo` 脚本或 JS 扩展时需要 Node.js 22+；运行 `make test` 的 `-race` 检测器时由 Go 工具链启用 CGO）。
+支持 macOS 和 Linux，源码构建需要 **Go 1.26+**。`make build` 使用 **`CGO_ENABLED=0`** 全纯 Go 编译，无需 C 编译器（运行 `make test` 的 `-race` 检测器时需要 CGO；运行 `make demo` 或 JS 扩展时需要 Node.js 22+）。Linux 的受限执行模式需要系统安装 [Bubblewrap](https://github.com/containers/bubblewrap)（`bwrap`）并允许创建非特权用户命名空间。Linux 持久终端通过 `/dev/ptmx` 使用原生 PTY。
 
 ## 可复现演示
 
@@ -64,7 +64,8 @@ cobo config edit
 ```
 
 - **工作区信任隔离**：未信任仓库的 `.cobo/mcp.json`、`.mcp.json`、`.cobo/extensions/` 以及 `.cobo/config.json` 和 `.cobo/config.local.json` 中的受限字段会被忽略。通过 TUI **`/trust`** 或 CLI **`--trust`** 信任后启用，任一受保护项目文件变更时会重新要求信任。
-- **OS 沙箱加固**：macOS Seatbelt 在 `workspace-write` 模式下阻止读取 `~/.cobo/`（及受管 worktree 内的 `credentials.json` / `state.sqlite*`）、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.config/gh`、`~/.netrc`，并禁止写入工作区 `.git/` 与 `.cobo/`。
+- **OS 沙箱加固**：`shell` 和持久终端共用沙箱配置。macOS 使用 Seatbelt，Linux 使用 Bubblewrap。受限模式屏蔽 `~/.cobo/`、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.config/gh`、`~/.netrc` 等已存在的凭据路径。Linux 的受管 worktree 仅重新挂载当前工作区，Cobo 数据目录中的其他内容保持隐藏。
+- **Linux 执行模式**：`read-only` 以只读方式挂载宿主文件系统。`workspace-write` 额外允许写入工作区、命令的 `$TMPDIR`、已有的常用缓存与 `sandbox.writablePaths`，并将启动时已存在的工作区 `.git` 和 `.cobo` 挂载为只读。`allowNetwork=false` 时，每条命令使用独立网络命名空间并屏蔽宿主 `/run`。通过一条命令访问另一终端启动的本地服务时，需要启用 `allowNetwork`。Bubblewrap 缺失或内核禁用所需命名空间时，受限命令启动失败。`full-access` 直接执行命令。
 
 ## 模型配置与核心能力
 
@@ -97,4 +98,4 @@ make eval-bench    # 24 项基准编码与压缩评测
 make proto-check   # 校验 protocol/openapi.json 与 Go 协议定义一致
 ```
 
-[CI 工作流](.github/workflows/ci.yml) 在 macOS 上执行 `make build` 和 `make test`，所有测试均使用本地模拟 Provider，无需真实 API Key。分层与演进记录见 [实现计划](IMPLEMENTATION_PLAN.md) 与 [路线图](ROADMAP.md)。
+[CI 工作流](.github/workflows/ci.yml) 在 macOS 和 Linux 上执行 `make build` 和 `make test`。Linux 作业要求 Bubblewrap 和原生 PTY 测试通过。所有测试均使用本地模拟 Provider，无需真实 API Key。分层与演进记录见 [实现计划](IMPLEMENTATION_PLAN.md) 与 [路线图](ROADMAP.md)。

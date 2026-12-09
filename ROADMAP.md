@@ -8,7 +8,7 @@ Cobo 是一个**常驻 macOS 的纯 Go 零依赖个人 Agent 运行时与终端�
 
 1. **保持核心小而可测**：`internal/agent` 只持有循环、状态机与抽象接口，不引入重型框架；能力由 `agenttest`、无头 `testkit` 与端到端 HTTP 集成测试验收。
 2. **协议先行，单一真源**：HTTP/SSE 协议与 `protocol/openapi.json` 直接由 Go 领域类型生成（`make proto-gen` / `make proto-check`）。
-3. **默认安全、少打断**：用 macOS Seatbelt 内核沙箱与未信任工作区门禁（`.cobo/`、`.mcp.json`、`extensions`、`lsp.servers` 与预算字段隔离）替代高频人工弹窗。
+3. **默认安全、少打断**：用 macOS Seatbelt、Linux Bubblewrap 与未信任工作区门禁（`.cobo/`、`.mcp.json`、`extensions`、`lsp.servers` 与预算字段隔离）替代高频人工弹窗。
 4. **单机零依赖**：`CGO_ENABLED=0` 单二进制分发（`cobod`、`cobo`、`cobo-eval`、`cobo-tui`）+ `~/.cobo/` 统一配置与 SQLite 状态存储。
 
 ---
@@ -18,8 +18,8 @@ Cobo 是一个**常驻 macOS 的纯 Go 零依赖个人 Agent 运行时与终端�
 | 阶段 | 主题 | 状态 | 关键提交 / 交付 |
 | --- | --- | --- | --- |
 | **M1** | 速度、成本与协议升级 | **已完成** | Prompt Caching、Responses API、同轮只读并发、用量/缓存统计、`AGENTS.md` 自动发现 |
-| **M2** | 安全沙箱与可回滚 | **已完成** | macOS Seatbelt 沙箱、`read-only`/`workspace-write`/`full-access` 分档、分级审批规则、每回合快照 `/undo` |
-| **M3** | 高频编码体验 | **已完成** | `apply_patch`（JSON 与 Codex unified diff）、stale-read 校验、`rg` 搜索、持久 PTY 终端、`@file` 与多模态图片 |
+| **M2** | 安全沙箱与可回滚 | **已完成** | macOS Seatbelt 与 Linux Bubblewrap 沙箱、`read-only`/`workspace-write`/`full-access` 分档、分级审批规则、每回合快照 `/undo` |
+| **M3** | 高频编码体验 | **已完成** | `apply_patch`（JSON 与 Codex unified diff）、stale-read 校验、`rg` 搜索、macOS 与 Linux 持久 PTY 终端、`@file` 与多模态图片 |
 | **M4** | 并发、Worktree 与子 Agent | **已完成** | 跨工作区并发池、Git Worktree 隔离、Subagent 委派、`/fork`、Steering vs. Follow-up |
 | **M5** | 生态、多 MCP 与 Headless | **已完成** | 多 MCP（stdio + Streamable HTTP + OAuth）、`cobo exec`/`cobo run`、Pi 风格本地扩展、OpenAPI 协议生成 |
 | **M6** | 评测与持续可靠性 | **已完成** | `cobo-eval` 离线确定性套件（8/8）+ 24 题基准任务集（oracle 24/24）+ 回归对比门禁 |
@@ -95,6 +95,6 @@ make build
 - 内嵌 Web Inbox / 浏览器工作台
 - macOS 原生菜单栏常驻 App
 - Telegram / 飞书等 IM 网关接入
-- Linux / Windows 原生沙箱适配
+- Windows 原生沙箱适配
 - 200+ Provider 目录模板与订阅制 OAuth 登录
 - 远程加密 Relay / 多设备同步

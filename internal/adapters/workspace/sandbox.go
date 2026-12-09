@@ -17,7 +17,7 @@ const (
 
 // CommandOptions controls OS-level sandboxing and output spilling for subprocess execution.
 type CommandOptions struct {
-	Sandbox       string   // "", "read-only", "workspace-write", "full-access"
+	Sandbox       string // "", "read-only", "workspace-write", "full-access"
 	AllowNetwork  bool
 	HomeDir       string   // Cobo data dir (~/.cobo) protected from sandboxed reads
 	WritablePaths []string // optional additional writable paths in workspace-write mode
@@ -29,12 +29,34 @@ func ValidMode(mode string) bool {
 	return mode == ModeReadOnly || mode == ModeWorkspaceWrite || mode == ModeFullAccess
 }
 
-func SandboxAvailable() bool {
-	if runtime.GOOS != "darwin" {
-		return false
+func sandboxed(mode string) bool { return mode == ModeReadOnly || mode == ModeWorkspaceWrite }
+
+type toolCommand struct {
+	program string
+	args    []string
+	env     []string
+	tmpDir  string
+}
+
+func (c toolCommand) cleanup() {
+	if c.tmpDir != "" {
+		_ = os.RemoveAll(c.tmpDir)
 	}
-	info, err := os.Stat("/usr/bin/sandbox-exec")
-	return err == nil && !info.IsDir()
+}
+
+func prepareToolCommand(root, dir, program string, args []string, opts CommandOptions, hasPTY bool) (toolCommand, error) {
+	c := toolCommand{program: program, args: args, env: Environment()}
+	if opts.Sandbox == "" || opts.Sandbox == ModeFullAccess {
+		return c, nil
+	}
+	if !sandboxed(opts.Sandbox) {
+		return toolCommand{}, fmt.Errorf("invalid sandbox mode %q", opts.Sandbox)
+	}
+	if err := prepareSandbox(&c, root, dir, opts, hasPTY); err != nil {
+		c.cleanup()
+		return toolCommand{}, err
+	}
+	return c, nil
 }
 
 func sbplString(path string) (string, error) {
@@ -70,14 +92,16 @@ func uniquePaths(paths []string) []string {
 }
 
 func goCacheDir() string {
-	if dir := strings.TrimSpace(os.Getenv("GOCACHE")); dir != "" && dir != "off" {
+	if dir := strings.TrimSpace(os.Getenv("GOCACHE")); dir == "off" {
+		return ""
+	} else if dir != "" {
 		return dir
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
+	cache, err := os.UserCacheDir()
+	if err != nil {
 		return ""
 	}
-	return filepath.Join(home, "Library", "Caches", "go-build")
+	return filepath.Join(cache, "go-build")
 }
 
 func commonCacheDirs() []string {
@@ -90,29 +114,36 @@ func commonCacheDirs() []string {
 			dirs = append(dirs, v)
 		}
 	}
+	var optional []string
+	if cache, err := os.UserCacheDir(); err == nil {
+		optional = append(optional, filepath.Join(cache, "pip"), filepath.Join(cache, "uv"))
+	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		for _, rel := range []string{
-			filepath.Join("Library", "Caches", "pip"),
-			filepath.Join("Library", "Caches", "uv"),
-			filepath.Join(".npm"),
-		} {
-			p := filepath.Join(home, rel)
-			if info, err := os.Stat(p); err == nil && info.IsDir() {
-				dirs = append(dirs, p)
-			}
+		optional = append(optional, filepath.Join(home, ".npm"))
+	}
+	for _, path := range optional {
+		if info, err := os.Stat(path); err == nil && info.IsDir() {
+			dirs = append(dirs, path)
 		}
 	}
 	return dirs
 }
 
-func sensitiveReadDenyPaths(coboHome string) []string {
-	var raw []string
+func coboDataPaths(coboHome string) []string {
+	var paths []string
 	if strings.TrimSpace(coboHome) != "" {
-		raw = append(raw, coboHome)
+		paths = append(paths, coboHome)
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		paths = append(paths, filepath.Join(home, ".cobo"))
+	}
+	return uniquePaths(paths)
+}
+
+func sensitiveReadDenyPaths(coboHome string) []string {
+	raw := coboDataPaths(coboHome)
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		raw = append(raw,
-			filepath.Join(home, ".cobo"),
 			filepath.Join(home, ".ssh"),
 			filepath.Join(home, ".aws"),
 			filepath.Join(home, ".gnupg"),
@@ -132,11 +163,11 @@ func SeatbeltPolicy(workspaceDir, mode, cmdTmpDir string, allowNetwork bool) (st
 }
 
 // SeatbeltPolicyWithOptions builds a hardened macOS Seatbelt (SBPL) profile:
-// - denies reads of sensitive credential directories (~/.cobo, COBO_HOME, ~/.ssh, ~/.aws, ~/.gnupg, ~/.config/gh, ~/.netrc)
-// - read-only denies all filesystem writes outside standard device nodes
-// - workspace-write limits writes to workspaceDir, /tmp, cmdTmpDir, build caches, and configured WritablePaths,
-//   while explicitly denying writes into <workspace>/.git and <workspace>/.cobo
-// - when !AllowNetwork, denies outbound network except localhost and unix sockets.
+//   - denies reads of sensitive credential directories (~/.cobo, COBO_HOME, ~/.ssh, ~/.aws, ~/.gnupg, ~/.config/gh, ~/.netrc)
+//   - read-only denies all filesystem writes outside standard device nodes
+//   - workspace-write limits writes to workspaceDir, /tmp, cmdTmpDir, build caches, and configured WritablePaths,
+//     while explicitly denying writes into <workspace>/.git and <workspace>/.cobo
+//   - when !AllowNetwork, denies outbound network except localhost and unix sockets.
 func SeatbeltPolicyWithOptions(workspaceDir, cmdTmpDir string, opts CommandOptions) (string, error) {
 	mode := opts.Sandbox
 	if mode != ModeReadOnly && mode != ModeWorkspaceWrite {
@@ -164,10 +195,7 @@ func SeatbeltPolicyWithOptions(workspaceDir, cmdTmpDir string, opts CommandOptio
 		}
 		return false
 	}
-	coboRoots := uniquePaths([]string{opts.HomeDir})
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		coboRoots = uniquePaths(append(coboRoots, filepath.Join(home, ".cobo")))
-	}
+	coboRoots := coboDataPaths(opts.HomeDir)
 	for _, p := range sensitiveReadDenyPaths(opts.HomeDir) {
 		if !isInside(p) {
 			denyReadSubpaths = append(denyReadSubpaths, p)
@@ -272,14 +300,15 @@ func withEnvOverride(env []string, key, value string) []string {
 }
 
 func detectSandboxDenial(mode, output string, err error) bool {
-	if err == nil || (mode != ModeReadOnly && mode != ModeWorkspaceWrite) {
+	if err == nil || !sandboxed(mode) {
 		return false
 	}
 	lower := strings.ToLower(output)
-	if strings.Contains(lower, "sandbox_apply") {
+	if strings.Contains(lower, "sandbox_apply") || strings.HasPrefix(lower, "bwrap:") {
 		return false
 	}
-	return strings.Contains(lower, "operation not permitted") || strings.Contains(lower, "read-only file system")
+	return strings.Contains(lower, "operation not permitted") || strings.Contains(lower, "read-only file system") ||
+		(runtime.GOOS == "linux" && strings.Contains(lower, "permission denied"))
 }
 
 func sandboxErrorHint(mode string, allowNetwork bool) string {
@@ -290,7 +319,7 @@ func sandboxErrorHint(mode string, allowNetwork bool) string {
 	if mode == ModeReadOnly {
 		return fmt.Sprintf("[sandbox: blocked by %s sandbox (all filesystem writes denied %s); switch session mode with /mode to grant write access]", mode, net)
 	}
-	return fmt.Sprintf("[sandbox: blocked by %s sandbox (writes restricted to workspace and /tmp %s); switch session mode with /mode to full-access if broader host access is required]", mode, net)
+	return fmt.Sprintf("[sandbox: blocked by %s sandbox (writes restricted to workspace, temporary files, and allowed paths %s); switch session mode with /mode to full-access if broader host access is required]", mode, net)
 }
 
-var errSandboxUnavailable = errors.New("macOS Seatbelt sandbox-exec is unavailable")
+var errSandboxUnavailable = errors.New("OS sandbox unavailable")
