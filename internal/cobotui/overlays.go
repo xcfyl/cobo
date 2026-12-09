@@ -13,6 +13,7 @@ import (
 	"cobo.local/agent/pkg/tui/buffer"
 	"cobo.local/agent/pkg/tui/color"
 	"cobo.local/agent/pkg/tui/diffview"
+	"cobo.local/agent/pkg/tui/i18n"
 	"cobo.local/agent/pkg/tui/input"
 	"cobo.local/agent/pkg/tui/layout"
 	"cobo.local/agent/pkg/tui/markdown"
@@ -36,6 +37,7 @@ type listDialog struct {
 
 func newListDialog(alloc *scene.HitAlloc, title, footer string, capItems uint32) *listDialog {
 	l := widget.NewSelectList(alloc, max(8, capItems))
+	l.Locale = i18n.ZhCN
 	l.LabelWidth = 22
 	return &listDialog{
 		title:  title,
@@ -103,6 +105,9 @@ type formDialog struct {
 }
 
 func (fd *formDialog) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
+	if fd.form != nil && fd.form.Locale.ID == "" {
+		fd.form.Locale = i18n.ZhCN
+	}
 	if fd.onKey != nil && fd.onKey(ctx, ev) {
 		return true
 	}
@@ -115,6 +120,9 @@ func (fd *formDialog) HandlePaste(ctx *scene.Context, ev input.PasteEvent) bool 
 func (fd *formDialog) OnClose(_ *scene.Context, _ bool) {}
 func (fd *formDialog) Cursor(ctx *scene.Context) render.CursorSpec                     { return fd.form.Cursor(ctx) }
 func (fd *formDialog) Paint(ctx *scene.Context, screen buffer.Rect) {
+	if fd.form != nil && fd.form.Locale.ID == "" {
+		fd.form.Locale = i18n.ZhCN
+	}
 	t := ctx.Theme
 	b := ctx.Buf
 	w := min(70, max(40, screen.W-6))
@@ -146,9 +154,11 @@ type diffInspectorOverlay struct {
 }
 
 func newDiffInspectorOverlay(alloc *scene.HitAlloc, diffs []diffview.Diff, active int, split bool, onSplit func(bool)) *diffInspectorOverlay {
+	sb := widget.NewScrollBox(alloc, false)
+	sb.Locale = i18n.ZhCN
 	do := &diffInspectorOverlay{
 		split:   split,
-		scroll:  widget.NewScrollBox(alloc, false),
+		scroll:  sb,
 		tabs:    &widget.Tabs{HitBase: alloc.Range(32)},
 		hitID:   alloc.One(),
 		onSplit: onSplit,
@@ -304,11 +314,13 @@ type textViewerOverlay struct {
 }
 
 func newTextViewerOverlay(alloc *scene.HitAlloc, title, meta string, lines []string) *textViewerOverlay {
+	sb := widget.NewScrollBox(alloc, false)
+	sb.Locale = i18n.ZhCN
 	return &textViewerOverlay{
 		title:  title,
 		meta:   meta,
 		lines:  lines,
-		scroll: widget.NewScrollBox(alloc, false),
+		scroll: sb,
 		hitID:  alloc.One(),
 	}
 }
@@ -402,6 +414,9 @@ func newSubagentsOverlay(root *Root, initialID string) *subagentsOverlay {
 		backHitID: root.alloc.One(),
 		mdCache:   markdown.NewBlockCache(128),
 	}
+	so.list.Locale = i18n.ZhCN
+	so.scroll.Locale = i18n.ZhCN
+	so.input.Locale = i18n.ZhCN
 	so.list.LabelWidth = 20
 	so.list.EmptyText = "当前会话暂无子 Agent 记录"
 	so.list.OnConfirm = func(ctx *scene.Context, _ int, it widget.ListItem) {

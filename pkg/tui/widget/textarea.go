@@ -7,6 +7,7 @@ import (
 	"cobo.local/agent/pkg/tui/buffer"
 	"cobo.local/agent/pkg/tui/color"
 	"cobo.local/agent/pkg/tui/edit"
+	"cobo.local/agent/pkg/tui/i18n"
 	"cobo.local/agent/pkg/tui/input"
 	"cobo.local/agent/pkg/tui/render"
 	"cobo.local/agent/pkg/tui/scene"
@@ -31,6 +32,7 @@ type TextArea struct {
 	Steer          bool
 	Focused        bool
 	HitID          uint32
+	Locale         i18n.Bundle
 
 	OnSubmit      func(ctx *scene.Context, value string)
 	OnToggleSteer func(ctx *scene.Context)
@@ -321,7 +323,7 @@ func (ta *TextArea) HandlePaste(ctx *scene.Context, ev input.PasteEvent) bool {
 		}
 		ta.pastes[label] = raw
 		ta.Buf.Insert(label, ctx.Now)
-		ctx.ShowToast(fmt.Sprintf("已折叠粘贴内容 %s（发送时自动展开）", label), scene.ToastInfo)
+		ctx.ShowToast(ta.Locale.T(i18n.KeyPasteFolded, "label", label), scene.ToastInfo)
 	} else {
 		ta.Buf.Insert(raw, ctx.Now)
 	}
@@ -584,6 +586,7 @@ func (ta *TextArea) PaintMenu(ctx *scene.Context, menuRect buffer.Rect) {
 		}
 		ta.menu.LabelWidth = min(max(12, maxLabel), capW)
 	}
+	ta.menu.Locale = ta.Locale
 	ta.menu.Paint(ctx, inner)
 }
 

@@ -223,7 +223,7 @@ func wrapSingleLine(raw string, maxCols int, mode WidthMode) []WrappedLine {
 				lastSpaceW = 0
 				continue
 			} else if len(cur) >= 2 && IsNoLineStart(cluster) && cur[len(cur)-1].w+w <= maxCols {
-				// CJK Kinsoku push-out (追い出し): keep closing punctuation with preceding character.
+				// CJK Kinsoku push-out (oidashi): keep closing punctuation with preceding character.
 				carry := cur[len(cur)-1]
 				emit(cur[:len(cur)-1], curW-carry.w, true)
 				cur = []item{carry}
@@ -258,7 +258,7 @@ func wrapSingleLine(raw string, maxCols int, mode WidthMode) []WrappedLine {
 }
 
 // IsNoLineStart reports whether grapheme g is forbidden at the start of a wrapped line
-// (CJK Kinsoku shori 避头标点 + common closing ASCII punctuation).
+// (CJK Kinsoku shori line-start prohibitions + common closing ASCII punctuation).
 func IsNoLineStart(g string) bool {
 	switch g {
 	case "，", "。", "、", "；", "：", "！", "？", "）", "》", "】", "」", "』", "”", "’",
@@ -270,7 +270,7 @@ func IsNoLineStart(g string) bool {
 }
 
 // IsNoLineEnd reports whether grapheme g is forbidden dangling at the end of a wrapped line
-// (CJK Kinsoku shori 避尾标点).
+// (CJK Kinsoku shori line-end prohibitions).
 func IsNoLineEnd(g string) bool {
 	switch g {
 	case "（", "《", "【", "「", "『", "“", "‘", "〈", "〔", "〖", "〘", "〚", "(", "[", "{":

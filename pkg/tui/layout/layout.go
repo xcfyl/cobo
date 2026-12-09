@@ -781,10 +781,63 @@ func resolveDim(spec SizeSpec, avail int, n *Node, horizontal bool, availW, avai
 			}
 			return max(0, ih)
 		}
-		return avail
+		return measureContainerDim(n, avail, horizontal, availW, availH)
 	default:
 		return 0
 	}
+}
+
+// measureContainerDim computes a pure container Node's natural content size from
+// its visible in-flow children (returning 0 for empty containers), matching CSS
+// Flexbox auto-sizing so nested VStack/HStack/Box wrappers shrink-wrap cleanly.
+func measureContainerDim(n *Node, avail int, horizontal bool, availW, availH int) int {
+	if n == nil {
+		return 0
+	}
+	insetH := n.Style.Border.Horizontal() + n.Style.Padding.Horizontal()
+	insetV := n.Style.Border.Vertical() + n.Style.Padding.Vertical()
+	innerW := max(0, availW-insetH)
+	innerH := max(0, availH-insetV)
+
+	flowCount := 0
+	isRow := n.Style.Direction.isRow()
+	sumAlong := 0
+	maxCross := 0
+	for _, c := range n.Children {
+		if c == nil || c.Style.Hidden || c.Style.Position == PosAbsolute {
+			continue
+		}
+		flowCount++
+		cSpec := mainSpec(c.Style, horizontal)
+		var cSz int
+		if cSpec.Kind == SizeFlex {
+			cSz = minAxis(c.Style, horizontal)
+		} else {
+			cAvail := innerH
+			if horizontal {
+				cAvail = innerW
+			}
+			cSz = clampAxis(resolveDim(cSpec, cAvail, c, horizontal, innerW, innerH), c.Style, horizontal)
+		}
+		cMargin := marginMain(c.Style, horizontal)
+		if horizontal == isRow {
+			sumAlong += cSz + cMargin
+		} else if cSz+cMargin > maxCross {
+			maxCross = cSz + cMargin
+		}
+	}
+	inset := insetV
+	if horizontal {
+		inset = insetH
+	}
+	if flowCount == 0 {
+		return inset
+	}
+	if horizontal == isRow {
+		gap := n.Style.mainGap(isRow) * max(0, flowCount-1)
+		return sumAlong + gap + inset
+	}
+	return maxCross + inset
 }
 
 func minAxis(st Style, horizontal bool) int {

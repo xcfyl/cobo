@@ -441,7 +441,14 @@ func (n *Node) Position(p layout.Position) *Node    { n.style.Position = p; n.Ma
 func (n *Node) Width(s layout.SizeSpec) *Node       { n.style.Width = s; n.MarkDirty(DirtyLayout); return n }
 func (n *Node) Height(s layout.SizeSpec) *Node      { n.style.Height = s; n.MarkDirty(DirtyLayout); return n }
 func (n *Node) Size(w, h layout.SizeSpec) *Node     { n.style.Width = w; n.style.Height = h; n.MarkDirty(DirtyLayout); return n }
-func (n *Node) Flex(w float32) *Node                { n.style.FlexGrow = w; n.MarkDirty(DirtyLayout); return n }
+func (n *Node) Flex(w float32) *Node {
+	n.style.FlexGrow = w
+	if w > 0 {
+		n.style.FlexBasis = layout.Px(0)
+	}
+	n.MarkDirty(DirtyLayout)
+	return n
+}
 func (n *Node) Shrink(w float32) *Node              { n.style.FlexShrink = w; n.style.NoShrink = false; n.MarkDirty(DirtyLayout); return n }
 func (n *Node) NoShrink() *Node                     { n.style.NoShrink = true; n.MarkDirty(DirtyLayout); return n }
 func (n *Node) MinSize(w, h int) *Node              { n.style.MinW = w; n.style.MinH = h; n.MarkDirty(DirtyLayout); return n }

@@ -1,11 +1,13 @@
 package widget
 
 import (
+	"sort"
 	"strings"
 
 	"cobo.local/agent/pkg/tui/buffer"
 	"cobo.local/agent/pkg/tui/color"
 	"cobo.local/agent/pkg/tui/edit"
+	"cobo.local/agent/pkg/tui/i18n"
 	"cobo.local/agent/pkg/tui/input"
 	"cobo.local/agent/pkg/tui/layout"
 	"cobo.local/agent/pkg/tui/render"
@@ -57,6 +59,7 @@ type PaletteAction struct {
 type CommandPalette struct {
 	Actions     []PaletteAction
 	Placeholder string
+	Locale      i18n.Bundle
 	query       *edit.Buffer
 	list        *SelectList
 	modalHit    uint32
@@ -66,13 +69,11 @@ type CommandPalette struct {
 // NewCommandPalette creates a reusable CommandPalette overlay.
 func NewCommandPalette(alloc *scene.HitAlloc, actions []PaletteAction) *CommandPalette {
 	cp := &CommandPalette{
-		Actions:     actions,
-		Placeholder: "搜索命令或动作…",
-		query:       edit.NewBuffer(),
-		list:        NewSelectList(alloc, 24),
-		modalHit:    alloc.One(),
+		Actions:  actions,
+		query:    edit.NewBuffer(),
+		list:     NewSelectList(alloc, 24),
+		modalHit: alloc.One(),
 	}
-	cp.list.EmptyText = "无匹配命令"
 	cp.list.LabelWidth = 22
 	cp.list.OnConfirm = func(ctx *scene.Context, _ int, it ListItem) {
 		act := it.Data.(PaletteAction)
@@ -86,19 +87,83 @@ func NewCommandPalette(alloc *scene.HitAlloc, actions []PaletteAction) *CommandP
 }
 
 func (cp *CommandPalette) rebuild() {
-	q := strings.ToLower(strings.TrimSpace(cp.query.Text()))
-	var items []ListItem
+	q := strings.TrimSpace(cp.query.Text())
+	if q == "" {
+		items := make([]ListItem, len(cp.Actions))
+		for i, a := range cp.Actions {
+			items[i] = ListItem{
+				ID:          a.ID,
+				Label:       a.Name,
+				Description: a.Description,
+				Tag:         a.Shortcut,
+				Data:        a,
+			}
+		}
+		cp.list.SetItems(items)
+		cp.list.Selected = 0
+		return
+	}
+
+	type scored struct {
+		item  ListItem
+		score int
+	}
+	var matches []scored
 	for _, a := range cp.Actions {
-		if q != "" && !strings.Contains(strings.ToLower(a.Name+" "+a.Description+" "+a.ID), q) {
+		bestScore := fuzzyNegInf
+		var namePos []int
+		matched := false
+
+		if s, pos, ok := FuzzyMatch(q, a.Name); ok {
+			// Favor direct matches in action name over description/ID.
+			if s+40 > bestScore {
+				bestScore = s + 40
+				namePos = pos
+				matched = true
+			}
+		}
+		if s, _, ok := FuzzyMatch(q, a.Description); ok && s > bestScore {
+			bestScore = s
+			matched = true
+		}
+		if s, _, ok := FuzzyMatch(q, a.ID); ok && s+10 > bestScore {
+			bestScore = s + 10
+			matched = true
+		}
+		if !matched {
+			combined := a.Name + " " + a.Description + " " + a.ID
+			if s, pos, ok := FuzzyMatch(q, combined); ok {
+				bestScore = s - 20
+				nameRunes := len([]rune(a.Name))
+				for _, p := range pos {
+					if p < nameRunes {
+						namePos = append(namePos, p)
+					}
+				}
+				matched = true
+			}
+		}
+		if !matched {
 			continue
 		}
-		items = append(items, ListItem{
-			ID:          a.ID,
-			Label:       a.Name,
-			Description: a.Description,
-			Tag:         a.Shortcut,
-			Data:        a,
+		matches = append(matches, scored{
+			item: ListItem{
+				ID:             a.ID,
+				Label:          a.Name,
+				Description:    a.Description,
+				Tag:            a.Shortcut,
+				MatchPositions: namePos,
+				Data:           a,
+			},
+			score: bestScore,
 		})
+	}
+	sort.SliceStable(matches, func(i, j int) bool {
+		return matches[i].score > matches[j].score
+	})
+	items := make([]ListItem, len(matches))
+	for i, m := range matches {
+		items[i] = m.item
 	}
 	cp.list.SetItems(items)
 	cp.list.Selected = 0
@@ -158,13 +223,19 @@ func (cp *CommandPalette) Paint(ctx *scene.Context, screen buffer.Rect) {
 	q := cp.query.Text()
 	b.DrawText(box.X+3, box.Y+1, 2, "› ", t.Accent, color.None, buffer.AttrBold)
 	if q == "" {
-		b.DrawTextTrunc(box.X+5, box.Y+1, max(0, box.W-13), cp.Placeholder, t.TextMuted, color.None, 0)
+		ph := cp.Placeholder
+		if ph == "" {
+			ph = cp.Locale.T(i18n.KeyPaletteSearch)
+		}
+		b.DrawTextTrunc(box.X+5, box.Y+1, max(0, box.W-13), ph, t.TextMuted, color.None, 0)
 	} else {
 		b.DrawTextTrunc(box.X+5, box.Y+1, max(0, box.W-13), q, t.TextPrimary, color.None, 0)
 	}
 	b.DrawText(box.Right()-6, box.Y+1, 3, "Esc", t.TextMuted, color.None, 0)
 	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
 
+	cp.list.Locale = cp.Locale
+	cp.list.EmptyText = cp.Locale.T(i18n.KeyPaletteEmpty)
 	listR := buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: max(0, box.H-4)}
 	cp.list.Paint(ctx, listR)
 
@@ -183,6 +254,7 @@ func (cp *CommandPalette) Cursor(_ *scene.Context) render.CursorSpec { return cp
 // and glass/transparent toggle (`g`), reverting cleanly on Esc.
 type ThemePicker struct {
 	Themes      []theme.Theme
+	Locale      i18n.Bundle
 	list        *SelectList
 	modalHit    uint32
 	origTheme   theme.Theme
@@ -273,18 +345,19 @@ func (tp *ThemePicker) Paint(ctx *scene.Context, screen buffer.Rect) {
 	box := layout.Center(screen, w, h)
 	PaintDialogFrame(ctx, box, tp.modalHit, t.Accent)
 
-	b.DrawText(box.X+3, box.Y+1, max(0, box.W-18), "选择主题（实时预览）", t.TextPrimary, color.None, buffer.AttrBold)
-	gTag := "g: 实色 ○"
+	gTag := tp.Locale.T(i18n.KeyThemeOpaque)
 	if tp.transparent {
-		gTag = "g: 透明 ●"
+		gTag = tp.Locale.T(i18n.KeyThemeGlass)
 	}
 	gw := text.StringWidth(gTag, b.WidthMode())
+	b.DrawTextTrunc(box.X+3, box.Y+1, max(0, box.W-gw-7), tp.Locale.T(i18n.KeyThemeTitle), t.TextPrimary, color.None, buffer.AttrBold)
 	b.DrawText(box.Right()-gw-3, box.Y+1, gw, gTag, t.Accent, color.None, 0)
 	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
 
+	tp.list.Locale = tp.Locale
 	listR := buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: max(0, box.H-4)}
 	tp.list.Paint(ctx, listR)
-	b.DrawTextTrunc(box.X+3, box.Bottom()-1, max(0, box.W-6), " ↑↓ 预览 · g 透明 · Enter 应用 · Esc 取消 ", t.TextMuted, t.Float, 0)
+	b.DrawTextTrunc(box.X+3, box.Bottom()-1, max(0, box.W-6), tp.Locale.T(i18n.KeyThemeHints), t.TextMuted, t.Float, 0)
 }
 
 // HelpModal shows a clean 2-column floating shortcut reference with live mouse toggle.
@@ -292,6 +365,7 @@ type HelpModal struct {
 	Title    string
 	Left     []Hint
 	Right    []Hint
+	Locale   i18n.Bundle
 	modalHit uint32
 }
 
@@ -307,9 +381,9 @@ func (hm *HelpModal) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
 	if ev.Code == input.KeyText && ev.Text == "m" && ev.Mod == 0 {
 		ctx.SetMouse(!ctx.MouseOn)
 		if ctx.MouseOn {
-			ctx.ShowToast("鼠标捕获已开启（支持分栏划词）", scene.ToastInfo)
+			ctx.ShowToast(hm.Locale.T(i18n.KeyMouseOnToast), scene.ToastInfo)
 		} else {
-			ctx.ShowToast("鼠标捕获已暂停（原生拖选复制）", scene.ToastOK)
+			ctx.ShowToast(hm.Locale.T(i18n.KeyMouseOffToast), scene.ToastOK)
 		}
 		return true
 	}
@@ -341,10 +415,12 @@ func (hm *HelpModal) Paint(ctx *scene.Context, screen buffer.Rect) {
 
 	title := hm.Title
 	if title == "" {
-		title = "快捷键"
+		title = hm.Locale.T(i18n.KeyHelpTitle)
 	}
-	b.DrawText(box.X+3, box.Y+1, box.W-15, title, t.TextPrimary, color.None, buffer.AttrBold)
-	b.DrawText(box.Right()-11, box.Y+1, 8, "Esc 关闭", t.TextMuted, color.None, 0)
+	escLabel := hm.Locale.T(i18n.KeyEscClose)
+	escW := text.StringWidth(escLabel, b.WidthMode())
+	b.DrawTextTrunc(box.X+3, box.Y+1, max(0, box.W-escW-7), title, t.TextPrimary, color.None, buffer.AttrBold)
+	b.DrawText(box.Right()-escW-3, box.Y+1, escW, escLabel, t.TextMuted, color.None, 0)
 	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
 
 	drawPair := func(x, y, maxW int, p Hint) {
@@ -371,10 +447,10 @@ func (hm *HelpModal) Paint(ctx *scene.Context, screen buffer.Rect) {
 		}
 	}
 
-	mStatus := "鼠标捕获：已开启（按 m 暂停以原生拖选，或直接分栏划词复制）"
+	mStatus := hm.Locale.T(i18n.KeyMouseOnStatus)
 	mCol := t.TextMuted
 	if !ctx.MouseOn {
-		mStatus = "鼠标捕获：已暂停（可直接拖选，按 m 恢复）"
+		mStatus = hm.Locale.T(i18n.KeyMouseOffStatus)
 		mCol = t.Success
 	}
 	b.DrawTextTrunc(box.X+3, box.Bottom()-2, max(0, box.W-6), mStatus, mCol, color.None, 0)
@@ -408,6 +484,7 @@ type Form struct {
 	Selected int
 	Error    string
 	Working  bool
+	Locale   i18n.Bundle
 	OnSave   func(ctx *scene.Context, values map[string]string)
 	OnCancel func(ctx *scene.Context)
 
@@ -616,9 +693,9 @@ func (fm *Form) Paint(ctx *scene.Context, r buffer.Rect) {
 		switch f.Kind {
 		case FieldBool:
 			if f.Value == "true" {
-				b.DrawText(vx, y, valW, "● 开启", t.Success, color.None, 0)
+				b.DrawText(vx, y, valW, fm.Locale.T(i18n.KeyOn), t.Success, color.None, 0)
 			} else {
-				b.DrawText(vx, y, valW, "○ 关闭", t.TextMuted, color.None, 0)
+				b.DrawText(vx, y, valW, fm.Locale.T(i18n.KeyOff), t.TextMuted, color.None, 0)
 			}
 		case FieldEnum:
 			b.DrawTextTrunc(vx, y, valW, "◂ "+f.Value+" ▸", lCol, color.None, 0)

@@ -15,6 +15,7 @@ import (
 	"cobo.local/agent/pkg/tui/color"
 	"cobo.local/agent/pkg/tui/diffview"
 	"cobo.local/agent/pkg/tui/edit"
+	"cobo.local/agent/pkg/tui/i18n"
 	"cobo.local/agent/pkg/tui/input"
 	"cobo.local/agent/pkg/tui/layout"
 	"cobo.local/agent/pkg/tui/markdown"
@@ -155,20 +156,24 @@ func NewRoot(client *Client, opts Options) *Root {
 	appCtx, appCancel := context.WithCancel(context.Background())
 
 	ta := widget.NewTextArea(alloc)
+	ta.Locale = i18n.ZhCN
 	ta.Borderless = true
 	ta.Prompt = "❯ "
 	ta.MaxVisibleRows = 5
 	ta.Placeholder = "输入指令，/ 唤起命令，@ 引用文件，! 执行 Shell…"
+
+	sb := widget.NewScrollBox(alloc, true)
+	sb.Locale = i18n.ZhCN
 
 	r := &Root{
 		client:      client,
 		opts:        opts,
 		prefs:       prefs,
 		alloc:       alloc,
-		scroll:      widget.NewScrollBox(alloc, true),
+		scroll:      sb,
 		composer:    ta,
 		mdCache:     markdown.NewBlockCache(512),
-		tools:       toolrender.NewDefaultRegistry(),
+		tools:       toolrender.NewLocalizedRegistry(i18n.ZhCN),
 		txHits:      &TranscriptHits{Base: alloc.Range(4096), Max: 4096, GroupByID: map[uint32]string{}, LogByID: map[uint32]string{}, SubByID: map[uint32]string{}, SessionByID: map[uint32]string{}},
 		apprBase:          alloc.Range(4),
 		qTabBase:          alloc.Range(maxQuestionTabs),

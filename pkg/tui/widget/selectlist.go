@@ -5,6 +5,7 @@ import (
 
 	"cobo.local/agent/pkg/tui/buffer"
 	"cobo.local/agent/pkg/tui/color"
+	"cobo.local/agent/pkg/tui/i18n"
 	"cobo.local/agent/pkg/tui/input"
 	"cobo.local/agent/pkg/tui/scene"
 	"cobo.local/agent/pkg/tui/text"
@@ -17,9 +18,10 @@ type ListItem struct {
 	Description string
 	Tag         string
 	TagColor    color.RGBA // color.None -> TextMuted
-	Swatches    []color.RGBA
-	Accent      bool
-	Data        any
+	Swatches       []color.RGBA
+	Accent         bool
+	MatchPositions []int // optional 0-based rune indices in Label highlighted in Accent+Bold
+	Data           any
 }
 
 // SelectList is the unified, reusable windowed selection list widget supporting
@@ -30,6 +32,7 @@ type SelectList struct {
 	Selected   int
 	Hovered    int // -1 when none
 	EmptyText  string
+	Locale     i18n.Bundle
 	WrapAround bool
 	ShowCount  bool
 	LabelWidth int // 0 = natural inline width
@@ -54,7 +57,6 @@ func NewSelectList(alloc *scene.HitAlloc, maxVisible uint32) *SelectList {
 	}
 	return &SelectList{
 		Hovered:    -1,
-		EmptyText:  "暂无可选项",
 		WrapAround: true,
 		ShowCount:  true,
 		HitBase:    base,
@@ -218,7 +220,11 @@ func (l *SelectList) Paint(ctx *scene.Context, r buffer.Rect) {
 
 	if len(l.Items) == 0 {
 		l.lastFirst = 0
-		b.DrawTextTrunc(r.X+2, r.Y, max(0, r.W-3), l.EmptyText, t.TextMuted, color.None, 0)
+		empty := l.EmptyText
+		if empty == "" {
+			empty = l.Locale.T(i18n.KeyEmptyList)
+		}
+		b.DrawTextTrunc(r.X+2, r.Y, max(0, r.W-3), empty, t.TextMuted, color.None, 0)
 		return
 	}
 
@@ -296,7 +302,7 @@ func (l *SelectList) Paint(ctx *scene.Context, r buffer.Rect) {
 		if l.LabelWidth > 0 && l.LabelWidth < avail {
 			lblBudget = l.LabelWidth
 		}
-		drawn := b.DrawTextTrunc(cx, y, lblBudget, it.Label, lblFG, color.None, lblAttr)
+		drawn := drawTextTruncHighlighted(b, cx, y, lblBudget, it.Label, it.MatchPositions, lblFG, lblAttr, t.Accent, buffer.AttrBold)
 		if l.LabelWidth > 0 {
 			drawn = max(drawn, min(l.LabelWidth, avail))
 		}

@@ -17,6 +17,7 @@ import (
 	"cobo.local/agent/internal/app"
 	"cobo.local/agent/internal/config"
 	"cobo.local/agent/pkg/tui/diffview"
+	"cobo.local/agent/pkg/tui/i18n"
 	"cobo.local/agent/pkg/tui/input"
 	"cobo.local/agent/pkg/tui/scene"
 	"cobo.local/agent/pkg/tui/theme"
@@ -698,18 +699,22 @@ func (r *Root) openPalette(ctx *scene.Context) {
 		{ID: "help", Name: "快捷键与鼠标说明", Description: "查看按键与 m 鼠标捕获开关", Shortcut: "?", Run: r.openHelp},
 		{ID: "quit", Name: "退出 Cobo", Description: "安全恢复终端状态（后台继续运行）", Shortcut: "Ctrl+X q", Run: func(c *scene.Context) { c.Quit() }},
 	}
-	ctx.PushOverlay(widget.NewCommandPalette(r.alloc, actions))
+	cp := widget.NewCommandPalette(r.alloc, actions)
+	cp.Locale = i18n.ZhCN
+	ctx.PushOverlay(cp)
 }
 
 func (r *Root) openThemes(ctx *scene.Context) {
-	ctx.PushOverlay(widget.NewThemePicker(r.alloc, ctx.Theme, theme.Builtins, func(c *scene.Context, chosen theme.Theme) {
+	tp := widget.NewThemePicker(r.alloc, ctx.Theme, theme.Builtins, func(c *scene.Context, chosen theme.Theme) {
 		r.savePrefs(chosen)
 		mode := "实色"
 		if chosen.Transparent {
 			mode = "透明玻璃"
 		}
 		c.ShowToast("已保存主题 "+chosen.Name+" · "+mode, scene.ToastOK)
-	}))
+	})
+	tp.Locale = i18n.ZhCN
+	ctx.PushOverlay(tp)
 }
 
 func (r *Root) openHelp(ctx *scene.Context) {
@@ -734,7 +739,9 @@ func (r *Root) openHelp(ctx *scene.Context) {
 		{Key: "Esc×2 / Ctrl+C×2", Desc: "取消任务 / 清空草稿或退出"},
 		{Key: "拖入图片 / !cmd", Desc: "自动附带图片 / 本地 Shell"},
 	}
-	ctx.PushOverlay(widget.NewHelpModal(r.alloc, "cobo · 快捷键与鼠标", left, right))
+	hm := widget.NewHelpModal(r.alloc, "cobo · 快捷键与鼠标", left, right)
+	hm.Locale = i18n.ZhCN
+	ctx.PushOverlay(hm)
 }
 
 func (r *Root) openModes(ctx *scene.Context) {

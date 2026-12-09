@@ -80,7 +80,7 @@ var Builtins = []Theme{
 	{
 		ID:            "phosphor-moss",
 		Name:          "Phosphor Moss",
-		Description:   "默认暗色 · 暗房深绿黑 + 磷光翡翠",
+		Description:   "Default dark · deep phosphor green-black + emerald",
 		Canvas:        hex("#090c0a"),
 		Recess:        hex("#0c110e"),
 		Plane:         hex("#111814"),
@@ -119,7 +119,7 @@ var Builtins = []Theme{
 	{
 		ID:            "paper-draft",
 		Name:          "Paper Draft",
-		Description:   "默认浅色 · 建筑暖硫酸纸 + 焦糖铜墨",
+		Description:   "Default light · architectural warm draft paper + copper ink",
 		Light:         true,
 		Canvas:        hex("#f4f1ea"),
 		Recess:        hex("#ece8df"),
@@ -159,7 +159,7 @@ var Builtins = []Theme{
 	{
 		ID:            "graphite-amber",
 		Name:          "Graphite Amber",
-		Description:   "纯正中性石墨 + 徕卡暖琥珀",
+		Description:   "Pure neutral graphite + warm Leica amber",
 		Canvas:        hex("#0c0c0e"),
 		Recess:        hex("#101013"),
 		Plane:         hex("#141418"),
@@ -198,7 +198,7 @@ var Builtins = []Theme{
 	{
 		ID:            "titanium-mono",
 		Name:          "Titanium Mono",
-		Description:   "高反差炭黑 + 银白极简钛青",
+		Description:   "High-contrast charcoal + minimal silver titanium teal",
 		Canvas:        hex("#0b0c0e"),
 		Recess:        hex("#0f1114"),
 		Plane:         hex("#14161a"),
@@ -237,7 +237,7 @@ var Builtins = []Theme{
 	{
 		ID:            "vesper-ember",
 		Name:          "Vesper Ember",
-		Description:   "暖黑炭灰 + 哑光赤铜",
+		Description:   "Warm charcoal ash + matte burnished copper",
 		Canvas:        hex("#101010"),
 		Recess:        hex("#151413"),
 		Plane:         hex("#1a1917"),
@@ -276,7 +276,7 @@ var Builtins = []Theme{
 	{
 		ID:            "obsidian-lens",
 		Name:          "Obsidian Lens",
-		Description:   "暮夜深石板 + 柔雾钢蓝",
+		Description:   "Dusk deep slate + soft mist steel blue",
 		Canvas:        hex("#0c0f14"),
 		Recess:        hex("#10141b"),
 		Plane:         hex("#141a23"),

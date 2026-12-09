@@ -1,0 +1,217 @@
+package agentkit_test
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"cobo.local/agent/pkg/tui/agentkit"
+	"cobo.local/agent/pkg/tui/buffer"
+	"cobo.local/agent/pkg/tui/color"
+	"cobo.local/agent/pkg/tui/diffview"
+	"cobo.local/agent/pkg/tui/edit"
+	"cobo.local/agent/pkg/tui/i18n"
+	"cobo.local/agent/pkg/tui/input"
+	"cobo.local/agent/pkg/tui/state"
+	"cobo.local/agent/pkg/tui/testkit"
+	"cobo.local/agent/pkg/tui/theme"
+	"cobo.local/agent/pkg/tui/ui"
+	"cobo.local/agent/pkg/tui/widget"
+)
+
+type badgeBlockRenderer struct{}
+
+func (badgeBlockRenderer) Measure(_ agentkit.Block, width int, _ *ui.MeasureCtx) int { return 1 }
+func (badgeBlockRenderer) Paint(b agentkit.Block, r buffer.Rect, ctx *ui.PaintCtx) {
+	ctx.Buf.DrawTextTrunc(r.X, r.Y, r.W, "[CUSTOM:"+b.Text+"]", ctx.Theme.Accent, color.None, buffer.AttrBold)
+}
+
+func TestShellEndToEndWelcomeStreamApprovalQuestionAndQueue(t *testing.T) {
+	status := state.New(agentkit.RunStatus{
+		Model:         "deepseek-chat",
+		Mode:          "write",
+		Workspace:     "cobo",
+		Branch:        "main",
+		ContextUsed:   12000,
+		ContextWindow: 65536,
+		CacheHitRatio: 0.85,
+	})
+	blocks := state.New([]agentkit.Block(nil))
+	todos := state.New([]agentkit.TodoItem{
+		{ID: "1", Content: "Read parser", Status: "completed"},
+		{ID: "2", Content: "Fix edge case", Status: "in_progress"},
+	})
+	queue := state.New([]agentkit.QueuedInput{
+		{ID: "q1", Text: "run race tests too", Steer: true},
+	})
+	untrusted := state.New(true)
+	approval := state.New[*agentkit.ApprovalRequest](nil)
+	question := state.New[*agentkit.QuestionSet](nil)
+
+	var submitted []agentkit.SubmitEvent
+	var decided agentkit.Decision
+	var answered []string
+	var withdrawn string
+
+	slash := &edit.SlashProvider{Commands: func() []edit.SlashCommand {
+		return []edit.SlashCommand{
+			{Name: "/help", Description: "show shortcuts"},
+			{Name: "/theme", Description: "pick theme"},
+		}
+	}}
+	sh := agentkit.NewShell(agentkit.ShellConfig{
+		Brand:       "TestAgent",
+		Subtitle:    "Zero-dep pure Go agent TUI",
+		Locale:      i18n.EnUS,
+		Status:      status,
+		Blocks:      blocks,
+		Todos:       todos,
+		Queue:       queue,
+		Untrusted:   untrusted,
+		Approval:    approval,
+		Question:    question,
+		Completions: []edit.AutocompleteProvider{slash},
+		OnSubmit:    func(ev agentkit.SubmitEvent) { submitted = append(submitted, ev) },
+		OnApprove: func(_ string, d agentkit.Decision) {
+			decided = d
+			approval.Set(nil)
+		},
+		OnAnswer: func(_ string, ans []string) {
+			answered = ans
+			question.Set(nil)
+		},
+		OnWithdrawQueue: func(q agentkit.QueuedInput) {
+			withdrawn = q.ID
+			queue.Set(nil)
+		},
+	})
+	sh.Transcript().RegisterBlockRenderer("metric", badgeBlockRenderer{})
+
+	rt := ui.NewRuntime(sh.Node(), theme.Builtins[0])
+	defer rt.Close()
+	h := testkit.New(90, 26, rt, theme.Builtins[0], nil)
+
+	// 1. Blank session renders WelcomeView + TrustBanner + TodoStrip + QueueStrip.
+	txt := h.PlainText()
+	if !strings.Contains(txt, "TestAgent") || !strings.Contains(txt, "tasks 1/2") || !strings.Contains(txt, "Steer") {
+		t.Fatalf("missing welcome/strips in initial render:\n%s", txt)
+	}
+
+	// 2. Focus composer, paste long snippet (folds to atomic pill), submit -> expands payload!
+	rt.Focus().Focus(sh.Composer().Node(), h.Now)
+	bigPaste := strings.Repeat("line of code\n", 8)
+	h.Paste(bigPaste)
+	if !strings.Contains(sh.Composer().Buf.Text(), "[paste #1") {
+		t.Fatalf("expected long paste folded to atomic pill, got %q", sh.Composer().Buf.Text())
+	}
+	h.Press(input.KeyEvent{Code: input.KeyEnter})
+	if len(submitted) != 1 || submitted[0].Text != strings.TrimSpace(bigPaste) {
+		t.Fatalf("expected expanded payload on submit, got %+v", submitted)
+	}
+
+	// 3. Popover completion via "/" trigger.
+	h.Type("/th")
+	if !sh.Composer().CompletionOpen() {
+		t.Fatal("expected completion popover open for /th")
+	}
+	h.Press(input.KeyEvent{Code: input.KeyEscape})
+	if sh.Composer().CompletionOpen() {
+		t.Fatal("expected Esc to dismiss completion popover")
+	}
+	sh.Composer().Clear()
+
+	// 4. Populate transcript with all block types + incremental UpdateTail streaming.
+	d := diffview.Compute("calc.go", "return a - b\n", "return a + b\n", false)
+	blocks.Set([]agentkit.Block{
+		{ID: "b1", Kind: agentkit.BlockUserTurn, Turn: 1, Text: "Fix calc.go"},
+		{ID: "b2", Kind: agentkit.BlockReasoning, Text: "Checking sign operator."},
+		{ID: "b3", Kind: agentkit.BlockToolGroup, Calls: []agentkit.ToolCall{
+			{ID: "c1", Name: "read_file", Args: map[string]any{"path": "calc.go"}, State: "completed", DurationMs: 12},
+			{ID: "c2", Name: "edit_file", Args: map[string]any{"path": "calc.go", "old": "a - b", "new": "a + b"}, State: "completed", DurationMs: 18},
+		}},
+		{ID: "b4", Kind: agentkit.BlockDiff, Diff: &d},
+		{ID: "b5", Kind: agentkit.BlockSubagentTree, Subagents: []agentkit.SubagentInfo{
+			{ID: "s1", Role: "explore", Model: "deepseek-chat", State: "completed", Turn: 2, Elapsed: 3 * time.Second},
+		}},
+		{ID: "b6", Kind: agentkit.BlockCustom, CustomKind: "metric", Text: "p99=1.2ms"},
+		{ID: "b7", Kind: agentkit.BlockAssistant, Text: "Fixing", Streaming: true},
+	})
+	sh.Transcript().UpdateTail(agentkit.Block{ID: "b7", Kind: agentkit.BlockAssistant, Text: "Fixed `calc.go`.", Streaming: false})
+	h.Render()
+	out := h.PlainText()
+	if !strings.Contains(out, "Fixed calc.go.") || !strings.Contains(out, "[CUSTOM:p99=1.2ms]") {
+		t.Fatalf("missing transcript content:\n%s", out)
+	}
+
+	// Switch live locale to ZhCN -> ToolGroup narrative renders Chinese cleanly.
+	rt.SetLocale(i18n.ZhCN)
+	h.Render()
+	if !strings.Contains(h.PlainText(), "读 1 文件") {
+		t.Fatalf("expected ZhCN tool narrative after SetLocale:\n%s", h.PlainText())
+	}
+
+	// 5. Morph dock into ApprovalDock and press '1' (AllowOnce).
+	approval.Set(&agentkit.ApprovalRequest{
+		ID:       "ap1",
+		ToolName: "shell",
+		Headline: "Run go test ./...",
+		Risk:     widget.ToneWarning,
+	})
+	h.Render()
+	h.Press(input.KeyEvent{Code: input.KeyText, Text: "1"})
+	if decided.Kind != agentkit.DecisionAllowOnce || approval.Peek() != nil {
+		t.Fatalf("expected AllowOnce decision, got %+v", decided)
+	}
+
+	// 6. Morph dock into multi-question QuestionWizard with (Recommended) + multi-select.
+	question.Set(&agentkit.QuestionSet{
+		ID: "qs1",
+		Items: []agentkit.QuestionItem{
+			{Question: "Mode?", Options: []string{"Fast", "Balanced (Recommended)"}, AllowCustom: true},
+			{Question: "Checks?", Options: []string{"vet", "race", "bench"}, MultiSelect: true, AllowCustom: false},
+		},
+	})
+	h.Render()
+	// Q1 auto-focuses index 1 ("Balanced (Recommended)"); Enter advances to Q2.
+	h.Press(input.KeyEvent{Code: input.KeyEnter})
+	// Q2 toggle index 0 ("vet"), move down, toggle index 1 ("race"), Enter -> summary, Enter -> submit.
+	h.Press(input.KeyEvent{Code: input.KeyText, Text: " "})
+	h.Press(input.KeyEvent{Code: input.KeyDown})
+	h.Press(input.KeyEvent{Code: input.KeyText, Text: " "})
+	h.Press(input.KeyEvent{Code: input.KeyEnter})
+	h.Press(input.KeyEvent{Code: input.KeyEnter})
+	if len(answered) != 2 || answered[0] != "Balanced (Recommended)" || answered[1] != "vet; race" {
+		t.Fatalf("unexpected QuestionWizard answers: %#v", answered)
+	}
+	_ = withdrawn
+}
+
+func BenchmarkStreaming500Turns(b *testing.B) {
+	tv := agentkit.NewTranscriptView(agentkit.DefaultToolRegistry(i18n.EnUS))
+	blocks := make([]agentkit.Block, 0, 1001)
+	for i := range 500 {
+		blocks = append(blocks,
+			agentkit.Block{ID: fmt.Sprintf("u%d", i), Kind: agentkit.BlockUserTurn, Turn: i + 1, Text: "Explain incremental layout invalidation."},
+			agentkit.Block{ID: fmt.Sprintf("a%d", i), Kind: agentkit.BlockAssistant, Text: "Each block caches its layout height inside a Fenwick tree for O(log N) scrolling."},
+		)
+	}
+	blocks = append(blocks, agentkit.Block{ID: "live", Kind: agentkit.BlockAssistant, Text: "Streaming: ", Streaming: true})
+	tv.SetBlocks(blocks)
+
+	rt := ui.NewRuntime(ui.VStack(tv.Node().Flex(1)), theme.Builtins[0])
+	h := testkit.New(120, 40, rt, theme.Builtins[0], nil)
+
+	var sb strings.Builder
+	sb.WriteString("Streaming: ")
+	b.ResetTimer()
+	for i := range b.N {
+		if i%64 == 0 {
+			sb.Reset()
+			sb.WriteString("Streaming: ")
+		}
+		sb.WriteString("token ")
+		tv.UpdateTail(agentkit.Block{ID: "live", Kind: agentkit.BlockAssistant, Text: sb.String(), Streaming: true})
+		h.Render()
+	}
+}

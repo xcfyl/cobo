@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"cobo.local/agent/pkg/tui/diffview"
+	"cobo.local/agent/pkg/tui/i18n"
 )
 
 // Category classifies tool calls for Cobo's cool-state NarrativeSummary.
@@ -37,44 +38,96 @@ type Renderer interface {
 	Badge(c CallInfo) string
 }
 
+// LocalizedRenderer is an optional interface implemented by renderers that adapt
+// labels, confirmation headlines, and badges to the Registry's active i18n.Bundle.
+type LocalizedRenderer interface {
+	Renderer
+	DescribeLocalized(c CallInfo, loc i18n.Bundle) string
+	ApprovalHeadlineLocalized(c CallInfo, loc i18n.Bundle) string
+	BadgeLocalized(c CallInfo, loc i18n.Bundle) string
+}
+
 // Registry maps tool names to Renderer implementations (built-in, MCP, or extension).
 type Registry struct {
 	byName map[string]Renderer
+	locale i18n.Bundle
 }
 
-// NewDefaultRegistry returns a Registry preloaded with standard coding-agent tool renderers.
+// NewDefaultRegistry returns a Registry preloaded with standard coding-agent tool renderers
+// using English (i18n.EnUS) as the default locale.
 func NewDefaultRegistry() *Registry {
-	r := &Registry{byName: make(map[string]Renderer, 16)}
+	r := &Registry{
+		byName: make(map[string]Renderer, 25),
+		locale: i18n.EnUS,
+	}
 	r.Register("read_file", readRenderer{})
 	r.Register("edit_file", editRenderer{})
 	r.Register("apply_patch", patchRenderer{})
 	r.Register("shell", cmdRenderer{})
 	r.Register("search", searchRenderer{})
-	r.Register("glob", simpleRenderer{CatSearch, "匹配文件", "确认匹配文件"})
+	r.Register("glob", simpleRenderer{CatSearch, i18n.KeyToolGlob, i18n.KeyToolGlobApprove})
 	r.Register("list_files", listRenderer{})
 	r.Register("start_terminal", termStartRenderer{})
-	r.Register("read_terminal", simpleRenderer{CatOther, "读取终端输出", "确认读取终端"})
-	r.Register("write_terminal", simpleRenderer{CatOther, "向终端写入", "确认写入终端"})
-	r.Register("close_terminal", simpleRenderer{CatOther, "关闭终端", "确认关闭终端"})
+	r.Register("read_terminal", simpleRenderer{CatOther, i18n.KeyToolTermRead, i18n.KeyToolTermReadApprove})
+	r.Register("write_terminal", simpleRenderer{CatOther, i18n.KeyToolTermWrite, i18n.KeyToolTermWriteApprove})
+	r.Register("close_terminal", simpleRenderer{CatOther, i18n.KeyToolTermClose, i18n.KeyToolTermCloseApprove})
 	r.Register("run_subagent", subagentRenderer{})
-	r.Register("send_subagent_message", simpleRenderer{CatSubagent, "向子 Agent 发消息", "确认发送子 Agent 消息"})
-	r.Register("wait_subagent", simpleRenderer{CatSubagent, "等待子 Agent 返回", "确认等待子 Agent"})
-	r.Register("git_diff", simpleRenderer{CatRead, "查看 Git diff", "确认查看 diff"})
+	r.Register("send_subagent_message", simpleRenderer{CatSubagent, i18n.KeyToolSubagentSend, i18n.KeyToolSubagentSendApprove})
+	r.Register("wait_subagent", simpleRenderer{CatSubagent, i18n.KeyToolSubagentWait, i18n.KeyToolSubagentWaitApprove})
+	r.Register("git_diff", simpleRenderer{CatRead, i18n.KeyToolGitDiff, i18n.KeyToolGitDiffApprove})
 	r.Register("read_skill", skillRenderer{})
-	r.Register("skill_manage", simpleRenderer{CatEdit, "管理 Skill", "确认写入 Skill"})
-	r.Register("web_search", simpleRenderer{CatSearch, "联网搜索", "确认联网搜索"})
-	r.Register("web_fetch", simpleRenderer{CatRead, "抓取网页", "确认抓取网页"})
-	r.Register("todo", simpleRenderer{CatOther, "更新任务清单", "确认更新任务清单"})
-	r.Register("ask_user", simpleRenderer{CatOther, "向用户提问", "请回答问题"})
-	r.Register("memory", simpleRenderer{CatOther, "读写本地记忆", "确认修改记忆"})
-	r.Register("session_search", simpleRenderer{CatSearch, "检索历史会话", "确认检索历史会话"})
-	r.Register("search_tools", simpleRenderer{CatSearch, "按需激活工具", "确认激活工具"})
-	r.Register("lsp", simpleRenderer{CatSearch, "LSP 代码分析", "确认执行 LSP 查询"})
+	r.Register("skill_manage", simpleRenderer{CatEdit, i18n.KeyToolSkillManage, i18n.KeyToolSkillManageApprove})
+	r.Register("web_search", simpleRenderer{CatSearch, i18n.KeyToolWebSearch, i18n.KeyToolWebSearchApprove})
+	r.Register("web_fetch", simpleRenderer{CatRead, i18n.KeyToolWebFetch, i18n.KeyToolWebFetchApprove})
+	r.Register("todo", simpleRenderer{CatOther, i18n.KeyToolTodo, i18n.KeyToolTodoApprove})
+	r.Register("ask_user", simpleRenderer{CatOther, i18n.KeyToolAskUser, i18n.KeyToolAskUserApprove})
+	r.Register("memory", simpleRenderer{CatOther, i18n.KeyToolMemory, i18n.KeyToolMemoryApprove})
+	r.Register("session_search", simpleRenderer{CatSearch, i18n.KeyToolSessionSearch, i18n.KeyToolSessionSearchApprove})
+	r.Register("search_tools", simpleRenderer{CatSearch, i18n.KeyToolSearchTools, i18n.KeyToolSearchToolsApprove})
+	r.Register("lsp", simpleRenderer{CatSearch, i18n.KeyToolLSP, i18n.KeyToolLSPApprove})
 	return r
+}
+
+// NewLocalizedRegistry returns a default Registry configured with loc.
+// A zero-value Bundle defaults to i18n.EnUS.
+func NewLocalizedRegistry(loc i18n.Bundle) *Registry {
+	r := NewDefaultRegistry()
+	r.SetLocale(loc)
+	return r
+}
+
+// SetLocale updates the active localization bundle used for tool descriptions,
+// approval headlines, badges, and narrative summaries. A zero-value Bundle resets to i18n.EnUS.
+func (r *Registry) SetLocale(loc i18n.Bundle) {
+	if r == nil {
+		return
+	}
+	r.locale = normalizeLocale(loc)
+}
+
+// Locale returns the active localization bundle (defaulting to i18n.EnUS).
+func (r *Registry) Locale() i18n.Bundle {
+	if r == nil {
+		return i18n.EnUS
+	}
+	return normalizeLocale(r.locale)
+}
+
+func normalizeLocale(loc i18n.Bundle) i18n.Bundle {
+	if loc.ID == "" && len(loc.Messages) == 0 && loc.Fallback == nil {
+		return i18n.EnUS
+	}
+	return loc
 }
 
 // Register binds a custom Renderer for tool name (overriding any previous entry).
 func (r *Registry) Register(name string, ren Renderer) {
+	if r == nil {
+		return
+	}
+	if r.byName == nil {
+		r.byName = make(map[string]Renderer)
+	}
 	r.byName[name] = ren
 }
 
@@ -88,24 +141,38 @@ func (r *Registry) Lookup(name string) Renderer {
 	return fallbackRenderer{}
 }
 
-// Describe returns a concise human-readable label for c.
-func (r *Registry) Describe(c CallInfo) string { return r.Lookup(c.Name).Describe(c) }
+// Describe returns a concise human-readable label for c in the Registry's active locale.
+func (r *Registry) Describe(c CallInfo) string {
+	ren := r.Lookup(c.Name)
+	if lr, ok := ren.(LocalizedRenderer); ok {
+		return lr.DescribeLocalized(c, r.Locale())
+	}
+	return ren.Describe(c)
+}
 
-// Badge returns compact secondary stat text (e.g. "+14 -3", "42 行", "3 处匹配").
+// Badge returns compact secondary stat text (e.g. "+14 -3", "42 lines", "3 matches").
 func (r *Registry) Badge(c CallInfo) string {
 	if c.Failed {
 		return ""
 	}
-	return r.Lookup(c.Name).Badge(c)
+	ren := r.Lookup(c.Name)
+	if lr, ok := ren.(LocalizedRenderer); ok {
+		return lr.BadgeLocalized(c, r.Locale())
+	}
+	return ren.Badge(c)
 }
 
-// ApprovalHeadline returns a natural Chinese confirmation title.
+// ApprovalHeadline returns a natural localized confirmation title.
 func (r *Registry) ApprovalHeadline(c CallInfo) string {
-	return r.Lookup(c.Name).ApprovalHeadline(c)
+	ren := r.Lookup(c.Name)
+	if lr, ok := ren.(LocalizedRenderer); ok {
+		return lr.ApprovalHeadlineLocalized(c, r.Locale())
+	}
+	return ren.ApprovalHeadline(c)
 }
 
 // NarrativeSummary collapses a completed group of tool calls into Cobo's signature
-// single-line editorial sentence (e.g. "读 2 文件 · 改 auth/session.go +14 -3 · go test ... · 0.8s").
+// single-line editorial sentence (e.g. "Read 2 files · Edit auth/session.go +14 -3 · go test ... · 0.8s").
 func (r *Registry) NarrativeSummary(calls []CallInfo, hasReasoning bool) string {
 	if len(calls) == 0 {
 		return ""
@@ -187,15 +254,20 @@ func (r *Registry) NarrativeSummary(calls []CallInfo, hasReasoning bool) string 
 		}
 	}
 
+	loc := r.Locale()
 	var parts []string
 	if reads > 0 {
-		parts = append(parts, fmt.Sprintf("读 %d 文件", reads))
+		if reads == 1 {
+			parts = append(parts, loc.T(i18n.KeyToolSummaryReadOne, "n", reads))
+		} else {
+			parts = append(parts, loc.T(i18n.KeyToolSummaryRead, "n", reads))
+		}
 	}
 	if searches > 0 {
-		parts = append(parts, fmt.Sprintf("搜 %d", searches))
+		parts = append(parts, loc.T(i18n.KeyToolSummarySearch, "n", searches))
 	}
 	if lists > 0 {
-		parts = append(parts, fmt.Sprintf("列 %d", lists))
+		parts = append(parts, loc.T(i18n.KeyToolSummaryList, "n", lists))
 	}
 	if len(editedOrder) > 0 {
 		stat := ""
@@ -206,22 +278,22 @@ func (r *Registry) NarrativeSummary(calls []CallInfo, hasReasoning bool) string 
 			}
 		}
 		if len(editedOrder) == 1 {
-			parts = append(parts, "改 "+editedOrder[0]+stat)
+			parts = append(parts, loc.T(i18n.KeyToolSummaryEditFile, "file", editedOrder[0], "stat", stat))
 		} else {
-			parts = append(parts, fmt.Sprintf("改 %d 文件%s", len(editedOrder), stat))
+			parts = append(parts, loc.T(i18n.KeyToolSummaryEditFiles, "n", len(editedOrder), "stat", stat))
 		}
 	}
 	if subagents > 0 {
-		parts = append(parts, fmt.Sprintf("子 Agent ×%d", subagents))
+		parts = append(parts, loc.T(i18n.KeyToolSummarySubagent, "n", subagents))
 	}
 	if lastCmd != "" {
 		parts = append(parts, lastCmd)
 	}
 	if other > 0 {
-		parts = append(parts, fmt.Sprintf("其余 %d", other))
+		parts = append(parts, loc.T(i18n.KeyToolSummaryOther, "n", other))
 	}
 	if hasReasoning && len(parts) <= 2 {
-		parts = append(parts, "含思考")
+		parts = append(parts, loc.T(i18n.KeyToolSummaryReasoning))
 	}
 	if totalMs > 0 {
 		parts = append(parts, FormatDuration(totalMs))
@@ -244,33 +316,59 @@ func FormatDuration(ms int64) string {
 
 type readRenderer struct{}
 
-func (readRenderer) Category() Category               { return CatRead }
-func (readRenderer) ApprovalHeadline(CallInfo) string { return "确认读取文件" }
-func (readRenderer) Describe(c CallInfo) string {
+func (readRenderer) Category() Category           { return CatRead }
+func (r readRenderer) Describe(c CallInfo) string { return r.DescribeLocalized(c, i18n.EnUS) }
+func (r readRenderer) Badge(c CallInfo) string    { return r.BadgeLocalized(c, i18n.EnUS) }
+func (r readRenderer) ApprovalHeadline(c CallInfo) string {
+	return r.ApprovalHeadlineLocalized(c, i18n.EnUS)
+}
+func (readRenderer) ApprovalHeadlineLocalized(c CallInfo, loc i18n.Bundle) string {
 	p := strArg(c.Args, "path")
 	if p == "" {
-		p = "文件"
+		p = loc.T(i18n.KeyToolDefaultFile)
 	}
-	return "读取 " + p + lineSuffix(c.Args)
+	return loc.T(i18n.KeyToolReadApprove, "target", p)
 }
-func (readRenderer) Badge(c CallInfo) string { return lineCountBadge(c.Result, "行") }
+func (readRenderer) DescribeLocalized(c CallInfo, loc i18n.Bundle) string {
+	p := strArg(c.Args, "path")
+	if p == "" {
+		p = loc.T(i18n.KeyToolDefaultFile)
+	}
+	return loc.T(i18n.KeyToolRead, "target", p+lineSuffix(c.Args))
+}
+func (readRenderer) BadgeLocalized(c CallInfo, loc i18n.Bundle) string {
+	return lineCountBadge(c.Result, loc, i18n.KeyToolBadgeLine, i18n.KeyToolBadgeLines)
+}
 
 type editRenderer struct{}
 
-func (editRenderer) Category() Category               { return CatEdit }
-func (editRenderer) ApprovalHeadline(CallInfo) string { return "确认修改文件" }
-func (editRenderer) Describe(c CallInfo) string {
-	verb := "修改 "
-	if boolArg(c.Args, "create") {
-		verb = "新建 "
-	}
+func (editRenderer) Category() Category           { return CatEdit }
+func (e editRenderer) Describe(c CallInfo) string { return e.DescribeLocalized(c, i18n.EnUS) }
+func (e editRenderer) Badge(c CallInfo) string    { return e.BadgeLocalized(c, i18n.EnUS) }
+func (e editRenderer) ApprovalHeadline(c CallInfo) string {
+	return e.ApprovalHeadlineLocalized(c, i18n.EnUS)
+}
+func (editRenderer) ApprovalHeadlineLocalized(c CallInfo, loc i18n.Bundle) string {
 	p := strArg(c.Args, "path")
 	if p == "" {
-		p = "文件"
+		p = loc.T(i18n.KeyToolDefaultFile)
 	}
-	return verb + p
+	if boolArg(c.Args, "create") {
+		return loc.T(i18n.KeyToolCreateApprove, "target", p)
+	}
+	return loc.T(i18n.KeyToolEditApprove, "target", p)
 }
-func (editRenderer) Badge(c CallInfo) string {
+func (editRenderer) DescribeLocalized(c CallInfo, loc i18n.Bundle) string {
+	p := strArg(c.Args, "path")
+	if p == "" {
+		p = loc.T(i18n.KeyToolDefaultFile)
+	}
+	if boolArg(c.Args, "create") {
+		return loc.T(i18n.KeyToolCreate, "target", p)
+	}
+	return loc.T(i18n.KeyToolEdit, "target", p)
+}
+func (editRenderer) BadgeLocalized(c CallInfo, _ i18n.Bundle) string {
 	if _, ok := c.Args["new"].(string); !ok {
 		return ""
 	}
@@ -283,10 +381,17 @@ func (editRenderer) Badge(c CallInfo) string {
 
 type patchRenderer struct{}
 
-func (patchRenderer) Category() Category               { return CatEdit }
-func (patchRenderer) ApprovalHeadline(CallInfo) string { return "确认应用补丁" }
-func (patchRenderer) Badge(CallInfo) string            { return "" }
-func (patchRenderer) Describe(c CallInfo) string {
+func (patchRenderer) Category() Category           { return CatEdit }
+func (p patchRenderer) Describe(c CallInfo) string { return p.DescribeLocalized(c, i18n.EnUS) }
+func (patchRenderer) Badge(CallInfo) string        { return "" }
+func (p patchRenderer) ApprovalHeadline(c CallInfo) string {
+	return p.ApprovalHeadlineLocalized(c, i18n.EnUS)
+}
+func (patchRenderer) ApprovalHeadlineLocalized(_ CallInfo, loc i18n.Bundle) string {
+	return loc.T(i18n.KeyToolPatchApprove)
+}
+func (patchRenderer) BadgeLocalized(CallInfo, i18n.Bundle) string { return "" }
+func (patchRenderer) DescribeLocalized(c CallInfo, loc i18n.Bundle) string {
 	files, _ := c.Args["files"].([]any)
 	var names []string
 	for _, raw := range files {
@@ -300,18 +405,32 @@ func (patchRenderer) Describe(c CallInfo) string {
 	if len(names) > 3 {
 		preview += "…"
 	}
-	if preview != "" {
-		return fmt.Sprintf("批量补丁 %d 个文件 · %s", len(files), preview)
+	key := i18n.KeyToolPatch
+	if len(files) == 1 {
+		key = i18n.KeyToolPatchOne
 	}
-	return fmt.Sprintf("批量补丁 %d 个文件", len(files))
+	head := loc.T(key, "n", len(files))
+	if preview != "" {
+		return head + " · " + preview
+	}
+	return head
 }
 
 type cmdRenderer struct{}
 
-func (cmdRenderer) Category() Category               { return CatCommand }
-func (cmdRenderer) ApprovalHeadline(CallInfo) string { return "确认运行命令" }
-func (cmdRenderer) Badge(c CallInfo) string          { return lineCountBadge(c.Result, "行") }
-func (cmdRenderer) Describe(c CallInfo) string {
+func (cmdRenderer) Category() Category           { return CatCommand }
+func (r cmdRenderer) Describe(c CallInfo) string { return r.DescribeLocalized(c, i18n.EnUS) }
+func (r cmdRenderer) Badge(c CallInfo) string    { return r.BadgeLocalized(c, i18n.EnUS) }
+func (r cmdRenderer) ApprovalHeadline(c CallInfo) string {
+	return r.ApprovalHeadlineLocalized(c, i18n.EnUS)
+}
+func (cmdRenderer) ApprovalHeadlineLocalized(_ CallInfo, loc i18n.Bundle) string {
+	return loc.T(i18n.KeyToolShellApprove)
+}
+func (cmdRenderer) BadgeLocalized(c CallInfo, loc i18n.Bundle) string {
+	return lineCountBadge(c.Result, loc, i18n.KeyToolBadgeLine, i18n.KeyToolBadgeLines)
+}
+func (cmdRenderer) DescribeLocalized(c CallInfo, loc i18n.Bundle) string {
 	if cmdStr := compactShellScript(strArg(c.Args, "command")); cmdStr != "" {
 		if cwd := strings.TrimSpace(strArg(c.Args, "cwd")); cwd != "" && cwd != "." {
 			return fmt.Sprintf("(%s) %s", cwd, cmdStr)
@@ -320,7 +439,7 @@ func (cmdRenderer) Describe(c CallInfo) string {
 	}
 	prog := strArg(c.Args, "program")
 	if prog == "" {
-		return "运行命令"
+		return loc.T(i18n.KeyToolShell)
 	}
 	var argv []string
 	if rawArgs, ok := c.Args["args"].([]any); ok {
@@ -367,55 +486,87 @@ func compactShellScript(raw string) string {
 
 type termStartRenderer struct{}
 
-func (termStartRenderer) Category() Category               { return CatCommand }
-func (termStartRenderer) ApprovalHeadline(CallInfo) string { return "确认启动终端" }
-func (termStartRenderer) Badge(CallInfo) string            { return "" }
-func (termStartRenderer) Describe(c CallInfo) string {
+func (termStartRenderer) Category() Category           { return CatCommand }
+func (t termStartRenderer) Describe(c CallInfo) string { return t.DescribeLocalized(c, i18n.EnUS) }
+func (termStartRenderer) Badge(CallInfo) string        { return "" }
+func (t termStartRenderer) ApprovalHeadline(c CallInfo) string {
+	return t.ApprovalHeadlineLocalized(c, i18n.EnUS)
+}
+func (termStartRenderer) ApprovalHeadlineLocalized(_ CallInfo, loc i18n.Bundle) string {
+	return loc.T(i18n.KeyToolTermStartApprove)
+}
+func (termStartRenderer) BadgeLocalized(CallInfo, i18n.Bundle) string { return "" }
+func (termStartRenderer) DescribeLocalized(c CallInfo, loc i18n.Bundle) string {
 	if strArg(c.Args, "program") == "" {
-		return "启动终端"
+		return loc.T(i18n.KeyToolTermStart)
 	}
-	return "启动终端 " + (cmdRenderer{}).Describe(c)
+	return loc.T(i18n.KeyToolTermStartCmd, "cmd", (cmdRenderer{}).DescribeLocalized(c, loc))
 }
 
 type searchRenderer struct{}
 
-func (searchRenderer) Category() Category               { return CatSearch }
-func (searchRenderer) ApprovalHeadline(CallInfo) string { return "确认搜索文件" }
-func (searchRenderer) Describe(c CallInfo) string {
+func (searchRenderer) Category() Category           { return CatSearch }
+func (s searchRenderer) Describe(c CallInfo) string { return s.DescribeLocalized(c, i18n.EnUS) }
+func (s searchRenderer) Badge(c CallInfo) string    { return s.BadgeLocalized(c, i18n.EnUS) }
+func (s searchRenderer) ApprovalHeadline(c CallInfo) string {
+	return s.ApprovalHeadlineLocalized(c, i18n.EnUS)
+}
+func (searchRenderer) ApprovalHeadlineLocalized(_ CallInfo, loc i18n.Bundle) string {
+	return loc.T(i18n.KeyToolSearchApprove)
+}
+func (searchRenderer) DescribeLocalized(c CallInfo, loc i18n.Bundle) string {
 	pat := strArg(c.Args, "pattern")
 	if pat == "" {
-		pat = "文件"
+		pat = loc.T(i18n.KeyToolDefaultFiles)
 	}
+	head := loc.T(i18n.KeyToolSearch, "pattern", pat)
 	if p := strArg(c.Args, "path"); p != "" && p != "." {
-		return "搜索 " + pat + " · " + p
+		return head + " · " + p
 	}
-	return "搜索 " + pat
+	return head
 }
-func (searchRenderer) Badge(c CallInfo) string {
+func (searchRenderer) BadgeLocalized(c CallInfo, loc i18n.Bundle) string {
 	if strings.TrimSpace(c.Result) == "No matching lines." {
-		return "无匹配"
+		return loc.T(i18n.KeyToolBadgeNoMatches)
 	}
-	return lineCountBadge(c.Result, "处匹配")
+	return lineCountBadge(c.Result, loc, i18n.KeyToolBadgeMatch, i18n.KeyToolBadgeMatches)
 }
 
 type listRenderer struct{}
 
-func (listRenderer) Category() Category               { return CatList }
-func (listRenderer) ApprovalHeadline(CallInfo) string { return "确认列出文件" }
-func (listRenderer) Describe(c CallInfo) string {
-	if p := strArg(c.Args, "path"); p != "" && p != "." {
-		return "列出文件 · " + p
-	}
-	return "列出文件"
+func (listRenderer) Category() Category           { return CatList }
+func (l listRenderer) Describe(c CallInfo) string { return l.DescribeLocalized(c, i18n.EnUS) }
+func (l listRenderer) Badge(c CallInfo) string    { return l.BadgeLocalized(c, i18n.EnUS) }
+func (l listRenderer) ApprovalHeadline(c CallInfo) string {
+	return l.ApprovalHeadlineLocalized(c, i18n.EnUS)
 }
-func (listRenderer) Badge(c CallInfo) string { return lineCountBadge(c.Result, "个文件") }
+func (listRenderer) ApprovalHeadlineLocalized(_ CallInfo, loc i18n.Bundle) string {
+	return loc.T(i18n.KeyToolListApprove)
+}
+func (listRenderer) DescribeLocalized(c CallInfo, loc i18n.Bundle) string {
+	head := loc.T(i18n.KeyToolList)
+	if p := strArg(c.Args, "path"); p != "" && p != "." {
+		return head + " · " + p
+	}
+	return head
+}
+func (listRenderer) BadgeLocalized(c CallInfo, loc i18n.Bundle) string {
+	return lineCountBadge(c.Result, loc, i18n.KeyToolBadgeFile, i18n.KeyToolBadgeFiles)
+}
 
 type subagentRenderer struct{}
 
-func (subagentRenderer) Category() Category               { return CatSubagent }
-func (subagentRenderer) ApprovalHeadline(CallInfo) string { return "确认委派子 Agent" }
-func (subagentRenderer) Badge(CallInfo) string            { return "" }
-func (subagentRenderer) Describe(c CallInfo) string {
+func (subagentRenderer) Category() Category           { return CatSubagent }
+func (s subagentRenderer) Describe(c CallInfo) string { return s.DescribeLocalized(c, i18n.EnUS) }
+func (subagentRenderer) Badge(CallInfo) string        { return "" }
+func (s subagentRenderer) ApprovalHeadline(c CallInfo) string {
+	return s.ApprovalHeadlineLocalized(c, i18n.EnUS)
+}
+func (subagentRenderer) ApprovalHeadlineLocalized(_ CallInfo, loc i18n.Bundle) string {
+	return loc.T(i18n.KeyToolSubagentRunApprove)
+}
+func (subagentRenderer) BadgeLocalized(CallInfo, i18n.Bundle) string { return "" }
+func (subagentRenderer) DescribeLocalized(c CallInfo, loc i18n.Bundle) string {
 	role := strArg(c.Args, "role")
 	if role == "" {
 		role = "task"
@@ -424,19 +575,29 @@ func (subagentRenderer) Describe(c CallInfo) string {
 	if len(task) > 60 {
 		task = task[:60] + "…"
 	}
+	head := loc.T(i18n.KeyToolSubagentRun, "role", role)
 	if task != "" {
-		return fmt.Sprintf("委派子 Agent %s · %s", role, task)
+		return head + " · " + task
 	}
-	return "委派子 Agent " + role
+	return head
 }
 
 type skillRenderer struct{}
 
-func (skillRenderer) Category() Category               { return CatRead }
-func (skillRenderer) ApprovalHeadline(CallInfo) string { return "确认读取 Skill" }
-func (skillRenderer) Badge(c CallInfo) string          { return lineCountBadge(c.Result, "行") }
-func (skillRenderer) Describe(c CallInfo) string {
-	s := "读取 Skill " + strArg(c.Args, "name")
+func (skillRenderer) Category() Category           { return CatRead }
+func (s skillRenderer) Describe(c CallInfo) string { return s.DescribeLocalized(c, i18n.EnUS) }
+func (s skillRenderer) Badge(c CallInfo) string    { return s.BadgeLocalized(c, i18n.EnUS) }
+func (s skillRenderer) ApprovalHeadline(c CallInfo) string {
+	return s.ApprovalHeadlineLocalized(c, i18n.EnUS)
+}
+func (skillRenderer) ApprovalHeadlineLocalized(_ CallInfo, loc i18n.Bundle) string {
+	return loc.T(i18n.KeyToolSkillReadApprove)
+}
+func (skillRenderer) BadgeLocalized(c CallInfo, loc i18n.Bundle) string {
+	return lineCountBadge(c.Result, loc, i18n.KeyToolBadgeLine, i18n.KeyToolBadgeLines)
+}
+func (skillRenderer) DescribeLocalized(c CallInfo, loc i18n.Bundle) string {
+	s := loc.T(i18n.KeyToolSkillRead, "name", strArg(c.Args, "name"))
 	if f := strArg(c.Args, "file"); f != "" && f != "SKILL.md" {
 		s += " · " + f
 	}
@@ -444,31 +605,48 @@ func (skillRenderer) Describe(c CallInfo) string {
 }
 
 type simpleRenderer struct {
-	cat      Category
-	desc     string
-	headline string
+	cat         Category
+	descKey     i18n.Key
+	headlineKey i18n.Key
 }
 
-func (s simpleRenderer) Category() Category               { return s.cat }
-func (s simpleRenderer) ApprovalHeadline(CallInfo) string { return s.headline }
-func (s simpleRenderer) Badge(CallInfo) string            { return "" }
-func (s simpleRenderer) Describe(c CallInfo) string {
+func (s simpleRenderer) Category() Category         { return s.cat }
+func (s simpleRenderer) Describe(c CallInfo) string { return s.DescribeLocalized(c, i18n.EnUS) }
+func (s simpleRenderer) Badge(CallInfo) string      { return "" }
+func (s simpleRenderer) ApprovalHeadline(c CallInfo) string {
+	return s.ApprovalHeadlineLocalized(c, i18n.EnUS)
+}
+func (s simpleRenderer) ApprovalHeadlineLocalized(_ CallInfo, loc i18n.Bundle) string {
+	return loc.T(s.headlineKey)
+}
+func (s simpleRenderer) BadgeLocalized(CallInfo, i18n.Bundle) string { return "" }
+func (s simpleRenderer) DescribeLocalized(c CallInfo, loc i18n.Bundle) string {
+	desc := loc.T(s.descKey)
 	if id := strArg(c.Args, "id"); id != "" {
-		return s.desc + " · " + id
+		return desc + " · " + id
 	}
-	return s.desc
+	return desc
 }
 
 type fallbackRenderer struct{}
 
-func (fallbackRenderer) Category() Category { return CatOther }
-func (fallbackRenderer) ApprovalHeadline(c CallInfo) string {
-	return "确认调用 " + formatToolName(c.Name)
+func (fallbackRenderer) Category() Category           { return CatOther }
+func (f fallbackRenderer) Describe(c CallInfo) string { return f.DescribeLocalized(c, i18n.EnUS) }
+func (f fallbackRenderer) Badge(c CallInfo) string    { return f.BadgeLocalized(c, i18n.EnUS) }
+func (f fallbackRenderer) ApprovalHeadline(c CallInfo) string {
+	return f.ApprovalHeadlineLocalized(c, i18n.EnUS)
 }
-func (fallbackRenderer) Describe(c CallInfo) string { return formatToolName(c.Name) }
-func (fallbackRenderer) Badge(c CallInfo) string    { return lineCountBadge(c.Result, "行") }
+func (fallbackRenderer) ApprovalHeadlineLocalized(c CallInfo, loc i18n.Bundle) string {
+	return loc.T(i18n.KeyToolFallbackApprove, "name", formatToolName(c.Name, loc))
+}
+func (fallbackRenderer) DescribeLocalized(c CallInfo, loc i18n.Bundle) string {
+	return formatToolName(c.Name, loc)
+}
+func (fallbackRenderer) BadgeLocalized(c CallInfo, loc i18n.Bundle) string {
+	return lineCountBadge(c.Result, loc, i18n.KeyToolBadgeLine, i18n.KeyToolBadgeLines)
+}
 
-func formatToolName(name string) string {
+func formatToolName(name string, loc i18n.Bundle) string {
 	if strings.HasPrefix(name, "mcp_") {
 		rest := name[4:]
 		if sep := strings.IndexByte(rest, '_'); sep > 0 {
@@ -477,13 +655,13 @@ func formatToolName(name string) string {
 			if last := strings.LastIndexByte(tool, '_'); last > 0 && len(tool)-last-1 == 8 {
 				tool = tool[:last]
 			}
-			return "MCP " + srv + " / " + tool
+			return loc.T(i18n.KeyToolMCPName, "server", srv, "tool", tool)
 		}
 	}
 	if strings.HasPrefix(name, "ext_") {
 		rest := name[4:]
 		if sep := strings.IndexByte(rest, '_'); sep > 0 {
-			return "扩展 " + rest[:sep] + " / " + rest[sep+1:]
+			return loc.T(i18n.KeyToolExtName, "namespace", rest[:sep], "tool", rest[sep+1:])
 		}
 	}
 	return name
@@ -535,12 +713,16 @@ func lineSuffix(m map[string]any) string {
 	}
 }
 
-func lineCountBadge(result, unit string) string {
+func lineCountBadge(result string, loc i18n.Bundle, oneKey, manyKey i18n.Key) string {
 	t := strings.TrimRight(result, "\n")
 	if strings.TrimSpace(t) == "" {
 		return ""
 	}
-	return fmt.Sprintf("%d %s", strings.Count(t, "\n")+1, unit)
+	n := strings.Count(t, "\n") + 1
+	if n == 1 {
+		return loc.T(oneKey, "n", n)
+	}
+	return loc.T(manyKey, "n", n)
 }
 
 func shortPath(raw string) string {

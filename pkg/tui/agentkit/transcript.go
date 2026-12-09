@@ -1,0 +1,427 @@
+package agentkit
+
+import (
+	"fmt"
+	"strings"
+
+	"cobo.local/agent/pkg/tui/buffer"
+	"cobo.local/agent/pkg/tui/color"
+	"cobo.local/agent/pkg/tui/diffview"
+	"cobo.local/agent/pkg/tui/markdown"
+	"cobo.local/agent/pkg/tui/text"
+	"cobo.local/agent/pkg/tui/theme"
+	"cobo.local/agent/pkg/tui/toolrender"
+	"cobo.local/agent/pkg/tui/ui"
+	"cobo.local/agent/pkg/tui/widget"
+)
+
+// CustomBlockRenderer extends TranscriptView with domain-specific BlockCustom types.
+type CustomBlockRenderer interface {
+	Measure(b Block, width int, ctx *ui.MeasureCtx) int
+	Paint(b Block, r buffer.Rect, ctx *ui.PaintCtx)
+}
+
+// TranscriptView renders a virtualized, incrementally updated conversation timeline
+// backed by a Fenwick-tree VirtualList. Streaming updates call UpdateTail in O(log N)
+// without rebuilding earlier blocks or allocating per-row paint closures.
+type TranscriptView struct {
+	blocks        []Block
+	list          *widget.VirtualList[Block, string]
+	mdCache       *markdown.BlockCache
+	tools         *toolrender.Registry
+	expanded      map[string]bool
+	custom        map[string]CustomBlockRenderer
+	showReasoning bool
+	splitDiff     bool
+	maxDiffLines  int
+
+	OnLoadToolLog     func(call ToolCall)
+	OnInspectSubagent func(sub SubagentInfo)
+}
+
+// NewTranscriptView creates a tail-sticky TranscriptView with bounded Markdown cache.
+func NewTranscriptView(tools *toolrender.Registry) *TranscriptView {
+	if tools == nil {
+		tools = toolrender.NewDefaultRegistry()
+	}
+	tv := &TranscriptView{
+		mdCache:      markdown.NewBlockCache(512),
+		tools:        tools,
+		expanded:     make(map[string]bool, 32),
+		custom:       make(map[string]CustomBlockRenderer),
+		splitDiff:    true,
+		maxDiffLines: 16,
+	}
+	tv.list = widget.NewVirtualList[Block, string](&transcriptRenderer{tv: tv})
+	tv.list.SetTailSticky(true)
+	tv.list.Node().SetDebugName("TranscriptView")
+	return tv
+}
+
+// Node returns the underlying retained ui.Node.
+func (tv *TranscriptView) Node() *ui.Node { return tv.list.Node() }
+
+// List returns the underlying Fenwick-tree VirtualList.
+func (tv *TranscriptView) List() *widget.VirtualList[Block, string] { return tv.list }
+
+// Tools returns the active toolrender.Registry.
+func (tv *TranscriptView) Tools() *toolrender.Registry { return tv.tools }
+
+// RegisterBlockRenderer binds a CustomBlockRenderer to customKind.
+func (tv *TranscriptView) RegisterBlockRenderer(customKind string, r CustomBlockRenderer) {
+	if r == nil {
+		delete(tv.custom, customKind)
+		return
+	}
+	tv.custom[customKind] = r
+}
+
+// SetShowReasoning controls whether BlockReasoning defaults to expanded.
+func (tv *TranscriptView) SetShowReasoning(on bool) {
+	if tv.showReasoning == on {
+		return
+	}
+	tv.showReasoning = on
+	tv.SetBlocks(tv.blocks)
+}
+
+// SetSplitDiff toggles side-by-side vs unified inline diff blocks.
+func (tv *TranscriptView) SetSplitDiff(on bool) {
+	if tv.splitDiff == on {
+		return
+	}
+	tv.splitDiff = on
+	tv.SetBlocks(tv.blocks)
+}
+
+// ToggleExpand flips expand/collapse state for a block ID in O(log N).
+func (tv *TranscriptView) ToggleExpand(blockID string) bool {
+	next := !tv.expanded[blockID]
+	tv.expanded[blockID] = next
+	for i, b := range tv.blocks {
+		if b.ID == blockID {
+			tv.list.UpdateItem(i, b)
+			break
+		}
+	}
+	return next
+}
+
+// IsExpanded reports whether blockID is explicitly expanded.
+func (tv *TranscriptView) IsExpanded(blockID string) bool { return tv.expanded[blockID] }
+
+// SetBlocks replaces the full block slice (also syncs tool registry locale lazily on paint).
+func (tv *TranscriptView) SetBlocks(blocks []Block) {
+	tv.blocks = append(tv.blocks[:0], blocks...)
+	tv.list.SetItems(tv.blocks, func(b Block) string { return b.ID })
+}
+
+// AppendBlock appends one or more new blocks preserving TailSticky anchor lock.
+func (tv *TranscriptView) AppendBlock(blocks ...Block) {
+	if len(blocks) == 0 {
+		return
+	}
+	tv.blocks = append(tv.blocks, blocks...)
+	tv.list.Append(blocks...)
+}
+
+// UpdateTail updates the last block in place in O(log N) when its ID matches (or appends
+// otherwise). Ideal for high-frequency streaming token deltas.
+func (tv *TranscriptView) UpdateTail(b Block) {
+	if n := len(tv.blocks); n > 0 && tv.blocks[n-1].ID == b.ID {
+		tv.blocks[n-1] = b
+		tv.list.UpdateItem(n-1, b)
+		return
+	}
+	tv.AppendBlock(b)
+}
+
+// Len returns the number of blocks currently loaded.
+func (tv *TranscriptView) Len() int { return len(tv.blocks) }
+
+// ScrollToBlock brings the block with id into view.
+func (tv *TranscriptView) ScrollToBlock(id string) bool {
+	return tv.list.ScrollToKey(id, widget.AlignTop)
+}
+
+type transcriptRenderer struct {
+	tv *TranscriptView
+}
+
+func (tr *transcriptRenderer) Measure(b Block, width int, ctx *ui.MeasureCtx) int {
+	if width <= 0 {
+		return 1
+	}
+	g := ComputeTapeGrid(width)
+	switch b.Kind {
+	case BlockUserTurn:
+		lines := wrapSimple(b.Text, g.ProseW, ctx.WidthMode)
+		return max(1, len(lines)) + 1 // +1 trailing breathing line
+	case BlockAssistant:
+		if strings.TrimSpace(b.Text) == "" {
+			return 1
+		}
+		md := tr.tv.mdCache.RenderCached(b.ID, b.Text, g.ProseW, ctx.Theme, ctx.WidthMode, b.Streaming)
+		return max(1, len(md)) + 1
+	case BlockReasoning:
+		exp := tr.tv.showReasoning || tr.tv.expanded[b.ID]
+		if !exp {
+			return 1
+		}
+		lines := wrapSimple(b.Text, max(10, g.ProseW-2), ctx.WidthMode)
+		return 1 + min(len(lines), 16) + 1
+	case BlockToolGroup:
+		hasActive := false
+		for _, c := range b.Calls {
+			if c.State == "running" || c.State == "pending" {
+				hasActive = true
+				break
+			}
+		}
+		if hasActive || tr.tv.expanded[b.ID] {
+			return 1 + len(b.Calls) + 1
+		}
+		return 2
+	case BlockDiff:
+		if b.Diff == nil {
+			return 1
+		}
+		if tr.tv.splitDiff && g.FrameW-g.TextOff >= 60 {
+			rows := b.Diff.SplitRows()
+			n := min(len(rows), tr.tv.maxDiffLines)
+			if len(rows) > n {
+				n++
+			}
+			return 1 + max(1, n) + 1
+		}
+		rows, omitted := b.Diff.UnifiedRows(tr.tv.maxDiffLines)
+		extra := 0
+		if omitted > 0 {
+			extra = 1
+		}
+		return 1 + max(1, len(rows)) + extra + 1
+	case BlockSubagentTree:
+		return max(1, min(len(b.Subagents), 8)) + 1
+	case BlockNotice:
+		return max(1, len(wrapSimple(b.Text, g.ProseW, ctx.WidthMode))) + 1
+	case BlockCustom:
+		if cr, ok := tr.tv.custom[b.CustomKind]; ok {
+			return max(1, cr.Measure(b, g.FrameW, ctx))
+		}
+		return 1
+	default:
+		return 1
+	}
+}
+
+func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.ItemState, ctx *ui.PaintCtx) {
+	if r.Empty() {
+		return
+	}
+	if tr.tv.tools.Locale().ID != ctx.Locale.ID && ctx.Locale.ID != "" {
+		tr.tv.tools.SetLocale(ctx.Locale)
+	}
+	g := ComputeTapeGrid(r.W)
+	th := ctx.Theme
+	buf := ctx.Buf
+	mode := buf.WidthMode()
+
+	switch b.Kind {
+	case BlockUserTurn:
+		lines := wrapSimple(b.Text, g.ProseW, mode)
+		bandH := min(max(1, len(lines)), r.H)
+		buf.FillRect(buffer.Rect{X: r.X, Y: r.Y, W: r.W, H: bandH}, th.Plane)
+		if b.Turn > 0 && g.TextOff >= 5 {
+			buf.DrawText(r.X+g.PadX, r.Y, g.TextOff-1, fmt.Sprintf("%02d", b.Turn), th.TextMuted, color.None, 0)
+		}
+		buf.SetRune(r.X+g.PadX+g.SpineOff, r.Y, '›', th.Accent, color.None, buffer.AttrBold)
+		for i := 0; i < bandH && i < len(lines); i++ {
+			buf.DrawText(r.X+g.PadX+g.TextOff, r.Y+i, g.ProseW, lines[i], th.TextPrimary, color.None, buffer.AttrBold)
+		}
+
+	case BlockAssistant:
+		md := tr.tv.mdCache.RenderCached(b.ID, b.Text, g.ProseW, th, mode, b.Streaming)
+		for i := 0; i < len(md) && i < r.H; i++ {
+			markdown.PaintLine(buf, r.X+g.PadX+g.TextOff, r.Y+i, g.ProseW, md[i])
+			buf.SetRowWrapped(r.Y+i, md[i].Wrapped)
+		}
+
+	case BlockReasoning:
+		exp := tr.tv.showReasoning || tr.tv.expanded[b.ID]
+		caret := "▸ "
+		if exp {
+			caret = "▾ "
+		}
+		summary := b.Title
+		if summary == "" {
+			summary = "reasoning"
+		}
+		preview := ""
+		if !exp {
+			preview = " · " + cleanInline(b.Text)
+		}
+		buf.DrawText(r.X+g.PadX+g.SpineOff, r.Y, 2, caret, th.TextMuted, color.None, 0)
+		buf.DrawTextTrunc(r.X+g.PadX+g.TextOff, r.Y, g.ProseW, summary+preview, th.TextMuted, color.None, buffer.AttrItalic)
+		if exp {
+			lines := wrapSimple(b.Text, max(10, g.ProseW-2), mode)
+			for i := 0; i < len(lines) && i < 16 && i+1 < r.H; i++ {
+				buf.SetRune(r.X+g.PadX+g.TextOff, r.Y+1+i, '│', th.Rail, color.None, 0)
+				buf.DrawTextTrunc(r.X+g.PadX+g.TextOff+2, r.Y+1+i, max(0, g.ProseW-2), lines[i], th.TextMuted, color.None, buffer.AttrItalic)
+			}
+		}
+
+	case BlockToolGroup:
+		infos := make([]toolrender.CallInfo, len(b.Calls))
+		hasActive := false
+		anyFail := false
+		for i, c := range b.Calls {
+			infos[i] = c.ToCallInfo()
+			if c.State == "running" || c.State == "pending" {
+				hasActive = true
+			}
+			if c.State == "failed" {
+				anyFail = true
+			}
+		}
+		exp := hasActive || tr.tv.expanded[b.ID]
+		caret := "▸ "
+		if exp {
+			caret = "▾ "
+		}
+		dotCol := th.TextMuted
+		if anyFail {
+			dotCol = th.Danger
+		} else if hasActive {
+			dotCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
+		}
+		buf.DrawText(r.X+g.PadX+g.SpineOff, r.Y, 2, caret, dotCol, color.None, 0)
+		sum := tr.tv.tools.NarrativeSummary(infos, false)
+		buf.DrawTextTrunc(r.X+g.PadX+g.TextOff, r.Y, g.ProseW, sum, th.TextSecondary, color.None, 0)
+		if exp {
+			for i, c := range b.Calls {
+				y := r.Y + 1 + i
+				if y >= r.Bottom() {
+					break
+				}
+				conn := "├─ "
+				if i == len(b.Calls)-1 {
+					conn = "└─ "
+				}
+				buf.DrawText(r.X+g.PadX+g.SpineOff, y, 3, conn, th.Rail, color.None, 0)
+				stGlyph, stCol := "✓", th.Success
+				switch c.State {
+				case "failed":
+					stGlyph, stCol = "✕", th.Danger
+				case "running", "pending":
+					stGlyph, stCol = "●", widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
+				}
+				buf.DrawText(r.X+g.PadX+g.TextOff, y, 2, stGlyph+" ", stCol, color.None, 0)
+				line := tr.tv.tools.Describe(infos[i])
+				if badge := tr.tv.tools.Badge(infos[i]); badge != "" {
+					line += " · " + badge
+				}
+				if c.DurationMs > 0 {
+					line += " · " + toolrender.FormatDuration(c.DurationMs)
+				}
+				buf.DrawTextTrunc(r.X+g.PadX+g.TextOff+2, y, max(0, g.ProseW-2), line, th.TextSecondary, color.None, 0)
+			}
+		}
+
+	case BlockDiff:
+		if b.Diff == nil {
+			return
+		}
+		dx := r.X + g.PadX + g.TextOff
+		dw := max(12, g.FrameW-g.TextOff)
+		hdr := fmt.Sprintf("%s  +%d -%d", b.Diff.Path, b.Diff.Added, b.Diff.Removed)
+		buf.DrawTextTrunc(dx, r.Y, dw, hdr, th.TextSecondary, color.None, buffer.AttrBold)
+		if tr.tv.splitDiff && dw >= 60 {
+			rows := b.Diff.SplitRows()
+			shown := min(len(rows), tr.tv.maxDiffLines)
+			for i := 0; i < shown && i+1 < r.H; i++ {
+				diffview.PaintSplitRow(buf, dx, r.Y+1+i, dw, rows[i], th)
+			}
+			if len(rows) > shown && shown+1 < r.H {
+				buf.DrawTextTrunc(dx, r.Y+1+shown, dw, fmt.Sprintf("··· %d more rows ···", len(rows)-shown), th.TextMuted, color.None, 0)
+			}
+		} else {
+			rows, omitted := b.Diff.UnifiedRows(tr.tv.maxDiffLines)
+			for i := 0; i < len(rows) && i+1 < r.H; i++ {
+				diffview.PaintUnifiedRow(buf, dx, r.Y+1+i, dw, rows[i], th)
+			}
+			if omitted > 0 && len(rows)+1 < r.H {
+				buf.DrawTextTrunc(dx, r.Y+1+len(rows), dw, fmt.Sprintf("··· %d more rows ···", omitted), th.TextMuted, color.None, 0)
+			}
+		}
+
+	case BlockSubagentTree:
+		paintSubagentLines(buf, r.X+g.PadX+g.SpineOff, r.Y, max(12, g.FrameW-g.SpineOff), r.H, b.Subagents, th, ctx.Now)
+
+	case BlockNotice:
+		col := noticeColor(b.Tone, th)
+		lines := wrapSimple(b.Text, g.ProseW, mode)
+		for i := 0; i < len(lines) && i < r.H; i++ {
+			buf.SetRune(r.X+g.PadX+g.SpineOff, r.Y+i, '▎', col, color.None, 0)
+			buf.DrawTextTrunc(r.X+g.PadX+g.TextOff, r.Y+i, g.ProseW, lines[i], col, color.None, 0)
+		}
+
+	case BlockCustom:
+		if cr, ok := tr.tv.custom[b.CustomKind]; ok {
+			cr.Paint(b, buffer.Rect{X: r.X + g.PadX, Y: r.Y, W: g.FrameW, H: r.H}, ctx)
+		}
+	}
+}
+
+func (tr *transcriptRenderer) OnClick(b Block, idx int, _ uint32, ctx *ui.EventCtx) {
+	switch b.Kind {
+	case BlockReasoning, BlockToolGroup:
+		tr.tv.ToggleExpand(b.ID)
+		ctx.MarkHandled()
+	case BlockSubagentTree:
+		if len(b.Subagents) > 0 && tr.tv.OnInspectSubagent != nil {
+			tr.tv.OnInspectSubagent(b.Subagents[0])
+			ctx.MarkHandled()
+		}
+	}
+	_ = idx
+}
+
+func noticeColor(tone widget.Tone, th theme.Theme) color.RGBA {
+	switch tone {
+	case widget.ToneAccent:
+		return th.Accent
+	case widget.ToneSuccess:
+		return th.Success
+	case widget.ToneWarning:
+		return th.Warning
+	case widget.ToneDanger:
+		return th.Danger
+	default:
+		return th.TextSecondary
+	}
+}
+
+func wrapSimple(s string, maxW int, mode text.WidthMode) []string {
+	if maxW <= 0 {
+		return nil
+	}
+	if s == "" {
+		return []string{""}
+	}
+	var out []string
+	for _, para := range strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n") {
+		if para == "" {
+			out = append(out, "")
+			continue
+		}
+		lines := text.Wrap(para, maxW, mode)
+		if len(lines) == 0 {
+			out = append(out, "")
+		} else {
+			for _, wl := range lines {
+				out = append(out, wl.Text)
+			}
+		}
+	}
+	return out
+}

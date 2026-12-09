@@ -1,0 +1,246 @@
+// Package agentkit provides a domain-agnostic, zero-backend-dependency Agent UI
+// component kit implementing the Chronicle Tape design grammar over pkg/tui/ui
+// and pkg/tui/widget. Any Go coding agent or MCP client can compose individual
+// primitives (TranscriptView, AgentComposer, ApprovalDock, QuestionWizard,
+// SubagentTree, TodoStrip, QueueStrip, ContextMeter) or mount the batteries-included
+// Shell in under 60 lines of Go.
+package agentkit
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"cobo.local/agent/pkg/tui/diffview"
+	"cobo.local/agent/pkg/tui/i18n"
+	"cobo.local/agent/pkg/tui/toolrender"
+	"cobo.local/agent/pkg/tui/widget"
+)
+
+// BlockKind classifies one incremental entry inside TranscriptView.
+type BlockKind uint8
+
+const (
+	BlockUserTurn BlockKind = iota
+	BlockAssistant
+	BlockReasoning
+	BlockToolGroup
+	BlockDiff
+	BlockSubagentTree
+	BlockNotice
+	BlockCustom
+)
+
+// ToolCall describes a single tool invocation rendered inside BlockToolGroup.
+type ToolCall struct {
+	ID         string
+	Name       string
+	Args       map[string]any
+	Result     string
+	State      string // "pending" | "running" | "completed" | "failed"
+	DurationMs int64
+	SpillRef   string // optional external full-log identifier (e.g. "@spill/...")
+}
+
+// ToCallInfo converts tc into a toolrender.CallInfo descriptor.
+func (tc ToolCall) ToCallInfo() toolrender.CallInfo {
+	return toolrender.CallInfo{
+		Name:       tc.Name,
+		Args:       tc.Args,
+		Result:     tc.Result,
+		Failed:     tc.State == "failed",
+		DurationMs: tc.DurationMs,
+	}
+}
+
+// SubagentInfo represents a delegated subagent displayed inside SubagentTree.
+type SubagentInfo struct {
+	ID      string
+	Role    string
+	Model   string
+	State   string // "running" | "completed" | "failed" | "cancelled"
+	Turn    int
+	Summary string
+	Elapsed time.Duration
+}
+
+// Block is an immutable, keyed transcript unit measured & painted lazily by VirtualList.
+type Block struct {
+	ID         string
+	Kind       BlockKind
+	CustomKind string // used when Kind == BlockCustom
+	Turn       int    // 1-based user turn number for BlockUserTurn
+	Title      string
+	Text       string
+	Streaming  bool
+	Calls      []ToolCall
+	Diff       *diffview.Diff
+	Subagents  []SubagentInfo
+	Tone       widget.Tone
+	Data       any
+}
+
+// DecisionKind classifies the user's choice on an ApprovalRequest.
+type DecisionKind uint8
+
+const (
+	DecisionAllowOnce DecisionKind = iota
+	DecisionAllowAlways
+	DecisionDeny
+)
+
+// Decision is passed to OnApprove when the user resolves an ApprovalDock.
+type Decision struct {
+	Kind DecisionKind
+	Note string
+}
+
+// ApprovalRequest describes a pending human-in-the-loop confirmation gate.
+type ApprovalRequest struct {
+	ID       string
+	ToolName string
+	Headline string
+	Detail   string
+	Risk     widget.Tone
+	Diff     *diffview.Diff
+}
+
+// QuestionItem defines one structured question inside QuestionWizard.
+type QuestionItem struct {
+	Question    string
+	Options     []string
+	MultiSelect bool
+	AllowCustom bool
+}
+
+// QuestionSet groups 1..N questions into a tabbed interactive pause card.
+type QuestionSet struct {
+	ID    string
+	Items []QuestionItem
+}
+
+// TodoItem represents one step inside TodoStrip.
+type TodoItem struct {
+	ID      string
+	Content string
+	Status  string // "pending" | "in_progress" | "completed"
+}
+
+// QueuedInput represents a buffered user message waiting to steer or follow up.
+type QueuedInput struct {
+	ID    string
+	Text  string
+	Steer bool
+}
+
+// Attachment represents a staged image or file chip attached to AgentComposer.
+type Attachment struct {
+	Label     string
+	Kind      string // "image" | "file"
+	Path      string
+	SizeBytes int64
+}
+
+// SubmitEvent is emitted when the user submits a prompt from AgentComposer.
+type SubmitEvent struct {
+	Text        string // fully expanded text (pills replaced by payloads)
+	DisplayText string // compact visible text with pill labels
+	Steer       bool
+	Attachments []Attachment
+}
+
+// RunStatus summarizes live agent telemetry rendered in TopBar and ContextMeter.
+type RunStatus struct {
+	Model         string
+	Mode          string
+	Workspace     string
+	Branch        string
+	Phase         string // e.g. "idle", "requesting", "retrying"
+	Running       bool
+	Elapsed       time.Duration
+	ContextUsed   int
+	ContextWindow int
+	CacheHitRatio float32 // 0..1
+	CostUSD       float64
+	ShowCost      bool
+}
+
+// RecentSession describes a clickable session shortcut shown on WelcomeView.
+type RecentSession struct {
+	ID      string
+	Title   string
+	Updated string
+}
+
+// DefaultToolRegistry returns a toolrender.Registry initialized with optional locale
+// (defaults to i18n.EnUS).
+func DefaultToolRegistry(loc ...i18n.Bundle) *toolrender.Registry {
+	if len(loc) > 0 {
+		return toolrender.NewLocalizedRegistry(loc[0])
+	}
+	return toolrender.NewDefaultRegistry()
+}
+
+// TapeGrid defines the shared single-axis vertical alignment grid across TopBar,
+// TranscriptView, StatusStrips, and AgentComposer.
+type TapeGrid struct {
+	PadX     int
+	SpineOff int
+	TextOff  int
+	FrameW   int
+	ProseW   int
+}
+
+// ComputeTapeGrid computes responsive Chronicle Tape alignment guides for screenW.
+func ComputeTapeGrid(screenW int) TapeGrid {
+	padX, spineOff, textOff := 3, 3, 6
+	if screenW < 64 {
+		padX, spineOff, textOff = 1, 0, 2
+	}
+	frameW := max(12, screenW-padX*2)
+	proseW := min(max(12, frameW-textOff), 104)
+	return TapeGrid{
+		PadX:     padX,
+		SpineOff: spineOff,
+		TextOff:  textOff,
+		FrameW:   frameW,
+		ProseW:   proseW,
+	}
+}
+
+func formatCompactDuration(d time.Duration) string {
+	secs := int(d.Seconds())
+	if secs < 1 {
+		return ""
+	}
+	if secs < 60 {
+		return fmt.Sprintf("%ds", secs)
+	}
+	mins := secs / 60
+	if mins < 60 {
+		return fmt.Sprintf("%dm%02ds", mins, secs%60)
+	}
+	return fmt.Sprintf("%dh%02dm", mins/60, mins%60)
+}
+
+func formatCompactTokens(n int) string {
+	switch {
+	case n >= 1_000_000:
+		return fmt.Sprintf("%.1fM", float64(n)/1_000_000)
+	case n >= 1_000:
+		return fmt.Sprintf("%.1fk", float64(n)/1_000)
+	default:
+		return fmt.Sprintf("%d", n)
+	}
+}
+
+func isRecommendedOption(opt string) bool {
+	low := strings.ToLower(opt)
+	return strings.Contains(low, "(recommended)") || strings.Contains(low, "[recommended]")
+}
+
+func cleanInline(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.TrimSpace(s)
+}

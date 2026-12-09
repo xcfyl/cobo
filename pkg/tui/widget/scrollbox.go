@@ -1,12 +1,12 @@
 package widget
 
 import (
-	"fmt"
 	"strings"
 	"time"
 
 	"cobo.local/agent/pkg/tui/buffer"
 	"cobo.local/agent/pkg/tui/color"
+	"cobo.local/agent/pkg/tui/i18n"
 	"cobo.local/agent/pkg/tui/input"
 	"cobo.local/agent/pkg/tui/scene"
 	"cobo.local/agent/pkg/tui/selection"
@@ -33,6 +33,7 @@ type ScrollBox struct {
 	ShowBar       bool
 	BarX          int    // optional override (-1 = r.Right()-1)
 	JumpPillHitID uint32 // optional HitID enabling floating "↓ jump to bottom" pill
+	Locale        i18n.Bundle
 	OnRowClick    func(ctx *scene.Context, hitID uint32) bool
 
 	lastRect     buffer.Rect
@@ -209,7 +210,7 @@ func (s *ScrollBox) HandleMouse(ctx *scene.Context, ev input.MouseEvent, hitID u
 						method = "buffer"
 					}
 					n := len(text.Graphemes(copied))
-					ctx.ShowToast(fmt.Sprintf("已复制 %d 字 · %s", n, method), scene.ToastOK)
+					ctx.ShowToast(s.Locale.T(i18n.KeyCopiedToast, "count", n, "method", method), scene.ToastOK)
 				}
 			}
 			return wasDrag || s.Sel.Active
@@ -284,10 +285,10 @@ func (s *ScrollBox) PaintRows(ctx *scene.Context, r buffer.Rect, rows []ScrollRo
 		var label string
 		fg := ctx.Theme.TextSecondary
 		if s.unreadRows > 0 {
-			label = fmt.Sprintf(" ↓ 新输出 +%d · End ", s.unreadRows)
+			label = s.Locale.T(i18n.KeyNewOutput, "count", s.unreadRows)
 			fg = ctx.Theme.AccentSoft
 		} else {
-			label = " ↓ 回到底部 · End "
+			label = s.Locale.T(i18n.KeyScrollBottom)
 		}
 		pw := text.StringWidth(label, b.WidthMode())
 		if pw < r.W-4 {

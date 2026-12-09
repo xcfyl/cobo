@@ -1,0 +1,248 @@
+package widget_test
+
+import (
+	"fmt"
+	stdimage "image"
+	stdcolor "image/color"
+	"strings"
+	"testing"
+
+	"cobo.local/agent/pkg/tui/buffer"
+	"cobo.local/agent/pkg/tui/color"
+	"cobo.local/agent/pkg/tui/diffview"
+	"cobo.local/agent/pkg/tui/i18n"
+	"cobo.local/agent/pkg/tui/input"
+	"cobo.local/agent/pkg/tui/layout"
+	"cobo.local/agent/pkg/tui/state"
+	"cobo.local/agent/pkg/tui/testkit"
+	"cobo.local/agent/pkg/tui/theme"
+	"cobo.local/agent/pkg/tui/ui"
+	"cobo.local/agent/pkg/tui/widget"
+)
+
+type varItem struct {
+	id   int
+	text string
+	h    int
+}
+
+type varRenderer struct{}
+
+func (varRenderer) Measure(it varItem, _ int, _ *ui.MeasureCtx) int { return max(1, it.h) }
+func (varRenderer) Paint(it varItem, _ int, r buffer.Rect, st widget.ItemState, ctx *ui.PaintCtx) {
+	fg := ctx.Theme.TextPrimary
+	if st.Selected {
+		ctx.Buf.FillRect(r, ctx.Theme.Selected)
+		fg = ctx.Theme.Accent
+	}
+	ctx.Buf.DrawTextTrunc(r.X, r.Y, r.W, it.text, fg, color.None, 0)
+}
+func (varRenderer) OnClick(_ varItem, _ int, _ uint32, _ *ui.EventCtx) {}
+
+func TestFuzzyMatchScoringAndRanking(t *testing.T) {
+	s1, pos1, ok1 := widget.FuzzyMatch("cp", "CommandPalette")
+	s2, _, ok2 := widget.FuzzyMatch("cp", "accent_padding")
+	if !ok1 || !ok2 || len(pos1) != 2 {
+		t.Fatalf("expected both matches: ok1=%v pos1=%v ok2=%v", ok1, pos1, ok2)
+	}
+	if s1 <= s2 {
+		t.Fatalf("expected camelCase initial match CommandPalette (%d) > mid-word match (%d)", s1, s2)
+	}
+	if _, _, ok := widget.FuzzyMatch("xyz", "CommandPalette"); ok {
+		t.Fatal("unexpected match for non-subsequence")
+	}
+}
+
+func TestVirtualListVariableHeightsUpdateAndTailSticky(t *testing.T) {
+	vl := widget.NewVirtualList[varItem, int](varRenderer{})
+	vl.SetTailSticky(true)
+	items := make([]varItem, 20)
+	for i := range items {
+		items[i] = varItem{id: i, text: fmt.Sprintf("item-%02d", i), h: 1 + (i % 3)}
+	}
+	vl.SetItems(items, func(it varItem) int { return it.id })
+
+	rt := ui.NewRuntime(ui.VStack(vl.Node().Flex(1)), theme.Builtins[0])
+	h := testkit.New(40, 8, rt, theme.Builtins[0], nil)
+	if !vl.AtBottom() {
+		t.Fatal("expected TailSticky list anchored at bottom initially")
+	}
+	origTotal := vl.TotalRows()
+	vl.UpdateItem(19, varItem{id: 19, text: "item-19-grown", h: 5})
+	if vl.TotalRows() != origTotal+(5-(1+19%3)) {
+		t.Fatalf("UpdateItem failed Fenwick total update: got %d orig %d", vl.TotalRows(), origTotal)
+	}
+
+	// Scroll up and append -> increments Unread and displays jump pill.
+	vl.ScrollBy(-6)
+	vl.Append(varItem{id: 20, text: "item-20", h: 2}, varItem{id: 21, text: "item-21", h: 1})
+	h.Render()
+	if vl.AtBottom() || vl.Unread() == 0 {
+		t.Fatalf("expected scrolled-up unread count > 0, atBottom=%v unread=%d", vl.AtBottom(), vl.Unread())
+	}
+	if !strings.Contains(h.PlainText(), "New +") {
+		t.Fatalf("expected localized jump pill in output:\n%s", h.PlainText())
+	}
+	if !vl.ScrollToKey(5, widget.AlignTop) {
+		t.Fatal("ScrollToKey(5) failed")
+	}
+}
+
+func BenchmarkVirtualList100K(b *testing.B) {
+	const n = 100_000
+	items := make([]varItem, n)
+	for i := range n {
+		items[i] = varItem{id: i, text: "line", h: 1 + (i & 3)}
+	}
+	vl := widget.NewVirtualList[varItem, int](varRenderer{})
+	vl.SetItems(items, func(it varItem) int { return it.id })
+	rt := ui.NewRuntime(ui.VStack(vl.Node().Flex(1)), theme.Builtins[0])
+	_ = testkit.New(80, 30, rt, theme.Builtins[0], nil)
+
+	b.ResetTimer()
+	for i := range b.N {
+		idx := (i * 7919) % n
+		vl.UpdateItem(idx, varItem{id: idx, text: "line", h: 1 + ((i + 1) & 3)})
+		vl.ScrollToIndex(idx, widget.AlignCenter)
+	}
+}
+
+func TestSplitPaneInputsTableTreeAndDevViews(t *testing.T) {
+	// SplitPane pointer drag resize.
+	sp := widget.NewSplitPane(false, widget.Text("Left").Node(), widget.Text("Right").Node(), 0.5)
+	rtSP := ui.NewRuntime(sp.Node(), theme.Builtins[0])
+	hSP := testkit.New(40, 6, rtSP, theme.Builtins[0], nil)
+	hb := sp.Handle().Bounds()
+	hSP.Drag(hb.X, hb.Y, 10, hb.Y)
+	if sp.Ratio() >= 0.45 {
+		t.Fatalf("expected SplitPane ratio shrunk after dragging left, got %v", sp.Ratio())
+	}
+
+	// Button, TextInput, Checkbox, Switch, RadioGroup.
+	clicked := 0
+	btn := widget.Button("Run", func() { clicked++ }).Primary().Node()
+	ti := widget.NewTextInput()
+	ti.Secret = true
+	ti.SetError("required")
+	chk := state.New(false)
+	sw := state.New(false)
+	rad := state.New("a")
+	form := widget.VStack(
+		btn,
+		ti.Node(),
+		widget.Checkbox("Agree", chk),
+		widget.Switch("Glass", sw),
+		widget.RadioGroup([]widget.RadioOption[string]{{Value: "a", Label: "Alpha"}, {Value: "b", Label: "Beta"}}, rad),
+	)
+	rtIn := ui.NewRuntime(form, theme.Builtins[0])
+	hIn := testkit.New(40, 14, rtIn, theme.Builtins[0], nil)
+	hIn.Click(btn.Bounds().X+1, btn.Bounds().Y)
+	if clicked != 1 {
+		t.Fatalf("expected Button click count 1, got %d", clicked)
+	}
+	rtIn.Focus().Focus(ti.Node(), hIn.Now)
+	hIn.Type("sk-123")
+	if ti.Value() != "sk-123" || strings.Contains(hIn.PlainText(), "sk-123") {
+		t.Fatalf("secret TextInput should mask value: val=%q", ti.Value())
+	}
+	if !hIn.Cursor().Visible {
+		t.Fatal("expected visible IME cursor on focused TextInput")
+	}
+
+	// Table sorting.
+	type row struct {
+		name string
+		val  int
+	}
+	tb := widget.NewTable([]widget.TableColumn[row]{
+		{Title: "Name", Flex: 1, Cell: func(r row) string { return r.name }},
+		{Title: "Val", Width: 8, Align: layout.AlignEnd, Cell: func(r row) string { return fmt.Sprintf("%d", r.val) }, SortLess: func(a, b row) bool { return a.val < b.val }},
+	})
+	tb.SetRows([]row{{"b", 20}, {"a", 5}, {"c", 12}}, func(r row) string { return r.name })
+	tb.SortBy(1)
+	if tb.Rows()[0].val != 5 || tb.Rows()[2].val != 20 {
+		t.Fatalf("ascending Table sort failed: %+v", tb.Rows())
+	}
+	tb.SortBy(1)
+	if tb.Rows()[0].val != 20 {
+		t.Fatalf("descending Table sort failed: %+v", tb.Rows())
+	}
+
+	// Tree expand/collapse via keyboard.
+	tr := widget.NewTree[string]()
+	rootNode := &widget.TreeNode[string]{
+		ID: "pkg", Label: "pkg",
+		Children: []*widget.TreeNode[string]{{ID: "ui", Label: "ui"}},
+	}
+	tr.SetRoots([]*widget.TreeNode[string]{rootNode})
+	rtTr := ui.NewRuntime(tr.Node(), theme.Builtins[0])
+	hTr := testkit.New(30, 6, rtTr, theme.Builtins[0], nil)
+	rtTr.Focus().Focus(tr.Node(), hTr.Now)
+	if tr.VisibleCount() != 1 {
+		t.Fatalf("expected 1 collapsed row, got %d", tr.VisibleCount())
+	}
+	hTr.Press(input.KeyEvent{Code: input.KeyRight})
+	if tr.VisibleCount() != 2 {
+		t.Fatalf("expected 2 expanded rows after Right, got %d", tr.VisibleCount())
+	}
+
+	// CodeView LSP curly underline diagnostics.
+	cv := widget.NewCodeView("func bad() { x := 1 }", "go")
+	cv.SetDiagnostics([]widget.Diagnostic{{Line: 1, Col: 5, EndCol: 8, Severity: widget.ToneDanger, Message: "err"}})
+	rtCV := ui.NewRuntime(cv.Node(), theme.Builtins[0])
+	hCV := testkit.New(40, 4, rtCV, theme.Builtins[0], nil)
+	// Gutter for 1 line is "1  " (width 3), so col 5 is screen X=8.
+	cell := hCV.Cell(8, 0)
+	if cell.Attr&buffer.AttrCurlUnderline == 0 || cell.ULColor != theme.Builtins[0].Danger {
+		t.Fatalf("expected curly underline + Danger ULColor on diagnostic cell, got %+v", cell)
+	}
+
+	// DiffView hunk navigation.
+	oldSrc := "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n"
+	newSrc := "1x\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12y\n"
+	dv := widget.NewDiffView(diffview.Compute("a.go", oldSrc, newSrc, false), false)
+	if !dv.NextHunk() || dv.ScrollOffset() == 0 {
+		t.Fatalf("expected NextHunk jump, off=%d", dv.ScrollOffset())
+	}
+
+	// LogViewer regex search.
+	lv := widget.NewLogViewer(false)
+	lv.SetLines([]string{"info start", "\x1b[31mERR-404\x1b[0m missing", "ok done", "ERR-500 boom"})
+	if err := lv.Search(`ERR-\d+`, true); err != nil {
+		t.Fatal(err)
+	}
+	if lv.MatchCount() != 2 || lv.CurrentMatch() != 1 || lv.NextMatch() != 3 {
+		t.Fatalf("LogViewer regex search mismatch: count=%d cur=%d", lv.MatchCount(), lv.CurrentMatch())
+	}
+
+	// MarkdownView & ImageView render cleanly.
+	mv := widget.NewMarkdownView("> [!TIP]\n> Fast TUI\n")
+	img := stdimage.NewNRGBA(stdimage.Rect(0, 0, 4, 2))
+	img.SetNRGBA(0, 0, stdcolor.NRGBA{R: 20, G: 220, B: 140, A: 255})
+	iv := widget.NewImageView(img)
+	rtDev := ui.NewRuntime(widget.VStack(mv.Node().Height(layout.Px(4)), iv.Node().Height(layout.Px(2))), theme.Builtins[0])
+	hDev := testkit.New(40, 8, rtDev, theme.Builtins[0], nil)
+	if !strings.Contains(hDev.PlainText(), "TIP") {
+		t.Fatalf("MarkdownView missing callout TIP:\n%s", hDev.PlainText())
+	}
+
+	// OpenConfirmDialog & OpenListDialog.
+	rtOv := ui.NewRuntime(widget.Text("base").Node(), theme.Builtins[0])
+	rtOv.SetLocale(i18n.EnUS)
+	hOv := testkit.New(70, 20, rtOv, theme.Builtins[0], nil)
+	picked := ""
+	widget.OpenListDialog(rtOv, "Pick Provider", []string{"Anthropic", "DeepSeek", "OpenAI"}, func(s string) string { return s }, func(s string) { picked = s })
+	hOv.Render()
+	hOv.Type("dsk")
+	hOv.Press(input.KeyEvent{Code: input.KeyEnter})
+	if picked != "DeepSeek" {
+		t.Fatalf("expected fuzzy pick DeepSeek, got %q", picked)
+	}
+	cancelled := false
+	widget.OpenConfirmDialog(rtOv, "Delete?", "Are you sure?", nil, func() { cancelled = true })
+	hOv.Render()
+	hOv.Press(input.KeyEvent{Code: input.KeyEscape})
+	if !cancelled {
+		t.Fatal("expected Esc to cancel OpenConfirmDialog")
+	}
+}

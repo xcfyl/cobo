@@ -8,6 +8,7 @@ import (
 	"cobo.local/agent/pkg/tui/buffer"
 	"cobo.local/agent/pkg/tui/color"
 	"cobo.local/agent/pkg/tui/edit"
+	"cobo.local/agent/pkg/tui/i18n"
 	"cobo.local/agent/pkg/tui/input"
 	"cobo.local/agent/pkg/tui/render"
 	"cobo.local/agent/pkg/tui/scene"
@@ -263,11 +264,19 @@ func TestScrollBoxDragSelectionCopiesAndToasts(t *testing.T) {
 	if !root.scroll.Sel.Active {
 		t.Fatal("expected active selection after drag")
 	}
-	if !strings.Contains(h.PlainText(), "已复制") {
-		t.Fatalf("expected copy toast after drag selection:\n%s", h.PlainText())
+	if !strings.Contains(h.PlainText(), "Copied") {
+		t.Fatalf("expected English copy toast after drag selection:\n%s", h.PlainText())
 	}
 	if !strings.Contains(string(h.Term.Written()), "\x1b]52;c;") {
 		t.Fatal("expected OSC 52 clipboard escape sequence emitted to MemoryTerminal")
+	}
+
+	// Verify ZhCN localization override.
+	root.scroll.Locale = i18n.ZhCN
+	h.Drag(0, 0, 12, 0)
+	h.Advance(200 * time.Millisecond)
+	if !strings.Contains(h.PlainText(), "已复制") {
+		t.Fatalf("expected ZhCN copy toast after setting Locale:\n%s", h.PlainText())
 	}
 }
 
@@ -373,8 +382,17 @@ func TestScrollBoxAnchorsViewportOnStreamAndShowsJumpPill(t *testing.T) {
 		t.Fatalf("expected anchored ScrollOff=15 unread=5, got off=%d unread=%d", sb.ScrollOff, sb.UnreadRows())
 	}
 	rendered := b.ExtractText(r, buffer.Point{X: 0, Y: 0}, buffer.Point{X: 49, Y: 7})
-	if !strings.Contains(rendered, "新输出 +5") {
-		t.Fatalf("expected floating unread jump pill:\n%s", rendered)
+	if !strings.Contains(rendered, "New +5") {
+		t.Fatalf("expected English floating unread jump pill:\n%s", rendered)
+	}
+
+	// Verify ZhCN localization override on jump pill.
+	sb.Locale = i18n.ZhCN
+	b.Clear(ctx.Theme.Canvas)
+	sb.PaintRows(ctx, r, makeRows(total+5))
+	renderedZh := b.ExtractText(r, buffer.Point{X: 0, Y: 0}, buffer.Point{X: 49, Y: 7})
+	if !strings.Contains(renderedZh, "新输出 +5") {
+		t.Fatalf("expected ZhCN floating unread jump pill:\n%s", renderedZh)
 	}
 
 	// Clicking the jump pill snaps back to bottom and clears unread counter.

@@ -116,6 +116,9 @@ func (rt *Runtime) DevTools() *DevTools { return &rt.devtools }
 // Locale returns the active localization bundle.
 func (rt *Runtime) Locale() i18n.Bundle { return rt.locale }
 
+// Theme returns the most recently applied Theme.
+func (rt *Runtime) Theme() theme.Theme { return rt.theme }
+
 // SetLocale swaps the active localization bundle and forces full re-layout & repaint.
 func (rt *Runtime) SetLocale(b i18n.Bundle) {
 	rt.locale = b

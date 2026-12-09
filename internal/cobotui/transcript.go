@@ -8,6 +8,7 @@ import (
 
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app"
+	"cobo.local/agent/pkg/tui/agentkit"
 	"cobo.local/agent/pkg/tui/buffer"
 	"cobo.local/agent/pkg/tui/color"
 	"cobo.local/agent/pkg/tui/diffview"
@@ -89,22 +90,13 @@ type tapeGrid struct {
 }
 
 func computeTapeGrid(screenW int) tapeGrid {
-	padX := 3
-	spineOff := 3
-	textOff := 6
-	if screenW < 64 {
-		padX = 1
-		spineOff = 0
-		textOff = 2
-	}
-	frameW := max(12, screenW-padX*2)
-	proseW := min(max(12, frameW-textOff), 104)
+	g := agentkit.ComputeTapeGrid(screenW)
 	return tapeGrid{
-		padX:     padX,
-		spineOff: spineOff,
-		textOff:  textOff,
-		frameW:   frameW,
-		proseW:   proseW,
+		padX:     g.PadX,
+		spineOff: g.SpineOff,
+		textOff:  g.TextOff,
+		frameW:   g.FrameW,
+		proseW:   g.ProseW,
 	}
 }
 
