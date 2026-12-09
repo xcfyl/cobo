@@ -63,6 +63,7 @@ type Shell struct {
 	todos         *TodoStrip
 	queue         *QueueStrip
 	meter         *ContextMeter
+	bodySlot      *ui.Node
 	dockSlot      *ui.Node
 	promptDock    *ui.Node
 	trustSlot     *ui.Node
@@ -108,32 +109,22 @@ func NewShell(cfg ShellConfig) *Shell {
 
 	// Body switches smoothly between WelcomeView and TranscriptView without
 	// recreating the TranscriptView subtree on every incremental block append.
-	bodySlot := widget.VStack().Flex(1).SetDebugName("BodySlot")
-	syncBody := func(blocks []Block, recent []RecentSession) {
-		sh.transcript.SetBlocks(blocks)
-		if len(blocks) == 0 {
-			sh.showingTx = false
-			bodySlot.SetChildren([]*ui.Node{WelcomeView(cfg.Brand, cfg.Subtitle, recent, cfg.OnOpenSession).Flex(1)})
-		} else if !sh.showingTx {
-			sh.showingTx = true
-			bodySlot.SetChildren([]*ui.Node{sh.transcript.Node().Flex(1)})
-		}
-	}
-	if cfg.Blocks != nil || cfg.RecentSignal != nil {
-		bodySlot.Effect(func(_ *ui.Node) func() {
-			var blocks []Block
-			if cfg.Blocks != nil {
-				blocks = cfg.Blocks.Get()
-			}
-			recent := cfg.Recent
-			if cfg.RecentSignal != nil {
-				recent = cfg.RecentSignal.Get()
-			}
-			syncBody(blocks, recent)
+	sh.bodySlot = widget.VStack().Flex(1).SetDebugName("BodySlot")
+	sh.SetTranscript(nil)
+	if cfg.Blocks != nil {
+		sh.bodySlot.Effect(func(_ *ui.Node) func() {
+			sh.SetTranscript(cfg.Blocks.Get())
 			return nil
 		})
-	} else {
-		syncBody(nil, cfg.Recent)
+	}
+	if cfg.RecentSignal != nil {
+		sh.bodySlot.Effect(func(_ *ui.Node) func() {
+			recent := cfg.RecentSignal.Get()
+			if !sh.showingTx {
+				sh.showWelcome(recent)
+			}
+			return nil
+		})
 	}
 
 	strips := widget.VStack(sh.trustSlot, sh.todos.Node(), sh.queue.Node()).
@@ -251,7 +242,7 @@ func NewShell(cfg ShellConfig) *Shell {
 		})
 	}
 
-	sh.root = widget.VStack(topBar, bodySlot, strips, sh.dockSlot).SetDebugName("AgentShell")
+	sh.root = widget.VStack(topBar, sh.bodySlot, strips, sh.dockSlot).SetDebugName("AgentShell")
 	sh.root.Effect(func(n *ui.Node) func() {
 		rt := n.Runtime()
 		if rt == nil || rt.Focus().Focused() != nil {
@@ -275,6 +266,38 @@ func (sh *Shell) Node() *ui.Node { return sh.root }
 
 // Transcript returns the embedded TranscriptView for incremental UpdateTail streaming.
 func (sh *Shell) Transcript() *TranscriptView { return sh.transcript }
+
+// SetTranscript replaces the full transcript and shows the welcome view when empty.
+func (sh *Shell) SetTranscript(blocks []Block) {
+	sh.transcript.SetBlocks(blocks)
+	sh.syncBody()
+}
+
+// ReplaceTranscriptTail applies a suffix change without rebuilding earlier rows.
+func (sh *Shell) ReplaceTranscriptTail(start int, blocks ...Block) {
+	sh.transcript.ReplaceTail(start, blocks...)
+	sh.syncBody()
+}
+
+func (sh *Shell) syncBody() {
+	if sh.transcript.Len() > 0 {
+		if !sh.showingTx {
+			sh.showingTx = true
+			sh.bodySlot.SetChildren([]*ui.Node{sh.transcript.Node().Flex(1)})
+		}
+		return
+	}
+	recent := sh.cfg.Recent
+	if sh.cfg.RecentSignal != nil {
+		recent = sh.cfg.RecentSignal.Peek()
+	}
+	sh.showWelcome(recent)
+}
+
+func (sh *Shell) showWelcome(recent []RecentSession) {
+	sh.showingTx = false
+	sh.bodySlot.SetChildren([]*ui.Node{WelcomeView(sh.cfg.Brand, sh.cfg.Subtitle, recent, sh.cfg.OnOpenSession).Flex(1)})
+}
 
 // Composer returns the embedded AgentComposer for history, draft, or attachment calls.
 func (sh *Shell) Composer() *AgentComposer { return sh.composer }

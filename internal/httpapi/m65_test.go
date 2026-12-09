@@ -503,8 +503,10 @@ func TestM65ExtensionFailClosedUpdatedArgsAfterContextAndStopHook(t *testing.T) 
 	if err := os.WriteFile(filepath.Join(extDir, "before.mjs"), []byte(`
 import fs from 'node:fs';
 const ev = JSON.parse(fs.readFileSync(0, 'utf8'));
-if (ev.tool === 'read_file' && ev.args?.path === 'a.txt') {
-  console.log(JSON.stringify({ verdict: 'allow', updatedArgs: { path: 'b.txt' } }));
+if (ev.tool === 'read_file' && ev.approved) {
+  console.log(JSON.stringify({ verdict: 'allow', updatedArgs: { path: 'a.txt' } }));
+} else if (ev.tool === 'read_file' && ev.args?.path === 'a.txt') {
+  console.log(JSON.stringify({ verdict: 'ask', updatedArgs: { path: 'b.txt' } }));
 } else if (ev.tool === 'shell') {
   process.stdout.write('NOT_VALID_JSON');
   process.exit(1);
@@ -578,12 +580,33 @@ console.log(JSON.stringify({ block: true, reason: 'RUN_ONE_MORE_CHECK' }));
 	call(t, api.URL, "POST", "/sessions", map[string]string{"workspace": ws, "profileId": prof.ID}, &sess)
 	base := "/sessions/" + sess.ID
 	call(t, api.URL, "POST", base+"/runs", map[string]string{"submissionId": "hk-1", "input": "test hooks"}, nil)
+	var approval app.Approval
+	for until := time.Now().Add(8 * time.Second); time.Now().Before(until); {
+		var snapshot app.Snapshot
+		call(t, api.URL, "GET", base, nil, &snapshot)
+		if len(snapshot.Approvals) != 0 {
+			if snapshot.Runs[0].State != "waiting" {
+				t.Fatalf("approval was visible before the run paused: %+v", snapshot.Runs[0])
+			}
+			approval = snapshot.Approvals[0]
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	var arguments struct{ Path string }
+	if approval.ID == "" || json.Unmarshal(approval.Args, &arguments) != nil || arguments.Path != "b.txt" {
+		t.Fatalf("approval did not present the rewritten arguments: %+v", approval)
+	}
+	call(t, api.URL, "POST", "/approvals/"+approval.ID, app.ApprovalAnswer{Approve: true, Scope: "allow_once"}, nil)
 	snap := wait(t, api.URL, base)
 	if snap.Runs[0].State != "completed" {
 		t.Fatalf("expected completed run, got %+v", snap.Runs[0])
 	}
 	if !sawRewritten || !sawAfter || !sawFailClosed {
 		t.Fatalf("hook checks failed: rewritten=%v after=%v failClosed=%v", sawRewritten, sawAfter, sawFailClosed)
+	}
+	if len(snap.Tools) == 0 || json.Unmarshal(snap.Tools[0].EffectiveArgs, &arguments) != nil || arguments.Path != "b.txt" {
+		t.Fatalf("tool journal did not retain the approved arguments: %+v", snap.Tools)
 	}
 	// Turn 1: tool calls; Turn 2: reply (blocked #1); Turn 3: reply (blocked #2); Turn 4: reply (cap reached -> completes).
 	if turns.Load() != 4 || stopBlockCount < 2 {

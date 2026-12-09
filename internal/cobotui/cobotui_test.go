@@ -27,6 +27,22 @@ type fixtureBundle struct {
 	Events   []app.Event   `json:"events"`
 }
 
+func TestCommandRegistryDispatchAndCompletionAgree(t *testing.T) {
+	seen := make(map[string]bool)
+	for _, spec := range MergedSlashCommands([]app.ExtensionCommand{{Name: "/sidebar"}, {Name: "/extra"}}) {
+		if seen[spec.Name] {
+			t.Fatalf("duplicate completion %s", spec.Name)
+		}
+		seen[spec.Name] = true
+		if spec.Name != "/extra" && findSlashCommand(spec.Name) == nil {
+			t.Fatalf("completion has no command handler: %s", spec.Name)
+		}
+	}
+	if !seen["/extra"] || seen["/sidebar"] || findSlashCommand("/sidebar") != findSlashCommand("/info") || findSlashCommand("/q") != findSlashCommand("/quit") {
+		t.Fatal("built-in aliases or extension precedence changed")
+	}
+}
+
 func loadSessionFixture(t *testing.T) fixtureBundle {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join("..", "..", "protocol", "fixtures", "session_events.json"))

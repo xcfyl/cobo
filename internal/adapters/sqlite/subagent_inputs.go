@@ -1,7 +1,6 @@
 package sqlite
 
 import (
-	"database/sql"
 	"encoding/json"
 
 	"cobo.local/agent/internal/agent"
@@ -43,7 +42,7 @@ WHERE e.type='subagent.updated' AND t.name='run_subagent'
 PRAGMA user_version=9;
 `
 
-func queueSubagent(tx *sql.Tx, parent app.Run, status app.SubagentEvent) error {
+func queueSubagent(tx *transaction, parent app.Run, status app.SubagentEvent) error {
 	if _, err := tx.Exec("UPDATE subagent_runs SET state='queued' WHERE id=?", status.ID); err != nil {
 		return err
 	}
@@ -52,7 +51,7 @@ func queueSubagent(tx *sql.Tx, parent app.Run, status app.SubagentEvent) error {
 }
 
 func (s *Store) QueueSubagentInput(session, id, submission, text, kind string) error {
-	return s.tx(func(tx *sql.Tx) error {
+	return s.tx(func(tx *transaction) error {
 		parent := app.Run{SessionID: session}
 		var state string
 		var archived bool
@@ -83,7 +82,7 @@ func (s *Store) QueueSubagentInput(session, id, submission, text, kind string) e
 }
 
 func (s *Store) EndSubagent(parent app.Run, status app.SubagentEvent) error {
-	return s.tx(func(tx *sql.Tx) error {
+	return s.tx(func(tx *transaction) error {
 		if err := recordSubagentStatus(tx, parent, status); err != nil {
 			return err
 		}
@@ -103,7 +102,7 @@ func (s *Store) EndSubagent(parent app.Run, status app.SubagentEvent) error {
 
 func (s *Store) TakeSubagentInputs(parent app.Run, id string, seq int64) ([]agent.Entry, error) {
 	var entries []agent.Entry
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		rows, err := list(tx, "SELECT id,text FROM subagent_inputs WHERE subagent=? AND consumed=0 ORDER BY id",
 			func(row scan) (run.Input, error) {
 				var input run.Input
@@ -146,7 +145,7 @@ func scanSubagentCandidate(row scan) (subagentCandidate, error) {
 	return c, err
 }
 
-func activateSubagentCandidate(tx *sql.Tx, c subagentCandidate) (app.Job, error) {
+func activateSubagentCandidate(tx *transaction, c subagentCandidate) (app.Job, error) {
 	job := c.Job
 	child := job.Subagent
 	child.Parent.SessionID = job.SessionID
@@ -188,7 +187,7 @@ func activateSubagentCandidate(tx *sql.Tx, c subagentCandidate) (app.Job, error)
 
 func (s *Store) ClaimSubagent(excludeWorkspaces []string) (app.Job, error) {
 	var job app.Job
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		candidates, err := list(tx, `
 			SELECT a.id,r.session,r.id,s.workspace,s.mode,a.profile,a.credential,a.mode,a.max_turns,a.allow_network,a.extra
 			FROM subagent_runs a JOIN runs r ON r.id=a.run JOIN sessions s ON s.id=r.session
@@ -219,7 +218,7 @@ func (s *Store) ClaimSubagent(excludeWorkspaces []string) (app.Job, error) {
 // its child without deadlocking on busyWorkspaces.
 func (s *Store) ClaimSubagentByID(session, id string) (app.Job, error) {
 	var job app.Job
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		row := tx.QueryRow(`
 			SELECT a.id,r.session,r.id,s.workspace,s.mode,a.profile,a.credential,a.mode,a.max_turns,a.allow_network,a.extra
 			FROM subagent_runs a JOIN runs r ON r.id=a.run JOIN sessions s ON s.id=r.session
@@ -236,7 +235,7 @@ func (s *Store) ClaimSubagentByID(session, id string) (app.Job, error) {
 
 func (s *Store) LoadSubagentState(session, id string) (agent.State, error) {
 	var state agent.State
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		var checkpoint string
 		if err := tx.QueryRow(`SELECT a.checkpoint FROM subagent_runs a JOIN runs r ON r.id=a.run
 			WHERE r.session=? AND a.id=?`, session, id).Scan(&checkpoint); err != nil {
@@ -258,6 +257,12 @@ func (s *Store) LoadSubagentState(session, id string) (agent.State, error) {
 				err := json.Unmarshal([]byte(raw), &entry)
 				return entry, err
 			}, session, id)
+		if err != nil {
+			return err
+		}
+		state.RewrittenArgs, err = loadRewrittenArgs(tx, `SELECT json_extract(data,'$.id'),json_extract(data,'$.effectiveArgs')
+			FROM subagent_events WHERE session=? AND subagent=? AND type='tool.finished'
+			AND json_extract(data,'$.state')='completed' AND json_type(data,'$.effectiveArgs')='object'`, session, id)
 		return err
 	})
 	return state, err
@@ -268,7 +273,7 @@ func (s *Store) SaveSubagentCheckpoint(parent app.Run, id string, cp agent.Check
 	if err != nil {
 		return err
 	}
-	return s.tx(func(tx *sql.Tx) error {
+	return s.tx(func(tx *transaction) error {
 		if _, err := tx.Exec("UPDATE subagent_runs SET checkpoint=? WHERE id=?", string(raw), id); err != nil {
 			return err
 		}

@@ -153,11 +153,36 @@ func (tv *TranscriptView) AppendBlock(blocks ...Block) {
 // otherwise). Ideal for high-frequency streaming token deltas.
 func (tv *TranscriptView) UpdateTail(b Block) {
 	if n := len(tv.blocks); n > 0 && tv.blocks[n-1].ID == b.ID {
-		tv.blocks[n-1] = b
-		tv.list.UpdateItem(n-1, b)
+		tv.UpdateBlock(n-1, b)
 		return
 	}
 	tv.AppendBlock(b)
+}
+
+// UpdateBlock replaces an existing block and remeasures only that block.
+func (tv *TranscriptView) UpdateBlock(index int, block Block) {
+	if index >= 0 && index < len(tv.blocks) {
+		tv.blocks[index] = block
+		tv.list.UpdateItem(index, block)
+	}
+}
+
+// ReplaceTail replaces blocks from start onwards while retaining the measured prefix.
+func (tv *TranscriptView) ReplaceTail(start int, blocks ...Block) {
+	if start < 0 || start > len(tv.blocks) {
+		return
+	}
+	common := min(len(tv.blocks)-start, len(blocks))
+	for i, block := range blocks[:common] {
+		tv.UpdateBlock(start+i, block)
+	}
+	end := start + common
+	if end < len(tv.blocks) {
+		clear(tv.blocks[end:])
+		tv.blocks = tv.blocks[:end]
+		tv.list.Truncate(end)
+	}
+	tv.AppendBlock(blocks[common:]...)
 }
 
 // Len returns the number of blocks currently loaded.

@@ -4,10 +4,10 @@ import (
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app"
 	"cobo.local/agent/internal/app/run"
-	"database/sql"
 	"encoding/json"
-	"errors"
 )
+
+const approvalColumns = "a.id,a.run,a.call,t.name,a.kind,coalesce(a.args,t.args),a.reason,a.answer,a.scope,a.rule,a.note,a.answered"
 
 func readApproval(row scan) (app.Approval, error) {
 	var a app.Approval
@@ -28,7 +28,7 @@ func readApproval(row scan) (app.Approval, error) {
 
 func (s *Store) Await(r app.Run, c agent.Call, req agent.ApprovalRequest) (string, error) {
 	var id string
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		res, err := tx.Exec("UPDATE tool_calls SET state='awaiting' WHERE id=? AND run=? AND state='pending'", c.ID, r.ID)
 		if err != nil {
 			return err
@@ -41,14 +41,14 @@ func (s *Store) Await(r app.Run, c agent.Call, req agent.ApprovalRequest) (strin
 			return app.ErrNotFound
 		}
 		id = "appr_" + agent.ID()
-		if _, err := tx.Exec("INSERT INTO approvals(id,run,call,kind,reason) VALUES(?,?,?,?,?)", id, r.ID, c.ID, req.Kind, req.Reason); err != nil {
+		if _, err := tx.Exec("INSERT INTO approvals(id,run,call,kind,reason,args) VALUES(?,?,?,?,?,?)", id, r.ID, c.ID, req.Kind, req.Reason, string(c.Args)); err != nil {
 			return err
 		}
 		var args json.RawMessage
 		if len(c.Args) > 0 && string(c.Args) != "null" {
 			args = c.Args
 		}
-		return event(tx, r, "approval.requested", app.Approval{
+		if err := event(tx, r, "approval.requested", app.Approval{
 			ID:            id,
 			RunID:         r.ID,
 			CallID:        c.ID,
@@ -57,32 +57,26 @@ func (s *Store) Await(r app.Run, c agent.Call, req agent.ApprovalRequest) (strin
 			Args:          args,
 			Reason:        req.Reason,
 			SuggestedRule: run.SuggestedRule(c.Name, args),
-		})
-	})
-	return id, err
-}
-
-func (s *Store) Pause(r app.Run, _ string) error {
-	return s.tx(func(tx *sql.Tx) error {
+		}); err != nil {
+			return err
+		}
 		updated, err := readRun(tx.QueryRow("UPDATE runs SET state='waiting' WHERE id=? AND state='running' RETURNING "+runColumns, r.ID))
 		if err != nil {
-			if errors.Is(err, app.ErrNotFound) {
-				return app.ErrConflict
-			}
 			return err
 		}
 		return event(tx, updated, "run.waiting", updated)
 	})
+	return id, err
 }
 
 func (s *Store) AnswerApproval(id string, ans app.ApprovalAnswer) (app.Approval, string, bool, error) {
 	var out app.Approval
 	var sessionID string
 	var changed bool
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		var err error
 		out, err = readApproval(tx.QueryRow(
-			"SELECT a.id,a.run,a.call,t.name,a.kind,t.args,a.reason,a.answer,a.scope,a.rule,a.note,a.answered FROM approvals a JOIN tool_calls t ON t.id=a.call WHERE a.id=?",
+			"SELECT "+approvalColumns+" FROM approvals a JOIN tool_calls t ON t.id=a.call WHERE a.id=?",
 			id,
 		))
 		if err != nil {

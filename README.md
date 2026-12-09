@@ -63,7 +63,7 @@ cobo config validate
 cobo config edit
 ```
 
-- **工作区信任隔离**：未信任仓库的 `.cobo/mcp.json`、`.mcp.json`、`.cobo/extensions/` 以及 `.cobo/config.json` 中的危险字段（`mode`、`policy.allow`、`policy.allowNetwork`、`sandbox.writablePaths`、`mcpServers`、`web` 等）会自动被忽略。通过 TUI **`/trust`** 或 CLI **`--trust`** 信任后启用；任一受保护项目文件变更（SHA-256 哈希变化）时自动失效。
+- **工作区信任隔离**：未信任仓库的 `.cobo/mcp.json`、`.mcp.json`、`.cobo/extensions/` 以及 `.cobo/config.json` 和 `.cobo/config.local.json` 中的受限字段会被忽略。通过 TUI **`/trust`** 或 CLI **`--trust`** 信任后启用，任一受保护项目文件变更时会重新要求信任。
 - **OS 沙箱加固**：macOS Seatbelt 在 `workspace-write` 模式下阻止读取 `~/.cobo/`（及受管 worktree 内的 `credentials.json` / `state.sqlite*`）、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.config/gh`、`~/.netrc`，并禁止写入工作区 `.git/` 与 `.cobo/`。
 
 ## 模型配置与核心能力

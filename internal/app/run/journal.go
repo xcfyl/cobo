@@ -3,7 +3,6 @@ package run
 import (
 	"cobo.local/agent/internal/agent"
 	"context"
-	"time"
 )
 
 type journal struct {
@@ -27,12 +26,14 @@ func (j *journal) HasSteering() (bool, error) {
 }
 
 func (j *journal) Reply(m agent.Message) (int64, error) {
-	j.s.progress.Lock()
-	defer j.s.progress.Unlock()
+	key := j.r.SessionID
+	p := j.s.acquireProgress(key)
+	defer j.s.releaseProgress(key, p)
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	n, err := j.s.records.Reply(j.r, m)
 	if err == nil {
-		cur := j.s.partials[j.r.SessionID]
-		j.s.partials[j.r.SessionID] = Partial{Revision: cur.Revision + 1}
+		j.s.clearPartialLocked(key, p)
 		j.turn++
 		j.lastSeq = n
 	}
@@ -42,15 +43,15 @@ func (j *journal) Reply(m agent.Message) (int64, error) {
 func (j *journal) Begin(c agent.Call) error {
 	if j.mode != "read-only" && j.tools != nil && j.lastSeq > 0 && j.snapshotted != j.lastSeq {
 		if tool, ok := j.tools.Lookup(c.Name); ok && tool.Spec().Effect != agent.ReadOnly {
-			prev, err := j.s.runs.LatestUndoManifest(j.r.SessionID)
+			prev, err := j.s.checkpoints.LatestUndoManifest(j.r.SessionID)
 			if err != nil {
 				return err
 			}
-			manifest, err := j.s.tools.CaptureSnapshot(j.workspace, prev, j.s.runs)
+			manifest, err := j.s.tools.CaptureSnapshot(j.workspace, prev, j.s.checkpoints)
 			if err != nil {
 				return err
 			}
-			if err := j.s.runs.SaveUndoCheckpoint(j.r, j.turn, j.lastSeq, manifest); err != nil {
+			if err := j.s.checkpoints.SaveUndoCheckpoint(j.r, j.turn, j.lastSeq, manifest); err != nil {
 				return err
 			}
 			j.snapshotted = j.lastSeq
@@ -81,58 +82,7 @@ func (j *journal) Compact(cp agent.Checkpoint, stats agent.CompactStats) error {
 
 func (j *journal) observe(ev agent.Event) {
 	if fin, ok := ev.(agent.ModelFinished); ok && fin.Ratio >= 0.5 && fin.Ratio <= 2.0 {
-		_ = j.s.runs.SaveTokenRatio(j.r.SessionID, fin.Ratio)
+		_ = j.s.accounting.SaveTokenRatio(j.r.SessionID, fin.Ratio)
 	}
 	j.s.observeProgress(j.r.SessionID, j.r.ID, ev)
-}
-
-func (s *Service) observeProgress(key, runID string, ev agent.Event) {
-	s.progress.Lock()
-	defer s.progress.Unlock()
-	p := s.partials[key]
-	switch e := ev.(type) {
-	case agent.ModelRequest:
-		p = Partial{
-			RunID:    runID,
-			Phase:    "requesting",
-			Attempt:  e.Attempt,
-			Revision: p.Revision + 1,
-		}
-	case agent.ModelDelta:
-		if e.Text == "" {
-			return
-		}
-		if e.Reasoning {
-			if len(p.Reasoning)+len(e.Text) > 128000 {
-				return
-			}
-			p.Reasoning += e.Text
-		} else {
-			if len(p.Text)+len(e.Text) > 128000 {
-				return
-			}
-			p.Text += e.Text
-		}
-		p.RunID = runID
-		p.Phase = "streaming"
-		p.RetryAt = ""
-		p.Revision++
-	case agent.ModelRetry:
-		p = Partial{
-			RunID:    runID,
-			Phase:    "retrying",
-			Attempt:  e.Attempt,
-			RetryAt:  time.Now().Add(e.Delay).UTC().Format(time.RFC3339),
-			Revision: p.Revision + 1,
-		}
-	case agent.Compacting:
-		p = Partial{
-			RunID:    runID,
-			Phase:    "compacting",
-			Revision: p.Revision + 1,
-		}
-	default:
-		return
-	}
-	s.partials[key] = p
 }

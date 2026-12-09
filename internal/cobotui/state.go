@@ -29,7 +29,7 @@ type SessionState struct {
 	Snap    app.Snapshot
 	Undone  []UndoEvent
 	Loaded  bool
-	Version uint64
+	Version uint64 // Changes to the persisted projection, independent of streaming partials.
 }
 
 // NewSessionState initializes a SessionState from a hydrated GET /v1/sessions/{id} Snapshot.
@@ -206,19 +206,10 @@ func (s *SessionState) ApplyEvent(ev app.Event) bool {
 
 // ApplyPartial updates the ephemeral streaming partial when revision advances.
 func (s *SessionState) ApplyPartial(p app.Partial) bool {
-	if s == nil || p.Revision < s.Snap.Partial.Revision {
-		return false
-	}
-	if p.Revision == s.Snap.Partial.Revision &&
-		p.Phase == s.Snap.Partial.Phase &&
-		p.Text == s.Snap.Partial.Text &&
-		p.Reasoning == s.Snap.Partial.Reasoning &&
-		p.Attempt == s.Snap.Partial.Attempt &&
-		p.RetryAt == s.Snap.Partial.RetryAt {
+	if s == nil || p.Revision < s.Snap.Partial.Revision || p == s.Snap.Partial {
 		return false
 	}
 	s.Snap.Partial = p
-	s.Version++
 	return true
 }
 
@@ -384,6 +375,15 @@ func (s *SessionState) ChangedFilesFromHistory() []ChangedFileStat {
 		return nil
 	}
 	results := s.ToolResultMap()
+	var rewritten map[string]json.RawMessage
+	for _, record := range s.Snap.Tools {
+		if len(record.EffectiveArgs) != 0 {
+			if rewritten == nil {
+				rewritten = make(map[string]json.RawMessage)
+			}
+			rewritten[record.ID] = record.EffectiveArgs
+		}
+	}
 	byPath := make(map[string]int)
 	var out []ChangedFileStat
 	addStat := func(p string, add, rem int, d *diffview.Diff) {
@@ -410,9 +410,12 @@ func (s *SessionState) ChangedFilesFromHistory() []ChangedFileStat {
 			if res, ok := results[c.ID]; ok && res.Failed {
 				continue
 			}
-			args := decodeArgs(c.Args)
+			if effective := rewritten[c.ID]; len(effective) != 0 {
+				c.Args = effective
+			}
 			switch c.Name {
 			case "edit_file":
+				args := decodeArgs(c.Args)
 				p, _ := args["path"].(string)
 				oldS, _ := args["old"].(string)
 				newS, _ := args["new"].(string)
@@ -420,6 +423,7 @@ func (s *SessionState) ChangedFilesFromHistory() []ChangedFileStat {
 				d := diffview.Compute(p, oldS, newS, create)
 				addStat(p, d.Added, d.Removed, &d)
 			case "apply_patch":
+				args := decodeArgs(c.Args)
 				files, _ := args["files"].([]any)
 				for _, raw := range files {
 					if fm, ok := raw.(map[string]any); ok {

@@ -334,7 +334,7 @@ func runBenchmarkTask(ctx context.Context, task BenchmarkTask, opts BenchmarkOpt
 			return nil
 		}
 	}
-	runCtx := provider.WithSessionCacheKey(taskCtx, "eval-"+task.ID)
+	runCtx := agent.WithSessionCacheKey(taskCtx, "eval-"+task.ID)
 	loop := &agent.Loop{
 		Model:       mdl,
 		Tools:       env.Tools,

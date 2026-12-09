@@ -68,16 +68,17 @@ func (m *Model) Generate(ctx context.Context, system string, messages []agent.Me
 }
 
 type CallRecord struct {
-	Call      agent.Call
-	Seq       int64
-	Status    agent.CallStatus // valid while Terminal == ""
-	Terminal  agent.Status
-	Approval  string
-	Reason    string
-	Answer    *agent.Answer
-	Outputs   []agent.OutputChunk
-	Truncated bool
-	Execution *agent.Execution
+	Call          agent.Call
+	EffectiveArgs json.RawMessage
+	Seq           int64
+	Status        agent.CallStatus // valid while Terminal == ""
+	Terminal      agent.Status
+	Approval      string
+	Reason        string
+	Answer        *agent.Answer
+	Outputs       []agent.OutputChunk
+	Truncated     bool
+	Execution     *agent.Execution
 }
 
 type CompactionRecord struct {
@@ -216,6 +217,7 @@ func (r *Recorder) Begin(c agent.Call) error {
 		return err
 	}
 	rec.Status = agent.Running
+	rec.EffectiveArgs = append(json.RawMessage(nil), c.Args...)
 	return nil
 }
 
@@ -264,6 +266,7 @@ func (r *Recorder) Await(c agent.Call, req agent.ApprovalRequest) (string, error
 	r.approvals++
 	id := fmt.Sprintf("appr_%d", r.approvals)
 	rec.Status = agent.Awaiting
+	rec.EffectiveArgs = append(json.RawMessage(nil), c.Args...)
 	rec.Approval = id
 	rec.Reason = req.Reason
 	return id, nil
@@ -297,10 +300,11 @@ func (r *Recorder) State(digests map[string]string) agent.State {
 			continue
 		}
 		cs := agent.CallState{
-			Call:     c.Call,
-			Status:   c.Status,
-			Approval: c.Approval,
-			Answer:   c.Answer,
+			Call:          c.Call,
+			EffectiveArgs: c.EffectiveArgs,
+			Status:        c.Status,
+			Approval:      c.Approval,
+			Answer:        c.Answer,
 		}
 		if digests != nil {
 			cs.SpecDigest = digests[c.Call.Name]

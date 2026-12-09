@@ -2,11 +2,56 @@ package workspace
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+type cancelBetweenPatchWrites struct {
+	context.Context
+	cancel context.CancelFunc
+	checks int
+}
+
+func (ctx *cancelBetweenPatchWrites) Err() error {
+	ctx.checks++
+	if ctx.checks == 3 {
+		ctx.cancel()
+	}
+	return ctx.Context.Err()
+}
+
+func TestApplyPatchReportsPartialWritesOnCancellation(t *testing.T) {
+	dir := t.TempDir()
+	ws, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	text, err := ws.ApplyPatch(&cancelBetweenPatchWrites{Context: ctx, cancel: cancel}, []FilePatch{
+		{Path: "first.txt", Create: true, Content: "first"},
+		{Path: "second.txt", Create: true, Content: "second"},
+	})
+	var stopped *PatchProgressError
+	if !errors.Is(err, context.Canceled) || !errors.As(err, &stopped) ||
+		len(stopped.Applied) != 1 || stopped.Applied[0] != "first.txt" ||
+		len(stopped.Remaining) != 1 || stopped.Remaining[0] != "second.txt" {
+		t.Fatalf("wrong partial progress: %+v (%v)", stopped, err)
+	}
+	if !strings.Contains(text, "created first.txt") || !strings.Contains(text, "second.txt") {
+		t.Fatalf("missing tool summary: %q", text)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "first.txt")); err != nil || string(data) != "first" {
+		t.Fatalf("first file = %q (%v)", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "second.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("second file should be absent: %v", err)
+	}
+}
 
 func TestApplyPatchMultiFileMultiHunkAndAtomicity(t *testing.T) {
 	dir := t.TempDir()

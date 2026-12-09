@@ -144,6 +144,7 @@ type BeforeToolCallEvent struct {
 	Tool      string          `json:"tool"`
 	Effect    string          `json:"effect"`
 	Args      json.RawMessage `json:"args,omitempty"`
+	Approved  bool            `json:"approved,omitempty"`
 }
 
 type AfterToolCallEvent struct {
@@ -616,8 +617,14 @@ func (h *Hooks) BeforeToolCall(ctx context.Context, ev BeforeToolCallEvent) (age
 			}
 			continue
 		}
-		if len(bytes.TrimSpace(resp.UpdatedArgs)) > 0 && bytes.TrimSpace(resp.UpdatedArgs)[0] == '{' && json.Valid(resp.UpdatedArgs) {
-			currentArgs = bytes.TrimSpace(resp.UpdatedArgs)
+		if updated := bytes.TrimSpace(resp.UpdatedArgs); !ev.Approved && len(updated) != 0 {
+			if updated[0] != '{' || !json.Valid(updated) {
+				if !failOpen {
+					return agent.Decision{Verdict: agent.Deny, Reason: "A guardrail hook returned invalid tool arguments."}, nil
+				}
+			} else {
+				currentArgs = updated
+			}
 		}
 		switch strings.ToLower(strings.TrimSpace(resp.Verdict)) {
 		case "deny":
@@ -631,11 +638,14 @@ func (h *Hooks) BeforeToolCall(ctx context.Context, ev BeforeToolCallEvent) (age
 			if reason == "" {
 				reason = fmt.Sprintf("Approval requested by extension %s.", hook.extName)
 			}
-			d := agent.Decision{Verdict: agent.Ask, Reason: reason, UpdatedArgs: currentArgs}
+			d := agent.Decision{Verdict: agent.Ask, Reason: reason}
 			askDecision = &d
 		}
 	}
 	if askDecision != nil {
+		if !bytes.Equal(currentArgs, origArgs) {
+			askDecision.UpdatedArgs = currentArgs
+		}
 		return *askDecision, nil
 	}
 	if !bytes.Equal(currentArgs, origArgs) {

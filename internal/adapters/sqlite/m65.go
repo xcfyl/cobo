@@ -11,13 +11,13 @@ import (
 	"cobo.local/agent/internal/app/model"
 )
 
-func hasColumn(tx *sql.Tx, table, col string) (bool, error) {
+func hasColumn(tx *transaction, table, col string) (bool, error) {
 	var cnt int
 	err := tx.QueryRow("SELECT count(*) FROM pragma_table_info('"+table+"') WHERE name=?", col).Scan(&cnt)
 	return cnt > 0, err
 }
 
-func migrateM65(tx *sql.Tx) error {
+func migrateM65(tx *transaction) error {
 	if ok, err := hasColumn(tx, "approvals", "kind"); err != nil {
 		return err
 	} else if !ok {
@@ -110,7 +110,7 @@ func (s *Store) SaveTodos(r app.Run, items []app.TodoItem) error {
 	if err != nil {
 		return err
 	}
-	return s.tx(func(tx *sql.Tx) error {
+	return s.tx(func(tx *transaction) error {
 		if _, err := tx.Exec(`INSERT INTO session_todos(session, body, updated) VALUES(?, ?, CURRENT_TIMESTAMP)
 			ON CONFLICT(session) DO UPDATE SET body=excluded.body, updated=CURRENT_TIMESTAMP`, r.SessionID, string(raw)); err != nil {
 			return err
@@ -125,7 +125,7 @@ func (s *Store) AddRunUsage(r app.Run, delta agent.Usage) error {
 	if delta.Empty() {
 		return nil
 	}
-	return s.tx(func(tx *sql.Tx) error {
+	return s.tx(func(tx *transaction) error {
 		var raw, runModel string
 		if err := tx.QueryRow("SELECT usage,model FROM runs WHERE id=?", r.ID).Scan(&raw, &runModel); err != nil {
 			return missing(err)

@@ -179,10 +179,10 @@ type MCPServerConfig struct {
 }
 
 type Config struct {
-	Schema          string            `json:"$schema,omitempty"`
-	DefaultModel    string            `json:"defaultModel,omitempty"`
-	CompactModel    string            `json:"compactModel,omitempty"`
-	Mode            string            `json:"mode,omitempty"`
+	Schema            string            `json:"$schema,omitempty"`
+	DefaultModel      string            `json:"defaultModel,omitempty"`
+	CompactModel      string            `json:"compactModel,omitempty"`
+	Mode              string            `json:"mode,omitempty"`
 	ReasoningEffort   string            `json:"reasoningEffort,omitempty"`
 	RoleReasoning     map[string]string `json:"roleReasoning,omitempty"`
 	ThinkingBudget    *int              `json:"thinkingBudget,omitempty"`
@@ -471,7 +471,7 @@ func Validate(cfg Config) error {
 	return nil
 }
 
-// sanitizeUntrustedProject strips privilege-escalating fields from an untrusted repo's .cobo/config.json.
+// sanitizeUntrustedProject strips privileged options from repository-owned layers.
 func sanitizeUntrustedProject(in Config) (Config, []string) {
 	out := in
 	var ignored []string
@@ -578,6 +578,13 @@ func mergeMCP(base, overlay []MCPServerConfig, source string) []MCPServerConfig 
 }
 
 func applyLayer(dst *Config, src Config, layer string, sources map[string]string) {
+	mergeRunConfig(dst, src, layer, sources)
+	mergePermissions(dst, src, layer, sources)
+	mergeToolConfig(dst, src, layer, sources)
+	mergeUIAndPricing(dst, src, layer, sources)
+}
+
+func mergeRunConfig(dst *Config, src Config, layer string, sources map[string]string) {
 	if src.Schema != "" {
 		dst.Schema = src.Schema
 	}
@@ -655,6 +662,9 @@ func applyLayer(dst *Config, src Config, layer string, sources map[string]string
 		dst.AutoStartDaemon = &v
 		sources["autoStartDaemon"] = layer
 	}
+}
+
+func mergePermissions(dst *Config, src Config, layer string, sources map[string]string) {
 	if src.Policy != nil {
 		if dst.Policy == nil {
 			dst.Policy = &PolicyConfig{}
@@ -699,6 +709,9 @@ func applyLayer(dst *Config, src Config, layer string, sources map[string]string
 			sources["sandbox.extraReadDirs"] = layer
 		}
 	}
+}
+
+func mergeToolConfig(dst *Config, src Config, layer string, sources map[string]string) {
 	if src.Web != nil {
 		if dst.Web == nil {
 			dst.Web = &WebConfig{}
@@ -779,6 +792,9 @@ func applyLayer(dst *Config, src Config, layer string, sources map[string]string
 		dst.MCPServers = mergeMCP(dst.MCPServers, src.MCPServers, layer)
 		sources["mcpServers"] = layer
 	}
+}
+
+func mergeUIAndPricing(dst *Config, src Config, layer string, sources map[string]string) {
 	if src.UI != nil {
 		if dst.UI == nil {
 			dst.UI = &UIConfig{}
@@ -884,23 +900,23 @@ func Load(opts LoadOptions) (Resolved, error) {
 	}
 
 	var ignored []string
-	if paths.Project != "" {
-		if p, ok, err := ReadFile(paths.Project); err != nil {
-			return Resolved{}, err
-		} else if ok {
-			if !opts.TrustProject {
-				p, ignored = sanitizeUntrustedProject(p)
-			}
-			applyLayer(&eff, p, "project", sources)
+	for _, layer := range []struct{ name, path string }{{"project", paths.Project}, {"local", paths.Local}} {
+		if layer.path == "" {
+			continue
 		}
-	}
-
-	if paths.Local != "" {
-		if l, ok, err := ReadFile(paths.Local); err != nil {
+		cfg, ok, err := ReadFile(layer.path)
+		if err != nil {
 			return Resolved{}, err
-		} else if ok {
-			applyLayer(&eff, l, "local", sources)
 		}
+		if !ok {
+			continue
+		}
+		if !opts.TrustProject {
+			var stripped []string
+			cfg, stripped = sanitizeUntrustedProject(cfg)
+			ignored = unionStrings(ignored, stripped)
+		}
+		applyLayer(&eff, cfg, layer.name, sources)
 	}
 
 	envCfg, err := fromEnv()

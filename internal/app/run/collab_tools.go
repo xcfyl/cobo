@@ -71,7 +71,7 @@ func (t todoTool) Run(_ context.Context, inv agent.Invocation) (agent.Result, er
 		}
 		clean = append(clean, TodoItem{ID: id, Content: c, Status: it.Status})
 	}
-	if err := t.s.runs.SaveTodos(t.r, clean); err != nil {
+	if err := t.s.sessionTools.SaveTodos(t.r, clean); err != nil {
 		return agent.Result{Status: agent.Failed}, err
 	}
 	return agent.Result{Status: agent.Completed, Text: FormatTodos(clean)}, nil
@@ -202,7 +202,7 @@ func (t sessionSearchTool) Run(_ context.Context, inv agent.Invocation) (agent.R
 	if args.AllWorkspaces {
 		ws = ""
 	}
-	hits, err := t.s.runs.SearchMessages(q, ws, args.Limit)
+	hits, err := t.s.sessionTools.SearchMessages(q, ws, args.Limit)
 	if err != nil {
 		return agent.Result{Status: agent.Failed}, err
 	}

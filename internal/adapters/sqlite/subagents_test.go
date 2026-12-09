@@ -1,7 +1,6 @@
 package sqlite
 
 import (
-	"database/sql"
 	"testing"
 
 	"cobo.local/agent/internal/agent"
@@ -28,13 +27,13 @@ func TestSubagentHistoryMigrationPreservesLegacyStatuses(t *testing.T) {
 		Text: "[subagent:explore · model:test · turns:2]\n" + report}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.tx(func(tx *sql.Tx) error {
+	if err := store.tx(func(tx *transaction) error {
 		for _, status := range []app.SubagentEvent{active, done} {
 			if err := event(tx, run, "subagent.updated", status); err != nil {
 				return err
 			}
 		}
-		_, err := tx.Exec("DROP TABLE subagent_inputs; DROP TABLE subagent_runs; DROP TABLE subagent_events; DROP INDEX subagent_status; PRAGMA user_version=7;")
+		_, err := tx.Exec("DROP TABLE subagent_inputs; DROP TABLE subagent_runs; DROP TABLE subagent_events; DROP INDEX subagent_status; ALTER TABLE approvals DROP COLUMN args; ALTER TABLE tool_calls DROP COLUMN effective_args; PRAGMA user_version=7;")
 		return err
 	}); err != nil {
 		t.Fatal(err)

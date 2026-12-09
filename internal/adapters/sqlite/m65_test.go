@@ -65,6 +65,9 @@ func TestM65FTS5TodosRatioAndQuestionApproval(t *testing.T) {
 	}
 
 	// Question-kind approval
+	if _, err := st.Claim(nil); err != nil {
+		t.Fatal(err)
+	}
 	apprID, err := st.Await(r, agent.Call{ID: "c1", Name: "ask_user", Args: []byte(`{}`)}, agent.ApprovalRequest{
 		Reason: "Clarification needed",
 		Kind:   "question",

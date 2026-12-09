@@ -3,19 +3,17 @@ package run
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"path/filepath"
-	"slices"
 	"strings"
 
-	"cobo.local/agent/internal/adapters/provider"
 	"cobo.local/agent/internal/agent"
 )
 
 // collectReadPaths extracts workspace-relative paths previously read, edited,
 // or patched in the durable session history so RequireReadBefore remains seamless
 // across approval pauses, daemon restarts, and follow-up runs in the same session.
-func collectReadPaths(history []agent.Entry) []string {
+func collectReadPaths(state agent.State) []string {
+	history := state.History
 	completed := make(map[string]bool)
 	for _, e := range history {
 		if e.Role == "tool" && e.CallID != "" && !e.Failed {
@@ -39,6 +37,9 @@ func collectReadPaths(history []agent.Entry) []string {
 		for _, c := range e.Calls {
 			if !completed[c.ID] {
 				continue
+			}
+			if effective := state.RewrittenArgs[c.ID]; len(effective) != 0 {
+				c.Args = effective
 			}
 			switch c.Name {
 			case "read_file", "edit_file":
@@ -97,126 +98,13 @@ func unionStr(base, extra []string) []string {
 }
 
 func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleHooks, error) {
-	resumed := j.Tools != nil && len(j.Tools.Digests) > 0
-	wsCfg := s.workspaceConfig(j.Workspace)
-	eff := wsCfg.Resolved.Effective
-
-	profile := j.Profile
-	if profile.ReasoningEffort == "" && eff.ReasoningEffort != "" {
-		profile.ReasoningEffort = eff.ReasoningEffort
-	}
-	if profile.ThinkingBudget == 0 && eff.ThinkingBudget != nil {
-		profile.ThinkingBudget = *eff.ThinkingBudget
-	}
-	m, err := s.models.Open(profile)
-	if err != nil {
-		if resumed {
-			return agent.Outcome{}, nil, interruptError{err}
-		}
-		return agent.Outcome{}, nil, err
-	}
-	var compactModel agent.Model
-	if cmRef := strings.TrimSpace(eff.CompactModel); cmRef != "" {
-		if cp, cpErr := s.models.ResolveProfile(cmRef); cpErr == nil {
-			if cm, cmErr := s.models.Open(cp); cmErr == nil {
-				compactModel = cm
-			}
-		}
-	}
-
-	var mcpServers []MCPServer
-	var policy ToolPolicy
-	mode := j.Mode
-	if mode == "" {
-		mode = eff.Mode
-	}
-	if mode == "" {
-		mode = "workspace-write"
-	}
-	if resumed {
-		mcpServers = EffectiveMCPServers(j.Tools.MCP, j.Tools.MCPServers)
-		policy = j.Tools.Policy
-		if j.Tools.Mode != "" {
-			mode = j.Tools.Mode
-		}
-	} else if s.options != nil {
-		mcpServers, policy, err = s.options()
-		if err != nil {
-			return agent.Outcome{}, nil, err
-		}
-		// Merge layered config.json policy restrictions (project/local/default).
-		if eff.Policy != nil {
-			policy.Disabled = unionStr(policy.Disabled, eff.Policy.Disabled)
-			policy.Deny = unionStr(policy.Deny, eff.Policy.Deny)
-			policy.RequireApproval = unionStr(policy.RequireApproval, eff.Policy.RequireApproval)
-			policy.Allow = unionStr(policy.Allow, eff.Policy.Allow)
-			if eff.AllowNetwork() {
-				policy.AllowNetwork = true
-			}
-		}
-	}
-	if !slices.Contains(policy.RequireApproval, "skill_manage") && !slices.Contains(policy.Allow, "skill_manage") {
-		policy.RequireApproval = append(policy.RequireApproval, "skill_manage")
-	}
-
-	var profileLabels []string
-	if profs, _, pErr := s.models.Profiles(); pErr == nil {
-		for _, p := range profs {
-			profileLabels = append(profileLabels, fmt.Sprintf("%s (%s: %s)", p.ID, p.Name, p.Model))
-		}
-	}
-	spillDir := ""
-	if wsCfg.HomeDir != "" {
-		spillDir = filepath.Join(wsCfg.HomeDir, "tmp", "outputs", j.ID)
-	}
-	var writablePaths, extraReadDirs []string
-	if eff.Sandbox != nil {
-		writablePaths = eff.Sandbox.WritablePaths
-		extraReadDirs = eff.Sandbox.ExtraReadDirs
-	}
-	memEnabled := eff.Memory == nil || eff.Memory.Enabled == nil || *eff.Memory.Enabled
-	memMaxBytes := 8192
-	if eff.Memory != nil && eff.Memory.MaxIndexBytes != nil && *eff.Memory.MaxIndexBytes > 0 {
-		memMaxBytes = *eff.Memory.MaxIndexBytes
-	}
-
-	state, err := s.runs.LoadState(j.ID, j.SessionID)
+	prep, err := s.prepareRun(j)
 	if err != nil {
 		return agent.Outcome{}, nil, err
 	}
-	state.History = completeHistory(state.History, state.Open)
-
-	deferBuiltins := eff.DeferBuiltinTools == nil || *eff.DeferBuiltinTools
-	buildOpts := BuildOptions{
-		RunID:               j.ID,
-		MCPServers:          mcpServers,
-		Disabled:            policy.Disabled,
-		Mode:                mode,
-		AllowNetwork:        policy.AllowNetwork,
-		Protocol:            profile.Protocol,
-		ModelName:           profile.Model,
-		Profiles:            profileLabels,
-		TrustProject:        wsCfg.Trusted,
-		HasProjectConfig:    wsCfg.HasProjectConfig,
-		IgnoredUntrusted:    wsCfg.Resolved.IgnoredUntrusted,
-		WritablePaths:       writablePaths,
-		ExtraReadDirs:       extraReadDirs,
-		SpillDir:            spillDir,
-		MemoryEnabled:       memEnabled,
-		MemoryMaxIndexBytes: memMaxBytes,
-		IncludeUserSkills:   wsCfg.HomeDir != "",
-		RequireReadBefore:   true,
-		PreReadPaths:        collectReadPaths(state.History),
-		DeferBuiltinTools:   deferBuiltins,
-		LSP:                 eff.LSP,
-	}
-	if eff.Web != nil {
-		buildOpts.WebSearch = eff.Web.Search
-		buildOpts.WebFetch = eff.Web.Fetch
-	}
-	env, err := s.tools.Build(ctx, j.Workspace, buildOpts)
+	env, err := s.tools.Build(ctx, j.Workspace, prep.build)
 	if err != nil {
-		if resumed {
+		if prep.resumed {
 			return agent.Outcome{}, nil, interruptError{err}
 		}
 		return agent.Outcome{}, nil, err
@@ -224,56 +112,19 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 	if env.Cleanup != nil {
 		defer env.Cleanup()
 	}
-
-	var extraTools []agent.Tool
-	customAgents := DiscoverCustomAgents(j.Workspace, wsCfg.HomeDir)
-	if !slices.Contains(policy.Disabled, "run_subagent") {
-		extraTools = append(extraTools, subagentTool{
-			s:            s,
-			job:          j,
-			mode:         mode,
-			mcpServers:   mcpServers,
-			policy:       policy,
-			wsCfg:        wsCfg,
-			customAgents: customAgents,
-		})
-		if !slices.Contains(policy.Disabled, "send_subagent_message") {
-			extraTools = append(extraTools, maybeDeferTool(subagentMessageTool{s: s, sessionID: j.SessionID}, deferBuiltins))
-		}
-		if !slices.Contains(policy.Disabled, "wait_subagent") {
-			extraTools = append(extraTools, maybeDeferTool(waitSubagentTool{s: s, sessionID: j.SessionID}, deferBuiltins))
-		}
-	}
-	if !slices.Contains(policy.Disabled, "todo") {
-		extraTools = append(extraTools, todoTool{s: s, r: j.Run})
-	}
-	if !slices.Contains(policy.Disabled, "ask_user") {
-		extraTools = append(extraTools, askUserTool{})
-	}
-	if !slices.Contains(policy.Disabled, "session_search") {
-		extraTools = append(extraTools, maybeDeferTool(sessionSearchTool{s: s, workspace: j.Workspace}, deferBuiltins))
-	}
-	if err := env.Tools.Add(extraTools...); err != nil {
+	if err := s.addSessionTools(j, prep, &env); err != nil {
 		return agent.Outcome{}, env.Hooks, err
 	}
-	if deferBuiltins {
-		var extraDef []string
-		for _, t := range extraTools {
-			if sp := t.Spec(); sp.Deferred {
-				extraDef = append(extraDef, sp.Name)
-			}
-		}
-		if len(extraDef) > 0 {
-			env.Instructions += "\n- Deferred session tools (call search_tools to activate): " + strings.Join(extraDef, ", ")
-		}
-	}
 
-	if !resumed {
+	state := prep.state
+	eff := prep.workspace.Resolved.Effective
+
+	if !prep.resumed {
 		if err := s.runs.SaveTools(j.ID, ToolSnapshot{
 			Digests:    env.Tools.Digests(),
-			MCPServers: mcpServers,
-			Policy:     policy,
-			Mode:       mode,
+			MCPServers: prep.build.MCPServers,
+			Policy:     prep.policy,
+			Mode:       prep.build.Mode,
 		}); err != nil {
 			return agent.Outcome{}, env.Hooks, err
 		}
@@ -288,7 +139,7 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 			latestPrompt = state.History[i].Text
 		}
 	}
-	if env.Hooks != nil && !resumed {
+	if env.Hooks != nil && !prep.resumed {
 		if state.Turns == 0 {
 			env.Hooks.SessionStart(ctx, j.SessionID, j.ID)
 		}
@@ -298,7 +149,7 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 	}
 
 	initRatio := 1.0
-	if r, rErr := s.runs.TokenRatio(j.SessionID); rErr == nil && r >= 0.5 && r <= 2.0 {
+	if r, rErr := s.accounting.TokenRatio(j.SessionID); rErr == nil && r >= 0.5 && r <= 2.0 {
 		initRatio = r
 	}
 	maxTurns := 100
@@ -318,7 +169,7 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 		s:         s,
 		r:         j.Run,
 		workspace: j.Workspace,
-		mode:      mode,
+		mode:      prep.build.Mode,
 		tools:     env.Tools,
 		hooks:     env.Hooks,
 		turn:      state.Turns,
@@ -348,30 +199,30 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 		}
 	}
 
-	runCtx := provider.WithSessionCacheKey(ctx, j.SessionID)
+	runCtx := agent.WithSessionCacheKey(ctx, j.SessionID)
 	loop := &agent.Loop{
-		Model:            m,
+		Model:            prep.model,
 		Tools:            env.Tools,
 		Recorder:         rec,
 		Observe:          rec.observe,
-		Before:           s.beforeHook(j.SessionID, j.ID, mode, policy, env.Hooks),
+		Before:           s.beforeHook(j.SessionID, j.ID, prep.build.Mode, prep.policy, env.Hooks),
 		After:            afterFn,
 		OnStop:           stopFn,
 		TransformContext: transformFn,
 		CheckBudget:      s.budgetChecker(j.ID, eff, nil),
 		Config: agent.Config{
 			Instructions:      env.Instructions,
-			CompactModel:      compactModel,
-			OutputSpillDir:    spillDir,
+			CompactModel:      prep.compactModel,
+			OutputSpillDir:    prep.build.SpillDir,
 			InitialRatio:      initRatio,
 			MaxContinuations:  2,
-			Window:            profile.Context,
-			Output:            profile.Output,
+			Window:            prep.profile.Context,
+			Output:            prep.profile.Output,
 			MaxTurns:          maxTurns,
 			MaxParallel:       maxParallel,
 			DoomLoopThreshold: doomThreshold,
 			DynamicContext: func() string {
-				todos, tErr := s.runs.Todos(j.SessionID)
+				todos, tErr := s.sessionTools.Todos(j.SessionID)
 				if tErr != nil || len(todos) == 0 {
 					return ""
 				}
@@ -381,25 +232,6 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 	}
 	outcome, runErr := loop.Run(runCtx, state)
 	return outcome, env.Hooks, runErr
-}
-
-type deferredRunTool struct {
-	inner agent.Tool
-	spec  agent.Spec
-}
-
-func (d deferredRunTool) Spec() agent.Spec { return d.spec }
-func (d deferredRunTool) Run(ctx context.Context, inv agent.Invocation) (agent.Result, error) {
-	return d.inner.Run(ctx, inv)
-}
-
-func maybeDeferTool(t agent.Tool, enabled bool) agent.Tool {
-	if !enabled {
-		return t
-	}
-	sp := t.Spec()
-	sp.Deferred = true
-	return deferredRunTool{inner: t, spec: sp}
 }
 
 func completeHistory(entries []agent.Entry, open []agent.CallState) []agent.Entry {

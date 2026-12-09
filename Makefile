@@ -30,7 +30,7 @@ test:
 	go test -race ./... ./pkg/tui/...
 
 bench-tui:
-	go test -run='^$$' -bench=. -benchmem ./pkg/tui/render ./pkg/tui/markdown ./pkg/tui/diffview ./pkg/tui/widget ./pkg/tui/agentkit
+	go test -run='^$$' -bench=. -benchmem ./internal/cobotui ./pkg/tui/render ./pkg/tui/markdown ./pkg/tui/diffview ./pkg/tui/widget ./pkg/tui/agentkit
 
 gallery: build
 	./build/cobo-tui --gallery

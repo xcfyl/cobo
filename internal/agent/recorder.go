@@ -1,5 +1,7 @@
 package agent
 
+import "encoding/json"
+
 // CallStatus is the durable progress of a call that has no result yet.
 type CallStatus int
 
@@ -16,20 +18,22 @@ type Answer struct {
 }
 
 type CallState struct {
-	Call       Call
-	Status     CallStatus
-	Approval   string  // request ID when Awaiting
-	Answer     *Answer // set when Answered
-	SpecDigest string  // optional expected Spec.Digest from when the run started
+	Call          Call
+	Status        CallStatus
+	Approval      string          // request ID when Awaiting
+	Answer        *Answer         // the durable user decision, if any
+	EffectiveArgs json.RawMessage // the arguments submitted for approval or recorded at Begin
+	SpecDigest    string          // optional expected Spec.Digest from when the run started
 }
 
 // State is everything Loop.Run needs to advance a run, loaded from the
 // durable record. A new run and a resumed run differ only in its contents.
 type State struct {
-	History    []Entry // history after the checkpoint, every past call paired with a result except Open
-	Checkpoint Checkpoint
-	Open       []CallState // calls of the run's latest reply without a result, in order
-	Turns      int         // model replies already committed by this run
+	History       []Entry // history after the checkpoint, every past call paired with a result except Open
+	Checkpoint    Checkpoint
+	Open          []CallState                // calls of the run's latest reply without a result, in order
+	Turns         int                        // model replies already committed by this run
+	RewrittenArgs map[string]json.RawMessage // effective arguments of completed calls when different from the proposal
 }
 
 type ApprovalRequest struct {
@@ -51,12 +55,13 @@ type Recorder interface {
 	TakeInputs() ([]Entry, error)
 	// Reply commits an assistant message and registers its calls as pending.
 	Reply(Message) (int64, error)
-	// Begin marks a pending call running. The tool runs only after it commits.
+	// Begin marks a pending or approved call running and records its effective arguments.
+	// The tool runs only after Begin commits.
 	Begin(Call) error
 	Output(Call, []OutputChunk, bool) error
 	// Finish commits the result message and the terminal call state.
 	Finish(Call, Result) (int64, error)
-	// Await records an approval request and returns its ID.
+	// Await records an approval request and its exact tool arguments, then returns its ID.
 	Await(Call, ApprovalRequest) (string, error)
 	Compact(Checkpoint, CompactStats) error
 }

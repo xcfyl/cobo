@@ -31,7 +31,11 @@ jobs:
         env:
           CGO_ENABLED: '1'
         run: make test
+      - name: Run Go static checks
+        run: go vet ./... ./pkg/tui/...
       - name: Verify OpenAPI schema and protocol sync
         run: make proto-check
       - name: Run offline reliability eval gate
         run: make eval-offline
+      - name: Run deterministic coding benchmarks
+        run: make eval-bench

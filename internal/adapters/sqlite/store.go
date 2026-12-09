@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -17,9 +18,11 @@ import (
 )
 
 type Store struct {
-	db      *sql.DB
-	priceMu sync.RWMutex
-	pricing func() map[string]config.Price
+	db            *sql.DB
+	priceMu       sync.RWMutex
+	pricing       func() map[string]config.Price
+	eventsMu      sync.Mutex
+	eventWatchers map[string]map[chan struct{}]struct{}
 }
 
 // SetPricingProvider installs an optional callback returning per-model USD price overrides.
@@ -150,7 +153,7 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("SQLite driver missing FTS5 support (err=%v)", err)
 	}
 	s := &Store{db: db}
-	err = s.tx(func(tx *sql.Tx) error {
+	err = s.tx(func(tx *transaction) error {
 		var version int
 		if err := tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 			return err
@@ -207,8 +210,14 @@ func Open(path string) (*Store, error) {
 			}
 			fallthrough
 		case 10:
-			return migrateS3(tx)
+			if err := migrateS3(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case 11:
+			_, err := tx.Exec(callArgumentsMigration)
+			return err
+		case 12:
 			return nil
 		default:
 			return fmt.Errorf("unsupported database version %d", version)
@@ -222,16 +231,35 @@ func Open(path string) (*Store, error) {
 }
 
 func (s *Store) Close() error { return s.db.Close() }
-func (s *Store) tx(f func(*sql.Tx) error) error {
-	tx, err := s.db.Begin()
+
+type transaction struct {
+	*sql.Tx
+	streams []string
+}
+
+func (tx *transaction) markEvent(streamID string) {
+	if !slices.Contains(tx.streams, streamID) {
+		tx.streams = append(tx.streams, streamID)
+	}
+}
+
+func (s *Store) tx(f func(*transaction) error) error {
+	raw, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
+	tx := &transaction{Tx: raw}
 	defer tx.Rollback()
 	if err = f(tx); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	for _, streamID := range tx.streams {
+		s.NotifyEvents(streamID)
+	}
+	return nil
 }
 
 type querier interface {
@@ -383,7 +411,7 @@ func (s *Store) Run(id string) (app.Run, error) {
 }
 func (s *Store) Submit(session, submission, input string, attachments []agent.Attachment, p app.Profile) (app.Run, error) {
 	var r app.Run
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		var err error
 		r, err = readRun(tx.QueryRow("SELECT "+runColumns+" FROM runs WHERE session=? AND submission=?", session, submission))
 		if err == nil {
@@ -434,7 +462,7 @@ func canonicalPath(dir string) string {
 
 func (s *Store) Claim(excludeWorkspaces []string) (app.Job, error) {
 	var job app.Job
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		busy := make(map[string]bool, len(excludeWorkspaces)*2)
 		for _, ws := range excludeWorkspaces {
 			if ws == "" {
@@ -515,7 +543,7 @@ func (s *Store) Claim(excludeWorkspaces []string) (app.Job, error) {
 	return job, err
 }
 
-func terminal(tx *sql.Tx, r app.Run, state, detail string) error {
+func terminal(tx *transaction, r app.Run, state, detail string) error {
 	updated, err := readRun(tx.QueryRow("UPDATE runs SET state=?,error=?,finished=CURRENT_TIMESTAMP WHERE id=? RETURNING "+runColumns, state, detail, r.ID))
 	if err != nil {
 		return err
@@ -523,7 +551,7 @@ func terminal(tx *sql.Tx, r app.Run, state, detail string) error {
 	return event(tx, updated, "run."+state, updated)
 }
 func (s *Store) Finish(r app.Run, state, detail string) error {
-	return s.tx(func(tx *sql.Tx) error {
+	return s.tx(func(tx *transaction) error {
 		if state == "completed" {
 			var pending int
 			if err := tx.QueryRow("SELECT count(*) FROM run_inputs WHERE run=? AND seq IS NULL", r.ID).Scan(&pending); err != nil {
@@ -554,7 +582,7 @@ func readEntry(row scan) (agent.Entry, error) {
 }
 func (s *Store) Snapshot(id string) (app.Snapshot, error) {
 	var snap app.Snapshot
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		var err error
 		snap.Session, err = readSession(tx.QueryRow("SELECT "+sessionColumns+" FROM sessions WHERE id=?", id))
 		if err != nil {
@@ -568,11 +596,11 @@ func (s *Store) Snapshot(id string) (app.Snapshot, error) {
 		if err != nil {
 			return err
 		}
-		snap.Tools, err = list(tx, "SELECT t.id,t.name,t.run,t.state,t.preview,t.output_truncated,t.execution FROM tool_calls t JOIN runs r ON t.run=r.id WHERE r.session=? ORDER BY t.rowid", readTool, id)
+		snap.Tools, err = list(tx, "SELECT "+toolColumns+" FROM tool_calls WHERE run IN (SELECT id FROM runs WHERE session=?) ORDER BY rowid", readTool, id)
 		if err != nil {
 			return err
 		}
-		snap.Approvals, err = list(tx, "SELECT a.id,a.run,a.call,t.name,a.kind,t.args,a.reason,a.answer,a.scope,a.rule,a.note,a.answered FROM approvals a JOIN tool_calls t ON t.id=a.call JOIN runs r ON r.id=a.run WHERE r.session=? ORDER BY a.rowid", readApproval, id)
+		snap.Approvals, err = list(tx, "SELECT "+approvalColumns+" FROM approvals a JOIN tool_calls t ON t.id=a.call JOIN runs r ON r.id=a.run WHERE r.session=? ORDER BY a.rowid", readApproval, id)
 		if err != nil {
 			return err
 		}
@@ -660,15 +688,23 @@ func (s *Store) Snapshot(id string) (app.Snapshot, error) {
 	})
 	return snap, err
 }
-func event(tx *sql.Tx, r app.Run, kind string, v any) error {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	_, err = tx.Exec("INSERT INTO events(session,run,type,data) VALUES(?,?,?,?)", r.SessionID, r.ID, kind, string(data))
+func event(tx *transaction, r app.Run, kind string, v any) error {
+	_, err := appendEvent(tx, r.SessionID, r.ID, kind, v)
 	return err
 }
-func appendMessage(tx *sql.Tx, r app.Run, m agent.Message) (int64, error) {
+
+func appendEvent(tx *transaction, sessionID, runID, kind string, v any) (sql.Result, error) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	result, err := tx.Exec("INSERT INTO events(session,run,type,data) VALUES(?,?,?,?)", sessionID, runID, kind, string(data))
+	if err == nil {
+		tx.markEvent(sessionID)
+	}
+	return result, err
+}
+func appendMessage(tx *transaction, r app.Run, m agent.Message) (int64, error) {
 	data, err := json.Marshal(m)
 	if err != nil {
 		return 0, err
@@ -684,7 +720,7 @@ func appendMessage(tx *sql.Tx, r app.Run, m agent.Message) (int64, error) {
 	return n, event(tx, r, "message.added", agent.Entry{Seq: n, Message: m})
 }
 func (s *Store) Compact(r app.Run, cp agent.Checkpoint, stats agent.CompactStats) error {
-	return s.tx(func(tx *sql.Tx) error {
+	return s.tx(func(tx *transaction) error {
 		_, err := tx.Exec("INSERT INTO checkpoints(session,through_seq,summary,focus) VALUES(?,?,?,?) ON CONFLICT(session) DO UPDATE SET through_seq=excluded.through_seq,summary=excluded.summary,focus=excluded.focus", r.SessionID, cp.Through, cp.Summary, cp.Focus)
 		if err != nil {
 			return err

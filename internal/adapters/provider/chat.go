@@ -59,6 +59,18 @@ func replayable(history []agent.Message) bool {
 }
 
 func (m *model) chat(ctx context.Context, system string, history []agent.Message, specs []agent.Spec, delta func(agent.Fragment)) (agent.Reply, error) {
+	request := m.chatRequest(system, history, specs)
+	response, err := m.postWithFallback(ctx, "/chat/completions", request, 4, func(detail string) bool {
+		return chatFallback(request, detail, m.p.Output)
+	})
+	if err != nil {
+		return agent.Reply{}, err
+	}
+	defer response.Body.Close()
+	return decodeChatReply(response, delta)
+}
+
+func (m *model) chatRequest(system string, history []agent.Message, specs []agent.Spec) map[string]any {
 	messages := []map[string]any{{"role": "system", "content": system}}
 	var pendingToolImages []map[string]any
 	flushToolImages := func() {
@@ -148,37 +160,27 @@ func (m *model) chat(ctx context.Context, system string, history []agent.Message
 		}
 		req["tools"] = tools
 	}
-	resp, err := m.request(ctx, http.MethodPost, "/chat/completions", req)
-	for range 4 {
-		var rejected *agent.ModelError
-		if !errors.As(err, &rejected) || rejected.Status != http.StatusBadRequest {
-			break
-		}
-		detail := strings.ToLower(rejected.Detail)
-		changed := false
-		if _, has := req["stream_options"]; has && (strings.Contains(detail, "stream_options") || strings.Contains(detail, "include_usage")) {
-			delete(req, "stream_options")
-			changed = true
-		} else if _, has := req["max_tokens"]; has && strings.Contains(detail, "max_tokens") && strings.Contains(detail, "max_completion_tokens") {
-			delete(req, "max_tokens")
-			req["max_completion_tokens"] = m.p.Output
-			changed = true
-		} else if _, has := req["thinking"]; has && strings.Contains(detail, "thinking") {
-			delete(req, "thinking")
-			changed = true
-		} else if _, has := req["reasoning_effort"]; has && (strings.Contains(detail, "reasoning_effort") || strings.Contains(detail, "reasoning effort")) {
-			delete(req, "reasoning_effort")
-			changed = true
-		}
-		if !changed {
-			break
-		}
-		resp, err = m.request(ctx, http.MethodPost, "/chat/completions", req)
+	return req
+}
+
+func chatFallback(request map[string]any, detail string, outputLimit int) bool {
+	switch {
+	case request["stream_options"] != nil && (strings.Contains(detail, "stream_options") || strings.Contains(detail, "include_usage")):
+		delete(request, "stream_options")
+	case request["max_tokens"] != nil && strings.Contains(detail, "max_tokens") && strings.Contains(detail, "max_completion_tokens"):
+		delete(request, "max_tokens")
+		request["max_completion_tokens"] = outputLimit
+	case request["thinking"] != nil && strings.Contains(detail, "thinking"):
+		delete(request, "thinking")
+	case request["reasoning_effort"] != nil && (strings.Contains(detail, "reasoning_effort") || strings.Contains(detail, "reasoning effort")):
+		delete(request, "reasoning_effort")
+	default:
+		return false
 	}
-	if err != nil {
-		return agent.Reply{}, err
-	}
-	defer resp.Body.Close()
+	return true
+}
+
+func decodeChatReply(resp *http.Response, delta func(agent.Fragment)) (agent.Reply, error) {
 	var reply agent.Reply
 	var answer strings.Builder
 	var reasoning strings.Builder
@@ -273,8 +275,7 @@ func (m *model) chat(ctx context.Context, system string, history []agent.Message
 			return agent.Reply{}, err
 		}
 	} else {
-		err = stream(resp.Body, func(packet string) error { return consume(packet, false) })
-		if err != nil && !errors.Is(err, io.EOF) {
+		if err := stream(resp.Body, func(packet string) error { return consume(packet, false) }); err != nil && !errors.Is(err, io.EOF) {
 			return agent.Reply{}, err
 		}
 	}

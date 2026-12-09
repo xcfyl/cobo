@@ -4,7 +4,6 @@ import (
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"strings"
 )
@@ -13,7 +12,7 @@ func (s *Store) CompactionState(sessionID string) (app.Run, agent.Checkpoint, []
 	var latest app.Run
 	var cp agent.Checkpoint
 	var history []agent.Entry
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		if _, err := readSession(tx.QueryRow("SELECT "+sessionColumns+" FROM sessions WHERE id=?", sessionID)); err != nil {
 			return err
 		}
@@ -45,7 +44,7 @@ func (s *Store) CompactionState(sessionID string) (app.Run, agent.Checkpoint, []
 
 func (s *Store) CompactSession(sessionID string, r app.Run, cp agent.Checkpoint, stats agent.CompactStats) (app.Compaction, error) {
 	var out app.Compaction
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		var active int
 		if err := tx.QueryRow("SELECT count(*) FROM runs WHERE session=? AND state IN ('queued','running','waiting')", sessionID).Scan(&active); err != nil {
 			return err
@@ -77,11 +76,7 @@ func (s *Store) CompactSession(sessionID string, r app.Run, cp agent.Checkpoint,
 		if stats.Budget > 0 {
 			payload["budget"] = stats.Budget
 		}
-		data, err := json.Marshal(payload)
-		if err != nil {
-			return err
-		}
-		res, err := tx.Exec("INSERT INTO events(session,run,type,data) VALUES(?,?,?,?)", sessionID, r.ID, "context.compacted", string(data))
+		res, err := appendEvent(tx, sessionID, r.ID, "context.compacted", payload)
 		if err != nil {
 			return err
 		}
@@ -107,7 +102,7 @@ func (s *Store) ForkSession(sourceSessionID string, throughSeq int64, title stri
 
 func (s *Store) ForkSessionWithMeta(sourceSessionID string, throughSeq int64, title, workspace, wtRepo, wtBranch string) (app.Session, error) {
 	var forked app.Session
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		source, err := readSession(tx.QueryRow("SELECT "+sessionColumns+" FROM sessions WHERE id=?", sourceSessionID))
 		if err != nil {
 			return err

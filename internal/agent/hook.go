@@ -56,14 +56,14 @@ type Decision struct {
 	Verdict     Verdict
 	Reason      string
 	Kind        string          // optional approval kind: ""/"approval" or "question"
-	UpdatedArgs json.RawMessage // optional rewritten tool arguments when Verdict == Allow
+	UpdatedArgs json.RawMessage // optional rewritten arguments to execute or present for approval
 }
 
 type Check struct {
 	Call Call
 	Spec Spec
-	// Approved is set when the user already approved the call. The policy may
-	// still deny it, for example after a permission change; Ask is treated as Allow.
+	// Approved refers to the exact arguments in Call. The policy may still deny
+	// them. An approval recheck keeps these arguments fixed.
 	Approved bool
 }
 

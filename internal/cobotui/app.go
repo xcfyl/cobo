@@ -64,7 +64,6 @@ type Root struct {
 
 	// Reactive Signals feeding agentkit.Shell.
 	sigStatus    *state.Signal[agentkit.RunStatus]
-	sigBlocks    *state.Signal[[]agentkit.Block]
 	sigTodos     *state.Signal[[]agentkit.TodoItem]
 	sigQueue     *state.Signal[[]agentkit.QueuedInput]
 	sigUntrusted *state.Signal[bool]
@@ -72,11 +71,17 @@ type Root struct {
 	sigQuestion  *state.Signal[*agentkit.QuestionSet]
 	sigRecent    *state.Signal[[]agentkit.RecentSession]
 
-	lastProjKey  projectionKey
-	projValid    bool
-	blockBySeq   map[int64]string
-	lastQuestion *agentkit.QuestionSet
-	lastCtx      *scene.Context
+	lastProjKey      projectionKey
+	projValid        bool
+	blockBySeq       map[int64]string
+	streaming        streamingTranscript
+	contextUsage     ContextUsage
+	contextWindow    int
+	changedFiles     int
+	runningSubagents int
+	activeTool       bool
+	lastQuestion     *agentkit.QuestionSet
+	lastCtx          *scene.Context
 
 	// Live daemon state.
 	state          *SessionState
@@ -133,7 +138,6 @@ func NewRoot(client *Client, opts Options) *Root {
 		alloc:        scene.NewHitAlloc(),
 		tools:        tools,
 		sigStatus:    state.New(agentkit.RunStatus{}),
-		sigBlocks:    state.New([]agentkit.Block(nil)),
 		sigTodos:     state.New([]agentkit.TodoItem(nil)),
 		sigQueue:     state.New([]agentkit.QueuedInput(nil)),
 		sigUntrusted: state.New(false),
@@ -169,7 +173,6 @@ func NewRoot(client *Client, opts Options) *Root {
 		Subtitle:     "输入指令开始对话 · / 命令 · @ 引用文件 · ! 执行 Shell · Ctrl+P 命令面板 · ? 快捷键",
 		Locale:       i18n.ZhCN,
 		Status:       r.sigStatus,
-		Blocks:       r.sigBlocks,
 		Todos:        r.sigTodos,
 		Queue:        r.sigQueue,
 		Untrusted:    r.sigUntrusted,
@@ -418,9 +421,7 @@ func (r *Root) runElapsed(now time.Time) time.Duration {
 	return 0
 }
 
-// syncSignals pushes SessionState deltas into reactive agentkit.Shell Signals.
-// Blocks, todos, queue, and approvals re-project strictly when SessionState.Version
-// or connection state changes, keeping pulse-tick frames O(1) with zero rebuilds.
+// syncSignals projects durable session changes separately from streaming and animation.
 func (r *Root) syncSignals(now time.Time) {
 	var key projectionKey
 	key.connState = r.connState
@@ -431,92 +432,102 @@ func (r *Root) syncSignals(now time.Time) {
 	}
 
 	state.Batch(func() {
-		if !r.projValid || key != r.lastProjKey {
+		rebuild := !r.projValid || key != r.lastProjKey
+		if rebuild {
 			r.lastProjKey = key
 			r.projValid = true
-
-			blocks := projectBlocks(r.state, r.connState, r.connErr, r.blockBySeq)
-			r.sigBlocks.Set(blocks)
-
-			if r.state != nil {
-				todos := make([]agentkit.TodoItem, len(r.state.Snap.Todos))
-				for i, td := range r.state.Snap.Todos {
-					todos[i] = agentkit.TodoItem{ID: td.ID, Content: td.Content, Status: td.Status}
-				}
-				r.sigTodos.Set(todos)
-
-				queue := make([]agentkit.QueuedInput, len(r.state.Snap.PendingInputs))
-				for i, pi := range r.state.Snap.PendingInputs {
-					queue[i] = agentkit.QueuedInput{
-						ID:    strconv.FormatInt(pi.ID, 10),
-						Text:  pi.Text,
-						Steer: pi.Kind == "steering",
-					}
-				}
-				r.sigQueue.Set(queue)
-
-				pendingCount := 0
-				for _, a := range r.state.Snap.Approvals {
-					if a.Approve == nil {
-						pendingCount++
-					}
-				}
-				appr := r.state.PendingApproval()
-				if isQuestionApproval(appr) {
-					qs := parseQuestionSet(appr)
-					r.lastQuestion = qs
-					r.sigApproval.Set(nil)
-					r.sigQuestion.Set(qs)
-				} else {
-					r.lastQuestion = nil
-					r.sigQuestion.Set(nil)
-					r.sigApproval.Set(projectApproval(appr, pendingCount))
-				}
-			} else {
-				r.lastQuestion = nil
-				r.sigTodos.Set(nil)
-				r.sigQueue.Set(nil)
-				r.sigApproval.Set(nil)
-				r.sigQuestion.Set(nil)
-			}
+			r.syncSessionDetails()
 		}
-
-		r.sigUntrusted.Set(r.showTrustStrip())
-
-		var st agentkit.RunStatus
-		st.ConnState = r.connState
-		st.Model = r.activeModelName()
-		if r.state != nil {
-			st.SessionTitle = CleanText(r.state.Snap.Session.Title)
-			st.Workspace = shortHomePath(r.state.Snap.Session.Workspace)
-			st.Branch = CleanText(r.state.Snap.Session.WorktreeBranch)
-			st.Mode = ModeShort(r.state.Snap.Session.Mode)
-			st.DiffFiles = len(r.state.ChangedFilesFromHistory())
-			for _, sa := range r.state.Snap.Subagents {
-				if IsSubagentRunning(sa) {
-					st.SubagentsRunning++
-				}
-			}
-			ar := r.state.ActiveRun()
-			st.Running = ar != nil && ar.State != "waiting"
-			st.HasActiveTool = r.hasActiveTool()
-			st.Phase = r.state.Snap.Partial.Phase
-			st.Attempt = r.state.Snap.Partial.Attempt
-			st.Elapsed = r.runElapsed(now)
-			cu := r.state.ComputeContextUsage(r.activeContextWindow())
-			if cu.HasData {
-				st.ContextUsed = cu.LastInput
-				st.ContextWindow = cu.ContextWindow
-				st.CacheHitRatio = float32(cu.CachePct) / 100
-				st.Compacted = cu.Compacted
-				st.CostUSD = cu.CostUSD
-				st.ShowCost = cu.CostUSD > 0
-			}
+		r.syncTranscript(rebuild)
+		window := r.activeContextWindow()
+		if rebuild || window != r.contextWindow {
+			r.contextUsage = r.state.ComputeContextUsage(window)
+			r.contextWindow = window
 		}
-		if r.sigStatus.Peek() != st {
-			r.sigStatus.Set(st)
-		}
+		r.syncRunStatus(now)
 	})
+}
+
+func (r *Root) syncSessionDetails() {
+	r.changedFiles = len(r.state.ChangedFilesFromHistory())
+	r.activeTool = r.hasActiveTool()
+	r.runningSubagents = 0
+	if r.state == nil {
+		r.lastQuestion = nil
+		r.sigTodos.Set(nil)
+		r.sigQueue.Set(nil)
+		r.sigApproval.Set(nil)
+		r.sigQuestion.Set(nil)
+		return
+	}
+	for _, subagent := range r.state.Snap.Subagents {
+		if IsSubagentRunning(subagent) {
+			r.runningSubagents++
+		}
+	}
+
+	todos := make([]agentkit.TodoItem, len(r.state.Snap.Todos))
+	for i, todo := range r.state.Snap.Todos {
+		todos[i] = agentkit.TodoItem{ID: todo.ID, Content: todo.Content, Status: todo.Status}
+	}
+	r.sigTodos.Set(todos)
+
+	queue := make([]agentkit.QueuedInput, len(r.state.Snap.PendingInputs))
+	for i, input := range r.state.Snap.PendingInputs {
+		queue[i] = agentkit.QueuedInput{
+			ID: strconv.FormatInt(input.ID, 10), Text: input.Text, Steer: input.Kind == "steering",
+		}
+	}
+	r.sigQueue.Set(queue)
+
+	approval := r.state.PendingApproval()
+	if isQuestionApproval(approval) {
+		r.lastQuestion = parseQuestionSet(approval)
+		r.sigApproval.Set(nil)
+		r.sigQuestion.Set(r.lastQuestion)
+		return
+	}
+	pending := 0
+	for _, candidate := range r.state.Snap.Approvals {
+		if candidate.Approve == nil {
+			pending++
+		}
+	}
+	r.lastQuestion = nil
+	r.sigQuestion.Set(nil)
+	r.sigApproval.Set(projectApproval(approval, pending))
+}
+
+func (r *Root) syncRunStatus(now time.Time) {
+	if untrusted := r.showTrustStrip(); untrusted != r.sigUntrusted.Peek() {
+		r.sigUntrusted.Set(untrusted)
+	}
+	st := agentkit.RunStatus{ConnState: r.connState, Model: r.activeModelName()}
+	if r.state != nil {
+		st.SessionTitle = CleanText(r.state.Snap.Session.Title)
+		st.Workspace = shortHomePath(r.state.Snap.Session.Workspace)
+		st.Branch = CleanText(r.state.Snap.Session.WorktreeBranch)
+		st.Mode = ModeShort(r.state.Snap.Session.Mode)
+		st.DiffFiles = r.changedFiles
+		st.SubagentsRunning = r.runningSubagents
+		ar := r.state.ActiveRun()
+		st.Running = ar != nil && ar.State != "waiting"
+		st.HasActiveTool = r.activeTool
+		st.Phase = r.state.Snap.Partial.Phase
+		st.Attempt = r.state.Snap.Partial.Attempt
+		st.Elapsed = r.runElapsed(now)
+		if usage := r.contextUsage; usage.HasData {
+			st.ContextUsed = usage.LastInput
+			st.ContextWindow = usage.ContextWindow
+			st.CacheHitRatio = float32(usage.CachePct) / 100
+			st.Compacted = usage.Compacted
+			st.CostUSD = usage.CostUSD
+			st.ShowCost = usage.CostUSD > 0
+		}
+	}
+	if r.sigStatus.Peek() != st {
+		r.sigStatus.Set(st)
+	}
 }
 
 // Close stops background SSE/HTTP tasks and disposes all reactive UI scopes.
@@ -536,37 +547,6 @@ func (r *Root) Close() {
 
 // BuildKeymap returns Cobo's canonical direct + <leader> (Ctrl+X) bindings.
 // Ctrl+C is handled by Root.HandleInterrupt (layered copy / clear draft / double-press quit).
-func BuildKeymap() *input.Keymap {
-	km := input.NewKeymap("ctrl+x", 1200*time.Millisecond)
-	km.Bind("ctrl+p", "palette")
-	km.Bind("ctrl+f", "find")
-	km.Bind("ctrl+o", "models")
-	km.Bind("ctrl+r", "toggle_reasoning")
-	km.Bind("ctrl+l", "logs")
-	km.Bind("ctrl+t", "themes")
-	km.Bind("ctrl+b", "sidebar")
-	km.Bind("ctrl+d", "diff")
-	km.BindChord("p", "palette")
-	km.BindChord("f", "find")
-	km.BindChord("r", "toggle_reasoning")
-	km.BindChord("o", "toggle_tools")
-	km.BindChord("u", "toggle_todos")
-	km.BindChord("w", "withdraw_input")
-	km.BindChord("y", "copy_last")
-	km.BindChord("t", "themes")
-	km.BindChord("b", "sidebar")
-	km.BindChord("d", "diff")
-	km.BindChord("s", "sessions")
-	km.BindChord("a", "agents")
-	km.BindChord("m", "cycle_mode")
-	km.BindChord("l", "logs")
-	km.BindChord("k", "cancel")
-	km.BindChord("e", "editor")
-	km.BindChord("c", "clear_attach")
-	km.BindChord("q", "quit")
-	return km
-}
-
 func detectHostLightTheme() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("COBO_THEME"))) {
 	case "light":
@@ -958,55 +938,15 @@ func (r *Root) Tick(ctx *scene.Context) bool {
 // HandleAction handles global direct & Ctrl+X leader chord shortcuts.
 func (r *Root) HandleAction(ctx *scene.Context, action string) {
 	r.lastCtx = ctx
-	switch action {
-	case "palette":
+	if action == "palette" {
 		r.openPalette(ctx)
-	case "find":
-		r.openFind(ctx, "")
-	case "models":
-		r.openModels(ctx)
-	case "toggle_reasoning":
-		r.toggleReasoning(ctx)
-	case "toggle_tools":
-		r.toggleAllTools(ctx)
-	case "toggle_todos":
-		r.toggleTodosInline(ctx)
-	case "withdraw_input":
-		r.withdrawLatestQueuedInput(ctx)
-	case "copy_last":
-		r.execCopy(ctx, "")
-	case "themes":
-		r.openThemes(ctx)
-	case "sidebar":
-		r.sideOpen = !r.sideOpen
-		r.savePrefs(ctx.Theme)
-		if r.sideOpen {
-			r.openInspector(ctx)
+		return
+	}
+	for _, command := range tuiCommands {
+		if command.action == action && action != "" {
+			command.run(r, ctx, "")
+			return
 		}
-	case "diff":
-		r.openDiff(ctx, "")
-	case "sessions":
-		r.openSessions(ctx)
-	case "agents":
-		r.openSubagents(ctx, "")
-	case "cycle_mode":
-		r.cycleMode(ctx)
-	case "logs":
-		r.openLogs(ctx)
-	case "cancel":
-		r.cancelActiveRun(ctx)
-	case "editor":
-		r.wantEditor = true
-		r.editorDraft = r.composer.Buf.Expand()
-		ctx.Quit()
-	case "clear_attach":
-		if len(r.attachments) > 0 {
-			r.attachments = nil
-			r.syncComposerAttachments()
-			ctx.ShowToast("已清空待发送图片附件", scene.ToastInfo)
-		}
-	case "quit":
-		ctx.Quit()
 	}
 }
 

@@ -46,20 +46,20 @@ func canonicalDir(dir string) string {
 }
 
 // ProjectConfigHash computes a deterministic SHA-256 fingerprint over project
-// executable config surfaces (.cobo/config.json, .cobo/mcp.json, .mcp.json, and
-// .cobo/extensions/**). Returns ("", false) when none exist.
+// executable config surfaces, including both workspace config layers.
+// It returns ("", false) when none exist.
 func ProjectConfigHash(workspace string) (string, bool) {
 	ws := canonicalDir(workspace)
 	if ws == "" {
 		return "", false
 	}
 	var files []string
-	for _, rel := range []string{
-		filepath.Join(".cobo", "config.json"),
-		filepath.Join(".cobo", "mcp.json"),
-		".mcp.json",
+	for _, p := range []string{
+		config.ProjectPath(ws),
+		config.LocalPath(ws),
+		filepath.Join(ws, ".cobo", "mcp.json"),
+		filepath.Join(ws, ".mcp.json"),
 	} {
-		p := filepath.Join(ws, rel)
 		if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() {
 			files = append(files, p)
 		}

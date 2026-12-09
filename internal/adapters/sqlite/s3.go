@@ -7,7 +7,7 @@ import (
 	"cobo.local/agent/internal/app"
 )
 
-func migrateS3(tx *sql.Tx) error {
+func migrateS3(tx *transaction) error {
 	_, err := tx.Exec(`
 CREATE TABLE IF NOT EXISTS triggers (
  id TEXT PRIMARY KEY,
@@ -83,7 +83,7 @@ func readTrigger(row scan) (app.Trigger, error) {
 
 func (s *Store) ListTriggers() ([]app.Trigger, error) {
 	var out []app.Trigger
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		rows, err := list(tx, "SELECT "+triggerColumns+" FROM triggers ORDER BY created DESC, id DESC", readTrigger)
 		out = rows
 		return err
@@ -104,7 +104,7 @@ func (s *Store) CreateTrigger(tr app.Trigger) (app.Trigger, error) {
 		enabled = 1
 	}
 	var saved app.Trigger
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		if _, err := tx.Exec(
 			`INSERT INTO triggers(id,name,workspace,session_id,profile_id,mode,schedule,preflight_cmd,prompt,enabled,last_checked,last_fired,last_status,last_error,last_run_id,next_run,skip_count,fire_count)
 			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -128,7 +128,7 @@ func (s *Store) UpdateTrigger(tr app.Trigger) (app.Trigger, error) {
 		enabled = 1
 	}
 	var saved app.Trigger
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		res, err := tx.Exec(
 			`UPDATE triggers SET name=?,workspace=?,session_id=?,profile_id=?,mode=?,schedule=?,preflight_cmd=?,prompt=?,enabled=?,
 			 last_checked=?,last_fired=?,last_status=?,last_error=?,last_run_id=?,next_run=?,skip_count=?,fire_count=?
@@ -151,7 +151,7 @@ func (s *Store) UpdateTrigger(tr app.Trigger) (app.Trigger, error) {
 }
 
 func (s *Store) DeleteTrigger(id string) error {
-	return s.tx(func(tx *sql.Tx) error {
+	return s.tx(func(tx *transaction) error {
 		res, err := tx.Exec("DELETE FROM triggers WHERE id=?", id)
 		if err != nil {
 			return err
@@ -165,7 +165,7 @@ func (s *Store) DeleteTrigger(id string) error {
 
 func (s *Store) DueTriggers(nowRFC3339 string) ([]app.Trigger, error) {
 	var out []app.Trigger
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		rows, err := list(tx,
 			"SELECT "+triggerColumns+" FROM triggers WHERE enabled=1 AND next_run != '' AND next_run <= ? ORDER BY next_run ASC",
 			readTrigger, nowRFC3339,

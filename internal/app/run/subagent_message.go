@@ -112,7 +112,7 @@ func (t waitSubagentTool) Run(ctx context.Context, inv agent.Invocation) (agent.
 	for {
 		allDone := true
 		for _, id := range args.IDs {
-			st, err := t.s.records.SubagentStatus(t.sessionID, id)
+			st, err := t.s.subagents.SubagentStatus(t.sessionID, id)
 			if err != nil {
 				return agent.Result{Status: agent.Failed}, fmt.Errorf("subagent %s: %w", id, err)
 			}
@@ -165,7 +165,7 @@ render:
 }
 
 func (s *Service) latestSubagentReply(sessionID, subID string) string {
-	state, err := s.records.LoadSubagentState(sessionID, subID)
+	state, err := s.subagents.LoadSubagentState(sessionID, subID)
 	if err != nil {
 		return ""
 	}

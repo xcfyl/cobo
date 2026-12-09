@@ -223,7 +223,7 @@ func TestResponsesReasoningCacheKeyAndFallback(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ctx := WithSessionCacheKey(context.Background(), "sess-123")
+		ctx := agent.WithSessionCacheKey(context.Background(), "sess-123")
 		if _, err := m.Generate(ctx, "sys", []agent.Message{{Role: "user", Text: "hi"}}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -250,7 +250,7 @@ func TestResponsesReasoningCacheKeyAndFallback(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ctx := WithSessionCacheKey(WithSessionCacheKey(context.Background(), "sess-123"), "")
+		ctx := agent.WithSessionCacheKey(agent.WithSessionCacheKey(context.Background(), "sess-123"), "")
 		if _, err := m.Generate(ctx, "sys", []agent.Message{{Role: "user", Text: "hi"}}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -291,7 +291,7 @@ func TestResponsesReasoningCacheKeyAndFallback(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		reply, err := m.Generate(WithSessionCacheKey(context.Background(), "s1"), "", []agent.Message{{Role: "user", Text: "hi"}}, nil, nil)
+		reply, err := m.Generate(agent.WithSessionCacheKey(context.Background(), "s1"), "", []agent.Message{{Role: "user", Text: "hi"}}, nil, nil)
 		if err != nil || attempts != 5 || reply.Text != "ok" {
 			t.Fatalf("reply=%+v attempts=%d err=%v", reply, attempts, err)
 		}

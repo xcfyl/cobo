@@ -22,16 +22,19 @@ CREATE INDEX subagent_history ON subagent_events(session,subagent,id);
 CREATE INDEX subagent_status ON events(session,json_extract(data,'$.id'),id) WHERE type='subagent.updated';
 PRAGMA user_version=8;`
 
-func appendSubagentEvent(tx *sql.Tx, r app.Run, id, kind string, data any) error {
+func appendSubagentEvent(tx *transaction, r app.Run, id, kind string, data any) error {
 	raw, err := json.Marshal(data)
 	if err != nil {
 		return err
 	}
 	_, err = tx.Exec("INSERT INTO subagent_events(session,run,subagent,type,data) VALUES(?,?,?,?,?)", r.SessionID, r.ID, id, kind, string(raw))
+	if err == nil {
+		tx.markEvent(id)
+	}
 	return err
 }
 
-func recordSubagentStatus(tx *sql.Tx, r app.Run, status app.SubagentEvent) error {
+func recordSubagentStatus(tx *transaction, r app.Run, status app.SubagentEvent) error {
 	if err := event(tx, r, "subagent.updated", status); err != nil {
 		return err
 	}
@@ -39,7 +42,7 @@ func recordSubagentStatus(tx *sql.Tx, r app.Run, status app.SubagentEvent) error
 }
 
 func (s *Store) SubagentEvent(r app.Run, status app.SubagentEvent) error {
-	return s.tx(func(tx *sql.Tx) error { return recordSubagentStatus(tx, r, status) })
+	return s.tx(func(tx *transaction) error { return recordSubagentStatus(tx, r, status) })
 }
 
 type subagentExtraConfig struct {
@@ -69,7 +72,7 @@ func (s *Store) StartSubagent(r app.Run, status app.SubagentEvent, task agent.En
 		}
 		extraRaw = string(raw)
 	}
-	return s.tx(func(tx *sql.Tx) error {
+	return s.tx(func(tx *transaction) error {
 		if _, err := tx.Exec(`INSERT INTO subagent_runs(id,run,state,profile,credential,mode,max_turns,allow_network,extra)
 			VALUES(?,?,'active',?,?,?,?,?,?)`, status.ID, r.ID, string(profile), cfg.Profile.Credential, cfg.Mode, cfg.MaxTurns, cfg.AllowNetwork, extraRaw); err != nil {
 			return err
@@ -82,11 +85,11 @@ func (s *Store) StartSubagent(r app.Run, status app.SubagentEvent, task agent.En
 }
 
 func (s *Store) RecordSubagentEvent(r app.Run, id, kind string, data any) error {
-	return s.tx(func(tx *sql.Tx) error { return appendSubagentEvent(tx, r, id, kind, data) })
+	return s.tx(func(tx *transaction) error { return appendSubagentEvent(tx, r, id, kind, data) })
 }
 
 func (s *Store) FinishSubagentCall(r app.Run, id string, entry agent.Entry, tool app.ToolRecord) error {
-	return s.tx(func(tx *sql.Tx) error {
+	return s.tx(func(tx *transaction) error {
 		if err := appendSubagentEvent(tx, r, id, "message.added", entry); err != nil {
 			return err
 		}
@@ -124,7 +127,7 @@ func scanSubagentEvent(row scan) (app.Event, error) {
 
 func (s *Store) SubagentSnapshot(session, id string) (app.SubagentSnapshot, error) {
 	var snapshot app.SubagentSnapshot
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		status, err := readSubagentStatus(tx, session, id)
 		if err != nil {
 			return err
@@ -149,7 +152,7 @@ func (s *Store) SubagentSnapshot(session, id string) (app.SubagentSnapshot, erro
 	return snapshot, err
 }
 
-func loadLegacySubagent(tx *sql.Tx, session string, snapshot *app.SubagentSnapshot) error {
+func loadLegacySubagent(tx *transaction, session string, snapshot *app.SubagentSnapshot) error {
 	var task, result string
 	err := tx.QueryRow(`
 		SELECT coalesce(json_extract(t.args,'$.task'),''),
@@ -180,7 +183,7 @@ func (s *Store) SubagentEvents(session, id string, after int64) ([]app.Event, er
 	return list(s.db, selectSubagentEvents+" AND id>? ORDER BY id LIMIT 128", scanSubagentEvent, session, id, after)
 }
 
-func interruptSubagents(tx *sql.Tx) error {
+func interruptSubagents(tx *transaction) error {
 	type activeSubagent struct {
 		run    app.Run
 		status app.SubagentEvent

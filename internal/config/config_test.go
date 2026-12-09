@@ -7,6 +7,31 @@ import (
 	"testing"
 )
 
+func TestRepositoryLocalLayerSharesTrustPolicy(t *testing.T) {
+	ws := t.TempDir()
+	local := LocalPath(ws)
+	if err := os.MkdirAll(filepath.Dir(local), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(local, []byte(`{"mode":"full-access","policy":{"allowNetwork":true},"maxTurns":9}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts := LoadOptions{HomeDir: t.TempDir(), Workspace: ws}
+	resolved, err := Load(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved.Effective.Mode == "full-access" || resolved.Effective.AllowNetwork() || *resolved.Effective.MaxTurns != 9 ||
+		!slices.Contains(resolved.IgnoredUntrusted, "mode") || !slices.Contains(resolved.IgnoredUntrusted, "policy.allowNetwork") {
+		t.Fatalf("untrusted local layer resolved to %+v", resolved)
+	}
+	opts.TrustProject = true
+	resolved, err = Load(opts)
+	if err != nil || resolved.Effective.Mode != "full-access" || !resolved.Effective.AllowNetwork() {
+		t.Fatalf("trusted local layer resolved to %+v (%v)", resolved, err)
+	}
+}
+
 func TestHomeDirResolution(t *testing.T) {
 	t.Setenv("COBO_HOME", "")
 	got, err := HomeDir("")

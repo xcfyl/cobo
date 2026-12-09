@@ -34,6 +34,13 @@ CREATE TABLE run_inputs (
 CREATE INDEX run_input_pending ON run_inputs(run,id) WHERE seq IS NULL;
 PRAGMA user_version=3;`
 
+// NULL marks an older running call whose effective arguments are unknown. An
+// empty string marks a new call that executed the original arguments unchanged.
+const callArgumentsMigration = `
+ALTER TABLE tool_calls ADD COLUMN effective_args TEXT;
+ALTER TABLE approvals ADD COLUMN args TEXT;
+PRAGMA user_version=12;`
+
 func parseToolSnapshot(raw string) (*app.ToolSnapshot, error) {
 	if raw == "" {
 		return nil, nil
@@ -63,7 +70,7 @@ func (s *Store) AddInput(runID, submission, text, kind string, attachments []age
 		kind = run.InputKindFollowup
 	}
 	var out app.RunInput
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		r, err := readRun(tx.QueryRow("SELECT "+runColumns+" FROM runs WHERE id=?", runID))
 		if err != nil {
 			return err
@@ -112,7 +119,7 @@ func (s *Store) AddInput(runID, submission, text, kind string, attachments []age
 // model consumes it and records an `input.withdrawn` event so clients sync live.
 func (s *Store) WithdrawInput(runID string, inputID int64) (app.RunInput, error) {
 	var out app.RunInput
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		r, err := readRun(tx.QueryRow("SELECT "+runColumns+" FROM runs WHERE id=?", runID))
 		if err != nil {
 			return err
@@ -161,7 +168,7 @@ func (s *Store) HasActiveRun(sessionID string) (bool, error) {
 
 func (s *Store) TakeInputs(r app.Run) ([]agent.Entry, error) {
 	var entries []agent.Entry
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		type pending struct {
 			id          int64
 			text        string
@@ -198,7 +205,7 @@ func (s *Store) TakeInputs(r app.Run) ([]agent.Entry, error) {
 
 func (s *Store) Reply(r app.Run, m agent.Message) (int64, error) {
 	var seq int64
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		var err error
 		seq, err = appendMessage(tx, r, m)
 		if err != nil {
@@ -266,25 +273,24 @@ func (s *Store) Reply(r app.Run, m agent.Message) (int64, error) {
 }
 
 func (s *Store) Begin(r app.Run, c agent.Call) error {
-	return s.tx(func(tx *sql.Tx) error {
-		res, err := tx.Exec("UPDATE tool_calls SET state='running' WHERE id=? AND run=? AND state IN ('pending','answered')", c.ID, r.ID)
-		if err != nil {
-			return err
+	return s.tx(func(tx *transaction) error {
+		var rewritten string
+		if err := tx.QueryRow(`UPDATE tool_calls SET state='running', effective_args=CASE WHEN args=? THEN '' ELSE ? END
+			WHERE id=? AND run=? AND (state='pending' OR (state='answered' AND EXISTS (
+				SELECT 1 FROM approvals a WHERE a.id=(SELECT id FROM approvals WHERE call=tool_calls.id ORDER BY rowid DESC LIMIT 1)
+				AND a.answer='approve' AND coalesce(a.args,tool_calls.args)=?
+			))) RETURNING effective_args`, string(c.Args), string(c.Args), c.ID, r.ID, string(c.Args)).Scan(&rewritten); err != nil {
+			return missing(err)
 		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return app.ErrNotFound
-		}
-		return event(tx, r, "tool.started", app.ToolRecord{ID: c.ID, Name: c.Name, RunID: r.ID, State: "running"})
+		return event(tx, r, "tool.started", app.ToolRecord{
+			ID: c.ID, Name: c.Name, RunID: r.ID, State: "running", EffectiveArgs: json.RawMessage(rewritten),
+		})
 	})
 }
 
 func (s *Store) FinishCall(r app.Run, c agent.Call, res agent.Result) (int64, error) {
 	var n int64
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		var err error
 		n, err = finishCallTx(tx, r, c, res)
 		return err
@@ -292,7 +298,7 @@ func (s *Store) FinishCall(r app.Run, c agent.Call, res agent.Result) (int64, er
 	return n, err
 }
 
-func finishCallTx(tx *sql.Tx, r app.Run, c agent.Call, res agent.Result) (int64, error) {
+func finishCallTx(tx *transaction, r app.Run, c agent.Call, res agent.Result) (int64, error) {
 	state := string(res.Status)
 	if state == "" {
 		state = string(agent.Completed)
@@ -322,7 +328,7 @@ func finishCallTx(tx *sql.Tx, r app.Run, c agent.Call, res agent.Result) (int64,
 
 func (s *Store) CancelQueuedOrWaiting(id string) (bool, error) {
 	var cancelled bool
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		r, err := readRun(tx.QueryRow("SELECT "+runColumns+" FROM runs WHERE id=?", id))
 		if err != nil {
 			return err
@@ -368,13 +374,19 @@ func (s *Store) CancelQueuedOrWaiting(id string) (bool, error) {
 
 func (s *Store) LoadState(runID, sessionID string) (agent.State, error) {
 	var state agent.State
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		err := tx.QueryRow("SELECT through_seq,summary,focus FROM checkpoints WHERE session=?", sessionID).
 			Scan(&state.Checkpoint.Through, &state.Checkpoint.Summary, &state.Checkpoint.Focus)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		state.History, err = list(tx, "SELECT seq,body FROM messages WHERE session=? AND seq>? ORDER BY seq", readEntry, sessionID, state.Checkpoint.Through)
+		if err != nil {
+			return err
+		}
+		state.RewrittenArgs, err = loadRewrittenArgs(tx, `SELECT t.id,t.effective_args FROM tool_calls t
+			WHERE t.run IN (SELECT id FROM runs WHERE session=?) AND t.seq>? AND t.state='completed' AND t.effective_args<>''`,
+			sessionID, state.Checkpoint.Through)
 		if err != nil {
 			return err
 		}
@@ -393,6 +405,11 @@ func (s *Store) LoadState(runID, sessionID string) (agent.State, error) {
 		}
 		state.Open, err = list(tx, `
 			SELECT t.id, t.name, t.args, t.state,
+			       CASE t.state
+			           WHEN 'running' THEN CASE t.effective_args WHEN '' THEN t.args ELSE coalesce(t.effective_args,'') END
+			           WHEN 'answered' THEN coalesce(a.args,t.args)
+			           WHEN 'awaiting' THEN coalesce(a.args,t.args)
+			           ELSE '' END,
 			       coalesce(a.id,''), coalesce(a.answer,''), coalesce(a.note,'')
 			FROM tool_calls t
 			LEFT JOIN approvals a ON a.id = (
@@ -402,12 +419,16 @@ func (s *Store) LoadState(runID, sessionID string) (agent.State, error) {
 			ORDER BY t.seq, t.position, t.rowid`,
 			func(row scan) (agent.CallState, error) {
 				var cs agent.CallState
-				var args, status, apprID, ans, note string
-				if err := row.Scan(&cs.Call.ID, &cs.Call.Name, &args, &status, &apprID, &ans, &note); err != nil {
+				var args, status, effectiveArgs, apprID, ans, note string
+				if err := row.Scan(&cs.Call.ID, &cs.Call.Name, &args, &status, &effectiveArgs, &apprID, &ans, &note); err != nil {
 					return cs, err
 				}
 				cs.Call.Args = json.RawMessage(args)
+				cs.EffectiveArgs = json.RawMessage(effectiveArgs)
 				cs.Approval = apprID
+				if ans != "" {
+					cs.Answer = &agent.Answer{Approve: ans == "approve", Note: note}
+				}
 				if digests != nil {
 					cs.SpecDigest = digests[cs.Call.Name]
 				}
@@ -420,7 +441,6 @@ func (s *Store) LoadState(runID, sessionID string) (agent.State, error) {
 					cs.Status = agent.Awaiting
 				case "answered":
 					cs.Status = agent.Answered
-					cs.Answer = &agent.Answer{Approve: ans == "approve", Note: note}
 				}
 				return cs, nil
 			}, runID)
@@ -429,8 +449,28 @@ func (s *Store) LoadState(runID, sessionID string) (agent.State, error) {
 	return state, err
 }
 
+func loadRewrittenArgs(tx *transaction, query string, values ...any) (map[string]json.RawMessage, error) {
+	rows, err := tx.Query(query, values...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var args map[string]json.RawMessage
+	for rows.Next() {
+		var id, raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			return nil, err
+		}
+		if args == nil {
+			args = make(map[string]json.RawMessage)
+		}
+		args[id] = json.RawMessage(raw)
+	}
+	return args, rows.Err()
+}
+
 func (s *Store) Recover() error {
-	return s.tx(func(tx *sql.Tx) error {
+	return s.tx(func(tx *transaction) error {
 		if err := interruptSubagents(tx); err != nil {
 			return err
 		}

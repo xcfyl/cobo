@@ -10,15 +10,15 @@ import (
 )
 
 const (
-	toolColumns  = "id,name,run,state,preview,output_truncated,execution"
+	toolColumns  = "id,name,run,state,preview,output_truncated,execution,NULLIF(effective_args,'')"
 	previewBytes = 4096
 )
 
 func readTool(row scan) (app.ToolRecord, error) {
 	var tool app.ToolRecord
 	var preview string
-	var execution sql.NullString
-	if err := row.Scan(&tool.ID, &tool.Name, &tool.RunID, &tool.State, &preview, &tool.OutputTruncated, &execution); err != nil {
+	var execution, effectiveArgs sql.NullString
+	if err := row.Scan(&tool.ID, &tool.Name, &tool.RunID, &tool.State, &preview, &tool.OutputTruncated, &execution, &effectiveArgs); err != nil {
 		return tool, err
 	}
 	if err := json.Unmarshal([]byte(preview), &tool.Preview); err != nil {
@@ -29,10 +29,11 @@ func readTool(row scan) (app.ToolRecord, error) {
 			return tool, err
 		}
 	}
+	tool.EffectiveArgs = json.RawMessage(effectiveArgs.String)
 	return tool, nil
 }
 
-func markUnknown(tx *sql.Tx, r app.Run) error {
+func markUnknown(tx *transaction, r app.Run) error {
 	tools, err := list(tx, "UPDATE tool_calls SET state='unknown' WHERE run=? AND state='running' RETURNING "+toolColumns, readTool, r.ID)
 	if err != nil {
 		return err
@@ -70,7 +71,7 @@ func tail(chunks []agent.OutputChunk) []agent.OutputChunk {
 }
 
 func (s *Store) Output(r app.Run, output app.ToolOutput) error {
-	return s.tx(func(tx *sql.Tx) error {
+	return s.tx(func(tx *transaction) error {
 		var data string
 		var truncated bool
 		if err := tx.QueryRow("SELECT preview,output_truncated FROM tool_calls WHERE id=? AND run=? AND state='running'", output.CallID, r.ID).Scan(&data, &truncated); err != nil {
@@ -95,7 +96,7 @@ func (s *Store) Output(r app.Run, output app.ToolOutput) error {
 
 func (s *Store) ToolLog(sessionID, callID string) (app.ToolLog, error) {
 	log := app.ToolLog{Chunks: []agent.OutputChunk{}}
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		if err := tx.QueryRow("SELECT t.output_truncated FROM tool_calls t JOIN runs r ON r.id=t.run WHERE r.session=? AND t.id=?", sessionID, callID).Scan(&log.Truncated); err != nil {
 			return missing(err)
 		}

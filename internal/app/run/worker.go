@@ -87,7 +87,7 @@ func (s *Service) Worker(ctx context.Context) {
 			}
 			job, err := s.runs.Claim(exclude)
 			if errors.Is(err, model.ErrNotFound) {
-				job, err = s.records.ClaimSubagent(exclude)
+				job, err = s.subagents.ClaimSubagent(exclude)
 			}
 			if err != nil {
 				s.gate.Unlock()
@@ -153,19 +153,24 @@ func (s *Service) Worker(ctx context.Context) {
 }
 
 func (s *Service) finalizeRun(ctx context.Context, job Job, outcome agent.Outcome, runErr error, wasCancelled bool) (string, string) {
-	s.progress.Lock()
-	defer s.progress.Unlock()
-	cur := s.partials[job.SessionID]
-	s.partials[job.SessionID] = Partial{Revision: cur.Revision + 1}
+	p := s.acquireProgress(job.SessionID)
+	defer s.releaseProgress(job.SessionID, p)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s.clearPartialLocked(job.SessionID, p)
 	switch {
 	case ctx.Err() != nil || errors.Is(runErr, agent.ErrShutdown):
 		// Daemon is shutting down; leave run state intact so Recover resumes it on restart.
 		return "", ""
 	case runErr == nil && outcome.Kind == agent.Paused:
-		if err := s.runs.Pause(job.Run, outcome.Approval); err != nil {
-			slog.Error("pause run", "run", job.ID, "error", err)
+		if !wasCancelled {
+			return "", ""
 		}
-		return "", ""
+		if _, err := s.runs.CancelQueuedOrWaiting(job.ID); err != nil {
+			slog.Error("cancel paused run", "run", job.ID, "error", err)
+			return "", ""
+		}
+		return "cancelled", ""
 	default:
 		state, detail := "completed", ""
 		var interrupt interruptError

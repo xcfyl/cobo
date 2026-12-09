@@ -73,6 +73,18 @@ type responsesEvent struct {
 }
 
 func (m *model) responses(ctx context.Context, system string, history []agent.Message, specs []agent.Spec, delta func(agent.Fragment)) (agent.Reply, error) {
+	request := m.responsesRequest(ctx, system, history, specs)
+	response, err := m.postWithFallback(ctx, "/responses", request, 4, func(detail string) bool {
+		return responsesFallback(request, detail)
+	})
+	if err != nil {
+		return agent.Reply{}, err
+	}
+	defer response.Body.Close()
+	return decodeResponsesReply(response, delta)
+}
+
+func (m *model) responsesRequest(ctx context.Context, system string, history []agent.Message, specs []agent.Spec) map[string]any {
 	input := make([]map[string]any, 0, len(history))
 	for _, msg := range history {
 		switch msg.Role {
@@ -177,7 +189,7 @@ func (m *model) responses(ctx context.Context, system string, history []agent.Me
 	if mapped := mapOpenAIReasoningEffort(m.p.ReasoningEffort); mapped != "" {
 		req["reasoning"] = map[string]any{"effort": mapped, "summary": "auto"}
 	}
-	if key := sessionCacheKey(ctx); key != "" {
+	if key := agent.SessionCacheKey(ctx); key != "" {
 		req["prompt_cache_key"] = key
 	}
 	if len(specs) > 0 {
@@ -193,204 +205,28 @@ func (m *model) responses(ctx context.Context, system string, history []agent.Me
 		req["tools"] = tools
 	}
 
-	resp, err := m.request(ctx, http.MethodPost, "/responses", req)
-	for range 4 {
-		var rejected *agent.ModelError
-		if !errors.As(err, &rejected) || rejected.Status != http.StatusBadRequest {
-			break
-		}
-		detail := strings.ToLower(rejected.Detail)
-		changed := false
-		if _, has := req["include"]; has && (strings.Contains(detail, "include") || strings.Contains(detail, "encrypted_content")) {
-			delete(req, "include")
-			changed = true
-		} else if _, has := req["store"]; has && strings.Contains(detail, "store") {
-			delete(req, "store")
-			changed = true
-		} else if _, has := req["reasoning"]; has && strings.Contains(detail, "reasoning") {
-			delete(req, "reasoning")
-			changed = true
-		} else if _, has := req["prompt_cache_key"]; has && strings.Contains(detail, "prompt_cache_key") {
-			delete(req, "prompt_cache_key")
-			changed = true
-		}
-		if !changed {
-			break
-		}
-		resp, err = m.request(ctx, http.MethodPost, "/responses", req)
-	}
-	if err != nil {
-		return agent.Reply{}, err
-	}
-	defer resp.Body.Close()
+	return req
+}
 
-	type callBuilder struct {
-		id        string
-		callID    string
-		name      string
-		arguments string
+func responsesFallback(request map[string]any, detail string) bool {
+	switch {
+	case request["include"] != nil && (strings.Contains(detail, "include") || strings.Contains(detail, "encrypted_content")):
+		delete(request, "include")
+	case request["store"] != nil && strings.Contains(detail, "store"):
+		delete(request, "store")
+	case request["reasoning"] != nil && strings.Contains(detail, "reasoning"):
+		delete(request, "reasoning")
+	case request["prompt_cache_key"] != nil && strings.Contains(detail, "prompt_cache_key"):
+		delete(request, "prompt_cache_key")
+	default:
+		return false
 	}
-	var reply agent.Reply
-	var answer strings.Builder
-	var reasoning strings.Builder
-	var encryptedReasoning string
-	var status string
-	var incompleteReason string
-	var refused bool
-	finished := false
-	sawTextDelta := false
-	sawReasoningDelta := false
-	calls := map[int]*callBuilder{}
-	indexByItemID := map[string]int{}
+	return true
+}
 
-	appendText := func(s string, live bool) error {
-		if s == "" {
-			return nil
-		}
-		if answer.Len()+len(s) > 2<<20 {
-			return errors.New("model response exceeds size limit")
-		}
-		answer.WriteString(s)
-		if live {
-			sawTextDelta = true
-			if delta != nil {
-				delta(agent.Fragment{Text: s})
-			}
-		}
-		return nil
-	}
-	appendReasoning := func(s string, live bool) error {
-		if s == "" {
-			return nil
-		}
-		if reasoning.Len()+len(s) > 2<<20 {
-			return errors.New("model reasoning exceeds size limit")
-		}
-		reasoning.WriteString(s)
-		if live {
-			sawReasoningDelta = true
-			if delta != nil {
-				delta(agent.Fragment{Reasoning: true, Text: s})
-			}
-		}
-		return nil
-	}
-	applyUsage := func(u *responsesUsage) {
-		if u == nil {
-			return
-		}
-		if u.Input > 0 {
-			reply.Usage.InputTokens = u.Input
-		}
-		if u.Output > 0 {
-			reply.Usage.OutputTokens = u.Output
-		}
-		if u.InputDetails != nil && u.InputDetails.CachedTokens > 0 {
-			reply.Usage.CacheReadTokens = u.InputDetails.CachedTokens
-		}
-		if u.OutputDetails != nil && u.OutputDetails.ReasoningTokens > 0 {
-			reply.Usage.ReasoningTokens = u.OutputDetails.ReasoningTokens
-		}
-	}
-	ensureCall := func(idx int, itemID string) (*callBuilder, error) {
-		if idx < 0 || idx > 128 {
-			return nil, errors.New("invalid Responses API output index")
-		}
-		if b, ok := calls[idx]; ok {
-			return b, nil
-		}
-		if itemID != "" {
-			if existingIdx, ok := indexByItemID[itemID]; ok {
-				return calls[existingIdx], nil
-			}
-		}
-		b := &callBuilder{id: itemID}
-		calls[idx] = b
-		if itemID != "" {
-			indexByItemID[itemID] = idx
-		}
-		return b, nil
-	}
-	applyItem := func(idx int, item responsesItem, final bool) error {
-		switch item.Type {
-		case "function_call":
-			b, err := ensureCall(idx, item.ID)
-			if err != nil {
-				return err
-			}
-			if item.ID != "" {
-				b.id = item.ID
-				indexByItemID[item.ID] = idx
-			}
-			if item.CallID != "" {
-				b.callID = item.CallID
-			}
-			if item.Name != "" {
-				b.name = item.Name
-			}
-			if item.Arguments != "" && (final || b.arguments == "") {
-				if len(item.Arguments) > 1<<20 {
-					return errors.New("tool arguments exceed size limit")
-				}
-				b.arguments = item.Arguments
-			}
-		case "reasoning":
-			if item.EncryptedContent != "" {
-				encryptedReasoning = item.EncryptedContent
-			}
-			if final && !sawReasoningDelta && reasoning.Len() == 0 {
-				for _, part := range item.Summary {
-					if part.Text != "" {
-						if err := appendReasoning(part.Text, false); err != nil {
-							return err
-						}
-					}
-				}
-			}
-		case "message":
-			for _, part := range item.Content {
-				if part.Type == "refusal" || part.Refusal != "" {
-					refused = true
-				}
-				if final && !sawTextDelta && part.Text != "" && (part.Type == "output_text" || part.Type == "text") {
-					if err := appendText(part.Text, false); err != nil {
-						return err
-					}
-				}
-			}
-		}
-		return nil
-	}
-	applyResponse := func(obj *responsesObject, allowItems bool) error {
-		if obj == nil {
-			return nil
-		}
-		if obj.Status != "" {
-			status = obj.Status
-		}
-		if obj.IncompleteDetails != nil && obj.IncompleteDetails.Reason != "" {
-			incompleteReason = obj.IncompleteDetails.Reason
-		}
-		applyUsage(obj.Usage)
-		if obj.Status == "failed" || obj.Error != nil {
-			detail := "provider returned an error during generation"
-			code := ""
-			if obj.Error != nil {
-				code = obj.Error.Code
-				if strings.TrimSpace(obj.Error.Message) != "" {
-					detail = strings.TrimSpace(obj.Error.Message)
-				}
-			}
-			return &agent.ModelError{Kind: classifyResponsesError(code, detail), Detail: detail}
-		}
-		if allowItems {
-			for idx, item := range obj.Output {
-				if err := applyItem(idx, item, true); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
+func decodeResponsesReply(resp *http.Response, delta func(agent.Fragment)) (agent.Reply, error) {
+	r := responsesReply{
+		delta: delta, calls: make(map[int]*responsesCall), indexByItemID: make(map[string]int),
 	}
 
 	if strings.Contains(resp.Header.Get("Content-Type"), "application/json") {
@@ -402,128 +238,301 @@ func (m *model) responses(ctx context.Context, system string, history []agent.Me
 		if err := json.Unmarshal(raw, &obj); err != nil {
 			return agent.Reply{}, errors.New("invalid Responses API response")
 		}
-		if err := applyResponse(&obj, true); err != nil {
+		if err := r.applyResponse(&obj, true); err != nil {
 			return agent.Reply{}, err
 		}
-		finished = status == "completed" || status == "incomplete"
+		r.finished = r.status == "completed" || r.status == "incomplete"
 	} else {
-		handle := func(packet string) error {
-			if packet == "[DONE]" {
-				return io.EOF
+		if err := stream(resp.Body, r.consume); err != nil && !errors.Is(err, io.EOF) {
+			return agent.Reply{}, err
+		}
+	}
+	return r.finalReply()
+}
+
+type responsesCall struct {
+	id, callID, name, arguments string
+}
+
+type responsesReply struct {
+	reply                                              agent.Reply
+	answer, reasoning                                  strings.Builder
+	delta                                              func(agent.Fragment)
+	encryptedReasoning, status, incompleteReason       string
+	refused, finished, sawTextDelta, sawReasoningDelta bool
+	calls                                              map[int]*responsesCall
+	indexByItemID                                      map[string]int
+}
+
+func (r *responsesReply) appendText(s string, live bool) error {
+	if s == "" {
+		return nil
+	}
+	if r.answer.Len()+len(s) > 2<<20 {
+		return errors.New("model response exceeds size limit")
+	}
+	r.answer.WriteString(s)
+	if live {
+		r.sawTextDelta = true
+		if r.delta != nil {
+			r.delta(agent.Fragment{Text: s})
+		}
+	}
+	return nil
+}
+
+func (r *responsesReply) appendReasoning(s string, live bool) error {
+	if s == "" {
+		return nil
+	}
+	if r.reasoning.Len()+len(s) > 2<<20 {
+		return errors.New("model reasoning exceeds size limit")
+	}
+	r.reasoning.WriteString(s)
+	if live {
+		r.sawReasoningDelta = true
+		if r.delta != nil {
+			r.delta(agent.Fragment{Reasoning: true, Text: s})
+		}
+	}
+	return nil
+}
+
+func (r *responsesReply) applyUsage(u *responsesUsage) {
+	if u == nil {
+		return
+	}
+	if u.Input > 0 {
+		r.reply.Usage.InputTokens = u.Input
+	}
+	if u.Output > 0 {
+		r.reply.Usage.OutputTokens = u.Output
+	}
+	if u.InputDetails != nil && u.InputDetails.CachedTokens > 0 {
+		r.reply.Usage.CacheReadTokens = u.InputDetails.CachedTokens
+	}
+	if u.OutputDetails != nil && u.OutputDetails.ReasoningTokens > 0 {
+		r.reply.Usage.ReasoningTokens = u.OutputDetails.ReasoningTokens
+	}
+}
+
+func (r *responsesReply) ensureCall(idx int, itemID string) (*responsesCall, error) {
+	if idx < 0 || idx > 128 {
+		return nil, errors.New("invalid Responses API output index")
+	}
+	if b, ok := r.calls[idx]; ok {
+		return b, nil
+	}
+	if itemID != "" {
+		if existingIdx, ok := r.indexByItemID[itemID]; ok {
+			return r.calls[existingIdx], nil
+		}
+	}
+	b := &responsesCall{id: itemID}
+	r.calls[idx] = b
+	if itemID != "" {
+		r.indexByItemID[itemID] = idx
+	}
+	return b, nil
+}
+
+func (r *responsesReply) applyItem(idx int, item responsesItem, final bool) error {
+	switch item.Type {
+	case "function_call":
+		b, err := r.ensureCall(idx, item.ID)
+		if err != nil {
+			return err
+		}
+		if item.ID != "" {
+			b.id = item.ID
+			r.indexByItemID[item.ID] = idx
+		}
+		if item.CallID != "" {
+			b.callID = item.CallID
+		}
+		if item.Name != "" {
+			b.name = item.Name
+		}
+		if item.Arguments != "" && (final || b.arguments == "") {
+			if len(item.Arguments) > 1<<20 {
+				return errors.New("tool arguments exceed size limit")
 			}
-			var ev responsesEvent
-			if err := json.Unmarshal([]byte(packet), &ev); err != nil {
-				return errors.New("invalid Responses API event")
-			}
-			switch ev.Type {
-			case "response.output_text.delta":
-				return appendText(ev.Delta, true)
-			case "response.reasoning_summary_text.delta":
-				return appendReasoning(ev.Delta, true)
-			case "response.refusal.delta", "response.refusal.done":
-				refused = true
-			case "response.output_item.added":
-				if ev.Item != nil {
-					return applyItem(ev.OutputIndex, *ev.Item, false)
-				}
-			case "response.function_call_arguments.delta":
-				b, err := ensureCall(ev.OutputIndex, ev.ItemID)
-				if err != nil {
-					return err
-				}
-				if len(b.arguments)+len(ev.Delta) > 1<<20 {
-					return errors.New("tool arguments exceed size limit")
-				}
-				b.arguments += ev.Delta
-			case "response.function_call_arguments.done":
-				b, err := ensureCall(ev.OutputIndex, ev.ItemID)
-				if err != nil {
-					return err
-				}
-				if ev.Arguments != "" {
-					if len(ev.Arguments) > 1<<20 {
-						return errors.New("tool arguments exceed size limit")
-					}
-					b.arguments = ev.Arguments
-				}
-			case "response.output_item.done":
-				if ev.Item != nil {
-					return applyItem(ev.OutputIndex, *ev.Item, true)
-				}
-			case "response.completed":
-				finished = true
-				if status == "" {
-					status = "completed"
-				}
-				return applyResponse(ev.Response, true)
-			case "response.incomplete":
-				finished = true
-				status = "incomplete"
-				return applyResponse(ev.Response, true)
-			case "response.failed":
-				if ev.Response != nil {
-					if err := applyResponse(ev.Response, false); err != nil {
+			b.arguments = item.Arguments
+		}
+	case "reasoning":
+		if item.EncryptedContent != "" {
+			r.encryptedReasoning = item.EncryptedContent
+		}
+		if final && !r.sawReasoningDelta && r.reasoning.Len() == 0 {
+			for _, part := range item.Summary {
+				if part.Text != "" {
+					if err := r.appendReasoning(part.Text, false); err != nil {
 						return err
 					}
 				}
-				return &agent.ModelError{Kind: agent.ErrUnavailable, Detail: "Responses API request failed"}
-			case "error":
-				detail := strings.TrimSpace(ev.Message)
-				code := ev.Code
-				if ev.Error != nil {
-					if strings.TrimSpace(ev.Error.Message) != "" {
-						detail = strings.TrimSpace(ev.Error.Message)
-					}
-					if ev.Error.Code != "" {
-						code = ev.Error.Code
-					}
-				}
-				if detail == "" {
-					detail = "provider returned an error during generation"
-				}
-				return &agent.ModelError{Kind: classifyResponsesError(code, detail), Detail: detail}
 			}
-			return nil
 		}
-		if err := stream(resp.Body, handle); err != nil && !errors.Is(err, io.EOF) {
-			return agent.Reply{}, err
+	case "message":
+		for _, part := range item.Content {
+			if part.Type == "refusal" || part.Refusal != "" {
+				r.refused = true
+			}
+			if final && !r.sawTextDelta && part.Text != "" && (part.Type == "output_text" || part.Type == "text") {
+				if err := r.appendText(part.Text, false); err != nil {
+					return err
+				}
+			}
 		}
 	}
+	return nil
+}
 
-	if !finished {
+func (r *responsesReply) applyResponse(obj *responsesObject, allowItems bool) error {
+	if obj == nil {
+		return nil
+	}
+	if obj.Status != "" {
+		r.status = obj.Status
+	}
+	if obj.IncompleteDetails != nil && obj.IncompleteDetails.Reason != "" {
+		r.incompleteReason = obj.IncompleteDetails.Reason
+	}
+	r.applyUsage(obj.Usage)
+	if obj.Status == "failed" || obj.Error != nil {
+		detail := "provider returned an error during generation"
+		code := ""
+		if obj.Error != nil {
+			code = obj.Error.Code
+			if strings.TrimSpace(obj.Error.Message) != "" {
+				detail = strings.TrimSpace(obj.Error.Message)
+			}
+		}
+		return &agent.ModelError{Kind: classifyResponsesError(code, detail), Detail: detail}
+	}
+	if allowItems {
+		for idx, item := range obj.Output {
+			if err := r.applyItem(idx, item, true); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (r *responsesReply) consume(packet string) error {
+	if packet == "[DONE]" {
+		return io.EOF
+	}
+	var ev responsesEvent
+	if err := json.Unmarshal([]byte(packet), &ev); err != nil {
+		return errors.New("invalid Responses API event")
+	}
+	switch ev.Type {
+	case "response.output_text.delta":
+		return r.appendText(ev.Delta, true)
+	case "response.reasoning_summary_text.delta":
+		return r.appendReasoning(ev.Delta, true)
+	case "response.refusal.delta", "response.refusal.done":
+		r.refused = true
+	case "response.output_item.added":
+		if ev.Item != nil {
+			return r.applyItem(ev.OutputIndex, *ev.Item, false)
+		}
+	case "response.function_call_arguments.delta":
+		b, err := r.ensureCall(ev.OutputIndex, ev.ItemID)
+		if err != nil {
+			return err
+		}
+		if len(b.arguments)+len(ev.Delta) > 1<<20 {
+			return errors.New("tool arguments exceed size limit")
+		}
+		b.arguments += ev.Delta
+	case "response.function_call_arguments.done":
+		b, err := r.ensureCall(ev.OutputIndex, ev.ItemID)
+		if err != nil {
+			return err
+		}
+		if ev.Arguments != "" {
+			if len(ev.Arguments) > 1<<20 {
+				return errors.New("tool arguments exceed size limit")
+			}
+			b.arguments = ev.Arguments
+		}
+	case "response.output_item.done":
+		if ev.Item != nil {
+			return r.applyItem(ev.OutputIndex, *ev.Item, true)
+		}
+	case "response.completed":
+		r.finished = true
+		if r.status == "" {
+			r.status = "completed"
+		}
+		return r.applyResponse(ev.Response, true)
+	case "response.incomplete":
+		r.finished = true
+		r.status = "incomplete"
+		return r.applyResponse(ev.Response, true)
+	case "response.failed":
+		if ev.Response != nil {
+			if err := r.applyResponse(ev.Response, false); err != nil {
+				return err
+			}
+		}
+		return &agent.ModelError{Kind: agent.ErrUnavailable, Detail: "Responses API request failed"}
+	case "error":
+		detail := strings.TrimSpace(ev.Message)
+		code := ev.Code
+		if ev.Error != nil {
+			if strings.TrimSpace(ev.Error.Message) != "" {
+				detail = strings.TrimSpace(ev.Error.Message)
+			}
+			if ev.Error.Code != "" {
+				code = ev.Error.Code
+			}
+		}
+		if detail == "" {
+			detail = "provider returned an error during generation"
+		}
+		return &agent.ModelError{Kind: classifyResponsesError(code, detail), Detail: detail}
+	}
+	return nil
+}
+
+func (r *responsesReply) finalReply() (agent.Reply, error) {
+	if !r.finished {
 		return agent.Reply{}, &agent.ModelError{Kind: agent.ErrUnavailable, Detail: "Responses API stream ended without a completion marker"}
 	}
-	if refused {
+	if r.refused {
 		return agent.Reply{}, &agent.ModelError{Kind: agent.ErrProtocol, Detail: "response refused by provider"}
 	}
-	if status == "incomplete" {
-		if incompleteReason == "content_filter" {
+	if r.status == "incomplete" {
+		if r.incompleteReason == "content_filter" {
 			return agent.Reply{}, &agent.ModelError{Kind: agent.ErrProtocol, Detail: "response filtered by provider"}
 		}
-		reply.Truncated = true
+		r.reply.Truncated = true
 	}
-	reply.Text = answer.String()
-	reply.Reasoning = reasoning.String()
-	reply.ReasoningEncrypted = encryptedReasoning
+	r.reply.Text = r.answer.String()
+	r.reply.Reasoning = r.reasoning.String()
+	r.reply.ReasoningEncrypted = r.encryptedReasoning
 
-	indices := make([]int, 0, len(calls))
-	for i := range calls {
+	indices := make([]int, 0, len(r.calls))
+	for i := range r.calls {
 		indices = append(indices, i)
 	}
 	sort.Ints(indices)
 	for _, i := range indices {
-		b := calls[i]
+		b := r.calls[i]
 		id := b.callID
 		if id == "" {
 			id = b.id
 		}
-		reply.Calls = append(reply.Calls, agent.Call{
+		r.reply.Calls = append(r.reply.Calls, agent.Call{
 			ID:   id,
 			Name: b.name,
 			Args: json.RawMessage(b.arguments),
 		})
 	}
-	return reply, nil
+	return r.reply, nil
 }
 
 func classifyResponsesError(code, detail string) agent.ErrorKind {

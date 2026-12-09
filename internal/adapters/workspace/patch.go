@@ -38,37 +38,48 @@ func (w *Workspace) ApplyPatch(ctx context.Context, files []FilePatch) (string, 
 // atomically per file after all targets pass path, optional read-before-edit,
 // stale-read, destination collision, and 3-tier unique-match checks.
 func (w *Workspace) ApplyPatchWithOptions(ctx context.Context, files []FilePatch, requireRead bool) (string, error) {
+	plans, err := w.preparePatch(files, requireRead)
+	if err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return w.applyPreparedPatch(ctx, plans)
+}
+
+type preparedPatch struct {
+	path      string
+	renameTo  string
+	create    bool
+	overwrite bool
+	existed   bool
+	del       bool
+	perm      fs.FileMode
+	before    []byte
+	after     string
+	hunks     int
+}
+
+func (w *Workspace) preparePatch(files []FilePatch, requireRead bool) ([]preparedPatch, error) {
 	if len(files) == 0 {
-		return "", errors.New("provide at least one file operation")
+		return nil, errors.New("provide at least one file operation")
 	}
 	if len(files) > 32 {
-		return "", errors.New("patch exceeds maximum of 32 files")
+		return nil, errors.New("patch exceeds maximum of 32 files")
 	}
 
-	type prepared struct {
-		path      string
-		renameTo  string
-		create    bool
-		overwrite bool
-		existed   bool
-		del       bool
-		perm      fs.FileMode
-		before    []byte
-		after     string
-		hunks     int
-	}
-
-	plans := make([]prepared, 0, len(files))
+	plans := make([]preparedPatch, 0, len(files))
 	seenSrc := make(map[string]bool, len(files))
 	seenDest := make(map[string]bool, len(files))
 
 	for _, fp := range files {
 		clean, err := CleanPath(fp.Path)
 		if err != nil {
-			return "", fmt.Errorf("%s: %w", fp.Path, err)
+			return nil, fmt.Errorf("%s: %w", fp.Path, err)
 		}
 		if seenSrc[clean] {
-			return "", fmt.Errorf("duplicate target %s in patch", clean)
+			return nil, fmt.Errorf("duplicate target %s in patch", clean)
 		}
 		seenSrc[clean] = true
 
@@ -83,25 +94,25 @@ func (w *Workspace) ApplyPatchWithOptions(ctx context.Context, files []FilePatch
 			modeCount++
 		}
 		if modeCount > 1 {
-			return "", fmt.Errorf("%s: create, delete, and overwrite are mutually exclusive", clean)
+			return nil, fmt.Errorf("%s: create, delete, and overwrite are mutually exclusive", clean)
 		}
 
 		var renameTo string
 		if strings.TrimSpace(fp.RenameTo) != "" {
 			if fp.Create || fp.Delete {
-				return "", fmt.Errorf("%s: renameTo cannot be combined with create or delete", clean)
+				return nil, fmt.Errorf("%s: renameTo cannot be combined with create or delete", clean)
 			}
 			rt, err := CleanPath(fp.RenameTo)
 			if err != nil {
-				return "", fmt.Errorf("%s: renameTo %s: %w", clean, fp.RenameTo, err)
+				return nil, fmt.Errorf("%s: renameTo %s: %w", clean, fp.RenameTo, err)
 			}
 			renameTo = rt
 			if renameTo != clean {
 				if _, err := w.root.Lstat(renameTo); !errors.Is(err, fs.ErrNotExist) {
 					if err == nil {
-						return "", fmt.Errorf("%s: rename destination %s already exists", clean, renameTo)
+						return nil, fmt.Errorf("%s: rename destination %s already exists", clean, renameTo)
 					}
-					return "", fmt.Errorf("%s: rename destination %s: %w", clean, renameTo, err)
+					return nil, fmt.Errorf("%s: rename destination %s: %w", clean, renameTo, err)
 				}
 			}
 		}
@@ -112,7 +123,7 @@ func (w *Workspace) ApplyPatchWithOptions(ctx context.Context, files []FilePatch
 		}
 		if !fp.Delete {
 			if seenDest[dest] {
-				return "", fmt.Errorf("duplicate destination %s in patch", dest)
+				return nil, fmt.Errorf("duplicate destination %s in patch", dest)
 			}
 			seenDest[dest] = true
 		}
@@ -121,35 +132,35 @@ func (w *Workspace) ApplyPatchWithOptions(ctx context.Context, files []FilePatch
 		switch {
 		case fp.Create:
 			if !errors.Is(statErr, fs.ErrNotExist) {
-				return "", fmt.Errorf("%s: create requires a missing file", clean)
+				return nil, fmt.Errorf("%s: create requires a missing file", clean)
 			}
 			if len(fp.Hunks) > 0 {
-				return "", fmt.Errorf("%s: create uses content rather than hunks", clean)
+				return nil, fmt.Errorf("%s: create uses content rather than hunks", clean)
 			}
 			if len(fp.Content) > 1<<20 {
-				return "", fmt.Errorf("%s: content exceeds file size limit", clean)
+				return nil, fmt.Errorf("%s: content exceeds file size limit", clean)
 			}
-			plans = append(plans, prepared{path: clean, create: true, perm: 0644, after: fp.Content})
+			plans = append(plans, preparedPatch{path: clean, create: true, perm: 0644, after: fp.Content})
 
 		case fp.Overwrite:
 			if len(fp.Hunks) > 0 {
-				return "", fmt.Errorf("%s: overwrite uses content rather than hunks", clean)
+				return nil, fmt.Errorf("%s: overwrite uses content rather than hunks", clean)
 			}
 			if len(fp.Content) > 1<<20 {
-				return "", fmt.Errorf("%s: content exceeds file size limit", clean)
+				return nil, fmt.Errorf("%s: content exceeds file size limit", clean)
 			}
 			if renameTo != "" && renameTo != clean {
 				if statErr != nil {
-					return "", fmt.Errorf("%s: %w", clean, statErr)
+					return nil, fmt.Errorf("%s: %w", clean, statErr)
 				}
 				if !info.Mode().IsRegular() {
-					return "", fmt.Errorf("%s: overwrite requires a regular file", clean)
+					return nil, fmt.Errorf("%s: overwrite requires a regular file", clean)
 				}
 				var before []byte
 				if raw, rerr := w.Read(clean, 1<<20); rerr == nil {
 					before = raw
 				}
-				plans = append(plans, prepared{
+				plans = append(plans, preparedPatch{
 					path:      clean,
 					renameTo:  renameTo,
 					overwrite: true,
@@ -161,7 +172,7 @@ func (w *Workspace) ApplyPatchWithOptions(ctx context.Context, files []FilePatch
 				continue
 			}
 			if errors.Is(statErr, fs.ErrNotExist) {
-				plans = append(plans, prepared{
+				plans = append(plans, preparedPatch{
 					path:      clean,
 					overwrite: true,
 					existed:   false,
@@ -169,15 +180,15 @@ func (w *Workspace) ApplyPatchWithOptions(ctx context.Context, files []FilePatch
 					after:     fp.Content,
 				})
 			} else if statErr != nil {
-				return "", fmt.Errorf("%s: %w", clean, statErr)
+				return nil, fmt.Errorf("%s: %w", clean, statErr)
 			} else if !info.Mode().IsRegular() {
-				return "", fmt.Errorf("%s: overwrite requires a regular file", clean)
+				return nil, fmt.Errorf("%s: overwrite requires a regular file", clean)
 			} else {
 				var before []byte
 				if raw, rerr := w.Read(clean, 1<<20); rerr == nil {
 					before = raw
 				}
-				plans = append(plans, prepared{
+				plans = append(plans, preparedPatch{
 					path:      clean,
 					overwrite: true,
 					existed:   true,
@@ -189,62 +200,62 @@ func (w *Workspace) ApplyPatchWithOptions(ctx context.Context, files []FilePatch
 
 		case fp.Delete:
 			if statErr != nil {
-				return "", fmt.Errorf("%s: %w", clean, statErr)
+				return nil, fmt.Errorf("%s: %w", clean, statErr)
 			}
 			if !info.Mode().IsRegular() {
-				return "", fmt.Errorf("%s: delete requires a regular file", clean)
+				return nil, fmt.Errorf("%s: delete requires a regular file", clean)
 			}
 			if len(fp.Hunks) > 0 || fp.Content != "" {
-				return "", fmt.Errorf("%s: delete does not accept content or hunks", clean)
+				return nil, fmt.Errorf("%s: delete does not accept content or hunks", clean)
 			}
 			before, err := w.Read(clean, 1<<20)
 			if err != nil {
-				return "", fmt.Errorf("%s: %w", clean, err)
+				return nil, fmt.Errorf("%s: %w", clean, err)
 			}
 			if err := w.checkStale(clean, before); err != nil {
-				return "", err
+				return nil, err
 			}
-			plans = append(plans, prepared{path: clean, del: true, existed: true, before: before})
+			plans = append(plans, preparedPatch{path: clean, del: true, existed: true, before: before})
 
 		default:
 			if statErr != nil {
-				return "", fmt.Errorf("%s: %w", clean, statErr)
+				return nil, fmt.Errorf("%s: %w", clean, statErr)
 			}
 			if !info.Mode().IsRegular() {
-				return "", fmt.Errorf("%s: edit requires a regular file", clean)
+				return nil, fmt.Errorf("%s: edit requires a regular file", clean)
 			}
 			if fp.Content != "" {
-				return "", fmt.Errorf("%s: supply hunks (or set overwrite) to edit an existing file", clean)
+				return nil, fmt.Errorf("%s: supply hunks (or set overwrite) to edit an existing file", clean)
 			}
 			isMove := renameTo != "" && renameTo != clean
 			if len(fp.Hunks) == 0 && !isMove {
-				return "", fmt.Errorf("%s: supply one or more hunks to edit an existing file", clean)
+				return nil, fmt.Errorf("%s: supply one or more hunks to edit an existing file", clean)
 			}
 			if requireRead && len(fp.Hunks) > 0 && !w.hasStamp(clean) {
-				return "", fmt.Errorf("read before edit: call read_file on %s before editing it", clean)
+				return nil, fmt.Errorf("read before edit: call read_file on %s before editing it", clean)
 			}
 			before, err := w.Read(clean, 1<<20)
 			if err != nil {
-				return "", fmt.Errorf("%s: %w", clean, err)
+				return nil, fmt.Errorf("%s: %w", clean, err)
 			}
 			if err := w.checkStale(clean, before); err != nil {
-				return "", err
+				return nil, err
 			}
 			updated := string(before)
 			for idx, h := range fp.Hunks {
 				if h.Old == "" {
-					return "", fmt.Errorf("%s: hunk %d requires non-empty old text", clean, idx+1)
+					return nil, fmt.Errorf("%s: hunk %d requires non-empty old text", clean, idx+1)
 				}
 				next, _, matches := applyUniqueMatch(updated, h.Old, h.New)
 				if matches != 1 {
-					return "", fmt.Errorf("%s: hunk %d old text matched %d times (must match exactly once)", clean, idx+1, matches)
+					return nil, fmt.Errorf("%s: hunk %d old text matched %d times (must match exactly once)", clean, idx+1, matches)
 				}
 				updated = next
 				if len(updated) > 1<<20 {
-					return "", fmt.Errorf("%s: edited file exceeds size limit", clean)
+					return nil, fmt.Errorf("%s: edited file exceeds size limit", clean)
 				}
 			}
-			plans = append(plans, prepared{
+			plans = append(plans, preparedPatch{
 				path:     clean,
 				renameTo: renameTo,
 				existed:  true,
@@ -256,127 +267,141 @@ func (w *Workspace) ApplyPatchWithOptions(ctx context.Context, files []FilePatch
 		}
 	}
 
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
+	return plans, nil
+}
 
-	var summary strings.Builder
-	var diffs strings.Builder
+// PatchProgressError reports a failure during the write phase. Remaining includes
+// the failing operation, whose paths should be inspected before retrying.
+type PatchProgressError struct {
+	Applied   []string
+	Remaining []string
+	Err       error
+}
+
+func (e *PatchProgressError) Error() string {
+	return fmt.Sprintf("patch stopped after %d of %d operations: %v", len(e.Applied), len(e.Applied)+len(e.Remaining), e.Err)
+}
+
+func (e *PatchProgressError) Unwrap() error { return e.Err }
+
+func (p preparedPatch) label() string {
+	if p.renameTo != "" && p.renameTo != p.path {
+		return p.path + " -> " + p.renameTo
+	}
+	return p.path
+}
+
+func (w *Workspace) applyPreparedPatch(ctx context.Context, plans []preparedPatch) (string, error) {
+	var summary, diffs strings.Builder
 	diffBudget := 60
-	appendDiff := func(label, before, after string) {
-		if diffBudget <= 0 || before == after {
-			return
+	for i, plan := range plans {
+		file, description, err := "", "", ctx.Err()
+		if err == nil {
+			file, description, err = w.applyPatchFile(plan)
 		}
-		perFile := min(24, diffBudget)
-		d := compactUnifiedDiff(label, before, after, perFile)
-		if d == "" {
-			return
+		if err != nil {
+			progress := &PatchProgressError{Err: err, Applied: make([]string, 0, i), Remaining: make([]string, 0, len(plans)-i)}
+			for _, applied := range plans[:i] {
+				progress.Applied = append(progress.Applied, applied.label())
+			}
+			for _, pending := range plans[i:] {
+				progress.Remaining = append(progress.Remaining, pending.label())
+			}
+			return fmt.Sprintf("Applied patch to %d file(s) before stopping:\n%sInspect before retrying:\n- %s\n%s",
+				i, summary.String(), strings.Join(progress.Remaining, "\n- "), diffs.String()), progress
 		}
-		diffs.WriteString(d)
-		diffBudget -= strings.Count(d, "\n")
-	}
-
-	fmt.Fprintf(&summary, "Applied patch to %d file(s):\n", len(plans))
-	for _, plan := range plans {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		isMove := plan.renameTo != "" && plan.renameTo != plan.path
-		switch {
-		case plan.del:
-			current, err := w.Read(plan.path, 1<<20)
-			if err != nil {
-				return "", fmt.Errorf("%s: %w", plan.path, err)
-			}
-			if !bytes.Equal(current, plan.before) {
-				return "", fmt.Errorf("%s: file changed while preparing patch; reread it", plan.path)
-			}
-			if err := w.root.Remove(plan.path); err != nil {
-				return "", fmt.Errorf("%s: %w", plan.path, err)
-			}
-			w.clearStamp(plan.path)
-			fmt.Fprintf(&summary, "- deleted %s\n", plan.path)
-			appendDiff(plan.path, string(plan.before), "")
-
-		case plan.create:
-			if dir := filepath.Dir(plan.path); dir != "." {
-				if err := w.root.MkdirAll(dir, 0755); err != nil {
-					return "", fmt.Errorf("%s: %w", plan.path, err)
-				}
-			}
-			if err := w.writeAtomic(plan.path, plan.after, plan.perm, true, nil); err != nil {
-				return "", fmt.Errorf("%s: %w", plan.path, err)
-			}
-			w.recordStamp(plan.path, []byte(plan.after))
-			fmt.Fprintf(&summary, "- created %s\n", plan.path)
-			appendDiff(plan.path, "", plan.after)
-
-		case isMove:
-			if !plan.overwrite {
-				current, err := w.Read(plan.path, 1<<20)
-				if err != nil {
-					return "", fmt.Errorf("%s: %w", plan.path, err)
-				}
-				if !bytes.Equal(current, plan.before) {
-					return "", fmt.Errorf("%s: file changed while preparing patch; reread it", plan.path)
-				}
-			}
-			if dir := filepath.Dir(plan.renameTo); dir != "." {
-				if err := w.root.MkdirAll(dir, 0755); err != nil {
-					return "", fmt.Errorf("%s: %w", plan.renameTo, err)
-				}
-			}
-			if err := w.writeAtomic(plan.renameTo, plan.after, plan.perm, true, nil); err != nil {
-				return "", fmt.Errorf("%s: %w", plan.renameTo, err)
-			}
-			if err := w.root.Remove(plan.path); err != nil {
-				_ = w.root.Remove(plan.renameTo)
-				return "", fmt.Errorf("%s: %w", plan.path, err)
-			}
-			w.clearStamp(plan.path)
-			w.recordStamp(plan.renameTo, []byte(plan.after))
-			switch {
-			case plan.overwrite:
-				fmt.Fprintf(&summary, "- renamed %s -> %s (overwritten)\n", plan.path, plan.renameTo)
-			case plan.hunks > 0:
-				fmt.Fprintf(&summary, "- renamed %s -> %s (%d hunk(s))\n", plan.path, plan.renameTo, plan.hunks)
-			default:
-				fmt.Fprintf(&summary, "- renamed %s -> %s\n", plan.path, plan.renameTo)
-			}
-			appendDiff(plan.renameTo, string(plan.before), plan.after)
-
-		case plan.overwrite:
-			if !plan.existed {
-				if dir := filepath.Dir(plan.path); dir != "." {
-					if err := w.root.MkdirAll(dir, 0755); err != nil {
-						return "", fmt.Errorf("%s: %w", plan.path, err)
-					}
-				}
-				if err := w.writeAtomic(plan.path, plan.after, plan.perm, true, nil); err != nil {
-					return "", fmt.Errorf("%s: %w", plan.path, err)
-				}
-			} else {
-				if err := w.writeAtomicReplace(plan.path, plan.after, plan.perm); err != nil {
-					return "", fmt.Errorf("%s: %w", plan.path, err)
-				}
-			}
-			w.recordStamp(plan.path, []byte(plan.after))
-			fmt.Fprintf(&summary, "- overwritten %s\n", plan.path)
-			appendDiff(plan.path, string(plan.before), plan.after)
-
-		default:
-			if err := w.writeAtomic(plan.path, plan.after, plan.perm, false, plan.before); err != nil {
-				return "", fmt.Errorf("%s: %w", plan.path, err)
-			}
-			w.recordStamp(plan.path, []byte(plan.after))
-			fmt.Fprintf(&summary, "- updated %s (%d hunk(s))\n", plan.path, plan.hunks)
-			appendDiff(plan.path, string(plan.before), plan.after)
+		fmt.Fprintf(&summary, "- %s\n", description)
+		if diffBudget > 0 && string(plan.before) != plan.after {
+			diff := compactUnifiedDiff(file, string(plan.before), plan.after, min(24, diffBudget))
+			diffs.WriteString(diff)
+			diffBudget -= strings.Count(diff, "\n")
 		}
 	}
-	if diffs.Len() > 0 {
-		summary.WriteString(diffs.String())
+	return fmt.Sprintf("Applied patch to %d file(s):\n%s%s", len(plans), summary.String(), diffs.String()), nil
+}
+
+func (w *Workspace) applyPatchFile(plan preparedPatch) (file, description string, err error) {
+	switch {
+	case plan.del:
+		if err := w.verifyPatchInput(plan); err != nil {
+			return "", "", err
+		}
+		if err := w.root.Remove(plan.path); err != nil {
+			return "", "", fmt.Errorf("%s: %w", plan.path, err)
+		}
+		w.clearStamp(plan.path)
+		return plan.path, "deleted " + plan.path, nil
+	case plan.renameTo != "" && plan.renameTo != plan.path:
+		return w.movePatchFile(plan)
 	}
-	return summary.String(), nil
+
+	switch {
+	case plan.create || plan.overwrite && !plan.existed:
+		err = w.createPatchFile(plan.path, plan)
+	case plan.overwrite:
+		err = w.writeAtomicReplace(plan.path, plan.after, plan.perm)
+	default:
+		err = w.writeAtomic(plan.path, plan.after, plan.perm, false, plan.before)
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("%s: %w", plan.path, err)
+	}
+	w.recordStamp(plan.path, []byte(plan.after))
+	switch {
+	case plan.create:
+		return plan.path, "created " + plan.path, nil
+	case plan.overwrite:
+		return plan.path, "overwritten " + plan.path, nil
+	default:
+		return plan.path, fmt.Sprintf("updated %s (%d hunk(s))", plan.path, plan.hunks), nil
+	}
+}
+
+func (w *Workspace) movePatchFile(plan preparedPatch) (string, string, error) {
+	if !plan.overwrite {
+		if err := w.verifyPatchInput(plan); err != nil {
+			return "", "", err
+		}
+	}
+	if err := w.createPatchFile(plan.renameTo, plan); err != nil {
+		return "", "", fmt.Errorf("%s: %w", plan.renameTo, err)
+	}
+	if err := w.root.Remove(plan.path); err != nil {
+		failure := fmt.Errorf("%s: %w", plan.path, err)
+		if cleanupErr := w.root.Remove(plan.renameTo); cleanupErr != nil && !errors.Is(cleanupErr, fs.ErrNotExist) {
+			failure = errors.Join(failure, fmt.Errorf("could not remove rename destination %s: %w", plan.renameTo, cleanupErr))
+		}
+		return "", "", failure
+	}
+	w.clearStamp(plan.path)
+	w.recordStamp(plan.renameTo, []byte(plan.after))
+	description := "renamed " + plan.label()
+	if plan.overwrite {
+		description += " (overwritten)"
+	} else if plan.hunks > 0 {
+		description += fmt.Sprintf(" (%d hunk(s))", plan.hunks)
+	}
+	return plan.renameTo, description, nil
+}
+
+func (w *Workspace) verifyPatchInput(plan preparedPatch) error {
+	current, err := w.Read(plan.path, 1<<20)
+	if err != nil {
+		return fmt.Errorf("%s: %w", plan.path, err)
+	}
+	if !bytes.Equal(current, plan.before) {
+		return fmt.Errorf("%s: file changed while preparing patch; reread it", plan.path)
+	}
+	return nil
+}
+
+func (w *Workspace) createPatchFile(name string, plan preparedPatch) error {
+	if dir := filepath.Dir(name); dir != "." {
+		if err := w.root.MkdirAll(dir, 0755); err != nil {
+			return err
+		}
+	}
+	return w.writeAtomic(name, plan.after, plan.perm, true, nil)
 }
 
 func (w *Workspace) writeAtomic(clean, content string, perm fs.FileMode, create bool, expectedBefore []byte) error {

@@ -251,6 +251,27 @@ func (s *Service) Events(id string, after int64) ([]Event, error) {
 	return s.sessionHistory.Events(id, after)
 }
 
+// WatchEvents returns a coalesced wakeup channel when the store supports notifications.
+func (s *Service) WatchEvents(id string) (<-chan struct{}, func()) {
+	if watcher, ok := s.sessionHistory.(interface {
+		WatchEvents(string) (<-chan struct{}, func())
+	}); ok {
+		return watcher.WatchEvents(id)
+	}
+	return nil, func() {}
+}
+
+func (s *Service) SessionEvents(id string, after int64) ([]Event, Partial, error) {
+	var events []Event
+	var partial Partial
+	var err error
+	s.runs.WithSessionProgressRLock(id, func(current Partial) {
+		events, err = s.sessionHistory.Events(id, after)
+		partial = current
+	})
+	return events, partial, err
+}
+
 func (s *Service) CheckSubagent(session, id string) error {
 	_, err := s.sessionHistory.SubagentStatus(session, id)
 	return err

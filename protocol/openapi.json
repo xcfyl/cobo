@@ -1184,6 +1184,7 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "effectiveArgs": {},
           "execution": {
             "$ref": "#/components/schemas/Execution"
           },

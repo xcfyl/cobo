@@ -64,7 +64,7 @@ type subagentRecorder struct {
 
 func (r *subagentRecorder) append(m agent.Message) (int64, error) {
 	entry := agent.Entry{Seq: r.seq + 1, Message: m}
-	if err := r.s.records.RecordSubagentEvent(r.run, r.id, "message.added", entry); err != nil {
+	if err := r.s.subagents.RecordSubagentEvent(r.run, r.id, "message.added", entry); err != nil {
 		return 0, err
 	}
 	r.seq = entry.Seq
@@ -72,7 +72,7 @@ func (r *subagentRecorder) append(m agent.Message) (int64, error) {
 }
 
 func (r *subagentRecorder) TakeInputs() ([]agent.Entry, error) {
-	entries, err := r.s.records.TakeSubagentInputs(r.run, r.id, r.seq)
+	entries, err := r.s.subagents.TakeSubagentInputs(r.run, r.id, r.seq)
 	if err == nil && len(entries) > 0 {
 		r.seq = entries[len(entries)-1].Seq
 	}
@@ -80,18 +80,19 @@ func (r *subagentRecorder) TakeInputs() ([]agent.Entry, error) {
 }
 
 func (r *subagentRecorder) HasSteering() (bool, error) {
-	return r.s.records.HasSubagentSteering(r.id)
+	return r.s.subagents.HasSubagentSteering(r.id)
 }
 
 func (r *subagentRecorder) Reply(m agent.Message) (int64, error) {
-	r.s.progress.Lock()
-	defer r.s.progress.Unlock()
+	p := r.s.acquireProgress(r.id)
+	defer r.s.releaseProgress(r.id, p)
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	seq, err := r.append(m)
 	if err != nil {
 		return 0, err
 	}
-	cur := r.s.partials[r.id]
-	r.s.partials[r.id] = Partial{Revision: cur.Revision + 1}
+	r.s.clearPartialLocked(r.id, p)
 	r.turns++
 	if text := strings.TrimSpace(m.Text); text != "" {
 		r.summary = text
@@ -103,35 +104,35 @@ func (r *subagentRecorder) Begin(c agent.Call) error {
 	// Capture an undo snapshot on the parent workspace before a task subagent mutates files.
 	if r.mode != "read-only" && r.workspace != "" && r.tools != nil && r.snapshotted != r.turns {
 		if tool, ok := r.tools.Lookup(c.Name); ok && tool.Spec().Effect != agent.ReadOnly {
-			prev, err := r.s.runs.LatestUndoManifest(r.run.SessionID)
+			prev, err := r.s.checkpoints.LatestUndoManifest(r.run.SessionID)
 			if err != nil {
 				return err
 			}
-			manifest, err := r.s.tools.CaptureSnapshot(r.workspace, prev, r.s.runs)
+			manifest, err := r.s.tools.CaptureSnapshot(r.workspace, prev, r.s.checkpoints)
 			if err != nil {
 				return err
 			}
-			if err := r.s.runs.SaveUndoCheckpoint(r.run, r.turns, r.seq, manifest); err != nil {
+			if err := r.s.checkpoints.SaveUndoCheckpoint(r.run, r.turns, r.seq, manifest); err != nil {
 				return err
 			}
 			r.snapshotted = r.turns
 		}
 	}
-	return r.s.records.RecordSubagentEvent(r.run, r.id, "tool.started", ToolRecord{
-		ID: c.ID, Name: c.Name, RunID: r.run.ID, State: "running",
+	return r.s.subagents.RecordSubagentEvent(r.run, r.id, "tool.started", ToolRecord{
+		ID: c.ID, Name: c.Name, RunID: r.run.ID, State: "running", EffectiveArgs: c.Args,
 	})
 }
 
 func (r *subagentRecorder) Output(c agent.Call, chunks []agent.OutputChunk, truncated bool) error {
-	return r.s.records.RecordSubagentEvent(r.run, r.id, "tool.output", ToolOutput{
+	return r.s.subagents.RecordSubagentEvent(r.run, r.id, "tool.output", ToolOutput{
 		CallID: c.ID, Chunks: chunks, Truncated: truncated,
 	})
 }
 
 func (r *subagentRecorder) Finish(c agent.Call, res agent.Result) (int64, error) {
 	entry := agent.Entry{Seq: r.seq + 1, Message: res.Message(c.ID)}
-	if err := r.s.records.FinishSubagentCall(r.run, r.id, entry, ToolRecord{
-		ID: c.ID, Name: c.Name, RunID: r.run.ID, State: string(res.Status), Execution: res.Execution,
+	if err := r.s.subagents.FinishSubagentCall(r.run, r.id, entry, ToolRecord{
+		ID: c.ID, Name: c.Name, RunID: r.run.ID, State: string(res.Status), EffectiveArgs: c.Args, Execution: res.Execution,
 	}); err != nil {
 		return 0, err
 	}
@@ -144,7 +145,7 @@ func (r *subagentRecorder) Await(agent.Call, agent.ApprovalRequest) (string, err
 }
 
 func (r *subagentRecorder) Compact(cp agent.Checkpoint, stats agent.CompactStats) error {
-	return r.s.records.SaveSubagentCheckpoint(r.run, r.id, cp, stats)
+	return r.s.subagents.SaveSubagentCheckpoint(r.run, r.id, cp, stats)
 }
 
 func (s *Service) SendSubagentInput(session, id, submission, input, kind string) error {
@@ -158,7 +159,7 @@ func (s *Service) SendSubagentInput(session, id, submission, input, kind string)
 	if kind != InputKindFollowup && kind != InputKindSteering {
 		return model.InputError("select a supported input kind (followup or steering)")
 	}
-	if err := s.records.QueueSubagentInput(session, id, submission, input, kind); err != nil {
+	if err := s.subagents.QueueSubagentInput(session, id, submission, input, kind); err != nil {
 		return err
 	}
 	s.wakeWorker()
@@ -340,7 +341,7 @@ func (t subagentTool) Run(ctx context.Context, inv agent.Invocation) (agent.Resu
 		Model: profile.Model, Phase: "started", Task: truncateLabel(args.Task, 120),
 	}
 	task := agent.Entry{Seq: 1, Message: agent.Message{Role: "user", Text: args.Task}}
-	if err := t.s.records.StartSubagent(t.job.Run, status, task, cfg); err != nil {
+	if err := t.s.subagents.StartSubagent(t.job.Run, status, task, cfg); err != nil {
 		return agent.Result{Status: agent.Failed}, err
 	}
 	buildOpts := BuildOptions{
@@ -386,7 +387,7 @@ func (t subagentTool) Run(ctx context.Context, inv agent.Invocation) (agent.Resu
 }
 
 func (s *Service) tryResumeQueuedSubagent(ctx context.Context, sessionID, id string) {
-	job, err := s.records.ClaimSubagentByID(sessionID, id)
+	job, err := s.subagents.ClaimSubagentByID(sessionID, id)
 	if err != nil {
 		return
 	}
@@ -408,7 +409,7 @@ func (s *Service) resumeSubagent(ctx context.Context, job Job) {
 		ws = cfg.Workspace
 	}
 	wsCfg := s.workspaceConfig(ws)
-	state, err := s.records.LoadSubagentState(job.SessionID, child.Status.ID)
+	state, err := s.subagents.LoadSubagentState(job.SessionID, child.Status.ID)
 	var servers []MCPServer
 	var policy ToolPolicy
 	if err == nil && s.options != nil {
@@ -433,7 +434,7 @@ func (s *Service) resumeSubagent(ctx context.Context, job Job) {
 		IncludeUserSkills: wsCfg.HomeDir != "",
 		MemoryEnabled:     false,
 		RequireReadBefore: true,
-		PreReadPaths:      collectReadPaths(state.History),
+		PreReadPaths:      collectReadPaths(state),
 	}
 	if wsCfg.HomeDir != "" {
 		buildOpts.SpillDir = filepath.Join(wsCfg.HomeDir, "tmp", "outputs", child.Parent.ID+"_"+child.Status.ID)
@@ -450,13 +451,18 @@ func (s *Service) resumeSubagent(ctx context.Context, job Job) {
 }
 
 func (s *Service) endSubagent(parent Run, status SubagentEvent, phase, detail string, usage *agent.Usage) {
-	s.progress.Lock()
-	defer s.progress.Unlock()
+	p := s.acquireProgress(status.ID)
+	defer s.releaseProgress(status.ID, p)
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	status.Phase, status.Detail, status.Usage = phase, detail, usage
-	if err := s.records.EndSubagent(parent, status); err != nil {
+	if err := s.subagents.EndSubagent(parent, status); err != nil {
 		slog.Error("record subagent end", "subagent", status.ID, "error", err)
 	}
-	delete(s.partials, status.ID)
+	p.Partial = Partial{}
+	p.text.Reset()
+	p.reasoning.Reset()
+	s.notifyProgress(status.ID)
 	s.wakeWorker()
 }
 
@@ -479,28 +485,19 @@ func (s *Service) executeSubagent(ctx context.Context, workspace string, child S
 	if env.Cleanup != nil {
 		defer env.Cleanup()
 	}
-	var subTools []agent.Tool
-	for _, spec := range env.Tools.Specs() {
+	env.Tools.Restrict(func(spec agent.Spec) bool {
 		if spec.Name == "run_subagent" || spec.Name == "send_subagent_message" || spec.Name == "wait_subagent" || spec.Name == "ask_user" {
-			continue
+			return false
 		}
 		if opts.Mode == "read-only" && spec.Effect != agent.ReadOnly {
-			continue
+			return false
 		}
 		if len(cfg.AllowedTools) > 0 && !slices.Contains(cfg.AllowedTools, spec.Name) {
-			continue
+			return false
 		}
-		if slices.Contains(cfg.DeniedTools, spec.Name) {
-			continue
-		}
-		if tool, ok := env.Tools.Lookup(spec.Name); ok {
-			subTools = append(subTools, tool)
-		}
-	}
-	subToolset, err := agent.NewToolset(subTools)
-	if err != nil {
-		return fail(err)
-	}
+		return !slices.Contains(cfg.DeniedTools, spec.Name)
+	})
+	subToolset := env.Tools
 
 	rolePrompt := cfg.RolePrompt
 	if rolePrompt == "" {
@@ -573,7 +570,7 @@ func (s *Service) executeSubagent(ctx context.Context, workspace string, child S
 			switch e := ev.(type) {
 			case agent.TurnStarted:
 				status.Phase, status.Turn = "running", e.Turn
-				if err := s.records.SubagentEvent(child.Parent, status); err != nil {
+				if err := s.subagents.SubagentEvent(child.Parent, status); err != nil {
 					slog.Error("record subagent status", "subagent", subID, "error", err)
 				}
 			case agent.ModelFinished:
@@ -628,7 +625,7 @@ func (s *Service) executeSubagent(ctx context.Context, workspace string, child S
 		usagePtr = &u
 		pricedParent := child.Parent
 		pricedParent.Model = profile.Model
-		if rollErr := s.runs.AddRunUsage(pricedParent, u); rollErr != nil {
+		if rollErr := s.accounting.AddRunUsage(pricedParent, u); rollErr != nil {
 			slog.Warn("roll up subagent usage", "subagent", subID, "error", rollErr)
 		}
 	}

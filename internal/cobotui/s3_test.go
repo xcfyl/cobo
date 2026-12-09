@@ -107,6 +107,10 @@ func TestS3DualModeForkReloadAndTriggersSlashCommands(t *testing.T) {
 		defer mu.Unlock()
 		return reloadCalls == 1
 	})
+	waitForPost(t, h, func() bool {
+		h.Advance(20 * time.Millisecond)
+		return strings.Contains(h.PlainText(), "3 skills · 2 ext · 1 roles")
+	})
 	h.Advance(200 * time.Millisecond)
 	if !strings.Contains(h.PlainText(), "3 skills · 2 ext · 1 roles") {
 		t.Fatalf("expected /reload toast summary:\n%s", h.PlainText())
@@ -125,6 +129,10 @@ func TestS3DualModeForkReloadAndTriggersSlashCommands(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		return triggerRunCalls == 1
+	})
+	waitForPost(t, h, func() bool {
+		h.Advance(20 * time.Millisecond)
+		return strings.Contains(h.PlainText(), "0 token")
 	})
 	h.Advance(200 * time.Millisecond)
 	if !strings.Contains(h.PlainText(), "0 token") {

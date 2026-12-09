@@ -1,0 +1,331 @@
+package cobotui
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"cobo.local/agent/internal/agent"
+	"cobo.local/agent/internal/app"
+	"github.com/xcfyl/cobo/pkg/tui/diffview"
+	"github.com/xcfyl/cobo/pkg/tui/input"
+	"github.com/xcfyl/cobo/pkg/tui/scene"
+	"github.com/xcfyl/cobo/pkg/tui/toolrender"
+	"github.com/xcfyl/cobo/pkg/tui/widget"
+)
+
+func (r *Root) execWorktree(ctx *scene.Context, arg string) {
+	if r.state == nil || !r.state.Loaded {
+		return
+	}
+	sid := r.state.Snap.Session.ID
+	switch strings.ToLower(arg) {
+	case "merge":
+		ctx.ShowToast("正在合并 Worktree…", scene.ToastInfo)
+		go func() {
+			summary, err := r.client.MergeWorktree(r.appCtx, sid)
+			ctx.Post(func(c *scene.Context) {
+				if err != nil {
+					c.ShowToast("合并失败："+err.Error(), scene.ToastError)
+					return
+				}
+				if summary == "" {
+					summary = "Worktree 合并完成"
+				}
+				c.ShowToast(CleanText(summary), scene.ToastOK)
+			})
+		}()
+	case "cleanup", "clean", "delete":
+		go func() {
+			sess, err := r.client.CleanupWorktree(r.appCtx, sid)
+			ctx.Post(func(c *scene.Context) {
+				if err != nil {
+					c.ShowToast("清理失败："+err.Error(), scene.ToastError)
+					return
+				}
+				if r.state != nil && r.state.Snap.Session.ID == sid {
+					r.state.Snap.Session = sess
+				}
+				c.ShowToast("Worktree 已清理", scene.ToastOK)
+			})
+		}()
+	default:
+		ctx.ShowToast("用法：/worktree merge | cleanup", scene.ToastInfo)
+	}
+}
+
+func (r *Root) execUndo(ctx *scene.Context, scope, runID string) {
+	if r.state == nil || !r.state.Loaded {
+		return
+	}
+	sid := r.state.Snap.Session.ID
+	go func() {
+		res, err := r.client.Undo(r.appCtx, sid, scope, runID)
+		ctx.Post(func(c *scene.Context) {
+			if err != nil {
+				c.ShowToast("回滚失败："+err.Error(), scene.ToastError)
+				return
+			}
+			c.ShowToast(FormatUndoSummary(res), scene.ToastOK)
+		})
+	}()
+}
+
+func (r *Root) runQuickShell(ctx *scene.Context, command string) {
+	ws := ""
+	if r.state != nil {
+		ws = r.state.Snap.Session.Workspace
+	}
+	tv := newTextViewerOverlay(r.alloc, "! "+command, "running…", nil)
+	tv.loading = true
+	ctx.PushOverlay(tv)
+
+	go func() {
+		sctx, cancel := context.WithTimeout(r.appCtx, 20*time.Second)
+		defer cancel()
+		start := time.Now()
+		cmd := exec.CommandContext(sctx, "/bin/sh", "-lc", command)
+		if ws != "" {
+			cmd.Dir = ws
+		}
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &out
+		err := cmd.Run()
+		dur := time.Since(start).Round(time.Millisecond)
+		cleaned := CleanText(strings.TrimRight(out.String(), "\n"))
+		var lines []string
+		if cleaned != "" {
+			lines = strings.Split(cleaned, "\n")
+		}
+		meta := fmt.Sprintf("exit 0 · %s", dur)
+		if err != nil {
+			meta = fmt.Sprintf("%v · %s", err, dur)
+		}
+		ctx.Post(func(*scene.Context) {
+			tv.loading = false
+			tv.lines = lines
+			tv.meta = meta
+		})
+	}()
+}
+
+func (r *Root) openDiff(ctx *scene.Context, focusPath string) {
+	if r.state == nil || !r.state.Loaded {
+		return
+	}
+	ov := newDiffInspectorOverlay(r.alloc, nil, 0, r.splitDiff, func(sp bool) {
+		r.splitDiff = sp
+		r.shell.Transcript().SetSplitDiff(sp)
+		r.savePrefs(ctx.Theme)
+	})
+	if r.client == nil {
+		var diffs []diffview.Diff
+		for _, cf := range r.state.ChangedFilesFromHistory() {
+			if cf.Diff != nil {
+				diffs = append(diffs, *cf.Diff)
+			}
+		}
+		ov.setDiffs(diffs, 0)
+		ctx.PushOverlay(ov)
+		return
+	}
+	ov.loading = true
+	ctx.PushOverlay(ov)
+
+	sid := r.state.Snap.Session.ID
+	go func() {
+		raw, err := r.client.Diff(r.appCtx, sid)
+		ctx.Post(func(*scene.Context) {
+			ov.loading = false
+			if err != nil {
+				ov.errMsg = err.Error()
+				return
+			}
+			diffs := diffview.ParseUnified(raw)
+			if len(diffs) == 0 && r.state != nil {
+				for _, cf := range r.state.ChangedFilesFromHistory() {
+					if cf.Diff != nil {
+						diffs = append(diffs, *cf.Diff)
+					}
+				}
+			}
+			active := 0
+			if focusPath != "" {
+				for i, d := range diffs {
+					if d.Path == focusPath || strings.HasSuffix(d.Path, focusPath) {
+						active = i
+						break
+					}
+				}
+			}
+			ov.setDiffs(diffs, active)
+		})
+	}()
+}
+
+func (r *Root) openLogs(ctx *scene.Context) {
+	if r.state == nil {
+		return
+	}
+	d := newListDialog(r.alloc, "工具调用日志", "↑↓ 选择 · Enter 查看完整输出 · Esc 关闭", 64)
+	d.list.EmptyText = "当前会话暂无工具调用记录"
+	callByID := make(map[string]agent.Call)
+	for _, m := range r.state.Snap.Messages {
+		for _, c := range m.Calls {
+			callByID[c.ID] = c
+		}
+	}
+	tools := r.state.Snap.Tools
+	items := make([]widget.ListItem, len(tools))
+	for i := range tools {
+		rec := tools[len(tools)-1-i]
+		info := toolrender.CallInfo{Name: rec.Name}
+		if cl, ok := callByID[rec.ID]; ok {
+			info.Args = decodeArgs(cl.Args)
+		}
+		tag := rec.State
+		if rec.Execution != nil && rec.Execution.DurationMs > 0 {
+			tag += " · " + toolrender.FormatDuration(rec.Execution.DurationMs)
+		}
+		items[i] = widget.ListItem{
+			ID:          rec.ID,
+			Label:       rec.Name,
+			Description: r.tools.Describe(info),
+			Tag:         tag,
+			Data:        rec,
+		}
+	}
+	d.list.SetItems(items)
+	d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
+		rec := it.Data.(app.ToolRecord)
+		r.openToolLog(c, rec.ID)
+	}
+	ctx.PushOverlay(d)
+}
+
+func (r *Root) openToolLog(ctx *scene.Context, callID string) {
+	if r.state == nil {
+		return
+	}
+	tv := newTextViewerOverlay(r.alloc, "工具输出 · "+callID, "", nil)
+	tv.loading = true
+	ctx.PushOverlay(tv)
+	sid := r.state.Snap.Session.ID
+	go func() {
+		logRes, err := r.client.ToolLog(r.appCtx, sid, callID)
+		ctx.Post(func(*scene.Context) {
+			tv.loading = false
+			if err != nil {
+				if r.state != nil {
+					if res, ok := r.state.ToolResultMap()[callID]; ok && strings.TrimSpace(res.Text) != "" {
+						tv.lines = strings.Split(CleanText(strings.TrimRight(res.Text, "\n")), "\n")
+						tv.meta = fmt.Sprintf("%d 行", len(tv.lines))
+						return
+					}
+				}
+				tv.lines = []string{"加载失败：" + err.Error()}
+				return
+			}
+			var sb strings.Builder
+			for _, ch := range logRes.Chunks {
+				sb.WriteString(CleanText(ch.Text))
+			}
+			body := strings.TrimRight(sb.String(), "\n")
+			if body != "" {
+				tv.lines = strings.Split(body, "\n")
+			} else if r.state != nil {
+				if res, ok := r.state.ToolResultMap()[callID]; ok && strings.TrimSpace(res.Text) != "" {
+					tv.lines = strings.Split(CleanText(strings.TrimRight(res.Text, "\n")), "\n")
+				}
+			}
+			if logRes.Truncated {
+				tv.meta = "已截断"
+			} else {
+				tv.meta = fmt.Sprintf("%d 行", len(tv.lines))
+			}
+			// Detect @spill/<file>.log marker from tool result and load full local spill file when available.
+			if r.state != nil {
+				if res, ok := r.state.ToolResultMap()[callID]; ok {
+					if spillName := extractSpillName(res.Text); spillName != "" {
+						tv.meta += " · @spill/" + spillName
+						if home, hErr := HomeDir(r.opts.HomeDir); hErr == nil {
+							runID := ""
+							if rec := r.state.ToolByID(callID); rec != nil {
+								runID = rec.RunID
+							}
+							if runID != "" {
+								p := filepath.Join(home, "tmp", "outputs", runID, spillName)
+								if raw, rErr := os.ReadFile(p); rErr == nil && len(raw) > 0 {
+									if len(raw) > 2<<20 {
+										raw = raw[len(raw)-(2<<20):]
+										tv.meta = fmt.Sprintf("溢写尾部 2 MiB · @spill/%s", spillName)
+									} else {
+										tv.lines = strings.Split(CleanText(strings.TrimRight(string(raw), "\n")), "\n")
+										tv.meta = fmt.Sprintf("完整溢写 %d 行 · @spill/%s", len(tv.lines), spillName)
+										return
+									}
+									tv.lines = strings.Split(CleanText(strings.TrimRight(string(raw), "\n")), "\n")
+								}
+							}
+						}
+					}
+				}
+			}
+		})
+	}()
+}
+
+func (r *Root) openSubagents(ctx *scene.Context, initialID string) {
+	ctx.PushOverlay(newSubagentsOverlay(r, initialID))
+}
+
+func (r *Root) openUndo(ctx *scene.Context) {
+	if r.state == nil || !r.state.Loaded {
+		return
+	}
+	sid := r.state.Snap.Session.ID
+	d := newListDialog(r.alloc, "回滚检查点 (/undo)", "↑↓ 选择 · Enter 回滚该 Run · t 回滚最近一轮 · Esc 取消", 32)
+	d.list.EmptyText = "加载中…"
+	d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
+		cp := it.Data.(app.UndoCheckpoint)
+		c.PopOverlay(false)
+		r.execUndo(c, "run", cp.RunID)
+	}
+	d.onKey = func(c *scene.Context, ev input.KeyEvent) bool {
+		if ev.Code == input.KeyText && ev.Mod == 0 && ev.Text == "t" {
+			c.PopOverlay(false)
+			r.execUndo(c, "turn", "")
+			return true
+		}
+		return false
+	}
+	ctx.PushOverlay(d)
+	go func() {
+		cps, err := r.client.UndoCheckpoints(r.appCtx, sid)
+		ctx.Post(func(*scene.Context) {
+			if err != nil {
+				d.list.EmptyText = "读取失败：" + err.Error()
+				return
+			}
+			d.list.EmptyText = "当前会话无可回滚检查点"
+			items := make([]widget.ListItem, len(cps))
+			for i := range cps {
+				cp := cps[len(cps)-1-i]
+				items[i] = widget.ListItem{
+					ID:          fmt.Sprintf("%d", cp.ID),
+					Label:       fmt.Sprintf("#%d · Turn %d", cp.ID, cp.Turn),
+					Description: "run " + cp.RunID,
+					Tag:         cp.Created,
+					Data:        cp,
+				}
+			}
+			d.list.SetItems(items)
+		})
+	}()
+}

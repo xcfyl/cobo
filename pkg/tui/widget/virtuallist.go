@@ -378,6 +378,43 @@ func (vl *VirtualList[T, K]) Append(items ...T) {
 	vl.node.MarkDirty(ui.DirtyPaint)
 }
 
+// Truncate removes the suffix starting at length without remeasuring the prefix.
+func (vl *VirtualList[T, K]) Truncate(length int) {
+	if length < 0 || length >= len(vl.items) {
+		return
+	}
+	if vl.keyFn != nil {
+		for i, item := range vl.items[length:] {
+			key := vl.keyFn(item)
+			if vl.keyIndex[key] == length+i {
+				delete(vl.keyIndex, key)
+			}
+		}
+	}
+	removed := len(vl.items) - length
+	clear(vl.items[length:])
+	vl.items = vl.items[:length]
+	vl.heights.sum = vl.heights.prefixSum(length)
+	vl.heights.vals = vl.heights.vals[:length]
+	vl.heights.tree = vl.heights.tree[:length+1]
+	if vl.selected >= length {
+		vl.selected = length - 1
+	}
+	if vl.hovered >= length {
+		vl.hovered = -1
+	}
+	if vl.tailSticky {
+		vl.unread = max(0, vl.unread-removed)
+		if vl.pinnedBottom || vl.scrollY >= vl.maxScroll() {
+			vl.scrollY = vl.maxScroll()
+			vl.pinnedBottom = true
+			vl.unread = 0
+		}
+	}
+	vl.clampScroll()
+	vl.node.MarkDirty(ui.DirtyPaint)
+}
+
 // Len returns the number of items in the list.
 func (vl *VirtualList[T, K]) Len() int { return len(vl.items) }
 

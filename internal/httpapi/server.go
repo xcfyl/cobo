@@ -519,20 +519,19 @@ func (a server) probe(w http.ResponseWriter, r *http.Request) {
 }
 func (a server) events(w http.ResponseWriter, r *http.Request) {
 	sid := r.PathValue("session")
-	serveEvents(w, r, func() error { return a.s.CheckSession(sid) }, func(after int64) ([]app.Event, app.Partial, error) {
-		events, err := a.s.Events(sid, after)
-		return events, a.s.Partial(sid), err
-	})
+	serveEvents(w, r, func() error { return a.s.CheckSession(sid) },
+		func() (<-chan struct{}, func()) { return a.s.WatchEvents(sid) },
+		func(after int64) ([]app.Event, app.Partial, error) { return a.s.SessionEvents(sid, after) })
 }
 
 func (a server) subagentEvents(w http.ResponseWriter, r *http.Request) {
 	sid, id := r.PathValue("session"), r.PathValue("agent")
-	serveEvents(w, r, func() error { return a.s.CheckSubagent(sid, id) }, func(after int64) ([]app.Event, app.Partial, error) {
-		return a.s.SubagentEvents(sid, id, after)
-	})
+	serveEvents(w, r, func() error { return a.s.CheckSubagent(sid, id) },
+		func() (<-chan struct{}, func()) { return a.s.WatchEvents(id) },
+		func(after int64) ([]app.Event, app.Partial, error) { return a.s.SubagentEvents(sid, id, after) })
 }
 
-func serveEvents(w http.ResponseWriter, r *http.Request, check func() error, read func(int64) ([]app.Event, app.Partial, error)) {
+func serveEvents(w http.ResponseWriter, r *http.Request, check func() error, watch func() (<-chan struct{}, func()), read func(int64) ([]app.Event, app.Partial, error)) {
 	raw := r.Header.Get("Last-Event-ID")
 	if raw == "" {
 		raw = r.URL.Query().Get("after")
@@ -550,6 +549,16 @@ func serveEvents(w http.ResponseWriter, r *http.Request, check func() error, rea
 		respond(w, nil, err)
 		return
 	}
+	// Subscribe before the first read so a commit between replay and the wait
+	// queues a wakeup. Only persisted IDs advance the reconnect cursor.
+	updates, stop := watch()
+	defer stop()
+	var poll <-chan time.Time
+	if updates == nil {
+		tick := time.NewTicker(150 * time.Millisecond)
+		defer tick.Stop()
+		poll = tick.C
+	}
 	rc := http.NewResponseController(w)
 	w.Header().Set("Content-Type", "text/event-stream")
 	if _, err := io.WriteString(w, ": connected\n\n"); err != nil {
@@ -558,13 +567,18 @@ func serveEvents(w http.ResponseWriter, r *http.Request, check func() error, rea
 	if err := rc.Flush(); err != nil {
 		return
 	}
-	tick := time.NewTicker(150 * time.Millisecond)
 	keep := time.NewTicker(12 * time.Second)
-	defer tick.Stop()
 	defer keep.Stop()
+	var batchTimer *time.Timer
+	defer func() {
+		if batchTimer != nil {
+			batchTimer.Stop()
+		}
+	}()
 	var partial uint64
 	for {
-		_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		started := time.Now()
+		_ = rc.SetWriteDeadline(started.Add(10 * time.Second))
 		events, latest, err := read(after)
 		if err != nil {
 			return
@@ -601,8 +615,28 @@ func serveEvents(w http.ResponseWriter, r *http.Request, check func() error, rea
 		select {
 		case <-r.Context().Done():
 			return
-		case <-tick.C:
+		case <-poll:
+		case <-updates:
+			// A provider can emit many tiny deltas. Cap reads and full partial
+			// frames at roughly one terminal frame without delaying idle streams.
+			if delay := time.Until(started.Add(16 * time.Millisecond)); delay > 0 {
+				if batchTimer == nil {
+					batchTimer = time.NewTimer(delay)
+				} else {
+					batchTimer.Reset(delay)
+				}
+				select {
+				case <-r.Context().Done():
+					return
+				case <-batchTimer.C:
+				}
+			}
+			select {
+			case <-updates:
+			default:
+			}
 		case <-keep.C:
+			_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
 				return
 			}

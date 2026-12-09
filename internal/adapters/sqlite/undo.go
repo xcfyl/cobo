@@ -33,7 +33,7 @@ func (s *Store) LatestUndoManifest(sessionID string) (string, error) {
 }
 
 func (s *Store) SaveUndoCheckpoint(r app.Run, turn int, seq int64, manifest string) error {
-	return s.tx(func(tx *sql.Tx) error {
+	return s.tx(func(tx *transaction) error {
 		var existing int
 		if err := tx.QueryRow("SELECT count(*) FROM undo_checkpoints WHERE run=? AND seq=? AND undone=0", r.ID, seq).Scan(&existing); err != nil {
 			return err
@@ -56,7 +56,7 @@ func (s *Store) UndoCheckpoints(sessionID string) ([]app.UndoCheckpoint, error) 
 func (s *Store) ResolveUndo(sessionID, scope, runID string) (int64, string, string, error) {
 	var id int64
 	var targetRunID, manifest string
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		var active int
 		if err := tx.QueryRow("SELECT count(*) FROM runs WHERE session=? AND state IN ('queued','running','waiting')", sessionID).Scan(&active); err != nil {
 			return err
@@ -118,7 +118,7 @@ func (s *Store) CompleteUndo(sessionID, targetRunID string, checkpointID int64, 
 		Restored:     restored,
 		Removed:      removed,
 	}
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *transaction) error {
 		var active int
 		if err := tx.QueryRow("SELECT count(*) FROM runs WHERE session=? AND state IN ('queued','running','waiting')", sessionID).Scan(&active); err != nil {
 			return err

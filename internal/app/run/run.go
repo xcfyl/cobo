@@ -47,6 +47,7 @@ type ToolRecord struct {
 	Name            string              `json:"name"`
 	RunID           string              `json:"runId"`
 	State           string              `json:"state"`
+	EffectiveArgs   json.RawMessage     `json:"effectiveArgs,omitempty"`
 	Preview         []agent.OutputChunk `json:"preview,omitempty"`
 	OutputTruncated bool                `json:"outputTruncated,omitempty"`
 	Execution       *agent.Execution    `json:"execution,omitempty"`
@@ -319,32 +320,51 @@ type Job struct {
 }
 
 type Store interface {
-	BlobStore
+	runLifecycleStore
+	workspaceCheckpointStore
+	runAccountingStore
+	sessionToolStore
+}
+
+type JournalStore interface {
+	callJournalStore
+	subagentStore
+}
+
+type runLifecycleStore interface {
 	Submit(session, submission string, input string, attachments []agent.Attachment, profile model.Profile) (Run, error)
 	AddInput(runID, submission, text, kind string, attachments []agent.Attachment) (Input, error)
 	WithdrawInput(runID string, inputID int64) (Input, error)
 	Run(string) (Run, error)
 	Claim(excludeWorkspaces []string) (Job, error)
 	SaveTools(runID string, snapshot ToolSnapshot) error
-	Pause(Run, string) error
 	AnswerApproval(id string, ans ApprovalAnswer) (approval Approval, sessionID string, changed bool, err error)
 	Finish(Run, string, string) error
 	CancelQueuedOrWaiting(string) (bool, error)
-	Recover() error
 	LoadState(runID, sessionID string) (agent.State, error)
+}
+
+type workspaceCheckpointStore interface {
+	BlobStore
 	LatestUndoManifest(sessionID string) (string, error)
 	SaveUndoCheckpoint(r Run, turn int, seq int64, manifest string) error
+}
+
+type runAccountingStore interface {
 	TokenRatio(sessionID string) (float64, error)
 	SaveTokenRatio(sessionID string, ratio float64) error
-	Todos(sessionID string) ([]TodoItem, error)
-	SaveTodos(r Run, items []TodoItem) error
-	SearchMessages(query, workspace string, limit int) ([]MessageHit, error)
 	AddRunUsage(r Run, delta agent.Usage) error
 	RunCostUSD(runID string) (float64, error)
 	DailyCostUSD(dayStartUTC string) (float64, error)
 }
 
-type JournalStore interface {
+type sessionToolStore interface {
+	Todos(sessionID string) ([]TodoItem, error)
+	SaveTodos(r Run, items []TodoItem) error
+	SearchMessages(query, workspace string, limit int) ([]MessageHit, error)
+}
+
+type callJournalStore interface {
 	TakeInputs(Run) ([]agent.Entry, error)
 	HasSteering(Run) (bool, error)
 	Reply(Run, agent.Message) (int64, error)
@@ -353,6 +373,9 @@ type JournalStore interface {
 	FinishCall(Run, agent.Call, agent.Result) (int64, error)
 	Await(Run, agent.Call, agent.ApprovalRequest) (string, error)
 	Compact(Run, agent.Checkpoint, agent.CompactStats) error
+}
+
+type subagentStore interface {
 	StartSubagent(Run, SubagentEvent, agent.Entry, SubagentConfig) error
 	SubagentEvent(Run, SubagentEvent) error
 	EndSubagent(Run, SubagentEvent) error
@@ -393,8 +416,12 @@ type activeRun struct {
 }
 
 type Service struct {
-	runs         Store
-	records      JournalStore
+	runs         runLifecycleStore
+	records      callJournalStore
+	subagents    subagentStore
+	checkpoints  workspaceCheckpointStore
+	accounting   runAccountingStore
+	sessionTools sessionToolStore
 	models       ModelOpener
 	tools        ToolFactory
 	options      OptionsProvider
@@ -410,14 +437,20 @@ type Service struct {
 	before         agent.BeforeToolCall
 	sessionAllow   map[string][]string
 
-	progress sync.RWMutex
-	partials map[string]Partial
+	progress       sync.Mutex
+	partials       map[string]*streamProgress
+	progressEvents interface{ NotifyEvents(string) }
 }
 
 func New(runs Store, records JournalStore, models ModelOpener, tools ToolFactory, options OptionsProvider, persistAllow AllowPersister) *Service {
+	progressEvents, _ := records.(interface{ NotifyEvents(string) })
 	return &Service{
 		runs:           runs,
 		records:        records,
+		subagents:      records,
+		checkpoints:    runs,
+		accounting:     runs,
+		sessionTools:   runs,
 		models:         models,
 		tools:          tools,
 		options:        options,
@@ -428,7 +461,8 @@ func New(runs Store, records JournalStore, models ModelOpener, tools ToolFactory
 		busyWorkspaces: make(map[string]string),
 		reservations:   make(map[string]struct{}),
 		sessionAllow:   make(map[string][]string),
-		partials:       make(map[string]Partial),
+		partials:       make(map[string]*streamProgress),
+		progressEvents: progressEvents,
 	}
 }
 
@@ -471,7 +505,7 @@ func (s *Service) budgetChecker(runID string, eff config.Config, pendingCost fun
 			extra = pendingCost()
 		}
 		if maxRun > 0 {
-			spent, err := s.runs.RunCostUSD(runID)
+			spent, err := s.accounting.RunCostUSD(runID)
 			if err != nil {
 				return err
 			}
@@ -481,7 +515,7 @@ func (s *Service) budgetChecker(runID string, eff config.Config, pendingCost fun
 		}
 		if maxDaily > 0 {
 			dayStart := time.Now().UTC().Format("2006-01-02") + " 00:00:00"
-			spent, err := s.runs.DailyCostUSD(dayStart)
+			spent, err := s.accounting.DailyCostUSD(dayStart)
 			if err != nil {
 				return err
 			}
@@ -490,72 +524,6 @@ func (s *Service) budgetChecker(runID string, eff config.Config, pendingCost fun
 			}
 		}
 		return nil
-	}
-}
-
-func (s *Service) beforeHook(sessionID, runID, mode string, policy ToolPolicy, hooks LifecycleHooks) agent.BeforeToolCall {
-	s.gate.Lock()
-	custom := s.before
-	s.gate.Unlock()
-	return func(ctx context.Context, ch agent.Check) (agent.Decision, error) {
-		decision, err := defaultBeforeToolCall(ctx, ch)
-		if err != nil || decision.Verdict != agent.Allow {
-			return decision, err
-		}
-		if ch.Call.Name == "ask_user" && !ch.Approved {
-			return agent.Decision{
-				Verdict: agent.Ask,
-				Kind:    "question",
-				Reason:  "The agent asked clarifying question(s).",
-			}, nil
-		}
-		if mode == "read-only" && ch.Spec.Effect == agent.Writes {
-			return agent.Decision{
-				Verdict: agent.Deny,
-				Reason:  "Session is in read-only (Plan) mode. Switch to workspace-write or full-access with /mode before editing files.",
-			}, nil
-		}
-		if matchesAny(policy.Deny, ch) {
-			return agent.Decision{
-				Verdict: agent.Deny,
-				Reason:  "Call denied by tool policy deny rule.",
-			}, nil
-		}
-		var extAsk *agent.Decision
-		var updatedArgs json.RawMessage
-		if hooks != nil {
-			extDec, extErr := hooks.BeforeToolCall(ctx, sessionID, runID, ch)
-			if extErr != nil {
-				return agent.Decision{}, extErr
-			}
-			if len(extDec.UpdatedArgs) > 0 {
-				updatedArgs = extDec.UpdatedArgs
-				ch.Call.Args = updatedArgs
-			}
-			switch extDec.Verdict {
-			case agent.Deny:
-				return extDec, nil
-			case agent.Ask:
-				extAsk = &extDec
-			}
-		}
-		if s.isAllowed(sessionID, policy, ch) {
-			return agent.Decision{Verdict: agent.Allow, UpdatedArgs: updatedArgs}, nil
-		}
-		if extAsk != nil {
-			return *extAsk, nil
-		}
-		if matchesAny(policy.RequireApproval, ch) {
-			return agent.Decision{Verdict: agent.Ask, Reason: "Approval required by tool policy.", UpdatedArgs: updatedArgs}, nil
-		}
-		if custom == nil {
-			return agent.Decision{Verdict: agent.Allow, UpdatedArgs: updatedArgs}, nil
-		}
-		cdec, cerr := custom(ctx, ch)
-		if cerr == nil && len(cdec.UpdatedArgs) == 0 && len(updatedArgs) > 0 {
-			cdec.UpdatedArgs = updatedArgs
-		}
-		return cdec, cerr
 	}
 }
 
@@ -638,7 +606,7 @@ func (s *Service) Run(id string) (Run, error) {
 }
 
 func (s *Service) DailyCostUSD(dayStartUTC string) (float64, error) {
-	return s.runs.DailyCostUSD(dayStartUTC)
+	return s.accounting.DailyCostUSD(dayStartUTC)
 }
 
 func (s *Service) AnswerApproval(id string, ans ApprovalAnswer) (Approval, error) {
@@ -675,20 +643,6 @@ func (s *Service) Cancel(id string) error {
 	}
 	_, err := s.runs.CancelQueuedOrWaiting(id)
 	return err
-}
-
-func (s *Service) Partial(sessionID string) Partial {
-	s.progress.RLock()
-	defer s.progress.RUnlock()
-	return s.partials[sessionID]
-}
-
-// WithSessionProgressRLock runs fn under the progress read lock with the
-// session's live Partial so snapshots stay aligned with concurrent streaming.
-func (s *Service) WithSessionProgressRLock(sessionID string, fn func(partial Partial)) {
-	s.progress.RLock()
-	defer s.progress.RUnlock()
-	fn(s.partials[sessionID])
 }
 
 func containsGitSegment(path string) bool {

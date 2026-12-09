@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"cobo.local/agent/internal/adapters/extension"
@@ -320,16 +321,6 @@ func coreWithTracker(w *workspace.Workspace, cmdOpts workspace.CommandOptions, t
 	return tools
 }
 
-type deferredTool struct {
-	inner agent.Tool
-	spec  agent.Spec
-}
-
-func (d deferredTool) Spec() agent.Spec { return d.spec }
-func (d deferredTool) Run(ctx context.Context, inv agent.Invocation) (agent.Result, error) {
-	return d.inner.Run(ctx, inv)
-}
-
 var lowFreqBuiltinTools = map[string]bool{
 	"start_terminal": true,
 	"read_terminal":  true,
@@ -520,6 +511,7 @@ func (a extHooksAdapter) BeforeToolCall(ctx context.Context, sessionID, runID st
 		Tool:      ch.Call.Name,
 		Effect:    effectName(ch.Spec.Effect),
 		Args:      ch.Call.Args,
+		Approved:  ch.Approved,
 	})
 }
 
@@ -600,6 +592,18 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 	if err != nil {
 		return app.Environment{}, err
 	}
+	closeResources := []func(){func() { _ = ws.Close() }}
+	cleanup := sync.OnceFunc(func() {
+		for i := len(closeResources) - 1; i >= 0; i-- {
+			closeResources[i]()
+		}
+	})
+	ready := false
+	defer func() {
+		if !ready {
+			cleanup()
+		}
+	}()
 	if opts.SpillDir != "" {
 		_ = ws.SetSpillDir(opts.SpillDir)
 	}
@@ -621,6 +625,7 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 		SpillDir:      opts.SpillDir,
 	}
 	terms := workspace.NewTerminalManager(dir, cmdOpts)
+	closeResources = append(closeResources, terms.CloseAll)
 	tracker := workspace.NewSubdirTracker(dir, f.HomeDir)
 	all := coreWithTracker(ws, cmdOpts, terms, tracker, opts.RequireReadBefore)
 
@@ -650,6 +655,7 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 		GlobalSkillsDir:   skillsDir,
 		IncludeUserCompat: opts.IncludeUserSkills,
 	})
+	closeResources = append(closeResources, skillBundle.Cleanup)
 	if skillBundle.Tool != nil {
 		all = append(all, skillBundle.Tool)
 	}
@@ -658,7 +664,6 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 	}
 
 	// Lightweight lazy-started LSP tool (diagnostics / definition / references).
-	var lspMgr *lsp.Manager
 	lspEnabled := opts.LSP == nil || opts.LSP.Enabled == nil || *opts.LSP.Enabled
 	if lspEnabled {
 		var overrides map[string]lsp.ServerConfig
@@ -668,7 +673,8 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 				overrides[k] = lsp.ServerConfig{Command: v.Command, Args: append([]string(nil), v.Args...)}
 			}
 		}
-		lspMgr = lsp.NewManager(dir, workspace.Environment(), overrides)
+		lspMgr := lsp.NewManager(dir, workspace.Environment(), overrides)
+		closeResources = append(closeResources, func() { _ = lspMgr.Close() })
 		all = append(all, newLSPTool(lspMgr))
 	}
 
@@ -677,12 +683,6 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 	if opts.TrustProject {
 		projMCP, err = mcpclient.LoadProjectConfig(dir)
 		if err != nil {
-			terms.CloseAll()
-			if lspMgr != nil {
-				_ = lspMgr.Close()
-			}
-			skillBundle.Cleanup()
-			_ = ws.Close()
 			return app.Environment{}, err
 		}
 	}
@@ -697,22 +697,13 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 	} else {
 		external, mcpWarnings, closeMCP = mcpclient.ConnectAllBestEffort(ctx, dir, workspace.Environment(), mergedMCP)
 	}
-	cleanup := func() {
-		if lspMgr != nil {
-			_ = lspMgr.Close()
-		}
-		terms.CloseAll()
-		if closeMCP != nil {
-			closeMCP()
-		}
-		skillBundle.Cleanup()
-		_ = ws.Close()
+	if closeMCP != nil {
+		closeResources = append(closeResources, closeMCP)
 	}
 
 	// Project extensions load ONLY when workspace is explicitly trusted!
 	extBundle, err := extension.LoadWithOptions(dir, f.HomeDir, workspace.Environment(), opts.TrustProject)
 	if err != nil {
-		cleanup()
 		return app.Environment{}, err
 	}
 	var hooks app.LifecycleHooks
@@ -724,28 +715,22 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 	var setRef *agent.Toolset
 	var deferredBuiltins []string
 	if opts.DeferBuiltinTools {
-		for i, t := range all {
+		for _, t := range all {
 			sp := t.Spec()
 			if lowFreqBuiltinTools[sp.Name] {
-				sp.Deferred = true
-				all[i] = deferredTool{inner: t, spec: sp}
 				deferredBuiltins = append(deferredBuiltins, sp.Name)
 			}
 		}
 		sort.Strings(deferredBuiltins)
 	}
-	deferredCount := 0
+	var deferredMCP []string
 	if len(external) > deferredMCPThreshold {
-		wrapped := make([]agent.Tool, len(external))
-		for i, t := range external {
-			sp := t.Spec()
-			sp.Deferred = true
-			wrapped[i] = deferredTool{inner: t, spec: sp}
+		deferredMCP = make([]string, 0, len(external))
+		for _, t := range external {
+			deferredMCP = append(deferredMCP, t.Spec().Name)
 		}
-		external = wrapped
-		deferredCount = len(external)
 	}
-	if opts.DeferBuiltinTools || deferredCount > 0 {
+	if opts.DeferBuiltinTools || len(deferredMCP) > 0 {
 		all = append(all, newSearchToolsTool(&setRef))
 	}
 
@@ -770,10 +755,11 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 	}
 	set, err := agent.NewToolset(enabled)
 	if err != nil {
-		cleanup()
 		return app.Environment{}, err
 	}
 	setRef = set
+	set.Defer(deferredBuiltins...)
+	set.Defer(deferredMCP...)
 
 	parts := []string{
 		BuildSystemInstructions(ctx, PromptContext{
@@ -788,7 +774,7 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 			IgnoredUntrusted: opts.IgnoredUntrusted,
 			MCPWarnings:      mcpWarnings,
 			DeferredBuiltins: deferredBuiltins,
-			DeferredMCPCount: deferredCount,
+			DeferredMCPCount: len(deferredMCP),
 		}),
 	}
 	if projectInstructions := workspace.DiscoverInstructions(dir, f.HomeDir); projectInstructions != "" {
@@ -800,6 +786,7 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 	if skillBundle.Instructions != "" {
 		parts = append(parts, skillBundle.Instructions)
 	}
+	ready = true
 	return app.Environment{
 		Tools:        set,
 		Instructions: strings.Join(parts, "\n\n"),

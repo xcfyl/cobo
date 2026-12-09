@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,6 +15,48 @@ import (
 	"github.com/xcfyl/cobo/pkg/tui/diffview"
 	"github.com/xcfyl/cobo/pkg/tui/widget"
 )
+
+type streamingTranscript struct {
+	start   int
+	count   int
+	blocks  [2]agentkit.Block
+	partial app.Partial
+	undo    []agentkit.Block
+}
+
+func (r *Root) syncTranscript(rebuild bool) {
+	var partial app.Partial
+	if r.state != nil && r.state.Loaded {
+		partial = r.state.Snap.Partial
+	}
+	stream := &r.streaming
+	if !rebuild && stream.partial == partial {
+		return
+	}
+	var blocks [2]agentkit.Block
+	live := appendStreamingBlocks(blocks[:0], r.state)
+	switch {
+	case rebuild:
+		history := projectBlocks(r.state, r.connState, r.connErr, r.blockBySeq)
+		stream.start = len(history)
+		stream.undo = projectUndoNotices(r.state)
+		history = append(history, live...)
+		r.shell.SetTranscript(append(history, stream.undo...))
+	case len(live) != stream.count:
+		if len(stream.undo) > 0 {
+			r.shell.ReplaceTranscriptTail(stream.start, slices.Concat(live, stream.undo)...)
+		} else {
+			r.shell.ReplaceTranscriptTail(stream.start, live...)
+		}
+	default:
+		for i, block := range live {
+			if old := stream.blocks[i]; old.ID != block.ID || old.Text != block.Text {
+				r.shell.Transcript().UpdateBlock(stream.start+i, block)
+			}
+		}
+	}
+	stream.count, stream.blocks, stream.partial = len(live), blocks, partial
+}
 
 // projectBlocks maps Cobo's hydrated SessionState into immutable keyed agentkit.Block
 // entries rendered lazily by agentkit.TranscriptView's Fenwick-tree VirtualList.
@@ -52,6 +95,11 @@ func projectBlocks(s *SessionState, connState, connErr string, blockBySeq map[in
 	}
 
 	toolResults := s.ToolResultMap()
+	tools := make(map[string]*app.ToolRecord, len(s.Snap.Tools))
+	for i := range s.Snap.Tools {
+		record := &s.Snap.Tools[i]
+		tools[record.ID] = record
+	}
 	compactAfter := make(map[int64]app.Compaction, len(s.Snap.Compactions))
 	for _, cp := range s.Snap.Compactions {
 		compactAfter[cp.Through] = cp
@@ -129,8 +177,12 @@ func projectBlocks(s *SessionState, connState, connErr string, blockBySeq map[in
 				var diffIDs []string
 
 				for _, c := range m.Calls {
-					args := decodeArgs(c.Args)
-					rec := s.ToolByID(c.ID)
+					rec := tools[c.ID]
+					rawArgs := c.Args
+					if rec != nil && len(rec.EffectiveArgs) != 0 {
+						rawArgs = rec.EffectiveArgs
+					}
+					args := decodeArgs(rawArgs)
 					res := toolResults[c.ID]
 					if c.Name == "run_subagent" {
 						if sa, ok := subByCall[c.ID]; ok {
@@ -211,30 +263,36 @@ func projectBlocks(s *SessionState, connState, connErr string, blockBySeq map[in
 		}
 	}
 
-	// Include live partial streaming reasoning / prose when a run is actively emitting tokens.
-	if s.ActiveRun() != nil {
-		p := s.Snap.Partial
-		if r := strings.TrimSpace(p.Reasoning); r != "" {
-			blocks = append(blocks, agentkit.Block{
-				ID:        "partial:reason:" + p.RunID,
-				Kind:      agentkit.BlockReasoning,
-				Text:      r,
-				Streaming: true,
-			})
-		}
-		if txt := strings.TrimSpace(p.Text); txt != "" {
-			blocks = append(blocks, agentkit.Block{
-				ID:        "partial:text:" + p.RunID,
-				Kind:      agentkit.BlockAssistant,
-				Text:      txt,
-				Streaming: true,
-			})
-		}
-	}
+	return blocks
+}
 
-	// Append recorded workspace undo notices.
-	for i, u := range s.Undone {
+func appendStreamingBlocks(blocks []agentkit.Block, s *SessionState) []agentkit.Block {
+	if s == nil || !s.Loaded || s.ActiveRun() == nil {
+		return blocks
+	}
+	partial := s.Snap.Partial
+	if reasoning := strings.TrimSpace(partial.Reasoning); reasoning != "" {
 		blocks = append(blocks, agentkit.Block{
+			ID: "partial:reason:" + partial.RunID, Kind: agentkit.BlockReasoning,
+			Text: reasoning, Streaming: true,
+		})
+	}
+	if text := strings.TrimSpace(partial.Text); text != "" {
+		blocks = append(blocks, agentkit.Block{
+			ID: "partial:text:" + partial.RunID, Kind: agentkit.BlockAssistant,
+			Text: text, Streaming: true,
+		})
+	}
+	return blocks
+}
+
+func projectUndoNotices(s *SessionState) []agentkit.Block {
+	if s == nil || !s.Loaded || len(s.Undone) == 0 {
+		return nil
+	}
+	notices := make([]agentkit.Block, 0, len(s.Undone))
+	for i, u := range s.Undone {
+		notices = append(notices, agentkit.Block{
 			ID:   fmt.Sprintf("undo:%d:%d", u.Event, i),
 			Kind: agentkit.BlockNotice,
 			Text: "⟲ " + FormatUndoSummary(u.Result),
@@ -242,7 +300,7 @@ func projectBlocks(s *SessionState, connState, connErr string, blockBySeq map[in
 		})
 	}
 
-	return blocks
+	return notices
 }
 
 func projectSubagent(sa app.SubagentEvent) agentkit.SubagentInfo {

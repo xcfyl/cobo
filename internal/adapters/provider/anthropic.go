@@ -47,6 +47,23 @@ type anthropicPacket struct {
 }
 
 func (m *model) anthropic(ctx context.Context, system string, history []agent.Message, specs []agent.Spec, delta func(agent.Fragment)) (agent.Reply, error) {
+	request := m.anthropicRequest(system, history, specs)
+	response, err := m.postWithFallback(ctx, "/messages", request.body, 2, request.fallback)
+	if err != nil {
+		return agent.Reply{}, err
+	}
+	defer response.Body.Close()
+	return decodeAnthropicReply(response, delta)
+}
+
+type anthropicRequest struct {
+	body                  map[string]any
+	system                string
+	lastTool, cachedBlock map[string]any
+	strippedCache         bool
+}
+
+func (m *model) anthropicRequest(system string, history []agent.Message, specs []agent.Spec) anthropicRequest {
 	type row struct {
 		Role    string           `json:"role"`
 		Content []map[string]any `json:"content"`
@@ -193,40 +210,27 @@ func (m *model) anthropic(ctx context.Context, system string, history []agent.Me
 		lastTool["cache_control"] = ephemeral
 		req["tools"] = tools
 	}
-	resp, err := m.request(ctx, http.MethodPost, "/messages", req)
-	strippedCache := false
-	for range 2 {
-		var rejected *agent.ModelError
-		if !errors.As(err, &rejected) || rejected.Status != http.StatusBadRequest {
-			break
+	return anthropicRequest{body: req, system: system, lastTool: lastTool, cachedBlock: cachedBlock}
+}
+
+func (r *anthropicRequest) fallback(detail string) bool {
+	if !r.strippedCache && (strings.Contains(detail, "cache_control") || r.system != "" && strings.Contains(detail, "system")) {
+		if r.system != "" {
+			r.body["system"] = r.system
 		}
-		detail := strings.ToLower(rejected.Detail)
-		changed := false
-		if !strippedCache && (strings.Contains(detail, "cache_control") || (system != "" && strings.Contains(detail, "system"))) {
-			if system != "" {
-				req["system"] = system
-			}
-			if lastTool != nil {
-				delete(lastTool, "cache_control")
-			}
-			if cachedBlock != nil {
-				delete(cachedBlock, "cache_control")
-			}
-			strippedCache = true
-			changed = true
-		} else if _, has := req["thinking"]; has && (strings.Contains(detail, "thinking") || strings.Contains(detail, "budget_tokens")) {
-			delete(req, "thinking")
-			changed = true
-		}
-		if !changed {
-			break
-		}
-		resp, err = m.request(ctx, http.MethodPost, "/messages", req)
+		delete(r.lastTool, "cache_control")
+		delete(r.cachedBlock, "cache_control")
+		r.strippedCache = true
+		return true
 	}
-	if err != nil {
-		return agent.Reply{}, err
+	if r.body["thinking"] != nil && (strings.Contains(detail, "thinking") || strings.Contains(detail, "budget_tokens")) {
+		delete(r.body, "thinking")
+		return true
 	}
-	defer resp.Body.Close()
+	return false
+}
+
+func decodeAnthropicReply(resp *http.Response, delta func(agent.Fragment)) (agent.Reply, error) {
 	var reply agent.Reply
 	var rawInput, cacheRead, cacheWrite, outputTokens int
 	var answer strings.Builder

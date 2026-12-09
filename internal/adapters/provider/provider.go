@@ -27,27 +27,6 @@ const (
 	defaultStreamIdleTimeout     = 120 * time.Second
 )
 
-type sessionCacheKeyContextKey struct{}
-
-// WithSessionCacheKey attaches a stable prompt cache key (such as a session ID)
-// to ctx so protocol adapters that support it (e.g. OpenAI Responses API) can
-// send prompt_cache_key without changing the agent.Model interface.
-func WithSessionCacheKey(ctx context.Context, sessionID string) context.Context {
-	sessionID = strings.TrimSpace(sessionID)
-	if sessionID == "" && sessionCacheKey(ctx) == "" {
-		return ctx
-	}
-	return context.WithValue(ctx, sessionCacheKeyContextKey{}, sessionID)
-}
-
-func sessionCacheKey(ctx context.Context) string {
-	if ctx == nil {
-		return ""
-	}
-	v, _ := ctx.Value(sessionCacheKeyContextKey{}).(string)
-	return v
-}
-
 func mapOpenAIReasoningEffort(effort string) string {
 	switch strings.ToLower(strings.TrimSpace(effort)) {
 	case "low":
@@ -201,6 +180,19 @@ func (f *Factory) New(p appmodel.Profile, key string) (agent.Model, error) {
 		return nil, errors.New("unsupported model protocol")
 	}
 	return &model{client: f.client, p: p, key: key, idleTimeout: f.idleTimeout()}, nil
+}
+
+// postWithFallback retries a bad request only when the protocol adapter can
+// remove an option that the endpoint rejected. It leaves transport retries to the loop.
+func (m *model) postWithFallback(ctx context.Context, path string, body any, retries int, fallback func(string) bool) (*http.Response, error) {
+	for {
+		response, err := m.request(ctx, http.MethodPost, path, body)
+		var rejected *agent.ModelError
+		if retries == 0 || !errors.As(err, &rejected) || rejected.Status != http.StatusBadRequest || !fallback(strings.ToLower(rejected.Detail)) {
+			return response, err
+		}
+		retries--
+	}
 }
 
 func (m *model) endpoint(path string) string {

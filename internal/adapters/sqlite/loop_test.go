@@ -25,6 +25,68 @@ func openTestStore(t *testing.T) (*Store, string, string) {
 	return store, path, ws
 }
 
+func TestApprovedArgumentsPersistThroughRestart(t *testing.T) {
+	store, path, _ := openTestStore(t)
+	run, err := store.Submit("s1", "capture", "read", nil, app.Profile{Name: "model"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Claim(nil); err != nil {
+		t.Fatal(err)
+	}
+	proposed := agent.Call{ID: "read", Name: "read_file", Args: json.RawMessage(`{"path":"proposed.txt"}`)}
+	if _, err := store.Reply(run, agent.Message{Role: "assistant", Calls: []agent.Call{proposed}}); err != nil {
+		t.Fatal(err)
+	}
+	effective := proposed
+	effective.Args = json.RawMessage(`{"path":"approved.txt"}`)
+	approvalID, err := store.Await(run, effective, agent.ApprovalRequest{Reason: "approve the final path"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waiting, err := store.Snapshot("s1")
+	if err != nil || waiting.Runs[0].State != "waiting" || string(waiting.Approvals[0].Args) != string(effective.Args) {
+		t.Fatalf("approval snapshot = %+v (%v)", waiting, err)
+	}
+	approval, _, _, err := store.AnswerApproval(approvalID, app.ApprovalAnswer{Approve: true, Scope: "allow_once"})
+	if err != nil || string(approval.Args) != string(effective.Args) {
+		t.Fatalf("answer = %+v (%v)", approval, err)
+	}
+	if _, err := store.Claim(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Begin(run, proposed); err == nil {
+		t.Fatal("storage accepted a start with arguments different from the approval")
+	}
+	if err := store.Begin(run, effective); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if err := reopened.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	state, err := reopened.LoadState(run.ID, "s1")
+	if err != nil || len(state.Open) != 1 {
+		t.Fatalf("recovered state = %+v (%v)", state, err)
+	}
+	call := state.Open[0]
+	if call.Status != agent.Running || call.Answer == nil || !call.Answer.Approve ||
+		string(call.Call.Args) != string(proposed.Args) || string(call.EffectiveArgs) != string(effective.Args) {
+		t.Fatalf("recovered call = %+v", call)
+	}
+	snapshot, err := reopened.Snapshot("s1")
+	if err != nil || len(snapshot.Tools) != 1 || string(snapshot.Tools[0].EffectiveArgs) != string(effective.Args) {
+		t.Fatalf("replayable tool details = %+v (%v)", snapshot.Tools, err)
+	}
+}
+
 func TestApprovalIdempotencyAndCancelWaiting(t *testing.T) {
 	store, _, _ := openTestStore(t)
 	r, err := store.Submit("s1", "sub-1", "do work", nil, app.Profile{Name: "m"})
@@ -42,9 +104,6 @@ func TestApprovalIdempotencyAndCancelWaiting(t *testing.T) {
 	apprID, err := store.Await(r, c1, agent.ApprovalRequest{Reason: "confirm edit"})
 	if err != nil || apprID == "" {
 		t.Fatalf("Await = %q, %v", apprID, err)
-	}
-	if err := store.Pause(r, apprID); err != nil {
-		t.Fatal(err)
 	}
 	// A waiting run still blocks concurrent runs in the same session.
 	if _, err := store.Submit("s1", "sub-2", "another", nil, app.Profile{Name: "m"}); !errors.Is(err, app.ErrConflict) {

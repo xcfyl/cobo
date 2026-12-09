@@ -132,23 +132,24 @@ type Reconciler interface {
 // specs of the tools that can be executed.
 type Toolset struct {
 	specs     []Spec
-	lookup    map[string]Tool
+	lookup    map[string]toolEntry
 	mu        sync.RWMutex
 	activated map[string]bool
 }
 
+type toolEntry struct {
+	tool  Tool
+	index int
+}
+
 func NewToolset(tools []Tool) (*Toolset, error) {
 	set := &Toolset{
-		lookup:    make(map[string]Tool, len(tools)),
+		lookup:    make(map[string]toolEntry, len(tools)),
+		specs:     make([]Spec, 0, len(tools)),
 		activated: make(map[string]bool),
 	}
-	for _, t := range tools {
-		spec := t.Spec()
-		if _, exists := set.lookup[spec.Name]; exists {
-			return nil, fmt.Errorf("duplicate tool %s", spec.Name)
-		}
-		set.lookup[spec.Name] = t
-		set.specs = append(set.specs, spec)
+	if err := set.Add(tools...); err != nil {
+		return nil, err
 	}
 	return set, nil
 }
@@ -157,18 +158,58 @@ func NewToolset(tools []Tool) (*Toolset, error) {
 func (s *Toolset) Add(tools ...Tool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, t := range tools {
+	specs := make([]Spec, len(tools))
+	names := make(map[string]struct{}, len(tools))
+	for i, t := range tools {
 		spec := t.Spec()
-		if _, exists := s.lookup[spec.Name]; exists {
+		_, registered := s.lookup[spec.Name]
+		_, repeated := names[spec.Name]
+		if registered || repeated {
 			return fmt.Errorf("duplicate tool %s", spec.Name)
 		}
-		s.lookup[spec.Name] = t
-		s.specs = append(s.specs, spec)
+		names[spec.Name] = struct{}{}
+		specs[i] = spec
 	}
+	for i, spec := range specs {
+		s.lookup[spec.Name] = toolEntry{tool: tools[i], index: len(s.specs) + i}
+	}
+	s.specs = append(s.specs, specs...)
 	return nil
 }
 
-// Specs returns all registered tool specifications (including deferred ones).
+// Defer changes model visibility without wrapping the tool or changing its capabilities.
+// It is called during assembly, before Loop.Run.
+func (s *Toolset) Defer(names ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, name := range names {
+		if entry, ok := s.lookup[name]; ok {
+			s.specs[entry.index].Deferred = true
+		}
+	}
+}
+
+// Restrict removes tools during assembly, retaining the same activation catalog.
+func (s *Toolset) Restrict(keep func(Spec) bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	specs := s.specs[:0]
+	for _, spec := range s.specs {
+		if !keep(spec) {
+			delete(s.lookup, spec.Name)
+			delete(s.activated, spec.Name)
+			continue
+		}
+		entry := s.lookup[spec.Name]
+		entry.index = len(specs)
+		s.lookup[spec.Name] = entry
+		specs = append(specs, spec)
+	}
+	clear(s.specs[len(specs):])
+	s.specs = specs
+}
+
+// Specs returns a read-only view of all tool specifications, including deferred ones.
 func (s *Toolset) Specs() []Spec { return s.specs }
 
 // ActiveSpecs returns non-deferred tool specifications plus any deferred tools
@@ -201,7 +242,7 @@ func (s *Toolset) Activate(names ...string) []string {
 	defer s.mu.Unlock()
 	var added []string
 	for _, n := range names {
-		if t, ok := s.lookup[n]; ok && t.Spec().Deferred && !s.activated[n] {
+		if entry, ok := s.lookup[n]; ok && s.specs[entry.index].Deferred && !s.activated[n] {
 			s.activated[n] = true
 			added = append(added, n)
 		}
@@ -209,8 +250,8 @@ func (s *Toolset) Activate(names ...string) []string {
 	return added
 }
 func (s *Toolset) Lookup(name string) (Tool, bool) {
-	t, ok := s.lookup[name]
-	return t, ok
+	entry, ok := s.lookup[name]
+	return entry.tool, ok
 }
 
 // Digests maps each tool name to its Spec digest.
