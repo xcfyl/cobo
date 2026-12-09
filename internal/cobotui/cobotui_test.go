@@ -416,32 +416,33 @@ func TestS1LayeredCtrlCReasoningCopyFindImageDropHistoryAndOSC(t *testing.T) {
 		t.Fatalf("expected OSC 2 title emitted on first frame")
 	}
 
-	// Transcript cache reuses exact backing slice across unchanged repaints.
-	if !root.cachedValid || len(root.cachedRows) == 0 {
-		t.Fatal("expected cachedRows populated")
+	// Transcript projection reuses exact backing block slice across unchanged repaints.
+	blks := root.Shell().Transcript().Blocks()
+	if !root.projValid || len(blks) == 0 {
+		t.Fatal("expected transcript blocks populated")
 	}
-	firstPtr := &root.cachedRows[0]
+	firstPtr := &blks[0]
 	h.App.StepFrame(h.Now.Add(100*time.Millisecond), true)
-	if &root.cachedRows[0] != firstPtr {
-		t.Fatal("expected cachedRows reused on unchanged repaint")
+	if &root.Shell().Transcript().Blocks()[0] != firstPtr {
+		t.Fatal("expected transcript blocks reused on unchanged repaint")
 	}
 
 	// Home jumps to top where seq 2 reasoning is folded; Ctrl+R expands full reasoning!
 	h.Press(input.KeyEvent{Code: input.KeyHome})
-	if root.scroll.AtBottom() {
+	if root.Shell().Transcript().AtBottom() {
 		t.Fatal("expected Home on empty composer to scroll to top")
 	}
 	if !strings.Contains(h.PlainText(), "▸ 思考") || strings.Contains(h.PlainText(), "DEEP_TAIL_REASONING_MARKER") {
 		t.Fatalf("expected reasoning folded initially:\n%s", h.PlainText())
 	}
 	h.Press(input.KeyEvent{Code: input.KeyText, Text: "r", Mod: input.ModCtrl})
-	if !root.showReasoning || !strings.Contains(h.PlainText(), "▾ 思考过程") || !strings.Contains(h.PlainText(), "DEEP_TAIL_REASONING_MARKER") {
+	if !root.Shell().Transcript().ShowReasoning() || !strings.Contains(h.PlainText(), "▾ 思考过程") || !strings.Contains(h.PlainText(), "DEEP_TAIL_REASONING_MARKER") {
 		t.Fatalf("expected Ctrl+R to expand reasoning:\n%s", h.PlainText())
 	}
 
 	// End jumps back to bottom.
 	h.Press(input.KeyEvent{Code: input.KeyEnd})
-	if !root.scroll.AtBottom() {
+	if !root.Shell().Transcript().AtBottom() {
 		t.Fatal("expected End on empty composer to jump back to bottom")
 	}
 
@@ -452,8 +453,8 @@ func TestS1LayeredCtrlCReasoningCopyFindImageDropHistoryAndOSC(t *testing.T) {
 	}
 	h.Type("alpha_needle")
 	h.Press(input.KeyEvent{Code: input.KeyEnter})
-	if h.App.HasOverlay() || root.scroll.AtBottom() {
-		t.Fatalf("expected /find Enter to close overlay and jump to seq 1 (atBottom=%v)", root.scroll.AtBottom())
+	if h.App.HasOverlay() || root.Shell().Transcript().AtBottom() {
+		t.Fatalf("expected /find Enter to close overlay and jump to seq 1 (atBottom=%v)", root.Shell().Transcript().AtBottom())
 	}
 
 	// Drag-pasting an image path auto-attaches instead of inserting raw path text.

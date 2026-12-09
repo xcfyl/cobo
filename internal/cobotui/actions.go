@@ -16,6 +16,7 @@ import (
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app"
 	"cobo.local/agent/internal/config"
+	"github.com/xcfyl/cobo/pkg/tui/agentkit"
 	"github.com/xcfyl/cobo/pkg/tui/diffview"
 	"github.com/xcfyl/cobo/pkg/tui/i18n"
 	"github.com/xcfyl/cobo/pkg/tui/input"
@@ -74,7 +75,7 @@ func (r *Root) handleSubmit(ctx *scene.Context, value string) {
 		case "/steer":
 			if arg == "" {
 				if r.state != nil && r.state.ActiveRun() != nil {
-					r.composer.Steer = !r.composer.Steer
+					r.composer.SteerMode = !r.composer.SteerMode
 				} else {
 					ctx.ShowToast("用法：/steer 转向指令（运行中可用）", scene.ToastInfo)
 				}
@@ -162,9 +163,9 @@ func (r *Root) handleSubmit(ctx *scene.Context, value string) {
 	}
 
 	kind := ""
-	if r.composer.Steer {
+	if r.composer.SteerMode {
 		kind = "steering"
-		r.composer.Steer = false
+		r.composer.SteerMode = false
 	}
 	r.sendPrompt(ctx, trimmed, kind)
 }
@@ -185,6 +186,7 @@ func (r *Root) sendPrompt(ctx *scene.Context, textInput, kind string) {
 		atts = append(atts, sa.input)
 	}
 	r.attachments = nil
+	r.syncComposerAttachments()
 	subID := agent.ID()
 	ar := r.state.ActiveRun()
 
@@ -207,6 +209,7 @@ func (r *Root) sendPrompt(ctx *scene.Context, textInput, kind string) {
 				}
 				if len(r.attachments) == 0 && len(stagedCopy) > 0 {
 					r.attachments = stagedCopy
+					r.syncComposerAttachments()
 				}
 				c.ShowToast("发送失败（已保留草稿）："+err.Error(), scene.ToastError)
 				return
@@ -218,7 +221,7 @@ func (r *Root) sendPrompt(ctx *scene.Context, textInput, kind string) {
 					c.ShowToast("已加入追问队列", scene.ToastInfo)
 				}
 			}
-			r.scroll.ScrollToBottom()
+			r.shell.Transcript().ScrollToBottom()
 		})
 	}()
 }
@@ -238,6 +241,7 @@ func (r *Root) attachImage(ctx *scene.Context, arg string) {
 		return
 	}
 	r.attachments = append(r.attachments, stagedAttachment{label: label, input: att})
+	r.syncComposerAttachments()
 	ctx.ShowToast("已附加图片："+label, scene.ToastOK)
 }
 
@@ -661,8 +665,9 @@ func (r *Root) execNewSession(ctx *scene.Context, title string) {
 				r.recentSessions = next
 			}
 			r.attachments = nil
-			clear(r.expanded)
-			r.composer.Steer = false
+			r.syncComposerAttachments()
+			r.syncRecentSignal()
+			r.composer.SteerMode = false
 			r.attachSession(c, created.ID)
 			c.ShowToast("已切换至新会话："+CleanText(created.Title), scene.ToastOK)
 		})
@@ -1252,6 +1257,7 @@ func (r *Root) openDiff(ctx *scene.Context, focusPath string) {
 	}
 	ov := newDiffInspectorOverlay(r.alloc, nil, 0, r.splitDiff, func(sp bool) {
 		r.splitDiff = sp
+		r.shell.Transcript().SetSplitDiff(sp)
 		r.savePrefs(ctx.Theme)
 	})
 	if r.client == nil {
@@ -1756,7 +1762,7 @@ func (r *Root) toggleTodosInline(ctx *scene.Context) {
 		ctx.ShowToast("当前会话暂无任务清单", scene.ToastInfo)
 		return
 	}
-	r.todosExpanded = !r.todosExpanded
+	r.shell.Todos().Toggle()
 }
 
 func (r *Root) withdrawLatestQueuedInput(ctx *scene.Context) {
@@ -1792,7 +1798,7 @@ func (r *Root) withdrawQueuedInput(ctx *scene.Context, idx int) {
 			}
 		}
 		if inp.Kind == "steering" {
-			r.composer.Steer = true
+			r.composer.SteerMode = true
 		}
 		c.ShowToast("已撤回排队消息并放回输入框", scene.ToastOK)
 	}
@@ -1813,9 +1819,9 @@ func (r *Root) withdrawQueuedInput(ctx *scene.Context, idx int) {
 }
 
 func (r *Root) toggleReasoning(ctx *scene.Context) {
-	r.showReasoning = !r.showReasoning
-	r.expandedVer++
-	if r.showReasoning {
+	next := !r.shell.Transcript().ShowReasoning()
+	r.shell.Transcript().SetShowReasoning(next)
+	if next {
 		ctx.ShowToast("已展开思考过程（Ctrl+R 折叠）", scene.ToastInfo)
 	} else {
 		ctx.ShowToast("已折叠思考过程", scene.ToastInfo)
@@ -1823,32 +1829,23 @@ func (r *Root) toggleReasoning(ctx *scene.Context) {
 }
 
 func (r *Root) toggleAllTools(ctx *scene.Context) {
-	if r.state == nil {
-		return
-	}
-	var keys []string
-	anyCollapsed := false
-	for _, m := range r.state.Snap.Messages {
-		if m.Role == "assistant" && len(m.Calls) > 0 {
-			k := fmt.Sprintf("seq:%d", m.Seq)
-			keys = append(keys, k)
-			if !r.expanded[k] {
-				anyCollapsed = true
-			}
+	tv := r.shell.Transcript()
+	groupCount := 0
+	for _, b := range tv.Blocks() {
+		if b.Kind == agentkit.BlockToolGroup {
+			groupCount++
 		}
 	}
-	if len(keys) == 0 {
+	if groupCount == 0 {
 		ctx.ShowToast("当前会话暂无工具调用记录", scene.ToastInfo)
 		return
 	}
-	for _, k := range keys {
-		r.expanded[k] = anyCollapsed
-	}
-	r.expandedVer++
-	if anyCollapsed {
-		ctx.ShowToast(fmt.Sprintf("已展开全部 %d 组工具调用", len(keys)), scene.ToastInfo)
+	expand := !tv.HasAnyExpandedTools()
+	tv.SetAllToolsExpanded(expand)
+	if expand {
+		ctx.ShowToast(fmt.Sprintf("已展开全部 %d 组工具调用", groupCount), scene.ToastInfo)
 	} else {
-		ctx.ShowToast(fmt.Sprintf("已折叠全部 %d 组工具调用", len(keys)), scene.ToastInfo)
+		ctx.ShowToast(fmt.Sprintf("已折叠全部 %d 组工具调用", groupCount), scene.ToastInfo)
 	}
 }
 
@@ -2038,8 +2035,8 @@ func (r *Root) openFind(ctx *scene.Context, initialQuery string) {
 	d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
 		c.PopOverlay(false)
 		tgt := it.Data.(hitTarget)
-		if idx, ok := r.cachedRowBySeq[tgt.seq]; ok {
-			r.scroll.ScrollToRow(idx)
+		if bid, ok := r.blockBySeq[tgt.seq]; ok {
+			r.shell.Transcript().ScrollToBlock(bid)
 			c.ShowToast(fmt.Sprintf("已跳转到 seq #%d（End 回到底部）", tgt.seq), scene.ToastInfo)
 		}
 	}

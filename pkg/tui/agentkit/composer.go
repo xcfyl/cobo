@@ -34,9 +34,12 @@ type AgentComposer struct {
 	Providers      []edit.AutocompleteProvider
 	SteerMode      bool // when true, submitted messages mark SubmitEvent.Steer=true
 
-	OnSubmit     func(ev SubmitEvent)
-	OnOpenEditor func(draft string)
-	OnChange     func(display string)
+	OnSubmit      func(ev SubmitEvent)
+	OnOpenEditor  func(draft string)
+	OnChange      func(display string)
+	OnPaste       func(raw string) bool // optional interceptor; return true if consumed (e.g. image drop)
+	OnToggleSteer func()                // optional handler for plain Tab when menu/ghost inactive
+	OnHistoryAdd  func(entry string)    // optional hook invoked whenever a prompt is recorded in history
 
 	node        *ui.Node
 	attachments []Attachment
@@ -121,6 +124,9 @@ func (ac *AgentComposer) PushHistory(entry string) {
 		ac.history = ac.history[len(ac.history)-maxComposerHistory:]
 	}
 	ac.histIdx = -1
+	if ac.OnHistoryAdd != nil {
+		ac.OnHistoryAdd(entry)
+	}
 }
 
 // SetDraft replaces the current draft text and moves the cursor to the end.
@@ -144,8 +150,24 @@ func (ac *AgentComposer) Clear() {
 // CompletionOpen reports whether the anchored completion popover is currently visible.
 func (ac *AgentComposer) CompletionOpen() bool { return ac.compOpen }
 
+// DismissCompletion closes the anchored completion popover if open and reports whether it was open.
+func (ac *AgentComposer) DismissCompletion() bool {
+	if !ac.compOpen {
+		return false
+	}
+	ac.dismissCompletion()
+	return true
+}
+
+func (ac *AgentComposer) activePrompt() string {
+	if ac.SteerMode && (ac.Prompt == "" || ac.Prompt == "❯ ") {
+		return "» "
+	}
+	return ac.Prompt
+}
+
 func (ac *AgentComposer) promptWidth(mode text.WidthMode) int {
-	return text.StringWidth(ac.Prompt, mode)
+	return text.StringWidth(ac.activePrompt(), mode)
 }
 
 func (ac *AgentComposer) Measure(ctx *ui.MeasureCtx, availW, _ int) (int, int) {
@@ -205,7 +227,7 @@ func (ac *AgentComposer) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	if !ctx.Focused {
 		pCol = th.TextMuted
 	}
-	buf.DrawText(r.X, y, pw, ac.Prompt, pCol, color.None, buffer.AttrBold)
+	buf.DrawText(r.X, y, pw, ac.activePrompt(), pCol, color.None, buffer.AttrBold)
 
 	if ac.Buf.Empty() {
 		ph := ac.Placeholder
@@ -268,6 +290,10 @@ func (ac *AgentComposer) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 }
 
 func (ac *AgentComposer) handlePaste(ctx *ui.EventCtx, raw string) {
+	if ac.OnPaste != nil && ac.OnPaste(raw) {
+		ac.node.MarkDirty(ui.DirtyLayout | ui.DirtyPaint)
+		return
+	}
 	norm := strings.ReplaceAll(strings.ReplaceAll(raw, "\r\n", "\n"), "\r", "\n")
 	if norm == "" {
 		return
@@ -426,11 +452,24 @@ func (ac *AgentComposer) handleKey(ctx *ui.EventCtx, ev input.KeyEvent) bool {
 		ac.syncCompletion(ctx)
 		ac.node.MarkDirty(ui.DirtyPaint)
 		return true
+	case input.KeyTab:
+		if ev.Mod == 0 && ac.OnToggleSteer != nil {
+			ac.OnToggleSteer()
+			ac.node.MarkDirty(ui.DirtyPaint)
+			return true
+		}
+		return false
 	case input.KeyHome:
+		if ac.Buf.Empty() {
+			return false
+		}
 		ac.Buf.MoveLineStart(ev.Mod&input.ModShift != 0)
 		ac.node.MarkDirty(ui.DirtyPaint)
 		return true
 	case input.KeyEnd:
+		if ac.Buf.Empty() {
+			return false
+		}
 		ac.Buf.MoveLineEnd(ev.Mod&input.ModShift != 0)
 		ac.node.MarkDirty(ui.DirtyPaint)
 		return true

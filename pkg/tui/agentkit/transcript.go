@@ -7,6 +7,7 @@ import (
 	"github.com/xcfyl/cobo/pkg/tui/buffer"
 	"github.com/xcfyl/cobo/pkg/tui/color"
 	"github.com/xcfyl/cobo/pkg/tui/diffview"
+	"github.com/xcfyl/cobo/pkg/tui/i18n"
 	"github.com/xcfyl/cobo/pkg/tui/markdown"
 	"github.com/xcfyl/cobo/pkg/tui/text"
 	"github.com/xcfyl/cobo/pkg/tui/theme"
@@ -85,6 +86,29 @@ func (tv *TranscriptView) SetShowReasoning(on bool) {
 	tv.SetBlocks(tv.blocks)
 }
 
+// ShowReasoning reports whether BlockReasoning defaults to expanded.
+func (tv *TranscriptView) ShowReasoning() bool { return tv.showReasoning }
+
+// SetAllToolsExpanded expands or collapses every BlockToolGroup block.
+func (tv *TranscriptView) SetAllToolsExpanded(expand bool) {
+	for i, b := range tv.blocks {
+		if b.Kind == BlockToolGroup {
+			tv.expanded[b.ID] = expand
+			tv.list.UpdateItem(i, b)
+		}
+	}
+}
+
+// HasAnyExpandedTools reports whether any BlockToolGroup block is currently expanded.
+func (tv *TranscriptView) HasAnyExpandedTools() bool {
+	for _, b := range tv.blocks {
+		if b.Kind == BlockToolGroup && tv.expanded[b.ID] {
+			return true
+		}
+	}
+	return false
+}
+
 // SetSplitDiff toggles side-by-side vs unified inline diff blocks.
 func (tv *TranscriptView) SetSplitDiff(on bool) {
 	if tv.splitDiff == on {
@@ -139,6 +163,33 @@ func (tv *TranscriptView) UpdateTail(b Block) {
 // Len returns the number of blocks currently loaded.
 func (tv *TranscriptView) Len() int { return len(tv.blocks) }
 
+// Blocks returns the current backing block slice (read-only by convention).
+func (tv *TranscriptView) Blocks() []Block { return tv.blocks }
+
+// AtBottom reports whether the virtualized viewport is currently tail-locked at the bottom.
+func (tv *TranscriptView) AtBottom() bool { return tv.list.AtBottom() }
+
+// ScrollToTop jumps to the first row and releases tail-sticky tracking.
+func (tv *TranscriptView) ScrollToTop() { tv.list.ScrollToTop() }
+
+// ScrollToBottom jumps to the last row and resumes tail-sticky tracking.
+func (tv *TranscriptView) ScrollToBottom() { tv.list.ScrollToBottom() }
+
+// ScrollBy scrolls vertically by delta rows (positive scrolls down).
+func (tv *TranscriptView) ScrollBy(delta int) { tv.list.ScrollBy(delta) }
+
+// PageUp scrolls up by roughly one viewport page.
+func (tv *TranscriptView) PageUp() {
+	h := max(1, tv.list.Node().ContentRect().H-2)
+	tv.list.ScrollBy(-h)
+}
+
+// PageDown scrolls down by roughly one viewport page.
+func (tv *TranscriptView) PageDown() {
+	h := max(1, tv.list.Node().ContentRect().H-2)
+	tv.list.ScrollBy(h)
+}
+
 // ScrollToBlock brings the block with id into view.
 func (tv *TranscriptView) ScrollToBlock(id string) bool {
 	return tv.list.ScrollToKey(id, widget.AlignTop)
@@ -169,17 +220,18 @@ func (tr *transcriptRenderer) Measure(b Block, width int, ctx *ui.MeasureCtx) in
 			return 1
 		}
 		lines := wrapSimple(b.Text, max(10, g.ProseW-2), ctx.WidthMode)
-		return 1 + min(len(lines), 16) + 1
+		return 1 + min(len(lines), 64) + 1
 	case BlockToolGroup:
 		hasActive := false
+		extra := 0
 		for _, c := range b.Calls {
 			if c.State == "running" || c.State == "pending" {
 				hasActive = true
-				break
+				extra += min(len(c.Preview), 3)
 			}
 		}
 		if hasActive || tr.tv.expanded[b.ID] {
-			return 1 + len(b.Calls) + 1
+			return 1 + len(b.Calls) + extra + 1
 		}
 		return 2
 	case BlockDiff:
@@ -235,8 +287,20 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 			buf.DrawText(r.X+g.PadX, r.Y, g.TextOff-1, fmt.Sprintf("%02d", b.Turn), th.TextMuted, color.None, 0)
 		}
 		buf.SetRune(r.X+g.PadX+g.SpineOff, r.Y, '›', th.Accent, color.None, buffer.AttrBold)
+		badgeW := 0
+		if b.Badge != "" {
+			bw := text.StringWidth(b.Badge, mode)
+			if bw+12 < g.FrameW-g.TextOff {
+				badgeW = bw + 2
+				buf.DrawText(r.X+g.PadX+g.FrameW-bw, r.Y, bw, b.Badge, th.TextMuted, color.None, 0)
+			}
+		}
 		for i := 0; i < bandH && i < len(lines); i++ {
-			buf.DrawText(r.X+g.PadX+g.TextOff, r.Y+i, g.ProseW, lines[i], th.TextPrimary, color.None, buffer.AttrBold)
+			maxW := g.ProseW
+			if i == 0 && badgeW > 0 {
+				maxW = min(maxW, max(8, g.FrameW-g.TextOff-badgeW))
+			}
+			buf.DrawTextTrunc(r.X+g.PadX+g.TextOff, r.Y+i, maxW, lines[i], th.TextPrimary, color.None, buffer.AttrBold)
 		}
 
 	case BlockAssistant:
@@ -249,22 +313,24 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 	case BlockReasoning:
 		exp := tr.tv.showReasoning || tr.tv.expanded[b.ID]
 		caret := "▸ "
+		summary := b.Title
 		if exp {
 			caret = "▾ "
-		}
-		summary := b.Title
-		if summary == "" {
-			summary = "reasoning"
+			if summary == "" {
+				summary = ctx.T(i18n.KeyReasoningOpen)
+			}
+		} else if summary == "" {
+			summary = ctx.T(i18n.KeyReasoningFold)
 		}
 		preview := ""
 		if !exp {
 			preview = " · " + cleanInline(b.Text)
 		}
 		buf.DrawText(r.X+g.PadX+g.SpineOff, r.Y, 2, caret, th.TextMuted, color.None, 0)
-		buf.DrawTextTrunc(r.X+g.PadX+g.TextOff, r.Y, g.ProseW, summary+preview, th.TextMuted, color.None, buffer.AttrItalic)
+		buf.DrawTextTrunc(r.X+g.PadX+g.SpineOff+2, r.Y, max(8, g.FrameW-g.SpineOff-2), summary+preview, th.TextMuted, color.None, buffer.AttrItalic)
 		if exp {
 			lines := wrapSimple(b.Text, max(10, g.ProseW-2), mode)
-			for i := 0; i < len(lines) && i < 16 && i+1 < r.H; i++ {
+			for i := 0; i < len(lines) && i < 64 && i+1 < r.H; i++ {
 				buf.SetRune(r.X+g.PadX+g.TextOff, r.Y+1+i, '│', th.Rail, color.None, 0)
 				buf.DrawTextTrunc(r.X+g.PadX+g.TextOff+2, r.Y+1+i, max(0, g.ProseW-2), lines[i], th.TextMuted, color.None, buffer.AttrItalic)
 			}
@@ -298,8 +364,8 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 		sum := tr.tv.tools.NarrativeSummary(infos, false)
 		buf.DrawTextTrunc(r.X+g.PadX+g.TextOff, r.Y, g.ProseW, sum, th.TextSecondary, color.None, 0)
 		if exp {
+			y := r.Y + 1
 			for i, c := range b.Calls {
-				y := r.Y + 1 + i
 				if y >= r.Bottom() {
 					break
 				}
@@ -324,6 +390,18 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 					line += " · " + toolrender.FormatDuration(c.DurationMs)
 				}
 				buf.DrawTextTrunc(r.X+g.PadX+g.TextOff+2, y, max(0, g.ProseW-2), line, th.TextSecondary, color.None, 0)
+				y++
+				if c.State == "running" || c.State == "pending" {
+					shownPrev := min(len(c.Preview), 3)
+					for pi := range shownPrev {
+						if y >= r.Bottom() {
+							break
+						}
+						buf.SetRune(r.X+g.PadX+g.TextOff, y, '│', th.Hairline, color.None, 0)
+						buf.DrawTextTrunc(r.X+g.PadX+g.TextOff+2, y, max(0, g.ProseW-2), c.Preview[pi], th.TextMuted, color.None, 0)
+						y++
+					}
+				}
 			}
 		}
 

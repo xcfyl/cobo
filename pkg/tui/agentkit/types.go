@@ -37,7 +37,8 @@ type ToolCall struct {
 	Name       string
 	Args       map[string]any
 	Result     string
-	State      string // "pending" | "running" | "completed" | "failed"
+	Preview    []string // optional live stdout/stderr tail lines while running
+	State      string   // "pending" | "running" | "completed" | "failed"
 	DurationMs int64
 	SpillRef   string // optional external full-log identifier (e.g. "@spill/...")
 }
@@ -70,6 +71,7 @@ type Block struct {
 	Kind       BlockKind
 	CustomKind string // used when Kind == BlockCustom
 	Turn       int    // 1-based user turn number for BlockUserTurn
+	Badge      string // optional right-aligned badge (e.g. "⟲ cp1")
 	Title      string
 	Text       string
 	Streaming  bool
@@ -85,6 +87,7 @@ type DecisionKind uint8
 
 const (
 	DecisionAllowOnce DecisionKind = iota
+	DecisionAllowSession
 	DecisionAllowAlways
 	DecisionDeny
 )
@@ -97,12 +100,15 @@ type Decision struct {
 
 // ApprovalRequest describes a pending human-in-the-loop confirmation gate.
 type ApprovalRequest struct {
-	ID       string
-	ToolName string
-	Headline string
-	Detail   string
-	Risk     widget.Tone
-	Diff     *diffview.Diff
+	ID            string
+	ToolName      string
+	Headline      string
+	Detail        string
+	SuggestedRule string
+	AllowSession  bool // show 4-tier choices (once / session / rule / deny)
+	PendingCount  int  // >1 renders a (+N) backlog indicator
+	Risk          widget.Tone
+	Diff          *diffview.Diff
 }
 
 // QuestionItem defines one structured question inside QuestionWizard.
@@ -151,18 +157,25 @@ type SubmitEvent struct {
 
 // RunStatus summarizes live agent telemetry rendered in TopBar and ContextMeter.
 type RunStatus struct {
-	Model         string
-	Mode          string
-	Workspace     string
-	Branch        string
-	Phase         string // e.g. "idle", "requesting", "retrying"
-	Running       bool
-	Elapsed       time.Duration
-	ContextUsed   int
-	ContextWindow int
-	CacheHitRatio float32 // 0..1
-	CostUSD       float64
-	ShowCost      bool
+	SessionTitle     string
+	Model            string
+	Mode             string
+	Workspace        string
+	Branch           string
+	ConnState        string // optional: "connecting" | "connected" | "reconnecting" | "error"
+	Phase            string // e.g. "idle", "requesting", "retrying", "streaming"
+	Attempt          int    // retry attempt count when Phase == "retrying"
+	Running          bool
+	HasActiveTool    bool
+	Elapsed          time.Duration
+	ContextUsed      int
+	ContextWindow    int
+	CacheHitRatio    float32 // 0..1
+	Compacted        bool
+	DiffFiles        int
+	SubagentsRunning int
+	CostUSD          float64
+	ShowCost         bool
 }
 
 // RecentSession describes a clickable session shortcut shown on WelcomeView.
@@ -235,8 +248,7 @@ func formatCompactTokens(n int) string {
 }
 
 func isRecommendedOption(opt string) bool {
-	low := strings.ToLower(opt)
-	return strings.Contains(low, "(recommended)") || strings.Contains(low, "[recommended]")
+	return i18n.IsRecommendedOption(opt)
 }
 
 func cleanInline(s string) string {

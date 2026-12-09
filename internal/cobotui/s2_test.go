@@ -109,11 +109,12 @@ func TestS2MultiQuestionAskUserInteractiveFlow(t *testing.T) {
 
 	// Compact height forces Q1's 5 options + custom row to scroll with a ↓ edge cue.
 	h := testkit.New(84, 15, root, theme.Default(false), BuildKeymap())
-	if root.qCard == nil {
-		t.Fatal("expected questionCard initialized for pending ask_user approval")
+	qw := root.Shell().QuestionWizard()
+	if qw == nil {
+		t.Fatal("expected QuestionWizard initialized for pending ask_user approval")
 	}
-	if root.qCard.answers[0].cursor != 1 {
-		t.Fatalf("expected (Recommended) option #2 auto-focused (cursor=1), got %d", root.qCard.answers[0].cursor)
+	if qw.OptionCursor(0) != 1 {
+		t.Fatalf("expected (Recommended) option #2 auto-focused (cursor=1), got %d", qw.OptionCursor(0))
 	}
 	plainQ1 := h.PlainText()
 	if !strings.Contains(plainQ1, "选择存储方案") || !strings.Contains(plainQ1, "↓") {
@@ -122,12 +123,12 @@ func TestS2MultiQuestionAskUserInteractiveFlow(t *testing.T) {
 
 	// Move down once to PostgreSQL (index 2), verify cursor/scroll, press Enter -> auto-advance to Q2.
 	h.Press(input.KeyEvent{Code: input.KeyDown})
-	if root.qCard.answers[0].cursor != 2 {
-		t.Fatalf("expected cursor=2 after KeyDown, got %d", root.qCard.answers[0].cursor)
+	if qw.OptionCursor(0) != 2 {
+		t.Fatalf("expected cursor=2 after KeyDown, got %d", qw.OptionCursor(0))
 	}
 	h.Press(input.KeyEvent{Code: input.KeyEnter})
-	if root.qCard.step != 1 {
-		t.Fatalf("expected auto-advance to Q2 (step=1), got %d", root.qCard.step)
+	if qw.Step() != 1 {
+		t.Fatalf("expected auto-advance to Q2 (step=1), got %d", qw.Step())
 	}
 
 	// Q2 multiSelect: toggle option 0 & option 1 via Space, then type custom note.
@@ -139,14 +140,14 @@ func TestS2MultiQuestionAskUserInteractiveFlow(t *testing.T) {
 		t.Fatalf("expected checked boxes for Q2 multi-select:\n%s", plainQ2)
 	}
 	h.Type("extra-check")
-	if root.qCard.answers[1].custom.Text() != "extra-check" {
-		t.Fatalf("expected direct typing to focus custom row, got %q", root.qCard.answers[1].custom.Text())
+	if qw.CustomText(1) != "extra-check" {
+		t.Fatalf("expected direct typing to focus custom row, got %q", qw.CustomText(1))
 	}
 
 	// Enter advances to confirm summary tab.
 	h.Press(input.KeyEvent{Code: input.KeyEnter})
-	if !root.qCard.onSummary() {
-		t.Fatalf("expected confirm summary tab (step=2), got %d", root.qCard.step)
+	if !qw.OnSummary() {
+		t.Fatalf("expected confirm summary tab (step=2), got %d", qw.Step())
 	}
 	summaryPlain := h.PlainText()
 	if !strings.Contains(summaryPlain, "PostgreSQL") || !strings.Contains(summaryPlain, "extra-check") {
@@ -155,12 +156,12 @@ func TestS2MultiQuestionAskUserInteractiveFlow(t *testing.T) {
 
 	// Shift+Tab navigates back to Q2, Tab returns to summary.
 	h.Press(input.KeyEvent{Code: input.KeyTab, Mod: input.ModShift})
-	if root.qCard.step != 1 {
-		t.Fatalf("expected Shift+Tab back to Q2, got %d", root.qCard.step)
+	if qw.Step() != 1 {
+		t.Fatalf("expected Shift+Tab back to Q2, got %d", qw.Step())
 	}
 	h.Press(input.KeyEvent{Code: input.KeyTab})
-	if !root.qCard.onSummary() {
-		t.Fatalf("expected Tab back to summary, got %d", root.qCard.step)
+	if !qw.OnSummary() {
+		t.Fatalf("expected Tab back to summary, got %d", qw.Step())
 	}
 
 	// Enter on summary submits structured Q1/A1/Q2/A2 note.
@@ -273,7 +274,7 @@ func TestS2InlineTodoLiveStripQueuedInputsAndWithdraw(t *testing.T) {
 		Session: app.Session{ID: "s_live", Title: "cobo", Workspace: "/tmp/proj", Mode: "workspace-write"},
 		Todos:   []app.TodoItem{{ID: "t1", Content: "已完成任务", Status: "completed"}},
 	})
-	if rows := root.todoLiveStripRows(); rows != 0 {
+	if rows := root.Shell().Todos().Rows(); rows != 0 {
 		t.Fatalf("expected 0 strip rows when idle and all todos completed, got %d", rows)
 	}
 
@@ -330,25 +331,25 @@ func TestS2InlineTodoLiveStripQueuedInputsAndWithdraw(t *testing.T) {
 		t.Fatalf("expected steering & followup queued rows with [撤回]:\n%s", stripPlain)
 	}
 
-	// Ctrl+X u expands inline todos; clicking hitTodoStrip collapses back.
+	// Ctrl+X u expands inline todos; clicking TodoStrip node collapses back.
 	h.Press(input.KeyEvent{Code: input.KeyText, Text: "x", Mod: input.ModCtrl})
 	h.Press(input.KeyEvent{Code: input.KeyText, Text: "u"})
-	if !root.todosExpanded || !strings.Contains(h.PlainText(), "补充回归测试") {
+	if !root.Shell().Todos().Expanded() || !strings.Contains(h.PlainText(), "补充回归测试") {
 		t.Fatalf("expected Ctrl+X u to expand inline todos:\n%s", h.PlainText())
 	}
-	tx, ty, ok := findHitCell(h, root.hitTodoStrip)
+	tx, ty, ok := findHitCell(h, uint32(root.Shell().Todos().Node().ID()))
 	if !ok {
-		t.Fatal("expected hitTodoStrip registered on todo strip")
+		t.Fatal("expected TodoStrip hit cell registered")
 	}
 	h.Click(tx, ty)
-	if root.todosExpanded {
+	if root.Shell().Todos().Expanded() {
 		t.Fatal("expected clicking todo strip to collapse inline todos")
 	}
 
-	// Click [撤回] on row 0 (steering input ID=11) -> HTTP DELETE + restores text + sets Steer=true.
-	wx, wy, ok := findHitCell(h, root.queueWithdrawBase)
+	// Click [撤回] on row 0 (steering input ID=11) -> HTTP DELETE + restores text + sets SteerMode=true.
+	wx, wy, ok := findHitCell(h, root.Shell().Queue().WithdrawHitID(0))
 	if !ok {
-		t.Fatal("expected queueWithdrawBase hit cell for [撤回]")
+		t.Fatal("expected QueueStrip withdraw hit cell for [撤回]")
 	}
 	h.Click(wx, wy)
 	waitForPost(t, h, func() bool {
@@ -359,8 +360,8 @@ func TestS2InlineTodoLiveStripQueuedInputsAndWithdraw(t *testing.T) {
 	if deletedPaths[0] != "/v1/runs/r1/inputs/11" {
 		t.Fatalf("unexpected DELETE path: %s", deletedPaths[0])
 	}
-	if root.composer.Buf.Text() != "先改路由层" || !root.composer.Steer {
-		t.Fatalf("expected steering text restored with Steer=true, got text=%q steer=%v", root.composer.Buf.Text(), root.composer.Steer)
+	if root.composer.Buf.Text() != "先改路由层" || !root.composer.SteerMode {
+		t.Fatalf("expected steering text restored with SteerMode=true, got text=%q steer=%v", root.composer.Buf.Text(), root.composer.SteerMode)
 	}
 
 	// Ctrl+X w withdraws latest remaining queued input (ID=12) and appends into composer.
@@ -439,9 +440,13 @@ func TestS2UntrustedWorkspaceBannerOpenAndDismiss(t *testing.T) {
 	}
 
 	// Clicking the banner opens the /trust overlay.
-	ox, oy, ok := findHitCell(h, root.hitTrustOpen)
+	tb := root.Shell().TrustBannerNode()
+	if tb == nil || len(tb.Children()) < 3 {
+		t.Fatalf("expected mounted TrustBanner with message + action + dismiss children")
+	}
+	ox, oy, ok := findHitCell(h, uint32(tb.Children()[1].ID()))
 	if !ok {
-		t.Fatal("expected hitTrustOpen registered")
+		t.Fatal("expected TrustBanner text hit cell registered")
 	}
 	h.Click(ox, oy)
 	waitForPost(t, h, func() bool { return h.App.HasOverlay() })
@@ -451,9 +456,10 @@ func TestS2UntrustedWorkspaceBannerOpenAndDismiss(t *testing.T) {
 	}
 
 	// Clicking × dismisses the banner without blocking work.
-	dx, dy, ok := findHitCell(h, root.hitTrustDismiss)
+	dismissNode := tb.Children()[len(tb.Children())-1]
+	dx, dy, ok := findHitCell(h, uint32(dismissNode.ID()))
 	if !ok {
-		t.Fatal("expected hitTrustDismiss registered")
+		t.Fatal("expected TrustBanner dismiss × hit cell registered")
 	}
 	h.Click(dx, dy)
 	if root.showTrustStrip() || strings.Contains(h.PlainText(), "已跳过未信任的项目配置") {
