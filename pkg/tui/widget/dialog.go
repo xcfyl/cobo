@@ -25,21 +25,27 @@ func PaintDialogFrame(ctx *scene.Context, box buffer.Rect, modalHitID uint32, ac
 	if accent.IsNone() {
 		accent = t.Accent
 	}
+	// A one-cell halo of extra scrim keeps backdrop glyphs from butting right up
+	// against the frame, so the modal edge reads cleanly over busy transcripts.
+	b.Scrim(buffer.Rect{X: box.X - 2, Y: box.Y - 1, W: box.W + 4, H: box.H + 2}, t.Scrim)
 	b.DrawDropShadow(box, t.Shadow)
 	b.FillRect(box, t.Float)
 	b.DrawBorder(box, buffer.BorderLeftRail, accent, color.None)
+	// Closing rules use Rail rather than Hairline: Hairline is tuned for in-surface
+	// separators and nearly vanishes against Float on dark themes.
+	edge := t.Rail
 	if box.W > 2 {
-		b.DrawHLine(box.X+1, box.Y, box.W-2, '─', t.Hairline, color.None)
-		b.SetRune(box.Right()-1, box.Y, '┐', t.Hairline, color.None, 0)
+		b.DrawHLine(box.X+1, box.Y, box.W-2, '─', edge, color.None)
+		b.SetRune(box.Right()-1, box.Y, '┐', edge, color.None, 0)
 		if box.H > 1 {
-			b.DrawHLine(box.X+1, box.Bottom()-1, box.W-2, '─', t.Hairline, color.None)
-			b.SetRune(box.Right()-1, box.Bottom()-1, '┘', t.Hairline, color.None, 0)
+			b.DrawHLine(box.X+1, box.Bottom()-1, box.W-2, '─', edge, color.None)
+			b.SetRune(box.Right()-1, box.Bottom()-1, '┘', edge, color.None, 0)
 		}
 		if box.H > 2 {
-			b.DrawVLine(box.Right()-1, box.Y+1, box.H-2, '│', t.Hairline, color.None)
+			b.DrawVLine(box.Right()-1, box.Y+1, box.H-2, '│', edge, color.None)
 		}
 	} else if box.W == 2 {
-		b.SetRune(box.X+1, box.Y, '─', t.Hairline, color.None, 0)
+		b.SetRune(box.X+1, box.Y, '─', edge, color.None, 0)
 	}
 	if modalHitID != 0 {
 		b.RegisterHit(box, modalHitID)
@@ -258,6 +264,7 @@ type ThemePicker struct {
 	list        *SelectList
 	modalHit    uint32
 	origTheme   theme.Theme
+	origIdx     int
 	transparent bool
 	OnApply     func(ctx *scene.Context, chosen theme.Theme)
 }
@@ -281,14 +288,17 @@ func NewThemePicker(alloc *scene.HitAlloc, current theme.Theme, themes []theme.T
 		if th.ID == current.ID {
 			sel = i
 		}
+		// The chip is painted on the theme's own canvas so bg / text / accent read as
+		// a miniature of the theme — and dark swatches never melt into a dark dialog.
 		items[i] = ListItem{
-			ID:          th.ID,
-			Label:       th.Name,
-			Description: th.Description,
-			Swatches:    []color.RGBA{th.Canvas, th.Plane, th.Accent},
-			Data:        th,
+			ID:       th.ID,
+			Label:    th.Name,
+			Swatches: []color.RGBA{th.TextPrimary, th.TextSecondary, th.Accent},
+			ChipBG:   th.Canvas,
+			Data:     th,
 		}
 	}
+	tp.origIdx = sel
 	tp.list.SetItems(items)
 	tp.list.Selected = sel
 	tp.list.OnChange = func(ctx *scene.Context, _ int, it ListItem) {
@@ -340,23 +350,68 @@ func (tp *ThemePicker) OnClose(ctx *scene.Context, cancelled bool) {
 func (tp *ThemePicker) Paint(ctx *scene.Context, screen buffer.Rect) {
 	t := ctx.Theme
 	b := ctx.Buf
-	w := min(70, max(38, screen.W-8))
-	h := min(len(tp.Themes)+5, max(7, screen.H-4))
+	mode := b.WidthMode()
+	w := min(66, max(40, screen.W-8))
+	// Layout: border · title · rule · list(n) · rule · description(1-2 rows) · border+hints.
+	h := min(len(tp.Themes)+7, max(8, screen.H-4))
 	box := layout.Center(screen, w, h)
 	PaintDialogFrame(ctx, box, tp.modalHit, t.Accent)
 
+	// Title row: the backdrop mode is shown as a state ("Backdrop · Solid"), and the
+	// hint row below names the action ("g backdrop"), so the two never disagree.
 	gTag := tp.Locale.T(i18n.KeyThemeOpaque)
+	gCol := t.TextSecondary
 	if tp.transparent {
 		gTag = tp.Locale.T(i18n.KeyThemeGlass)
+		gCol = t.Accent
 	}
-	gw := text.StringWidth(gTag, b.WidthMode())
+	gw := text.StringWidth(gTag, mode)
 	b.DrawTextTrunc(box.X+3, box.Y+1, max(0, box.W-gw-7), tp.Locale.T(i18n.KeyThemeTitle), t.TextPrimary, color.None, buffer.AttrBold)
-	b.DrawText(box.Right()-gw-3, box.Y+1, gw, gTag, t.Accent, color.None, 0)
+	b.DrawText(box.Right()-gw-3, box.Y+1, gw, gTag, gCol, color.None, 0)
 	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
 
+	// Mark the theme that was active when the picker opened, so it stays findable
+	// while arrow keys live-preview other themes.
+	curTag := tp.Locale.T(i18n.KeyThemeCurrent)
+	for i := range tp.list.Items {
+		if i == tp.origIdx {
+			tp.list.Items[i].Tag = curTag
+			tp.list.Items[i].TagColor = t.Accent
+		} else {
+			tp.list.Items[i].Tag = ""
+			tp.list.Items[i].TagColor = color.None
+		}
+	}
 	tp.list.Locale = tp.Locale
-	listR := buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: max(0, box.H-4)}
+	listH := max(1, box.H-7)
+	listR := buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: listH}
 	tp.list.Paint(ctx, listR)
+
+	// Full localized description of the highlighted theme instead of per-row truncation.
+	ruleY := listR.Bottom()
+	b.DrawHLine(box.X+2, ruleY, max(0, box.W-4), '─', t.Hairline, color.None)
+	if it, ok := tp.list.Current(); ok {
+		if th, ok := it.Data.(theme.Theme); ok {
+			desc := th.Description
+			if th.ID != "" {
+				key := i18n.Key("theme.desc." + th.ID)
+				if locDesc := tp.Locale.T(key); locDesc != string(key) {
+					desc = locDesc
+				}
+			}
+			if desc != "" {
+				descW := max(0, box.W-6)
+				lines := text.Wrap(desc, descW, mode)
+				for i := 0; i < len(lines) && i < 2; i++ {
+					line := lines[i].Text
+					if i == 1 && len(lines) > 2 {
+						line = text.Truncate(line, descW, "…", mode)
+					}
+					b.DrawTextTrunc(box.X+3, ruleY+1+i, descW, line, t.TextSecondary, color.None, 0)
+				}
+			}
+		}
+	}
 	b.DrawTextTrunc(box.X+3, box.Bottom()-1, max(0, box.W-6), tp.Locale.T(i18n.KeyThemeHints), t.TextMuted, t.Float, 0)
 }
 

@@ -195,6 +195,8 @@ type VirtualList[T any, K comparable] struct {
 	scrollY      int
 	unread       int
 	showBar      bool
+	hideJumpPill bool
+	onScroll     func()
 
 	selected int
 	hovered  int
@@ -240,6 +242,30 @@ func (vl *VirtualList[T, K]) SetShowScrollbar(on bool) {
 	vl.node.MarkDirty(ui.DirtyPaint)
 }
 
+// SetShowJumpPill toggles the in-viewport floating jump-to-bottom pill. Hosts that
+// surface the scroll indicator in an external status bar can disable the overlay pill
+// so it never obscures the bottom visible row.
+func (vl *VirtualList[T, K]) SetShowJumpPill(on bool) {
+	hide := !on
+	if vl.hideJumpPill == hide {
+		return
+	}
+	vl.hideJumpPill = hide
+	vl.node.MarkDirty(ui.DirtyPaint)
+}
+
+// SetOnScroll registers a listener invoked whenever scroll position, tail-pin state,
+// or unread count changes (useful for syncing an external jump-to-bottom control).
+func (vl *VirtualList[T, K]) SetOnScroll(fn func()) {
+	vl.onScroll = fn
+}
+
+func (vl *VirtualList[T, K]) notifyScroll() {
+	if vl.onScroll != nil {
+		vl.onScroll()
+	}
+}
+
 // SetTailSticky enables or disables automatic bottom-following when new items append.
 func (vl *VirtualList[T, K]) SetTailSticky(on bool) {
 	vl.tailSticky = on
@@ -252,6 +278,7 @@ func (vl *VirtualList[T, K]) SetTailSticky(on bool) {
 		vl.unread = 0
 	}
 	vl.node.MarkDirty(ui.DirtyPaint)
+	vl.notifyScroll()
 }
 
 // SetItems replaces all items and initializes the Fenwick height tree in O(N).
@@ -299,6 +326,7 @@ func (vl *VirtualList[T, K]) SetItems(items []T, keyFn func(T) K) {
 		}
 	}
 	vl.node.MarkDirty(ui.DirtyPaint)
+	vl.notifyScroll()
 }
 
 // UpdateItem replaces item at idx and updates its height in the Fenwick tree in O(log N).
@@ -342,6 +370,7 @@ func (vl *VirtualList[T, K]) UpdateItem(idx int, item T) {
 		}
 	}
 	vl.node.MarkDirty(ui.DirtyPaint)
+	vl.notifyScroll()
 }
 
 // Append adds items to the end in O(k log N). In TailSticky mode, preserves the
@@ -376,6 +405,7 @@ func (vl *VirtualList[T, K]) Append(items ...T) {
 		}
 	}
 	vl.node.MarkDirty(ui.DirtyPaint)
+	vl.notifyScroll()
 }
 
 // Truncate removes the suffix starting at length without remeasuring the prefix.
@@ -413,6 +443,7 @@ func (vl *VirtualList[T, K]) Truncate(length int) {
 	}
 	vl.clampScroll()
 	vl.node.MarkDirty(ui.DirtyPaint)
+	vl.notifyScroll()
 }
 
 // Len returns the number of items in the list.
@@ -463,6 +494,7 @@ func (vl *VirtualList[T, K]) ScrollBy(delta int) {
 		}
 	}
 	vl.node.MarkDirty(ui.DirtyPaint)
+	vl.notifyScroll()
 }
 
 // ScrollToTop jumps to the first row.
@@ -475,6 +507,7 @@ func (vl *VirtualList[T, K]) ScrollToTop() {
 		}
 	}
 	vl.node.MarkDirty(ui.DirtyPaint)
+	vl.notifyScroll()
 }
 
 // ScrollToBottom jumps to the bottom row and clears Unread().
@@ -485,6 +518,7 @@ func (vl *VirtualList[T, K]) ScrollToBottom() {
 		vl.pinnedBottom = true
 	}
 	vl.node.MarkDirty(ui.DirtyPaint)
+	vl.notifyScroll()
 }
 
 // ScrollToIndex brings item idx into view according to align in O(log N).
@@ -533,6 +567,7 @@ func (vl *VirtualList[T, K]) ScrollToIndex(idx int, align ScrollAlign) {
 		}
 	}
 	vl.node.MarkDirty(ui.DirtyPaint)
+	vl.notifyScroll()
 }
 
 // ScrollToKey looks up key in O(1) and calls ScrollToIndex in O(log N).
@@ -721,7 +756,7 @@ func (vl *VirtualList[T, K]) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	}
 
 	// Floating jump-to-bottom pill when scrolled up in TailSticky mode.
-	if vl.tailSticky && !vl.AtBottom() && r.H >= 3 && r.W >= 16 {
+	if !vl.hideJumpPill && vl.tailSticky && !vl.AtBottom() && r.H >= 3 && r.W >= 16 {
 		var label string
 		fg := ctx.Theme.TextSecondary
 		if vl.unread > 0 {

@@ -13,12 +13,13 @@ import (
 
 // ListItem is a single displayable row in a SelectList.
 type ListItem struct {
-	ID          string
-	Label       string
-	Description string
-	Tag         string
-	TagColor    color.RGBA // color.None -> TextMuted
+	ID             string
+	Label          string
+	Description    string
+	Tag            string
+	TagColor       color.RGBA // color.None -> TextMuted
 	Swatches       []color.RGBA
+	ChipBG         color.RGBA // optional: paint Swatches on this background as one padded chip
 	Accent         bool
 	MatchPositions []int // optional 0-based rune indices in Label highlighted in Accent+Bold
 	Data           any
@@ -262,11 +263,20 @@ func (l *SelectList) Paint(ctx *scene.Context, r buffer.Rect) {
 		}
 		cx += 2
 
-		for _, sw := range it.Swatches {
-			b.SetRune(cx, y, '■', sw, color.None, 0)
-			cx++
-		}
 		if len(it.Swatches) > 0 {
+			chip := !it.ChipBG.IsNone()
+			if chip {
+				b.SetRune(cx, y, ' ', color.None, it.ChipBG, 0)
+				cx++
+			}
+			for _, sw := range it.Swatches {
+				b.SetRune(cx, y, '■', sw, it.ChipBG, 0)
+				cx++
+			}
+			if chip {
+				b.SetRune(cx, y, ' ', color.None, it.ChipBG, 0)
+				cx++
+			}
 			cx++
 		}
 

@@ -75,15 +75,23 @@ const (
 	KeyToolBadgeFile      Key = "tool.badge.file"
 	KeyToolBadgeFiles     Key = "tool.badge.files"
 
-	KeyToolSummaryReadOne   Key = "tool.summary.read.one"
-	KeyToolSummaryRead      Key = "tool.summary.read"
-	KeyToolSummarySearch    Key = "tool.summary.search"
-	KeyToolSummaryList      Key = "tool.summary.list"
-	KeyToolSummaryEditFile  Key = "tool.summary.edit.file"
-	KeyToolSummaryEditFiles Key = "tool.summary.edit.files"
-	KeyToolSummarySubagent  Key = "tool.summary.subagent"
-	KeyToolSummaryOther     Key = "tool.summary.other"
-	KeyToolSummaryReasoning Key = "tool.summary.reasoning"
+	KeyToolSummaryReadFile     Key = "tool.summary.read.file"
+	KeyToolSummaryReadOne      Key = "tool.summary.read.one"
+	KeyToolSummaryRead         Key = "tool.summary.read"
+	KeyToolSummarySearchOne    Key = "tool.summary.search.one"
+	KeyToolSummarySearch       Key = "tool.summary.search"
+	KeyToolSummaryListOne      Key = "tool.summary.list.one"
+	KeyToolSummaryList         Key = "tool.summary.list"
+	KeyToolSummaryEditFile     Key = "tool.summary.edit.file"
+	KeyToolSummaryEditFilesOne Key = "tool.summary.edit.files.one"
+	KeyToolSummaryEditFiles    Key = "tool.summary.edit.files"
+	KeyToolSummarySubagentOne  Key = "tool.summary.subagent.one"
+	KeyToolSummarySubagent     Key = "tool.summary.subagent"
+	KeyToolSummaryCmdOne       Key = "tool.summary.cmd.one"
+	KeyToolSummaryCmd          Key = "tool.summary.cmd"
+	KeyToolSummaryOtherOne     Key = "tool.summary.other.one"
+	KeyToolSummaryOther        Key = "tool.summary.other"
+	KeyToolSummaryReasoning    Key = "tool.summary.reasoning"
 )
 
 func init() {
@@ -161,15 +169,23 @@ func init() {
 		KeyToolBadgeFile:      "{n} file",
 		KeyToolBadgeFiles:     "{n} files",
 
-		KeyToolSummaryReadOne:   "Read {n} file",
-		KeyToolSummaryRead:      "Read {n} files",
-		KeyToolSummarySearch:    "Search {n}",
-		KeyToolSummaryList:      "List {n}",
-		KeyToolSummaryEditFile:  "Edit {file}{stat}",
-		KeyToolSummaryEditFiles: "Edit {n} files{stat}",
-		KeyToolSummarySubagent:  "Delegate {n}",
-		KeyToolSummaryOther:     "Other {n}",
-		KeyToolSummaryReasoning: "with reasoning",
+		KeyToolSummaryReadFile:     "Read {file}",
+		KeyToolSummaryReadOne:      "Read {n} file",
+		KeyToolSummaryRead:         "Read {n} files",
+		KeyToolSummarySearchOne:    "Search {n} time",
+		KeyToolSummarySearch:       "Search {n} times",
+		KeyToolSummaryListOne:      "List {n} directory",
+		KeyToolSummaryList:         "List {n} directories",
+		KeyToolSummaryEditFile:     "Edit {file}{stat}",
+		KeyToolSummaryEditFilesOne: "Edit {n} file{stat}",
+		KeyToolSummaryEditFiles:    "Edit {n} files{stat}",
+		KeyToolSummarySubagentOne:  "Delegate {n} subagent",
+		KeyToolSummarySubagent:     "Delegate {n} subagents",
+		KeyToolSummaryCmdOne:       "Run {n} command",
+		KeyToolSummaryCmd:          "Run {n} commands",
+		KeyToolSummaryOtherOne:     "{n} other call",
+		KeyToolSummaryOther:        "{n} other calls",
+		KeyToolSummaryReasoning:    "with reasoning",
 	}
 
 	zhTools := map[Key]string{
@@ -181,7 +197,7 @@ func init() {
 		KeyToolEdit:          "修改 {target}",
 		KeyToolEditApprove:   "确认修改文件",
 		KeyToolCreate:        "新建 {target}",
-		KeyToolCreateApprove: "确认修改文件",
+		KeyToolCreateApprove: "确认新建文件",
 		KeyToolPatchOne:      "批量补丁 {n} 个文件",
 		KeyToolPatch:         "批量补丁 {n} 个文件",
 		KeyToolPatchApprove:  "确认应用补丁",
@@ -246,15 +262,23 @@ func init() {
 		KeyToolBadgeFile:      "{n} 个文件",
 		KeyToolBadgeFiles:     "{n} 个文件",
 
-		KeyToolSummaryReadOne:   "读 {n} 文件",
-		KeyToolSummaryRead:      "读 {n} 文件",
-		KeyToolSummarySearch:    "搜 {n}",
-		KeyToolSummaryList:      "列 {n}",
-		KeyToolSummaryEditFile:  "改 {file}{stat}",
-		KeyToolSummaryEditFiles: "改 {n} 文件{stat}",
-		KeyToolSummarySubagent:  "子 Agent ×{n}",
-		KeyToolSummaryOther:     "其余 {n}",
-		KeyToolSummaryReasoning: "含思考",
+		KeyToolSummaryReadFile:     "读取 {file}",
+		KeyToolSummaryReadOne:      "读取 {n} 个文件",
+		KeyToolSummaryRead:         "读取 {n} 个文件",
+		KeyToolSummarySearchOne:    "搜索 {n} 次",
+		KeyToolSummarySearch:       "搜索 {n} 次",
+		KeyToolSummaryListOne:      "浏览 {n} 个目录",
+		KeyToolSummaryList:         "浏览 {n} 个目录",
+		KeyToolSummaryEditFile:     "修改 {file}{stat}",
+		KeyToolSummaryEditFilesOne: "修改 {n} 个文件{stat}",
+		KeyToolSummaryEditFiles:    "修改 {n} 个文件{stat}",
+		KeyToolSummarySubagentOne:  "委派 {n} 个子 Agent",
+		KeyToolSummarySubagent:     "委派 {n} 个子 Agent",
+		KeyToolSummaryCmdOne:       "运行 {n} 条命令",
+		KeyToolSummaryCmd:          "运行 {n} 条命令",
+		KeyToolSummaryOtherOne:     "其他 {n} 项",
+		KeyToolSummaryOther:        "其他 {n} 项",
+		KeyToolSummaryReasoning:    "含思考",
 	}
 
 	for k, v := range enTools {

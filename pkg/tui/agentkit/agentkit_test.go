@@ -147,7 +147,7 @@ func TestShellEndToEndWelcomeStreamApprovalQuestionAndQueue(t *testing.T) {
 	// Switch live locale to ZhCN -> ToolGroup narrative renders Chinese cleanly.
 	rt.SetLocale(i18n.ZhCN)
 	h.Render()
-	if !strings.Contains(h.PlainText(), "读 1 文件") {
+	if !strings.Contains(h.PlainText(), "读取 calc.go · 修改 calc.go") {
 		t.Fatalf("expected ZhCN tool narrative after SetLocale:\n%s", h.PlainText())
 	}
 
@@ -185,6 +185,73 @@ func TestShellEndToEndWelcomeStreamApprovalQuestionAndQueue(t *testing.T) {
 		t.Fatalf("unexpected QuestionWizard answers: %#v", answered)
 	}
 	_ = withdrawn
+}
+
+func TestShellScrollJumpDockedInRule(t *testing.T) {
+	status := state.New(agentkit.RunStatus{
+		Model:         "deepseek-flash",
+		Mode:          "write",
+		Workspace:     "cobo",
+		ContextUsed:   8000,
+		ContextWindow: 65536,
+		CacheHitRatio: 0.84,
+	})
+	var blkList []agentkit.Block
+	for i := range 25 {
+		blkList = append(blkList,
+			agentkit.Block{ID: fmt.Sprintf("u%d", i), Kind: agentkit.BlockUserTurn, Turn: i + 1, Text: fmt.Sprintf("Turn %d prompt", i+1)},
+			agentkit.Block{ID: fmt.Sprintf("a%d", i), Kind: agentkit.BlockAssistant, Text: fmt.Sprintf("Answer body line for turn %d.", i+1)},
+		)
+	}
+	blocks := state.New(blkList)
+	sh := agentkit.NewShell(agentkit.ShellConfig{
+		Brand:  "cobo",
+		Locale: i18n.ZhCN,
+		Status: status,
+		Blocks: blocks,
+	})
+	rt := ui.NewRuntime(sh.Node(), theme.Builtins[1])
+	rt.SetLocale(i18n.ZhCN)
+	h := testkit.New(100, 20, rt, theme.Builtins[1], nil)
+	h.Render()
+	if !sh.Transcript().AtBottom() {
+		t.Fatal("expected initial transcript at bottom")
+	}
+
+	// Scroll up: jump-to-bottom control should appear on the DockRule line (alongside model & ctx),
+	// not floating over the transcript lines above it.
+	sh.Transcript().ScrollToTop()
+	h.Render()
+	lines := h.Lines()
+	ruleRow := -1
+	for y, line := range lines {
+		if strings.Contains(line, "deepseek-flash") && strings.Contains(line, "回到底部") {
+			ruleRow = y
+			break
+		}
+	}
+	if ruleRow < 0 {
+		t.Fatalf("expected jump-to-bottom control docked on status rule line:\n%s", h.PlainText())
+	}
+	// Clicking the docked jump-to-bottom badge returns to the bottom cleanly.
+	jumpCol := strings.Index(lines[ruleRow], "↓")
+	if jumpCol < 0 {
+		t.Fatalf("missing jump arrow on rule row %q", lines[ruleRow])
+	}
+	// Measure display columns before '↓' to click the exact terminal cell.
+	clickX := 0
+	for _, r := range lines[ruleRow][:jumpCol] {
+		if r > 0x7f && r != '●' && r != '─' && r != '·' && r != '↓' {
+			clickX += 2
+		} else {
+			clickX++
+		}
+	}
+	h.Click(clickX+1, ruleRow)
+	h.Render()
+	if !sh.Transcript().AtBottom() {
+		t.Fatalf("expected clicking docked jump badge to scroll back to bottom (row=%d x=%d line=%q)", ruleRow, clickX+1, lines[ruleRow])
+	}
 }
 
 func BenchmarkStreaming500Turns(b *testing.B) {

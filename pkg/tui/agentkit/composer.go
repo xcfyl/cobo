@@ -258,7 +258,7 @@ func (ac *AgentComposer) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 		if vr.HasCursor {
 			if ghost := ac.Buf.Ghost(); ghost != "" && vr.CursorCol < innerW {
 				firstLine, _, _ := strings.Cut(ghost, "\n")
-				buf.DrawTextTrunc(r.X+pw+vr.CursorCol, ry, innerW-vr.CursorCol, firstLine, th.TextMuted, color.None, buffer.AttrItalic)
+				buf.DrawTextTrunc(r.X+pw+vr.CursorCol, ry, innerW-vr.CursorCol, firstLine, th.TextMuted, color.None, 0)
 			}
 			if ctx.Focused {
 				ac.lastCursor = render.CursorSpec{

@@ -352,12 +352,14 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 			preview = " · " + cleanInline(b.Text)
 		}
 		buf.DrawText(r.X+g.PadX+g.SpineOff, r.Y, 2, caret, th.TextMuted, color.None, 0)
-		buf.DrawTextTrunc(r.X+g.PadX+g.SpineOff+2, r.Y, max(8, g.FrameW-g.SpineOff-2), summary+preview, th.TextMuted, color.None, buffer.AttrItalic)
+		// Align with the shared TextOff axis and skip italics (CJK has no true italic
+		// face, so synthesized slant hurts legibility). Muted tone + rail mark the aside.
+		buf.DrawTextTrunc(r.X+g.PadX+g.TextOff, r.Y, max(8, g.FrameW-g.TextOff), summary+preview, th.TextMuted, color.None, 0)
 		if exp {
 			lines := wrapSimple(b.Text, max(10, g.ProseW-2), mode)
 			for i := 0; i < len(lines) && i < 64 && i+1 < r.H; i++ {
 				buf.SetRune(r.X+g.PadX+g.TextOff, r.Y+1+i, '│', th.Rail, color.None, 0)
-				buf.DrawTextTrunc(r.X+g.PadX+g.TextOff+2, r.Y+1+i, max(0, g.ProseW-2), lines[i], th.TextMuted, color.None, buffer.AttrItalic)
+				buf.DrawTextTrunc(r.X+g.PadX+g.TextOff+2, r.Y+1+i, max(0, g.ProseW-2), lines[i], th.TextSecondary, color.None, 0)
 			}
 		}
 
@@ -379,14 +381,21 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 		if exp {
 			caret = "▾ "
 		}
+		// The caret is structure, not status: running state is already signalled by the
+		// pulsing ● on the active child row, so only failures tint the caret.
 		dotCol := th.TextMuted
 		if anyFail {
 			dotCol = th.Danger
-		} else if hasActive {
-			dotCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
 		}
 		buf.DrawText(r.X+g.PadX+g.SpineOff, r.Y, 2, caret, dotCol, color.None, 0)
-		sum := tr.tv.tools.NarrativeSummary(infos, false)
+		// Expanded: child rows already spell out every call, so the header only counts.
+		// Collapsed: the header is all you see, so it carries the full narrative.
+		var sum string
+		if exp {
+			sum = tr.tv.tools.OverviewSummary(infos)
+		} else {
+			sum = tr.tv.tools.NarrativeSummary(infos, false)
+		}
 		buf.DrawTextTrunc(r.X+g.PadX+g.TextOff, r.Y, g.ProseW, sum, th.TextSecondary, color.None, 0)
 		if exp {
 			y := r.Y + 1

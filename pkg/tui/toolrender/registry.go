@@ -172,7 +172,8 @@ func (r *Registry) ApprovalHeadline(c CallInfo) string {
 }
 
 // NarrativeSummary collapses a completed group of tool calls into Cobo's signature
-// single-line editorial sentence (e.g. "Read 2 files · Edit auth/session.go +14 -3 · go test ... · 0.8s").
+// single-line editorial sentence (e.g. "Read 2 files · Edit auth/session.go +14 -3 · $ go test · 0.8s").
+// It is meant for the collapsed state, where the header line is the only thing visible.
 func (r *Registry) NarrativeSummary(calls []CallInfo, hasReasoning bool) string {
 	if len(calls) == 0 {
 		return ""
@@ -188,117 +189,185 @@ func (r *Registry) NarrativeSummary(calls []CallInfo, hasReasoning bool) string 
 		}
 		return strings.Join(parts, " · ")
 	}
-	allCmd := true
-	for _, c := range calls {
-		if r.Lookup(c.Name).Category() != CatCommand {
-			allCmd = false
-			break
-		}
-	}
-	var totalMs int64
-	for _, c := range calls {
-		totalMs += c.DurationMs
-	}
-	if allCmd {
+	t := r.tally(calls)
+	if t.cmds == len(calls) {
 		last := r.Describe(calls[len(calls)-1])
-		if totalMs > 0 {
-			return last + " · " + FormatDuration(totalMs)
+		if t.totalMs > 0 {
+			return last + " · " + FormatDuration(t.totalMs)
 		}
 		return last
 	}
 
-	var reads, searches, lists, subagents, other, added, removed int
-	edited := make(map[string]bool)
-	var editedOrder []string
-	var lastCmd string
-
-	for _, c := range calls {
-		switch r.Lookup(c.Name).Category() {
-		case CatRead:
-			reads++
-		case CatSearch:
-			searches++
-		case CatList:
-			lists++
-		case CatSubagent:
-			subagents++
-		case CatCommand:
-			lastCmd = r.Describe(c)
-		case CatEdit:
-			if c.Name == "edit_file" {
-				if p := strArg(c.Args, "path"); p != "" {
-					sp := shortPath(p)
-					if !edited[sp] {
-						edited[sp] = true
-						editedOrder = append(editedOrder, sp)
-					}
-				}
-				d := diffview.Compute("", strArg(c.Args, "old"), strArg(c.Args, "new"), boolArg(c.Args, "create"))
-				added += d.Added
-				removed += d.Removed
-			} else if files, ok := c.Args["files"].([]any); ok {
-				for _, raw := range files {
-					if m, ok := raw.(map[string]any); ok {
-						if p := strArg(m, "path"); p != "" {
-							sp := shortPath(p)
-							if !edited[sp] {
-								edited[sp] = true
-								editedOrder = append(editedOrder, sp)
-							}
-						}
-					}
-				}
-			}
-		default:
-			other++
-		}
-	}
-
 	loc := r.Locale()
 	var parts []string
-	if reads > 0 {
-		if reads == 1 {
-			parts = append(parts, loc.T(i18n.KeyToolSummaryReadOne, "n", reads))
-		} else {
-			parts = append(parts, loc.T(i18n.KeyToolSummaryRead, "n", reads))
-		}
+	if t.reads > 0 {
+		parts = append(parts, t.readPhrase(loc, true))
 	}
-	if searches > 0 {
-		parts = append(parts, loc.T(i18n.KeyToolSummarySearch, "n", searches))
+	if t.searches > 0 {
+		parts = append(parts, countPhrase(loc, t.searches, i18n.KeyToolSummarySearchOne, i18n.KeyToolSummarySearch))
 	}
-	if lists > 0 {
-		parts = append(parts, loc.T(i18n.KeyToolSummaryList, "n", lists))
+	if t.lists > 0 {
+		parts = append(parts, countPhrase(loc, t.lists, i18n.KeyToolSummaryListOne, i18n.KeyToolSummaryList))
 	}
-	if len(editedOrder) > 0 {
-		stat := ""
-		if added > 0 || removed > 0 {
-			stat = fmt.Sprintf(" +%d", added)
-			if removed > 0 {
-				stat += fmt.Sprintf(" -%d", removed)
-			}
-		}
-		if len(editedOrder) == 1 {
-			parts = append(parts, loc.T(i18n.KeyToolSummaryEditFile, "file", editedOrder[0], "stat", stat))
-		} else {
-			parts = append(parts, loc.T(i18n.KeyToolSummaryEditFiles, "n", len(editedOrder), "stat", stat))
-		}
+	if t.edits > 0 {
+		parts = append(parts, t.editPhrase(loc, true))
 	}
-	if subagents > 0 {
-		parts = append(parts, loc.T(i18n.KeyToolSummarySubagent, "n", subagents))
+	if t.subagents > 0 {
+		parts = append(parts, countPhrase(loc, t.subagents, i18n.KeyToolSummarySubagentOne, i18n.KeyToolSummarySubagent))
 	}
-	if lastCmd != "" {
-		parts = append(parts, lastCmd)
+	if t.lastCmd != "" {
+		// Prefix with a prompt glyph so a raw command never reads as a continuation
+		// of the previous phrase ("Read 1 file · cd x && ls" → "… · $ cd x && ls").
+		parts = append(parts, "$ "+t.lastCmd)
 	}
-	if other > 0 {
-		parts = append(parts, loc.T(i18n.KeyToolSummaryOther, "n", other))
+	if t.other > 0 {
+		parts = append(parts, countPhrase(loc, t.other, i18n.KeyToolSummaryOtherOne, i18n.KeyToolSummaryOther))
 	}
 	if hasReasoning && len(parts) <= 2 {
 		parts = append(parts, loc.T(i18n.KeyToolSummaryReasoning))
 	}
-	if totalMs > 0 {
-		parts = append(parts, FormatDuration(totalMs))
+	if t.totalMs > 0 {
+		parts = append(parts, FormatDuration(t.totalMs))
 	}
 	return strings.Join(parts, " · ")
+}
+
+// OverviewSummary is the header line for an expanded (or still running) tool group.
+// The individual calls are listed right below it, so this deliberately carries only
+// counts (e.g. "Read 1 file · Run 1 command · 0.8s") instead of repeating a file name
+// or command that the first child row already shows.
+func (r *Registry) OverviewSummary(calls []CallInfo) string {
+	if len(calls) == 0 {
+		return ""
+	}
+	t := r.tally(calls)
+	loc := r.Locale()
+	var parts []string
+	if t.reads > 0 {
+		parts = append(parts, t.readPhrase(loc, false))
+	}
+	if t.searches > 0 {
+		parts = append(parts, countPhrase(loc, t.searches, i18n.KeyToolSummarySearchOne, i18n.KeyToolSummarySearch))
+	}
+	if t.lists > 0 {
+		parts = append(parts, countPhrase(loc, t.lists, i18n.KeyToolSummaryListOne, i18n.KeyToolSummaryList))
+	}
+	if t.edits > 0 {
+		parts = append(parts, t.editPhrase(loc, false))
+	}
+	if t.subagents > 0 {
+		parts = append(parts, countPhrase(loc, t.subagents, i18n.KeyToolSummarySubagentOne, i18n.KeyToolSummarySubagent))
+	}
+	if t.cmds > 0 {
+		parts = append(parts, countPhrase(loc, t.cmds, i18n.KeyToolSummaryCmdOne, i18n.KeyToolSummaryCmd))
+	}
+	if t.other > 0 {
+		parts = append(parts, countPhrase(loc, t.other, i18n.KeyToolSummaryOtherOne, i18n.KeyToolSummaryOther))
+	}
+	if t.totalMs > 0 {
+		parts = append(parts, FormatDuration(t.totalMs))
+	}
+	return strings.Join(parts, " · ")
+}
+
+// groupTally aggregates a tool group by Category for the summary lines.
+type groupTally struct {
+	reads, searches, lists, subagents, cmds, other int
+	edits, added, removed                          int
+	readPaths                                      []string
+	editedOrder                                    []string
+	lastCmd                                        string
+	totalMs                                        int64
+}
+
+func (r *Registry) tally(calls []CallInfo) groupTally {
+	var t groupTally
+	edited := make(map[string]bool)
+	for _, c := range calls {
+		t.totalMs += c.DurationMs
+		switch r.Lookup(c.Name).Category() {
+		case CatRead:
+			t.reads++
+			if c.Name == "read_file" {
+				if p := strArg(c.Args, "path"); p != "" {
+					t.readPaths = append(t.readPaths, shortPath(p))
+				}
+			}
+		case CatSearch:
+			t.searches++
+		case CatList:
+			t.lists++
+		case CatSubagent:
+			t.subagents++
+		case CatCommand:
+			t.cmds++
+			t.lastCmd = r.Describe(c)
+		case CatEdit:
+			t.edits++
+			addPath := func(p string) {
+				if p == "" {
+					return
+				}
+				sp := shortPath(p)
+				if !edited[sp] {
+					edited[sp] = true
+					t.editedOrder = append(t.editedOrder, sp)
+				}
+			}
+			if c.Name == "edit_file" {
+				addPath(strArg(c.Args, "path"))
+				d := diffview.Compute("", strArg(c.Args, "old"), strArg(c.Args, "new"), boolArg(c.Args, "create"))
+				t.added += d.Added
+				t.removed += d.Removed
+			} else if files, ok := c.Args["files"].([]any); ok {
+				for _, raw := range files {
+					if m, ok := raw.(map[string]any); ok {
+						addPath(strArg(m, "path"))
+					}
+				}
+			}
+		default:
+			t.other++
+		}
+	}
+	return t
+}
+
+// readPhrase names the file when exactly one was read ("Read main.go") and
+// counts otherwise ("Read 3 files"). named=false always counts.
+func (t groupTally) readPhrase(loc i18n.Bundle, named bool) string {
+	if named && t.reads == 1 && len(t.readPaths) == 1 {
+		return loc.T(i18n.KeyToolSummaryReadFile, "file", t.readPaths[0])
+	}
+	return countPhrase(loc, t.reads, i18n.KeyToolSummaryReadOne, i18n.KeyToolSummaryRead)
+}
+
+func (t groupTally) editPhrase(loc i18n.Bundle, named bool) string {
+	stat := ""
+	if t.added > 0 || t.removed > 0 {
+		stat = fmt.Sprintf(" +%d", t.added)
+		if t.removed > 0 {
+			stat += fmt.Sprintf(" -%d", t.removed)
+		}
+	}
+	n := len(t.editedOrder)
+	if n == 0 {
+		n = t.edits
+	}
+	if named && len(t.editedOrder) == 1 {
+		return loc.T(i18n.KeyToolSummaryEditFile, "file", t.editedOrder[0], "stat", stat)
+	}
+	if n == 1 {
+		return loc.T(i18n.KeyToolSummaryEditFilesOne, "n", n, "stat", stat)
+	}
+	return loc.T(i18n.KeyToolSummaryEditFiles, "n", n, "stat", stat)
+}
+
+func countPhrase(loc i18n.Bundle, n int, oneKey, manyKey i18n.Key) string {
+	if n == 1 {
+		return loc.T(oneKey, "n", n)
+	}
+	return loc.T(manyKey, "n", n)
 }
 
 // FormatDuration formats millisecond execution timings compactly.

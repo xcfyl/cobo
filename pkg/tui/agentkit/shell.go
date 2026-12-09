@@ -106,6 +106,13 @@ func NewShell(cfg ShellConfig) *Shell {
 
 	topBar := ui.NewNode(&shellTopBarEl{sh: sh}).Height(layout.Px(2)).SetDebugName("TopBar")
 	rule := ui.NewNode(&shellRuleEl{sh: sh}).Height(layout.Px(1)).SetDebugName("DockRule")
+	// Dock the jump-to-bottom control inside DockRule instead of overlaying the
+	// last visible transcript line; syncDock re-enables the overlay pill if the
+	// prompt dock morphs into ApprovalDock or QuestionWizard.
+	sh.transcript.List().SetShowJumpPill(false)
+	sh.transcript.List().SetOnScroll(func() {
+		rule.MarkDirty(ui.DirtyPaint)
+	})
 
 	// Body switches smoothly between WelcomeView and TranscriptView without
 	// recreating the TranscriptView subtree on every incremental block append.
@@ -196,6 +203,7 @@ func NewShell(cfg ShellConfig) *Shell {
 		}
 		switch {
 		case qs != nil:
+			sh.transcript.List().SetShowJumpPill(true)
 			if sh.activeQuest != nil && sh.activeQuestID == qs.ID {
 				return
 			}
@@ -209,6 +217,7 @@ func NewShell(cfg ShellConfig) *Shell {
 				}
 			}
 		case appr != nil:
+			sh.transcript.List().SetShowJumpPill(true)
 			if sh.activeAppr != nil && sh.activeApprID == appr.ID {
 				return
 			}
@@ -222,6 +231,7 @@ func NewShell(cfg ShellConfig) *Shell {
 				}
 			}
 		default:
+			sh.transcript.List().SetShowJumpPill(false)
 			wasMorphed := sh.activeAppr != nil || sh.activeQuest != nil
 			sh.activeAppr, sh.activeApprID = nil, ""
 			sh.activeQuest, sh.activeQuestID = nil, ""
@@ -453,9 +463,11 @@ func (t *shellTopBarEl) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 }
 
 type shellRuleEl struct {
-	sh    *Shell
-	ctxX0 int
-	ctxX1 int
+	sh     *Shell
+	ctxX0  int
+	ctxX1  int
+	jumpX0 int
+	jumpX1 int
 }
 
 func (sr *shellRuleEl) Measure(_ *ui.MeasureCtx, availW, _ int) (int, int) { return availW, 1 }
@@ -468,6 +480,7 @@ func (sr *shellRuleEl) Tick(_ time.Time) bool { return sr.NeedsTick(time.Time{})
 
 func (sr *shellRuleEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	sr.ctxX0, sr.ctxX1 = 0, 0
+	sr.jumpX0, sr.jumpX1 = 0, 0
 	if r.Empty() {
 		return
 	}
@@ -478,7 +491,9 @@ func (sr *shellRuleEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	if sr.sh.cfg.Status != nil {
 		st = sr.sh.cfg.Status.Peek()
 	}
-	ctx.Buf.DrawHLine(r.X+g.PadX, r.Y, g.FrameW, '─', th.Hairline, color.None)
+	frameLeft := r.X + g.PadX
+	frameRight := frameLeft + g.FrameW
+	ctx.Buf.DrawHLine(frameLeft, r.Y, g.FrameW, '─', th.Hairline, color.None)
 	dotCol := th.Success
 	if st.Running {
 		dotCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
@@ -496,17 +511,71 @@ func (sr *shellRuleEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 			label += "· " + d + " "
 		}
 	}
-	lw := text.StringWidth(label, mode)
-	ctx.Buf.DrawTextTrunc(r.X+g.PadX+2, r.Y, max(0, g.FrameW-4), label, dotCol, th.Canvas, 0)
+	leftX := frameLeft + 2
+	leftMax := max(0, g.FrameW-4)
+	lw := min(leftMax, text.StringWidth(label, mode))
+	ctx.Buf.DrawTextTrunc(leftX, r.Y, leftMax, label, dotCol, th.Canvas, 0)
+	leftEnd := leftX + lw
+
+	// Prepare optional context meter (full and compact forms).
+	pctFull, pctCompact := "", ""
 	if st.ContextWindow > 0 && st.ContextUsed > 0 {
 		pctVal := int(float64(st.ContextUsed)*100/float64(st.ContextWindow) + 0.5)
-		pct := fmt.Sprintf(" %d%% ctx ", pctVal)
+		pctCompact = fmt.Sprintf(" %d%% ctx ", pctVal)
+		pctFull = pctCompact
 		if st.CacheHitRatio >= 0.05 && g.FrameW >= 72 {
-			pct = fmt.Sprintf(" %d%% ctx · cache %.0f%% ", pctVal, st.CacheHitRatio*100)
+			pctFull = fmt.Sprintf(" %d%% ctx · cache %.0f%% ", pctVal, st.CacheHitRatio*100)
 		}
+	}
+
+	// Prepare optional jump-to-bottom control when scrolled above the transcript tail.
+	jumpLabel := ""
+	jumpFG := th.TextSecondary
+	if sr.sh.showingTx && !sr.sh.transcript.AtBottom() {
+		if unread := sr.sh.transcript.List().Unread(); unread > 0 {
+			jumpLabel = ctx.T(i18n.KeyNewOutput, "count", unread)
+			jumpFG = th.AccentSoft
+		} else {
+			jumpLabel = ctx.T(i18n.KeyScrollBottom)
+		}
+	}
+
+	pct := pctFull
+	rightLimit := frameRight - 2
+	if jumpLabel != "" {
+		jw := text.StringWidth(jumpLabel, mode)
+		fitWith := func(p string) bool {
+			pw := text.StringWidth(p, mode)
+			gapRight := rightLimit
+			if pw > 0 {
+				gapRight -= pw + 2
+			}
+			return gapRight-(leftEnd+2) >= jw
+		}
+		if pct != "" && !fitWith(pct) {
+			if pctCompact != pct && fitWith(pctCompact) {
+				pct = pctCompact
+			} else {
+				pct = ""
+			}
+		}
+		gapLeft := leftEnd + 2
+		gapRight := rightLimit
+		if pct != "" {
+			gapRight -= text.StringWidth(pct, mode) + 2
+		}
+		if gapRight-gapLeft >= jw {
+			jx := gapLeft + (gapRight-gapLeft-jw)/2
+			ctx.Buf.FillRect(buffer.Rect{X: jx, Y: r.Y, W: jw, H: 1}, th.Float)
+			ctx.Buf.DrawTextTrunc(jx, r.Y, jw, jumpLabel, jumpFG, color.None, buffer.AttrBold)
+			sr.jumpX0, sr.jumpX1 = jx, jx+jw
+		}
+	}
+
+	if pct != "" {
 		pw := text.StringWidth(pct, mode)
 		if pw+lw+6 < g.FrameW {
-			px := r.X + g.PadX + g.FrameW - pw - 2
+			px := rightLimit - pw
 			ctx.Buf.DrawText(px, r.Y, pw, pct, th.TextMuted, th.Canvas, 0)
 			sr.ctxX0, sr.ctxX1 = px, px+pw
 		}
@@ -516,6 +585,11 @@ func (sr *shellRuleEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 func (sr *shellRuleEl) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 	me, ok := ev.(ui.MouseEvent)
 	if !ok || me.Kind != input.MousePress || me.Button != input.ButtonLeft {
+		return
+	}
+	if me.X >= sr.jumpX0 && me.X < sr.jumpX1 {
+		sr.sh.transcript.ScrollToBottom()
+		ctx.StopPropagation()
 		return
 	}
 	if me.X >= sr.ctxX0 && me.X < sr.ctxX1 && sr.sh.cfg.OnClickContext != nil {

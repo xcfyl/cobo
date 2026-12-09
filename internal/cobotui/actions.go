@@ -239,9 +239,9 @@ func (r *Root) execThink(ctx *scene.Context, arg string) {
 func (r *Root) openThemes(ctx *scene.Context) {
 	tp := widget.NewThemePicker(r.alloc, ctx.Theme, theme.Builtins, func(c *scene.Context, chosen theme.Theme) {
 		r.savePrefs(chosen)
-		mode := "实色"
+		mode := "实色背景"
 		if chosen.Transparent {
-			mode = "透明玻璃"
+			mode = "透明背景"
 		}
 		c.ShowToast("已保存主题 "+chosen.Name+" · "+mode, scene.ToastOK)
 	})
@@ -257,7 +257,7 @@ func (r *Root) openHelp(ctx *scene.Context) {
 		{Key: "Ctrl+R", Desc: "展开/折叠思考块"},
 		{Key: "Ctrl+L", Desc: "工具输出日志"},
 		{Key: "Ctrl+D", Desc: "Git Diff 检视器"},
-		{Key: "Ctrl+T", Desc: "主题切换（g 透明）"},
+		{Key: "Ctrl+T", Desc: "主题切换（g 切换背景）"},
 		{Key: "Ctrl+B", Desc: "会话概览 Inspector"},
 	}
 	right := []widget.Hint{

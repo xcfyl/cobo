@@ -162,7 +162,7 @@ func TestLocalizedRegistryZhCN(t *testing.T) {
 	if got := reg.Describe(createCall); got != "新建 new.go" {
 		t.Fatalf("zh create describe got %q", got)
 	}
-	if got := reg.ApprovalHeadline(createCall); got != "确认修改文件" {
+	if got := reg.ApprovalHeadline(createCall); got != "确认新建文件" {
 		t.Fatalf("zh create approval got %q", got)
 	}
 
@@ -320,11 +320,36 @@ func TestNarrativeSummaryVariants(t *testing.T) {
 		{Name: "edit_file", Args: map[string]any{"path": "auth/session.go", "old": "1", "new": "2\n3"}, DurationMs: 50},
 		{Name: "shell", Args: map[string]any{"command": "go test"}, DurationMs: 700},
 	}
-	if got := enReg.NarrativeSummary(mixed, true); got != "Read 2 files · Edit auth/session.go +2 -1 · go test · 800ms" {
+	if got := enReg.NarrativeSummary(mixed, true); got != "Read 2 files · Edit auth/session.go +2 -1 · $ go test · 800ms" {
 		t.Fatalf("en mixed summary got %q", got)
 	}
-	if got := zhReg.NarrativeSummary(mixed, true); got != "读 2 文件 · 改 auth/session.go +2 -1 · go test · 800ms" {
+	if got := zhReg.NarrativeSummary(mixed, true); got != "读取 2 个文件 · 修改 auth/session.go +2 -1 · $ go test · 800ms" {
 		t.Fatalf("zh mixed summary got %q", got)
+	}
+	// Expanded headers only count; the child rows carry names and commands.
+	if got := enReg.OverviewSummary(mixed); got != "Read 2 files · Edit 1 file +2 -1 · Run 1 command · 800ms" {
+		t.Fatalf("en mixed overview got %q", got)
+	}
+	if got := zhReg.OverviewSummary(mixed); got != "读取 2 个文件 · 修改 1 个文件 +2 -1 · 运行 1 条命令 · 800ms" {
+		t.Fatalf("zh mixed overview got %q", got)
+	}
+
+	// One read + one command (the case from the bug report): name the file, mark the command.
+	readCmd := []CallInfo{
+		{Name: "read_file", Args: map[string]any{"path": "cobo/HANDOFF.md", "end": 80}},
+		{Name: "shell", Args: map[string]any{"command": "cd cobo && ls"}},
+	}
+	if got := zhReg.NarrativeSummary(readCmd, false); got != "读取 cobo/HANDOFF.md · $ cd cobo && ls" {
+		t.Fatalf("zh read+cmd summary got %q", got)
+	}
+	if got := zhReg.OverviewSummary(readCmd); got != "读取 1 个文件 · 运行 1 条命令" {
+		t.Fatalf("zh read+cmd overview got %q", got)
+	}
+	if got := zhReg.OverviewSummary(single[:1]); got != "读取 1 个文件 · 250ms" {
+		t.Fatalf("zh single overview got %q", got)
+	}
+	if got := enReg.OverviewSummary(allCmd); got != "Run 2 commands · 1.0s" {
+		t.Fatalf("en all-command overview got %q", got)
 	}
 
 	allCats := []CallInfo{
@@ -336,10 +361,10 @@ func TestNarrativeSummaryVariants(t *testing.T) {
 		{Name: "run_subagent", Args: map[string]any{"role": "r"}},
 		{Name: "todo"},
 	}
-	if got := enReg.NarrativeSummary(allCats, false); got != "Read 1 file · Search 1 · List 1 · Edit 2 files +2 · Delegate 1 · Other 1" {
+	if got := enReg.NarrativeSummary(allCats, false); got != "Read a.go · Search 1 time · List 1 directory · Edit 2 files +2 · Delegate 1 subagent · 1 other call" {
 		t.Fatalf("en all-cats summary got %q", got)
 	}
-	if got := zhReg.NarrativeSummary(allCats, false); got != "读 1 文件 · 搜 1 · 列 1 · 改 2 文件 +2 · 子 Agent ×1 · 其余 1" {
+	if got := zhReg.NarrativeSummary(allCats, false); got != "读取 a.go · 搜索 1 次 · 浏览 1 个目录 · 修改 2 个文件 +2 · 委派 1 个子 Agent · 其他 1 项" {
 		t.Fatalf("zh all-cats summary got %q", got)
 	}
 
@@ -347,10 +372,10 @@ func TestNarrativeSummaryVariants(t *testing.T) {
 		{Name: "read_file", Args: map[string]any{"path": "a.go"}},
 		{Name: "search", Args: map[string]any{"pattern": "x"}},
 	}
-	if got := enReg.NarrativeSummary(withReason, true); got != "Read 1 file · Search 1 · with reasoning" {
+	if got := enReg.NarrativeSummary(withReason, true); got != "Read a.go · Search 1 time · with reasoning" {
 		t.Fatalf("en reasoning summary got %q", got)
 	}
-	if got := zhReg.NarrativeSummary(withReason, true); got != "读 1 文件 · 搜 1 · 含思考" {
+	if got := zhReg.NarrativeSummary(withReason, true); got != "读取 a.go · 搜索 1 次 · 含思考" {
 		t.Fatalf("zh reasoning summary got %q", got)
 	}
 }

@@ -206,14 +206,43 @@ func TestOverlaysPaletteThemePickerAndHelp(t *testing.T) {
 	if h.App.Theme().ID != theme.Builtins[1].ID {
 		t.Fatalf("expected live preview %q, got %q", theme.Builtins[1].ID, h.App.Theme().ID)
 	}
+	h.Render()
+	pickerText := h.PlainText()
+	// The originally active theme stays marked while another one is previewed, the
+	// backdrop state is spelled out, and the highlighted theme's description is shown
+	// in full (wrapped) instead of being truncated per row.
+	for _, want := range []string{"● current", "Backdrop · Solid", "g backdrop", "architectural warm draft", "copper ink"} {
+		if !strings.Contains(pickerText, want) {
+			t.Fatalf("theme picker missing %q:\n%s", want, pickerText)
+		}
+	}
 	h.Type("g")
 	if !h.App.Theme().Transparent {
 		t.Fatal("expected transparent glass preview after pressing g")
+	}
+	h.Render()
+	if !strings.Contains(h.PlainText(), "Backdrop · Glass") {
+		t.Fatalf("expected backdrop state to flip to Glass:\n%s", h.PlainText())
 	}
 	h.Press(input.KeyEvent{Code: input.KeyEscape})
 	if h.App.Theme().ID != orig.ID || h.App.Theme().Transparent {
 		t.Fatalf("expected Esc revert to %q opaque, got %q trans=%v", orig.ID, h.App.Theme().ID, h.App.Theme().Transparent)
 	}
+
+	// ThemePicker in ZhCN renders localized descriptions and status tags.
+	tpZh := widget.NewThemePicker(root.alloc, orig, theme.Builtins, nil)
+	tpZh.Locale = i18n.ZhCN
+	h.App.OpenOverlay(tpZh, h.Now)
+	h.Advance(250 * time.Millisecond)
+	h.Press(input.KeyEvent{Code: input.KeyDown})
+	h.Render()
+	zhText := h.PlainText()
+	for _, want := range []string{"● 当前", "背景 · 实色", "g 切换背景", "建筑暖调草图纸配赤铜墨"} {
+		if !strings.Contains(zhText, want) {
+			t.Fatalf("zh theme picker missing %q:\n%s", want, zhText)
+		}
+	}
+	h.Press(input.KeyEvent{Code: input.KeyEscape})
 
 	// HelpModal 'm' toggles terminal mouse tracking.
 	hm := widget.NewHelpModal(root.alloc, "Help", []widget.Hint{{Key: "?", Desc: "help"}}, nil)
