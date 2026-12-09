@@ -1,23 +1,24 @@
 package run
 
 import (
-	"cobo.local/agent/internal/agent"
 	"context"
+
+	"cobo.local/agent/internal/agent"
 )
 
 type journal struct {
-	s           *Service
-	r           Run
-	workspace   string
-	mode        string
-	tools       *agent.Toolset
-	hooks       LifecycleHooks
-	turn        int
-	lastSeq     int64
-	snapshotted int64
+	ctx     context.Context
+	s       *Service
+	r       Run
+	tools   *agent.Toolset
+	hooks   LifecycleHooks
+	turn    int
+	lastSeq int64
+	undo    undoRecorder
 }
 
 func (j *journal) TakeInputs() ([]agent.Entry, error) {
+	j.undo.finish(j.ctx)
 	return j.s.records.TakeInputs(j.r)
 }
 
@@ -41,20 +42,9 @@ func (j *journal) Reply(m agent.Message) (int64, error) {
 }
 
 func (j *journal) Begin(c agent.Call) error {
-	if j.mode != "read-only" && j.tools != nil && j.lastSeq > 0 && j.snapshotted != j.lastSeq {
+	if j.tools != nil && j.lastSeq > 0 {
 		if tool, ok := j.tools.Lookup(c.Name); ok && tool.Spec().Effect != agent.ReadOnly {
-			prev, err := j.s.checkpoints.LatestUndoManifest(j.r.SessionID)
-			if err != nil {
-				return err
-			}
-			manifest, err := j.s.tools.CaptureSnapshot(j.workspace, prev, j.s.checkpoints)
-			if err != nil {
-				return err
-			}
-			if err := j.s.checkpoints.SaveUndoCheckpoint(j.r, j.turn, j.lastSeq, manifest); err != nil {
-				return err
-			}
-			j.snapshotted = j.lastSeq
+			j.undo.begin(j.ctx, j.turn, j.lastSeq)
 		}
 	}
 	return j.s.records.Begin(j.r, c)

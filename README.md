@@ -79,6 +79,7 @@ cobo config edit
 - **项目指令**：自动发现并预算化注入 `AGENTS.override.md`、`AGENTS.md`、`CLAUDE.md`、`CLAUDE.local.md`（含全局 `~/.cobo/`、`~/.agents/`、`~/.claude/`、`~/.codex/`）、`@relative/path` 导入展开、`rules/*.md` 路径条件规则以及子目录懒加载规则。
 - **跨生态 Skill**：同时扫描项目与全局 `.cobo/skills/`、`.agents/skills/`、`.claude/skills/`、`.codex/skills/`（支持 symlink 与 Agent Skills 完整 YAML frontmatter：`allowed-tools`、`disable-model-invocation`、`user-invocable`、`argument-hint`、`context: fork`、`model`）。在 TUI 中可直接输入 `/skill:<名称> [参数]` 展开 `$ARGUMENTS`。
 - **MCP 与扩展**：支持全局 `config.json` 与项目 `.cobo/mcp.json` / `.mcp.json`（daemon 级连接池复用与容错降级）；扩展钩子（`beforeToolCall` 默认 fail-closed 并支持 `updatedArgs` 改写、`afterToolCall` 支持 `additionalContext` 注入、`stop` 最多拦截 2 次、`userPromptSubmit`、`sessionStart`）同样在受信任工作区生效，且主 Agent 与 Subagent 共享策略、钩子与 `/undo` 快照。
+- **撤销快照**：Git 工作区默认启用独立的增量快照。`/undo` 按检查点之间的文件差异回滚。非 Git 工作区的 `/undo` 面板会显示快照不可用。项目可用 `cobo config set --scope local snapshot false` 关闭自动快照。
 
 ## 常驻后台与凭据存储
 

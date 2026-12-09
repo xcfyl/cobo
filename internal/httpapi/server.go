@@ -43,8 +43,8 @@ func New(s *app.Service, token string) http.Handler {
 	mux.HandleFunc("DELETE /v1/sessions/{session}/worktree", api.cleanupWorktree)
 	mux.HandleFunc("POST /v1/sessions/{session}/compact", api.compact)
 	mux.HandleFunc("GET /v1/sessions/{session}/undo", func(w http.ResponseWriter, r *http.Request) {
-		items, err := s.UndoCheckpoints(r.PathValue("session"))
-		respond(w, items, err)
+		status, err := s.UndoStatus(r.Context(), r.PathValue("session"))
+		respond(w, status, err)
 	})
 	mux.HandleFunc("POST /v1/sessions/{session}/undo", api.undo)
 	mux.HandleFunc("POST /v1/sessions/{session}/runs", api.submit)

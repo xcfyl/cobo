@@ -690,7 +690,7 @@ func evalStaleReadAndUndo(ctx context.Context) (CaseResult, error) {
 	defer ws.Close()
 
 	blobs := &memBlobs{}
-	beforeManifest, err := workspace.CaptureSnapshot(dir, "", blobs)
+	beforeManifest, err := workspace.CaptureSnapshot(ctx, dir, "", blobs, "")
 	if err != nil {
 		return CaseResult{}, err
 	}
@@ -716,7 +716,7 @@ func evalStaleReadAndUndo(ctx context.Context) (CaseResult, error) {
 	}); err != nil {
 		return CaseResult{}, fmt.Errorf("ApplyPatch: %w", err)
 	}
-	restored, removed, err := workspace.RestoreSnapshot(dir, beforeManifest, blobs)
+	restored, removed, err := workspace.RestoreSnapshot(dir, beforeManifest, blobs, "")
 	if err != nil {
 		return CaseResult{}, fmt.Errorf("RestoreSnapshot: %w", err)
 	}

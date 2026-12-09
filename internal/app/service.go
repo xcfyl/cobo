@@ -18,7 +18,7 @@ type ToolFactory interface {
 	RunPreflight(ctx context.Context, workspace, command string, opts TriggerPreflightOptions) (string, bool, error)
 	Diff(ctx context.Context, workspace string) (string, error)
 	ListFiles(ctx context.Context, workspace, query string, limit int) ([]string, error)
-	RestoreSnapshot(workspace, manifest string, blobs BlobStore) (restored []string, removed []string, err error)
+	RestoreCheckpoints(ctx context.Context, workspace string, manifests []string, blobs BlobStore) (restored []string, removed []string, err error)
 	CreateWorktree(ctx context.Context, repoDir, label string) (worktreePath, repoRoot, branch string, err error)
 	MergeWorktree(ctx context.Context, repoRoot, worktreePath, branch string) (string, error)
 	RemoveWorktree(ctx context.Context, repoRoot, worktreePath, branch string) error
@@ -456,6 +456,42 @@ func (s *Service) UndoCheckpoints(sessionID string) ([]UndoCheckpoint, error) {
 	return s.sessionHistory.UndoCheckpoints(sessionID)
 }
 
+type UndoStatus struct {
+	Checkpoints []UndoCheckpoint `json:"checkpoints"`
+	State       string           `json:"state"`
+}
+
+func (s *Service) UndoStatus(ctx context.Context, sessionID string) (UndoStatus, error) {
+	entry, err := s.sessions.Get(sessionID)
+	if err != nil {
+		return UndoStatus{}, err
+	}
+	items, err := s.sessionHistory.UndoCheckpoints(sessionID)
+	if err != nil {
+		return UndoStatus{}, err
+	}
+	if len(items) != 0 {
+		return UndoStatus{Checkpoints: items, State: "ready"}, nil
+	}
+	status := UndoStatus{Checkpoints: []UndoCheckpoint{}, State: "empty"}
+	cfg, err := s.Config(entry.Workspace, "")
+	if err != nil {
+		return UndoStatus{}, err
+	}
+	if enabled := cfg.Effective.Snapshot; enabled != nil && !*enabled {
+		status.State = "disabled"
+		return status, nil
+	}
+	snapshots, err := s.tools.UndoSnapshots(ctx, entry.Workspace)
+	if err != nil {
+		return UndoStatus{}, err
+	}
+	if snapshots == nil {
+		status.State = "unsupported"
+	}
+	return status, nil
+}
+
 func (s *Service) Undo(sessionID, scope, runID string) (UndoResult, error) {
 	entry, err := s.sessions.Get(sessionID)
 	if err != nil {
@@ -474,11 +510,11 @@ func (s *Service) Undo(sessionID, scope, runID string) (UndoResult, error) {
 		return UndoResult{}, err
 	}
 	defer release()
-	checkpointID, targetRunID, manifest, err := s.sessionHistory.ResolveUndo(sessionID, scope, runID)
+	checkpointID, targetRunID, manifests, err := s.sessionHistory.ResolveUndo(sessionID, scope, runID)
 	if err != nil {
 		return UndoResult{}, err
 	}
-	restored, removed, err := s.tools.RestoreSnapshot(entry.Workspace, manifest, s.blobs)
+	restored, removed, err := s.tools.RestoreCheckpoints(context.Background(), entry.Workspace, manifests, s.blobs)
 	if err != nil {
 		return UndoResult{}, err
 	}

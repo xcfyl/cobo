@@ -40,6 +40,7 @@ var canonicalSchemas = []schemaEntry{
 	{"MessageHit", reflect.TypeOf(app.MessageHit{})},
 	{"WorkspaceTrust", reflect.TypeOf(app.WorkspaceTrust{})},
 	{"UndoCheckpoint", reflect.TypeOf(app.UndoCheckpoint{})},
+	{"UndoStatus", reflect.TypeOf(app.UndoStatus{})},
 	{"UndoResult", reflect.TypeOf(app.UndoResult{})},
 	{"RunInput", reflect.TypeOf(app.RunInput{})},
 	{"SubagentEvent", reflect.TypeOf(app.SubagentEvent{})},
@@ -307,7 +308,7 @@ func BuildOpenAPI() ([]byte, error) {
 				"post": map[string]any{"summary": "Compact session context manually", "responses": jsonResp("Compaction")},
 			},
 			"/v1/sessions/{session}/undo": map[string]any{
-				"get":  map[string]any{"summary": "List undo checkpoints", "responses": jsonArrayResp("UndoCheckpoint")},
+				"get":  map[string]any{"summary": "Undo checkpoint availability and list", "responses": jsonResp("UndoStatus")},
 				"post": map[string]any{"summary": "Rollback workspace to a checkpoint", "responses": jsonResp("UndoResult")},
 			},
 			"/v1/sessions/{session}/runs": map[string]any{

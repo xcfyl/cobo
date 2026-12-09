@@ -1,14 +1,74 @@
 package workspace
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 )
+
+func TestSnapshotExcludesCoboDataInWorkspace(t *testing.T) {
+	dir := t.TempDir()
+	home := filepath.Join(dir, "cobo-home")
+	if err := os.Mkdir(home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"project.txt", "cobo-home/credentials.json"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	blobs := memBlobs{}
+	raw, err := CaptureSnapshot(t.Context(), dir, "", blobs, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := decodeSnapshot(raw)
+	if err != nil || len(snapshot.Files) != 1 || snapshot.Files["project.txt"].Hash == "" {
+		t.Fatalf("expected only project content: %+v, %v", snapshot, err)
+	}
+	if _, removed, err := RestoreSnapshot(dir, raw, blobs, home); err != nil || len(removed) != 0 {
+		t.Fatalf("restore removed private state: %v, %v", removed, err)
+	}
+	if _, err := os.Stat(filepath.Join(home, "credentials.json")); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := CaptureSnapshot(ctx, dir, "", blobs, home); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected a cancelled snapshot, got %v", err)
+	}
+}
+
+func TestSnapshotContentLimitPreventsRemovingUncapturedFiles(t *testing.T) {
+	dir := t.TempDir()
+	data := make([]byte, maxSnapshotFileBytes)
+	for i := 0; i <= maxSnapshotContentBytes/maxSnapshotFileBytes; i++ {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("file-%02d", i)), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	blobs := memBlobs{}
+	raw, err := CaptureSnapshot(t.Context(), dir, "", blobs, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := decodeSnapshot(raw)
+	if err != nil || snapshot.Complete {
+		t.Fatalf("expected a partial snapshot, complete=%v: %v", snapshot.Complete, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "unrecorded.txt"), []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, removed, err := RestoreSnapshot(dir, raw, blobs, ""); err != nil || len(removed) != 0 {
+		t.Fatalf("partial undo removed unrecorded files: %v, %v", removed, err)
+	}
+}
 
 func TestSnapshotLeavesOversizedFilesInPlace(t *testing.T) {
 	dir := t.TempDir()
@@ -18,7 +78,7 @@ func TestSnapshotLeavesOversizedFilesInPlace(t *testing.T) {
 		t.Fatal(err)
 	}
 	blobs := memBlobs{}
-	snapshot, err := CaptureSnapshot(dir, "", blobs)
+	snapshot, err := CaptureSnapshot(t.Context(), dir, "", blobs, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +88,7 @@ func TestSnapshotLeavesOversizedFilesInPlace(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if _, removed, err := RestoreSnapshot(dir, snapshot, blobs); err != nil || len(removed) != 0 {
+		if _, removed, err := RestoreSnapshot(dir, snapshot, blobs, ""); err != nil || len(removed) != 0 {
 			t.Fatalf("restore with %s: removed=%v error=%v", name, removed, err)
 		}
 		if info, err := os.Stat(name); err != nil || info.Size() != int64(len(data)) {
@@ -50,7 +110,7 @@ func TestLegacySnapshotRestoresCapturedFilesWithoutDeletingUnknownFiles(t *testi
 			t.Fatal(err)
 		}
 	}
-	restored, removed, err := RestoreSnapshot(dir, string(raw), memBlobs{hash: before})
+	restored, removed, err := RestoreSnapshot(dir, string(raw), memBlobs{hash: before}, "")
 	if err != nil || !slices.Equal(restored, []string{"captured.txt"}) || len(removed) != 0 {
 		t.Fatalf("legacy restore: restored=%v removed=%v error=%v", restored, removed, err)
 	}
@@ -67,14 +127,14 @@ func TestSnapshotWithWorktreeMarkerStillRemovesAddedFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	blobs := memBlobs{}
-	snapshot, err := CaptureSnapshot(dir, "", blobs)
+	snapshot, err := CaptureSnapshot(t.Context(), dir, "", blobs, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "added.txt"), []byte("added"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, removed, err := RestoreSnapshot(dir, snapshot, blobs); err != nil || !slices.Equal(removed, []string{"added.txt"}) {
+	if _, removed, err := RestoreSnapshot(dir, snapshot, blobs, ""); err != nil || !slices.Equal(removed, []string{"added.txt"}) {
 		t.Fatalf("restore: removed=%v error=%v", removed, err)
 	}
 	if content, err := os.ReadFile(gitFile); err != nil || !slices.Equal(content, marker) {
@@ -115,7 +175,7 @@ func TestSnapshotCaptureAndByteExactRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	snap1, err := CaptureSnapshot(ws, "", blobs)
+	snap1, err := CaptureSnapshot(t.Context(), ws, "", blobs, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +189,7 @@ func TestSnapshotCaptureAndByteExactRestore(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ws, "nested", "new.txt"), []byte("created\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	snap2, err := CaptureSnapshot(ws, snap1, blobs)
+	snap2, err := CaptureSnapshot(t.Context(), ws, snap1, blobs, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +202,7 @@ func TestSnapshotCaptureAndByteExactRestore(t *testing.T) {
 	}
 
 	// Restore to snap2 first -> v2, keep.txt restored, nested/new.txt kept.
-	restored, removed, err := RestoreSnapshot(ws, snap2, blobs)
+	restored, removed, err := RestoreSnapshot(ws, snap2, blobs, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +215,7 @@ func TestSnapshotCaptureAndByteExactRestore(t *testing.T) {
 	}
 
 	// Restore to snap1 -> v1, nested/new.txt removed, empty nested dir cleaned up, .git untouched.
-	restored, removed, err = RestoreSnapshot(ws, snap1, blobs)
+	restored, removed, err = RestoreSnapshot(ws, snap1, blobs, "")
 	if err != nil {
 		t.Fatal(err)
 	}

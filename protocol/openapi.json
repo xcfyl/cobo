@@ -1697,6 +1697,25 @@
           "scope"
         ]
       },
+      "UndoStatus": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "checkpoints": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UndoCheckpoint"
+            }
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "checkpoints",
+          "state"
+        ]
+      },
       "Usage": {
         "type": "object",
         "additionalProperties": false,
@@ -2350,17 +2369,14 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/UndoCheckpoint"
-                  },
-                  "type": "array"
+                  "$ref": "#/components/schemas/UndoStatus"
                 }
               }
             },
             "description": "OK"
           }
         },
-        "summary": "List undo checkpoints"
+        "summary": "Undo checkpoint availability and list"
       },
       "post": {
         "responses": {

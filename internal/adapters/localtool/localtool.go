@@ -22,6 +22,7 @@ import (
 	"cobo.local/agent/internal/adapters/workspace"
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app"
+	"cobo.local/agent/internal/app/run"
 )
 
 const deferredMCPThreshold = 20
@@ -1041,12 +1042,33 @@ func (f Factory) ListFiles(ctx context.Context, dir, query string, limit int) ([
 	return workspace.ListWorkspaceFiles(ctx, dir, query, limit)
 }
 
-func (f Factory) CaptureSnapshot(dir, prevManifest string, blobs app.BlobStore) (string, error) {
-	return workspace.CaptureSnapshot(dir, prevManifest, blobs)
+func (f Factory) UndoSnapshots(ctx context.Context, dir string) (run.UndoSnapshots, error) {
+	snapshots, err := workspace.OpenGitSnapshots(ctx, dir, f.HomeDir)
+	if snapshots == nil {
+		return nil, err
+	}
+	return snapshots, err
 }
 
 func (f Factory) RestoreSnapshot(dir, manifest string, blobs app.BlobStore) ([]string, []string, error) {
-	return workspace.RestoreSnapshot(dir, manifest, blobs)
+	return workspace.RestoreSnapshot(dir, manifest, blobs, f.HomeDir)
+}
+
+func (f Factory) RestoreCheckpoints(ctx context.Context, dir string, manifests []string, blobs app.BlobStore) ([]string, []string, error) {
+	if len(manifests) == 0 {
+		return nil, nil, errors.New("no checkpoint to restore")
+	}
+	if !workspace.IsGitUndo(manifests[0]) {
+		return f.RestoreSnapshot(dir, manifests[0], blobs)
+	}
+	snapshots, err := workspace.OpenGitSnapshots(ctx, dir, f.HomeDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	if snapshots == nil {
+		return nil, nil, errors.New("Git snapshot workspace is unavailable")
+	}
+	return snapshots.Restore(ctx, manifests)
 }
 
 func (f Factory) CreateWorktree(ctx context.Context, repoDir, label string) (worktreePath, repoRoot, branch string, err error) {

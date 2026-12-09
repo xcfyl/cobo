@@ -154,15 +154,16 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 	}
 
 	rec := &journal{
-		s:         s,
-		r:         j.Run,
-		workspace: j.Workspace,
-		mode:      prep.build.Mode,
-		tools:     env.Tools,
-		hooks:     env.Hooks,
-		turn:      state.Turns,
-		lastSeq:   lastSeq,
+		ctx:     ctx,
+		s:       s,
+		r:       j.Run,
+		tools:   env.Tools,
+		hooks:   env.Hooks,
+		turn:    state.Turns,
+		lastSeq: lastSeq,
+		undo:    s.newUndoRecorder(j.Run, j.Workspace, prep.build.Mode, eff.Snapshot),
 	}
+	defer rec.undo.finish(ctx)
 	runCtx := agent.WithSessionCacheKey(ctx, j.SessionID)
 
 	if prep.resumed {

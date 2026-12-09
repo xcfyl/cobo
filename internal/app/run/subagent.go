@@ -35,9 +35,9 @@ type SubagentConfig struct {
 	Mode                          string
 	MaxTurns                      int
 	AllowNetwork                  bool
-	Workspace                     string     // optional isolated worktree path
-	Branch                        string     // optional isolated worktree branch
-	RolePrompt                    string     // optional custom agent prompt
+	Workspace                     string // optional isolated worktree path
+	Branch                        string // optional isolated worktree branch
+	RolePrompt                    string // optional custom agent prompt
 	AllowedTools                  []string
 	InheritedAllowedSets          [][]string `json:"inheritedAllowedSets,omitempty"`
 	DeniedTools                   []string
@@ -52,16 +52,15 @@ type SubagentJob struct {
 }
 
 type subagentRecorder struct {
-	s           *Service
-	run         Run
-	workspace   string
-	mode        string
-	tools       *agent.Toolset
-	id          string
-	seq         int64
-	turns       int
-	snapshotted int
-	summary     string
+	ctx     context.Context
+	s       *Service
+	run     Run
+	tools   *agent.Toolset
+	id      string
+	seq     int64
+	turns   int
+	summary string
+	undo    undoRecorder
 }
 
 func (r *subagentRecorder) append(m agent.Message) (int64, error) {
@@ -74,6 +73,7 @@ func (r *subagentRecorder) append(m agent.Message) (int64, error) {
 }
 
 func (r *subagentRecorder) TakeInputs() ([]agent.Entry, error) {
+	r.undo.finish(r.ctx)
 	entries, err := r.s.subagents.TakeSubagentInputs(r.run, r.id, r.seq)
 	if err == nil && len(entries) > 0 {
 		r.seq = entries[len(entries)-1].Seq
@@ -103,21 +103,9 @@ func (r *subagentRecorder) Reply(m agent.Message) (int64, error) {
 }
 
 func (r *subagentRecorder) Begin(c agent.Call) error {
-	// Capture an undo snapshot on the parent workspace before a task subagent mutates files.
-	if r.mode != "read-only" && r.workspace != "" && r.tools != nil && r.snapshotted != r.turns {
+	if r.tools != nil {
 		if tool, ok := r.tools.Lookup(c.Name); ok && tool.Spec().Effect != agent.ReadOnly {
-			prev, err := r.s.checkpoints.LatestUndoManifest(r.run.SessionID)
-			if err != nil {
-				return err
-			}
-			manifest, err := r.s.tools.CaptureSnapshot(r.workspace, prev, r.s.checkpoints)
-			if err != nil {
-				return err
-			}
-			if err := r.s.checkpoints.SaveUndoCheckpoint(r.run, r.turns, r.seq, manifest); err != nil {
-				return err
-			}
-			r.snapshotted = r.turns
+			r.undo.begin(r.ctx, r.turns, r.seq)
 		}
 	}
 	return r.s.subagents.RecordSubagentEvent(r.run, r.id, "tool.started", ToolRecord{
@@ -537,13 +525,13 @@ func (s *Service) executeSubagent(ctx context.Context, workspace string, child S
 		snapshotWS = workspace
 	}
 	rec := &subagentRecorder{
-		s:         s,
-		run:       child.Parent,
-		workspace: snapshotWS,
-		mode:      opts.Mode,
-		tools:     subToolset,
-		id:        subID,
-		seq:       seq,
+		ctx:   ctx,
+		s:     s,
+		run:   child.Parent,
+		tools: subToolset,
+		id:    subID,
+		seq:   seq,
+		undo:  s.newUndoRecorder(child.Parent, snapshotWS, opts.Mode, subWS.Resolved.Effective.Snapshot),
 	}
 	// Inherit parent policy, deny rules, extension guardrail hooks, and custom Before hook!
 	// Also enforce scoped allowed/denied rules (e.g. shell:go test, apply_patch:docs/**)
@@ -658,6 +646,7 @@ func (s *Service) executeSubagent(ctx context.Context, workspace string, child S
 	}
 
 	_, runErr := loop.Run(ctx, state)
+	rec.undo.finish(ctx)
 	usageMu.Lock()
 	u := totalUsage
 	usageMu.Unlock()

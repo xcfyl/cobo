@@ -292,6 +292,7 @@ func (r *Root) openUndo(ctx *scene.Context) {
 	sid := r.state.Snap.Session.ID
 	d := newListDialog(r.alloc, "回滚检查点 (/undo)", "↑↓ 选择 · Enter 回滚该 Run · t 回滚最近一轮 · Esc 取消", 32)
 	d.list.EmptyText = "加载中…"
+	hasCheckpoints := false
 	d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
 		cp := it.Data.(app.UndoCheckpoint)
 		c.PopOverlay(false)
@@ -299,6 +300,9 @@ func (r *Root) openUndo(ctx *scene.Context) {
 	}
 	d.onKey = func(c *scene.Context, ev input.KeyEvent) bool {
 		if ev.Code == input.KeyText && ev.Mod == 0 && ev.Text == "t" {
+			if !hasCheckpoints {
+				return true
+			}
 			c.PopOverlay(false)
 			r.execUndo(c, "turn", "")
 			return true
@@ -307,13 +311,21 @@ func (r *Root) openUndo(ctx *scene.Context) {
 	}
 	ctx.PushOverlay(d)
 	go func() {
-		cps, err := r.client.UndoCheckpoints(r.appCtx, sid)
+		status, err := r.client.UndoStatus(r.appCtx, sid)
 		ctx.Post(func(*scene.Context) {
 			if err != nil {
 				d.list.EmptyText = "读取失败：" + err.Error()
 				return
 			}
 			d.list.EmptyText = "当前会话无可回滚检查点"
+			switch status.State {
+			case "unsupported":
+				d.list.EmptyText = "当前工作区不支持 Git 检查点"
+			case "disabled":
+				d.list.EmptyText = "项目已关闭 Git 快照"
+			}
+			cps := status.Checkpoints
+			hasCheckpoints = len(cps) != 0
 			items := make([]widget.ListItem, len(cps))
 			for i := range cps {
 				cp := cps[len(cps)-1-i]

@@ -1,7 +1,6 @@
 package httpapi_test
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,12 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"cobo.local/agent/internal/adapters/localtool"
-	"cobo.local/agent/internal/adapters/provider"
-	"cobo.local/agent/internal/adapters/sqlite"
 	"cobo.local/agent/internal/adapters/workspace"
 	"cobo.local/agent/internal/app"
-	"cobo.local/agent/internal/httpapi"
 )
 
 // TestM2SandboxAndExecutionModes verifies M2 acceptance criterion #1:
@@ -126,6 +121,62 @@ func TestM2SandboxAndExecutionModes(t *testing.T) {
 	okGo, _ := os.ReadFile(filepath.Join(ws, "ok.go"))
 	if !strings.Contains(string(okGo), "return 1") {
 		t.Fatalf("ok.go should remain unmodified in read-only mode: %q", okGo)
+	}
+}
+
+func TestHomeWorkspaceRunsShellWithoutUndoSnapshot(t *testing.T) {
+	if !workspace.SandboxAvailable() {
+		t.Skip("OS sandbox unavailable")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.WriteFile(filepath.Join(home, "probe.txt"), []byte("home shell verified"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var turn atomic.Int32
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if turn.Add(1) == 1 {
+			streamCall(w, "shell", `{"command":"cat probe.txt","timeoutSeconds":2}`)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		if !strings.Contains(string(body), "home shell verified") {
+			t.Error("model did not receive the shell output")
+		}
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"verified\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer cloud.Close()
+
+	service, api, stop := startHomeBackend(t, filepath.Join(home, ".cobo"))
+	defer stop()
+	var profile app.Profile
+	call(t, api.URL, "PUT", "/providers", map[string]any{"profile": app.Profile{
+		Name: "local probe", Protocol: "chat-completions", URL: cloud.URL, Model: "m",
+	}}, &profile)
+	var session app.Session
+	call(t, api.URL, "POST", "/sessions", map[string]string{"workspace": home, "profileId": profile.ID}, &session)
+	base := "/sessions/" + session.ID
+	call(t, api.URL, "POST", base+"/runs", map[string]string{"submissionId": "home-shell", "input": "read the probe"}, nil)
+	snapshot := wait(t, api.URL, base)
+	if len(snapshot.Tools) != 1 || snapshot.Tools[0].State != "completed" {
+		t.Fatalf("home workspace shell did not complete: %+v", snapshot.Tools)
+	}
+	checkpoints, err := service.UndoCheckpoints(session.ID)
+	if err != nil || len(checkpoints) != 0 {
+		t.Fatalf("home workspace checkpoint count = %d, error = %v", len(checkpoints), err)
+	}
+	var status app.UndoStatus
+	call(t, api.URL, "GET", base+"/undo", nil, &status)
+	if status.State != "unsupported" {
+		t.Fatalf("home workspace undo status = %q, want unsupported", status.State)
+	}
+	call(t, api.URL, "PATCH", "/config", map[string]any{
+		"scope": "local", "workspace": home, "patch": map[string]any{"snapshot": false},
+	}, nil)
+	call(t, api.URL, "GET", base+"/undo", nil, &status)
+	if status.State != "disabled" {
+		t.Fatalf("undo status after disabling snapshots = %q, want disabled", status.State)
 	}
 }
 
@@ -304,18 +355,8 @@ func TestM2TwoRoundEditsAndUndoByteExactRollback(t *testing.T) {
 	}))
 	defer cloud.Close()
 
-	store, err := sqlite.Open(filepath.Join(t.TempDir(), "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	svc := app.New(store, provider.New(), secrets{}, localtool.Factory{})
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); svc.Worker(ctx) }()
-	defer func() { cancel(); <-done }()
-	api := httptest.NewServer(httpapi.New(svc, "test-token"))
-	defer api.Close()
+	_, api, stop := startHomeBackend(t, t.TempDir())
+	defer stop()
 
 	var profile app.Profile
 	call(t, api.URL, "PUT", "/providers", map[string]any{"profile": app.Profile{
@@ -359,9 +400,9 @@ func TestM2TwoRoundEditsAndUndoByteExactRollback(t *testing.T) {
 	}
 
 	// Verify workspace.undone event was recorded and no active undo checkpoints remain.
-	var remaining []app.UndoCheckpoint
+	var remaining app.UndoStatus
 	call(t, api.URL, "GET", base+"/undo", nil, &remaining)
-	if len(remaining) != 0 {
+	if len(remaining.Checkpoints) != 0 || remaining.State != "empty" {
 		t.Fatalf("expected 0 remaining undo checkpoints, got %+v", remaining)
 	}
 	if status, body := doJSON(t, api.URL, "POST", base+"/undo", nil); status != http.StatusBadRequest {

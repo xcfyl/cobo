@@ -19,10 +19,10 @@ type pausedRestore struct {
 	resume  chan struct{}
 }
 
-func (f pausedRestore) RestoreSnapshot(dir, manifest string, blobs app.BlobStore) ([]string, []string, error) {
+func (f pausedRestore) RestoreCheckpoints(_ context.Context, dir string, manifests []string, blobs app.BlobStore) ([]string, []string, error) {
 	close(f.started)
 	<-f.resume
-	return workspace.RestoreSnapshot(dir, manifest, blobs)
+	return workspace.RestoreSnapshot(dir, manifests[0], blobs, "")
 }
 
 func TestUndoReservesOnlyItsWorkspace(t *testing.T) {
@@ -57,7 +57,7 @@ func TestUndoReservesOnlyItsWorkspace(t *testing.T) {
 	if err := os.WriteFile(path, []byte("before"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	manifest, err := workspace.CaptureSnapshot(dir, "", db)
+	manifest, err := workspace.CaptureSnapshot(t.Context(), dir, "", db, "")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -23,13 +23,19 @@ func (s *Store) GetBlob(hash string) ([]byte, error) {
 	return data, missing(err)
 }
 
-func (s *Store) LatestUndoManifest(sessionID string) (string, error) {
-	var manifest string
-	err := s.db.QueryRow("SELECT manifest FROM undo_checkpoints WHERE session=? ORDER BY id DESC LIMIT 1", sessionID).Scan(&manifest)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+func (s *Store) BeginUndoCheckpoint(r app.Run, turn int, seq int64) (int64, error) {
+	var id int64
+	err := s.db.QueryRow("INSERT INTO undo_checkpoints(session,run,turn,seq,manifest) VALUES(?,?,?,?, '') RETURNING id", r.SessionID, r.ID, turn, seq).Scan(&id)
+	return id, err
+}
+
+func (s *Store) FinishUndoCheckpoint(id int64, manifest string) error {
+	if manifest == "" {
+		_, err := s.db.Exec("DELETE FROM undo_checkpoints WHERE id=? AND manifest='' AND undone=0", id)
+		return err
 	}
-	return manifest, err
+	_, err := s.db.Exec("UPDATE undo_checkpoints SET manifest=? WHERE id=? AND manifest='' AND undone=0", manifest, id)
+	return err
 }
 
 func (s *Store) SaveUndoCheckpoint(r app.Run, turn int, seq int64, manifest string) error {
@@ -50,12 +56,13 @@ func (s *Store) SaveUndoCheckpoint(r app.Run, turn int, seq int64, manifest stri
 }
 
 func (s *Store) UndoCheckpoints(sessionID string) ([]app.UndoCheckpoint, error) {
-	return list(s.db, "SELECT id,run,turn,seq,created FROM undo_checkpoints WHERE session=? AND undone=0 ORDER BY id", readUndoCheckpoint, sessionID)
+	return list(s.db, "SELECT id,run,turn,seq,created FROM undo_checkpoints WHERE session=? AND undone=0 AND manifest!='' ORDER BY id", readUndoCheckpoint, sessionID)
 }
 
-func (s *Store) ResolveUndo(sessionID, scope, runID string) (int64, string, string, error) {
+func (s *Store) ResolveUndo(sessionID, scope, runID string) (int64, string, []string, error) {
 	var id int64
-	var targetRunID, manifest string
+	var targetRunID string
+	var manifests []string
 	err := s.tx(func(tx *transaction) error {
 		var active int
 		if err := tx.QueryRow("SELECT count(*) FROM runs WHERE session=? AND state IN ('queued','running','waiting')", sessionID).Scan(&active); err != nil {
@@ -68,24 +75,24 @@ func (s *Store) ResolveUndo(sessionID, scope, runID string) (int64, string, stri
 		switch {
 		case runID != "":
 			err = tx.QueryRow(
-				"SELECT id,run,manifest FROM undo_checkpoints WHERE session=? AND run=? AND undone=0 ORDER BY id ASC LIMIT 1",
+				"SELECT id,run FROM undo_checkpoints WHERE session=? AND run=? AND undone=0 AND manifest!='' ORDER BY id ASC LIMIT 1",
 				sessionID, runID,
-			).Scan(&id, &targetRunID, &manifest)
+			).Scan(&id, &targetRunID)
 			if errors.Is(err, sql.ErrNoRows) {
 				return app.InputError("no undo checkpoint found for that run")
 			}
 		case scope == "turn":
 			err = tx.QueryRow(
-				"SELECT id,run,manifest FROM undo_checkpoints WHERE session=? AND undone=0 ORDER BY id DESC LIMIT 1",
+				"SELECT id,run FROM undo_checkpoints WHERE session=? AND undone=0 AND manifest!='' ORDER BY id DESC LIMIT 1",
 				sessionID,
-			).Scan(&id, &targetRunID, &manifest)
+			).Scan(&id, &targetRunID)
 			if errors.Is(err, sql.ErrNoRows) {
 				return app.InputError("no file changes available to undo")
 			}
 		default:
 			var latestRun string
 			err = tx.QueryRow(
-				"SELECT run FROM undo_checkpoints WHERE session=? AND undone=0 ORDER BY id DESC LIMIT 1",
+				"SELECT run FROM undo_checkpoints WHERE session=? AND undone=0 AND manifest!='' ORDER BY id DESC LIMIT 1",
 				sessionID,
 			).Scan(&latestRun)
 			if errors.Is(err, sql.ErrNoRows) {
@@ -95,13 +102,21 @@ func (s *Store) ResolveUndo(sessionID, scope, runID string) (int64, string, stri
 				return err
 			}
 			err = tx.QueryRow(
-				"SELECT id,run,manifest FROM undo_checkpoints WHERE session=? AND run=? AND undone=0 ORDER BY id ASC LIMIT 1",
+				"SELECT id,run FROM undo_checkpoints WHERE session=? AND run=? AND undone=0 AND manifest!='' ORDER BY id ASC LIMIT 1",
 				sessionID, latestRun,
-			).Scan(&id, &targetRunID, &manifest)
+			).Scan(&id, &targetRunID)
 		}
+		if err != nil {
+			return err
+		}
+		manifests, err = list(tx, "SELECT manifest FROM undo_checkpoints WHERE session=? AND id>=? AND undone=0 AND manifest!='' ORDER BY id", func(row scan) (string, error) {
+			var manifest string
+			err := row.Scan(&manifest)
+			return manifest, err
+		}, sessionID, id)
 		return err
 	})
-	return id, targetRunID, manifest, err
+	return id, targetRunID, manifests, err
 }
 
 func (s *Store) CompleteUndo(sessionID, targetRunID string, checkpointID int64, scope string, restored, removed []string) (app.UndoResult, error) {

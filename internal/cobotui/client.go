@@ -360,8 +360,8 @@ func (c *Client) CompactWithInstructions(ctx context.Context, sessionID, instruc
 	return out, c.doJSON(ctx, http.MethodPost, "/sessions/"+url.PathEscape(sessionID)+"/compact", body, &out)
 }
 
-func (c *Client) UndoCheckpoints(ctx context.Context, sessionID string) ([]app.UndoCheckpoint, error) {
-	var out []app.UndoCheckpoint
+func (c *Client) UndoStatus(ctx context.Context, sessionID string) (app.UndoStatus, error) {
+	var out app.UndoStatus
 	return out, c.doJSON(ctx, http.MethodGet, "/sessions/"+url.PathEscape(sessionID)+"/undo", nil, &out)
 }
 

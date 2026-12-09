@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -8,14 +9,21 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"cobo.local/agent/internal/agent"
 )
 
-const maxSnapshotFileBytes = 4 << 20
-const snapshotManifestVersion = 1
+const (
+	maxSnapshotFileBytes    = 4 << 20
+	maxSnapshotContentBytes = 64 << 20
+	maxSnapshotEntries      = 15000
+	maxSnapshotDuration     = 3 * time.Second
+	snapshotManifestVersion = 1
+)
 
 type FileEntry struct {
 	Hash string      `json:"hash"`
@@ -66,10 +74,55 @@ func snapshotFile(entry fs.DirEntry) bool {
 	return entry.Type().IsRegular() && entry.Name() != ".git" && !strings.HasPrefix(entry.Name(), ".cobo-")
 }
 
+// snapshotScope excludes daemon and credential data even inside a workspace.
+// A home directory can serve as a workspace without being copied into SQLite.
+func snapshotScope(workspaceDir, coboHome string) (bool, []string, error) {
+	root, err := filepath.Abs(workspaceDir)
+	if err != nil {
+		return false, nil, err
+	}
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return false, nil, err
+	}
+	if root == string(filepath.Separator) {
+		return false, nil, nil
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		for _, path := range uniquePaths([]string{home}) {
+			if pathWithin(path, root) {
+				return false, nil, nil
+			}
+		}
+	}
+	coboRoots := coboDataPaths(coboHome)
+	var excluded []string
+	for _, path := range sensitiveReadDenyPaths(coboHome) {
+		if pathWithin(root, path) {
+			worktrees := filepath.Join(path, "worktrees")
+			if !slices.Contains(coboRoots, path) || root == worktrees || !pathWithin(root, worktrees) {
+				return false, nil, nil
+			}
+		} else if pathWithin(path, root) {
+			excluded = append(excluded, strings.TrimPrefix(path, root+string(filepath.Separator)))
+		}
+	}
+	return true, excluded, nil
+}
+
 // CaptureSnapshot captures a lightweight content-addressed manifest of regular
 // files in workspaceDir without touching Git metadata. Unchanged files matching
 // prevManifest (size, mtime, mode) reuse their previous hash without rereading.
-func CaptureSnapshot(workspaceDir, prevManifest string, blobs BlobStore) (string, error) {
+// An empty manifest means the workspace is too broad for automatic undo.
+func CaptureSnapshot(ctx context.Context, workspaceDir, prevManifest string, blobs BlobStore, coboHome string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	allowed, excluded, err := snapshotScope(workspaceDir, coboHome)
+	if err != nil || !allowed {
+		return "", err
+	}
+	deadline := time.Now().Add(maxSnapshotDuration)
 	var prev snapshotManifest
 	if prevManifest != "" {
 		prev, _ = decodeSnapshot(prevManifest)
@@ -81,7 +134,17 @@ func CaptureSnapshot(workspaceDir, prevManifest string, blobs BlobStore) (string
 	defer ws.Close()
 
 	snapshot := snapshotManifest{Version: snapshotManifestVersion, Files: make(Manifest), Complete: true}
+	var visited int
+	var contentBytes int64
 	err = fs.WalkDir(ws.Root().FS(), ".", func(name string, e fs.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		visited++
+		if visited > maxSnapshotEntries || time.Now().After(deadline) {
+			snapshot.Complete = false
+			return fs.SkipAll
+		}
 		if walkErr != nil {
 			if name == "." {
 				return walkErr
@@ -90,12 +153,12 @@ func CaptureSnapshot(workspaceDir, prevManifest string, blobs BlobStore) (string
 			return nil
 		}
 		if e.IsDir() {
-			if name != "." && skipSnapshotDir(e.Name()) {
+			if name != "." && (skipSnapshotDir(e.Name()) || pathIn(name, excluded)) {
 				return fs.SkipDir
 			}
 			return nil
 		}
-		if !snapshotFile(e) {
+		if !snapshotFile(e) || pathIn(name, excluded) {
 			return nil
 		}
 		info, err := e.Info()
@@ -114,10 +177,22 @@ func CaptureSnapshot(workspaceDir, prevManifest string, blobs BlobStore) (string
 			snapshot.Files[name] = old
 			return nil
 		}
+		if contentBytes+info.Size() > maxSnapshotContentBytes {
+			snapshot.Complete = false
+			return fs.SkipAll
+		}
 		data, err := ws.Read(name, maxSnapshotFileBytes)
 		if err != nil {
 			snapshot.Complete = false
 			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		contentBytes += int64(len(data))
+		if contentBytes > maxSnapshotContentBytes || time.Now().After(deadline) {
+			snapshot.Complete = false
+			return fs.SkipAll
 		}
 		sum := sha256.Sum256(data)
 		hash := hex.EncodeToString(sum[:])
@@ -135,13 +210,23 @@ func CaptureSnapshot(workspaceDir, prevManifest string, blobs BlobStore) (string
 	if err != nil {
 		return "", err
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	raw, err := json.Marshal(snapshot)
 	return string(raw), err
 }
 
 // RestoreSnapshot restores captured files and removes newly added files when
 // the snapshot contains a complete inventory. It skips files without content.
-func RestoreSnapshot(workspaceDir, targetManifest string, blobs BlobStore) ([]string, []string, error) {
+func RestoreSnapshot(workspaceDir, targetManifest string, blobs BlobStore, coboHome string) ([]string, []string, error) {
+	allowed, excluded, err := snapshotScope(workspaceDir, coboHome)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !allowed {
+		return nil, nil, errors.New("automatic undo is unavailable for this workspace root")
+	}
 	snapshot, err := decodeSnapshot(targetManifest)
 	if err != nil {
 		return nil, nil, err
@@ -153,42 +238,33 @@ func RestoreSnapshot(workspaceDir, targetManifest string, blobs BlobStore) ([]st
 	}
 	defer ws.Close()
 
-	currentFiles := map[string]fs.FileInfo{}
-	err = fs.WalkDir(ws.Root().FS(), ".", func(name string, e fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			if name == "." {
-				return walkErr
-			}
-			return nil
-		}
-		if e.IsDir() {
-			if name != "." && skipSnapshotDir(e.Name()) {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if !snapshotFile(e) {
-			return nil
-		}
-		info, err := e.Info()
-		if err != nil {
-			return nil
-		}
-		currentFiles[name] = info
-		return nil
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-
 	// Keep oversized files, including files that may have been moved since
 	// capture. Their content cannot be recovered from the snapshot.
 	var toRemove []string
 	if snapshot.Complete {
-		for name, info := range currentFiles {
-			if _, exists := target[name]; !exists && info.Size() <= maxSnapshotFileBytes {
+		err = fs.WalkDir(ws.Root().FS(), ".", func(name string, e fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				if name == "." {
+					return walkErr
+				}
+				return nil
+			}
+			if e.IsDir() {
+				if name != "." && (skipSnapshotDir(e.Name()) || pathIn(name, excluded)) {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			if _, exists := target[name]; exists || !snapshotFile(e) || pathIn(name, excluded) {
+				return nil
+			}
+			if info, err := e.Info(); err == nil && info.Size() <= maxSnapshotFileBytes {
 				toRemove = append(toRemove, name)
 			}
+			return nil
+		})
+		if err != nil {
+			return nil, nil, err
 		}
 	}
 	sort.Strings(toRemove)
@@ -216,11 +292,11 @@ func RestoreSnapshot(workspaceDir, targetManifest string, blobs BlobStore) ([]st
 			continue
 		}
 		clean, err := CleanPath(name)
-		if err != nil {
+		if err != nil || pathIn(clean, excluded) {
 			continue
 		}
 		needsRestore := true
-		if current, exists := currentFiles[name]; exists && current.Mode().Perm() == want.Mode {
+		if current, err := ws.Root().Lstat(clean); err == nil && current.Mode().IsRegular() && current.Mode().Perm() == want.Mode {
 			if curData, err := ws.Read(clean, maxSnapshotFileBytes); err == nil {
 				sum := sha256.Sum256(curData)
 				if hex.EncodeToString(sum[:]) == want.Hash {

@@ -433,9 +433,14 @@ type Environment struct {
 
 type ToolFactory interface {
 	Build(ctx context.Context, workspace string, opts BuildOptions) (Environment, error)
-	CaptureSnapshot(workspace, prevManifest string, blobs BlobStore) (string, error)
+	UndoSnapshots(ctx context.Context, workspace string) (UndoSnapshots, error)
 	CreateWorktree(ctx context.Context, repoDir, label string) (worktreePath, repoRoot, branch string, err error)
 	Diff(ctx context.Context, workspace string) (string, error)
+}
+
+type UndoSnapshots interface {
+	Capture(context.Context) (string, error)
+	Checkpoint(before, after string) (string, error)
 }
 
 type Job struct {
@@ -475,8 +480,8 @@ type runLifecycleStore interface {
 
 type workspaceCheckpointStore interface {
 	BlobStore
-	LatestUndoManifest(sessionID string) (string, error)
-	SaveUndoCheckpoint(r Run, turn int, seq int64, manifest string) error
+	BeginUndoCheckpoint(r Run, turn int, seq int64) (int64, error)
+	FinishUndoCheckpoint(id int64, manifest string) error
 }
 
 type runAccountingStore interface {

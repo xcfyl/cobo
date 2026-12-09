@@ -198,6 +198,7 @@ type Config struct {
 	DeferBuiltinTools *bool             `json:"deferBuiltinTools,omitempty"`
 	Workers           *int              `json:"workers,omitempty"`
 	AutoStartDaemon   *bool             `json:"autoStartDaemon,omitempty"`
+	Snapshot          *bool             `json:"snapshot,omitempty"`
 	Policy            *PolicyConfig     `json:"policy,omitempty"`
 	Sandbox           *SandboxConfig    `json:"sandbox,omitempty"`
 	Web               *WebConfig        `json:"web,omitempty"`
@@ -236,6 +237,7 @@ func Defaults() Config {
 		DeferBuiltinTools: boolPtr(true),
 		Workers:           intPtr(DefaultWorkers),
 		AutoStartDaemon:   boolPtr(true),
+		Snapshot:          boolPtr(true),
 		Policy: &PolicyConfig{
 			RequireApproval: []string{"skill_manage"},
 			AllowNetwork:    boolPtr(false),
@@ -484,6 +486,10 @@ func sanitizeUntrustedProject(in Config) (Config, []string) {
 		out.Mode = ""
 		ignored = append(ignored, "mode")
 	}
+	if out.Snapshot != nil && *out.Snapshot {
+		out.Snapshot = nil
+		ignored = append(ignored, "snapshot")
+	}
 	if out.Policy != nil {
 		p := *out.Policy
 		if len(p.Allow) > 0 {
@@ -666,6 +672,11 @@ func mergeRunConfig(dst *Config, src Config, layer string, sources map[string]st
 		v := *src.AutoStartDaemon
 		dst.AutoStartDaemon = &v
 		sources["autoStartDaemon"] = layer
+	}
+	if src.Snapshot != nil {
+		v := *src.Snapshot
+		dst.Snapshot = &v
+		sources["snapshot"] = layer
 	}
 }
 

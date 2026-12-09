@@ -248,6 +248,11 @@ func TestM65SubagentGuardsUndoRollupAndCostPricing(t *testing.T) {
 	}
 	home := t.TempDir()
 	ws := t.TempDir()
+	gitInit := exec.Command("git", "init", "--quiet", ws)
+	if out, err := gitInit.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, out)
+	}
+
 	if err := os.WriteFile(filepath.Join(ws, "target.txt"), []byte("original\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
