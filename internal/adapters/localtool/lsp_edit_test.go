@@ -122,6 +122,7 @@ func TestPostEditAutoDiagnosticsAndLSPValidation(t *testing.T) {
 	buildEnv := func(autoDiag *bool) app.Environment {
 		t.Helper()
 		env, err := (Factory{HomeDir: t.TempDir()}).Build(context.Background(), ws, app.BuildOptions{
+			ExtraReadDirs: []string{filepath.Dir(exe)},
 			LSP: &config.LSPConfig{
 				AutoDiagnostics: autoDiag,
 				Servers: map[string]config.LSPServerConfig{

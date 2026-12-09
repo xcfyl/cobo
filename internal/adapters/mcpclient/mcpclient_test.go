@@ -61,7 +61,9 @@ func TestStdioPoolSeparatesSandboxPolicies(t *testing.T) {
 			"COBO_TEST_MCP_PRIVATE_FILE": privateFile,
 			"COBO_TEST_MCP_VALUE":        literal,
 		},
-		Sandbox: workspace.CommandOptions{Sandbox: workspace.ModeWorkspaceWrite, HomeDir: home},
+		Sandbox: workspace.CommandOptions{
+			Sandbox: workspace.ModeWorkspaceWrite, HomeDir: home, ExtraReadDirs: []string{filepath.Dir(executable)},
+		},
 	}
 	pool := NewPool(time.Minute)
 	defer pool.Close()

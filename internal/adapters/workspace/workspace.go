@@ -108,19 +108,15 @@ func (w *Workspace) SetSpillDir(dir string) error {
 
 // SetExtraReadDirs configures optional read-only external directory roots
 // accessible via absolute paths in ReadFile (best-effort; invalid dirs are skipped).
-func (w *Workspace) SetExtraReadDirs(dirs []string) {
+func (w *Workspace) SetExtraReadDirs(dirs []string, home string) {
+	root, err := filepath.Abs(w.dir)
+	if err != nil {
+		return
+	}
+	dirs = sandboxExtraPaths(root, home, dirs, true)
 	opened := make([]extraRoot, 0, len(dirs))
 	seen := make(map[string]bool, len(dirs))
-	for _, raw := range dirs {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			continue
-		}
-		abs, err := filepath.Abs(trimmed)
-		if err != nil {
-			continue
-		}
-		abs = filepath.Clean(abs)
+	for _, abs := range dirs {
 		if seen[abs] {
 			continue
 		}

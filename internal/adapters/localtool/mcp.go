@@ -21,7 +21,7 @@ func (f Factory) mcpTokenStore() *mcpclient.TokenStore {
 	return mcpclient.NewTokenStore(filepath.Join(f.HomeDir, "mcp-tokens.json"))
 }
 
-func (f Factory) mergedMCPServers(dir string, global []app.MCPServer, trustProject bool) ([]mcpclient.Server, error) {
+func mergedMCPServers(dir string, global []app.MCPServer, trustProject bool) ([]mcpclient.Server, error) {
 	var proj []mcpclient.Server
 	if trustProject {
 		var err error
@@ -30,8 +30,17 @@ func (f Factory) mergedMCPServers(dir string, global []app.MCPServer, trustProje
 			return nil, err
 		}
 	}
-	servers := mcpclient.Merge(toClientServers(global), proj)
-	return withMCPSandbox(servers, workspace.CommandOptions{Sandbox: workspace.ModeReadOnly, HomeDir: f.HomeDir}), nil
+	return mcpclient.Merge(toClientServers(global), proj), nil
+}
+
+func (f Factory) readOnlyMCPServers(dir string, global []app.MCPServer, opts app.MCPReadOptions) ([]mcpclient.Server, error) {
+	servers, err := mergedMCPServers(dir, global, opts.TrustProject)
+	if err != nil {
+		return nil, err
+	}
+	return withMCPSandbox(servers, workspace.CommandOptions{
+		Sandbox: workspace.ModeReadOnly, HomeDir: f.HomeDir, ExtraReadDirs: opts.ExtraReadDirs,
+	}), nil
 }
 
 func withMCPSandbox(servers []mcpclient.Server, opts workspace.CommandOptions) []mcpclient.Server {
@@ -40,6 +49,7 @@ func withMCPSandbox(servers []mcpclient.Server, opts workspace.CommandOptions) [
 		HomeDir:       opts.HomeDir,
 		AllowNetwork:  opts.AllowNetwork,
 		WritablePaths: opts.WritablePaths,
+		ExtraReadDirs: opts.ExtraReadDirs,
 	}
 	for i := range servers {
 		if servers[i].EffectiveTransport() == "stdio" {
@@ -111,8 +121,8 @@ func newMCPResourceTools(bundle *mcpclient.Bundle) []agent.Tool {
 	return []agent.Tool{listTool, readTool}
 }
 
-func (f Factory) ListMCPResources(ctx context.Context, dir string, global []app.MCPServer, trustProject bool, serverFilter string) (app.MCPResourceList, error) {
-	merged, err := f.mergedMCPServers(dir, global, trustProject)
+func (f Factory) ListMCPResources(ctx context.Context, dir string, global []app.MCPServer, opts app.MCPReadOptions, serverFilter string) (app.MCPResourceList, error) {
+	merged, err := f.readOnlyMCPServers(dir, global, opts)
 	if err != nil {
 		return app.MCPResourceList{}, err
 	}
@@ -148,8 +158,8 @@ func (f Factory) ListMCPResources(ctx context.Context, dir string, global []app.
 	return out, nil
 }
 
-func (f Factory) ReadMCPResource(ctx context.Context, dir string, global []app.MCPServer, trustProject bool, serverName, uri string) (app.MCPResourceContent, error) {
-	merged, err := f.mergedMCPServers(dir, global, trustProject)
+func (f Factory) ReadMCPResource(ctx context.Context, dir string, global []app.MCPServer, opts app.MCPReadOptions, serverName, uri string) (app.MCPResourceContent, error) {
+	merged, err := f.readOnlyMCPServers(dir, global, opts)
 	if err != nil {
 		return app.MCPResourceContent{}, err
 	}
@@ -167,8 +177,8 @@ func (f Factory) ReadMCPResource(ctx context.Context, dir string, global []app.M
 	}, nil
 }
 
-func (f Factory) ListMCPPrompts(ctx context.Context, dir string, global []app.MCPServer, trustProject bool, serverFilter string) (app.MCPPromptList, error) {
-	merged, err := f.mergedMCPServers(dir, global, trustProject)
+func (f Factory) ListMCPPrompts(ctx context.Context, dir string, global []app.MCPServer, opts app.MCPReadOptions, serverFilter string) (app.MCPPromptList, error) {
+	merged, err := f.readOnlyMCPServers(dir, global, opts)
 	if err != nil {
 		return app.MCPPromptList{}, err
 	}
@@ -199,8 +209,8 @@ func (f Factory) ListMCPPrompts(ctx context.Context, dir string, global []app.MC
 	return out, nil
 }
 
-func (f Factory) ExpandMCPPrompt(ctx context.Context, dir string, global []app.MCPServer, trustProject bool, serverName, promptName string, args map[string]string, rawArgs string) (app.ExpandedMCPPrompt, error) {
-	merged, err := f.mergedMCPServers(dir, global, trustProject)
+func (f Factory) ExpandMCPPrompt(ctx context.Context, dir string, global []app.MCPServer, opts app.MCPReadOptions, serverName, promptName string, args map[string]string, rawArgs string) (app.ExpandedMCPPrompt, error) {
+	merged, err := f.readOnlyMCPServers(dir, global, opts)
 	if err != nil {
 		return app.ExpandedMCPPrompt{}, err
 	}
@@ -220,7 +230,7 @@ func (f Factory) ExpandMCPPrompt(ctx context.Context, dir string, global []app.M
 
 func (f Factory) findMCPServer(dir string, global []app.MCPServer, trustProject bool, name string) (mcpclient.Server, error) {
 	target := strings.TrimSpace(name)
-	merged, err := f.mergedMCPServers(dir, global, trustProject)
+	merged, err := mergedMCPServers(dir, global, trustProject)
 	if err != nil {
 		return mcpclient.Server{}, err
 	}

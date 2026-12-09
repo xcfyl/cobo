@@ -13,7 +13,7 @@ func TestRepositoryLocalLayerSharesTrustPolicy(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(local), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(local, []byte(`{"mode":"full-access","policy":{"allowNetwork":true},"maxTurns":9}`), 0o600); err != nil {
+	if err := os.WriteFile(local, []byte(`{"mode":"full-access","policy":{"allowNetwork":true},"sandbox":{"extraReadDirs":["../shared"]},"maxTurns":9}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	opts := LoadOptions{HomeDir: t.TempDir(), Workspace: ws}
@@ -22,12 +22,14 @@ func TestRepositoryLocalLayerSharesTrustPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	if resolved.Effective.Mode == "full-access" || resolved.Effective.AllowNetwork() || *resolved.Effective.MaxTurns != 9 ||
-		!slices.Contains(resolved.IgnoredUntrusted, "mode") || !slices.Contains(resolved.IgnoredUntrusted, "policy.allowNetwork") {
+		!slices.Contains(resolved.IgnoredUntrusted, "mode") || !slices.Contains(resolved.IgnoredUntrusted, "policy.allowNetwork") ||
+		len(resolved.Effective.Sandbox.ExtraReadDirs) != 0 || !slices.Contains(resolved.IgnoredUntrusted, "sandbox.extraReadDirs") {
 		t.Fatalf("untrusted local layer resolved to %+v", resolved)
 	}
 	opts.TrustProject = true
 	resolved, err = Load(opts)
-	if err != nil || resolved.Effective.Mode != "full-access" || !resolved.Effective.AllowNetwork() {
+	if err != nil || resolved.Effective.Mode != "full-access" || !resolved.Effective.AllowNetwork() ||
+		!slices.Equal(resolved.Effective.Sandbox.ExtraReadDirs, []string{"../shared"}) {
 		t.Fatalf("trusted local layer resolved to %+v (%v)", resolved, err)
 	}
 }

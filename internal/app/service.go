@@ -22,12 +22,12 @@ type ToolFactory interface {
 	CreateWorktree(ctx context.Context, repoDir, label string) (worktreePath, repoRoot, branch string, err error)
 	MergeWorktree(ctx context.Context, repoRoot, worktreePath, branch string) (string, error)
 	RemoveWorktree(ctx context.Context, repoRoot, worktreePath, branch string) error
-	MCPHealth(ctx context.Context, workspace string, global []MCPServer, trustProject bool) ([]MCPServerStatus, error)
+	MCPHealth(ctx context.Context, workspace string, global []MCPServer, opts MCPReadOptions) ([]MCPServerStatus, error)
 	ListMCPServers(workspace string, global []MCPServer) ([]MCPServer, error)
-	ListMCPResources(ctx context.Context, workspace string, global []MCPServer, trustProject bool, serverFilter string) (MCPResourceList, error)
-	ReadMCPResource(ctx context.Context, workspace string, global []MCPServer, trustProject bool, serverName, uri string) (MCPResourceContent, error)
-	ListMCPPrompts(ctx context.Context, workspace string, global []MCPServer, trustProject bool, serverFilter string) (MCPPromptList, error)
-	ExpandMCPPrompt(ctx context.Context, workspace string, global []MCPServer, trustProject bool, serverName, promptName string, args map[string]string, rawArgs string) (ExpandedMCPPrompt, error)
+	ListMCPResources(ctx context.Context, workspace string, global []MCPServer, opts MCPReadOptions, serverFilter string) (MCPResourceList, error)
+	ReadMCPResource(ctx context.Context, workspace string, global []MCPServer, opts MCPReadOptions, serverName, uri string) (MCPResourceContent, error)
+	ListMCPPrompts(ctx context.Context, workspace string, global []MCPServer, opts MCPReadOptions, serverFilter string) (MCPPromptList, error)
+	ExpandMCPPrompt(ctx context.Context, workspace string, global []MCPServer, opts MCPReadOptions, serverName, promptName string, args map[string]string, rawArgs string) (ExpandedMCPPrompt, error)
 	StartMCPOAuth(ctx context.Context, workspace string, global []MCPServer, trustProject bool, name string) (MCPOAuthStart, error)
 	WaitMCPOAuth(ctx context.Context, name, state string) (MCPOAuthStatus, error)
 	LogoutMCPOAuth(workspace string, global []MCPServer, trustProject bool, name string) error

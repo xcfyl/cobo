@@ -795,7 +795,7 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 		_ = ws.SetSpillDir(opts.SpillDir)
 	}
 	if len(opts.ExtraReadDirs) > 0 {
-		ws.SetExtraReadDirs(opts.ExtraReadDirs)
+		ws.SetExtraReadDirs(opts.ExtraReadDirs, f.HomeDir)
 	}
 	if len(opts.PreReadPaths) > 0 {
 		ws.MarkRead(opts.PreReadPaths...)
@@ -808,6 +808,7 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 		Sandbox:       mode,
 		AllowNetwork:  opts.AllowNetwork,
 		HomeDir:       f.HomeDir,
+		ExtraReadDirs: opts.ExtraReadDirs,
 		WritablePaths: opts.WritablePaths,
 		SpillDir:      opts.SpillDir,
 	}
@@ -1072,18 +1073,20 @@ func (f Factory) ListMCPServers(dir string, global []app.MCPServer) ([]app.MCPSe
 	return fromClientServers(mcpclient.Merge(toClientServers(global), proj)), nil
 }
 
-func (f Factory) MCPHealth(ctx context.Context, dir string, global []app.MCPServer, trustProject bool) ([]app.MCPServerStatus, error) {
+func (f Factory) MCPHealth(ctx context.Context, dir string, global []app.MCPServer, opts app.MCPReadOptions) ([]app.MCPServerStatus, error) {
 	proj, err := mcpclient.LoadProjectConfig(dir)
 	if err != nil {
 		return nil, err
 	}
 	toCheck := toClientServers(global)
 	blocked := proj
-	if trustProject {
+	if opts.TrustProject {
 		toCheck = mcpclient.Merge(toCheck, proj)
 		blocked = nil
 	}
-	toCheck = withMCPSandbox(toCheck, workspace.CommandOptions{Sandbox: workspace.ModeReadOnly, HomeDir: f.HomeDir})
+	toCheck = withMCPSandbox(toCheck, workspace.CommandOptions{
+		Sandbox: workspace.ModeReadOnly, HomeDir: f.HomeDir, ExtraReadDirs: opts.ExtraReadDirs,
+	})
 	raw := mcpclient.HealthCheckWithTokens(ctx, dir, toCheck, f.mcpTokenStore())
 	out := make([]app.MCPServerStatus, 0, len(raw)+len(blocked))
 	seen := make(map[string]bool, len(raw))

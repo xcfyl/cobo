@@ -64,9 +64,9 @@ cobo config edit
 ```
 
 - **工作区信任隔离**：未信任仓库的 `.cobo/mcp.json`、`.mcp.json`、`.cobo/extensions/` 以及 `.cobo/config.json` 和 `.cobo/config.local.json` 中的受限字段会被忽略。通过 TUI **`/trust`** 或 CLI **`--trust`** 信任后启用，任一受保护项目文件变更时会重新要求信任。
-- **OS 沙箱加固**：`shell`、持久终端、LSP 进程和 Trigger 预检按各自任务的执行模式使用同一套沙箱。macOS 使用 Seatbelt，Linux 使用 Bubblewrap。受限模式屏蔽 `~/.cobo/`、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.config/gh`、`~/.netrc` 等已存在的凭据路径。Linux 的受管 worktree 仅重新挂载当前工作区，Cobo 数据目录中的其他内容保持隐藏。
+- **OS 沙箱**：`shell`、持久终端、LSP 和 Trigger 预检使用任务的沙箱策略。macOS 通过 Seatbelt 限制读取，Linux 通过 Bubblewrap 从空文件系统挂载必要路径。`read-only` 和 `workspace-write` 允许读取当前工作区、必要运行时、常用构建缓存及显式授权的路径。`sandbox.extraReadDirs` 给子进程和 `read_file` 授权读取额外目录，支持绝对路径和工作区相对路径。自定义工具链或装在其他目录的 MCP 服务可通过这个配置授权。Cobo 数据目录和常见凭据目录受保护，受管 worktree 只开放当前工作区。
 - **扩展与本地 MCP**：全局扩展、受信任项目的扩展及其钩子，以及本地 stdio MCP 进程，都继承当前任务的沙箱。全局扩展只能额外读取自己的安装目录。`workspace-write` 下，示例扩展把笔记和日志写到 `.cobo-data/`。任务之外的 MCP 健康检查和目录查询以只读模式执行本地服务。HTTP MCP 连接由守护进程管理。
-- **Linux 执行模式**：`read-only` 以只读方式挂载宿主文件系统。`workspace-write` 额外允许写入工作区、命令的 `$TMPDIR`、已有的常用缓存与 `sandbox.writablePaths`，并将启动时已存在的工作区 `.git` 和 `.cobo` 挂载为只读。`allowNetwork=false` 时，每条命令使用独立网络命名空间并屏蔽宿主 `/run`。通过一条命令访问另一终端启动的本地服务时，需要启用 `allowNetwork`。Bubblewrap 缺失或内核禁用所需命名空间时，受限命令启动失败。`full-access` 直接执行命令。
+- **写入和网络**：`workspace-write` 允许写入工作区、私有 `$TMPDIR`、已有的常用构建缓存和 `sandbox.writablePaths`。工作区中已有的 `.git` 和 `.cobo` 为只读。链接 worktree 中的沙箱命令如需运行 Git，可通过 `sandbox.extraReadDirs` 授权原仓库的 Git 元数据目录。Linux 上 `allowNetwork=false` 为每条命令启用独立网络命名空间，通过一条命令访问另一终端启动的本地服务需要启用 `allowNetwork`。系统沙箱无法启动时，受限命令直接失败。`full-access` 直接执行命令。
 
 ## 模型配置与核心能力
 

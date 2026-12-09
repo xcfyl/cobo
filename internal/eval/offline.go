@@ -490,7 +490,7 @@ func evalSandboxAndPlanMode(ctx context.Context) (CaseResult, error) {
 	if err != nil {
 		return CaseResult{}, err
 	}
-	if !strings.Contains(roProfile, "(deny file-write*)") || strings.Contains(roProfile, ws) {
+	if !strings.Contains(roProfile, "(deny file-write*)") || !strings.Contains(roProfile, ws) {
 		return CaseResult{}, fmt.Errorf("read-only seatbelt profile should not allow workspace writes: %s", roProfile)
 	}
 

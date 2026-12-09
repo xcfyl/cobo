@@ -14,6 +14,23 @@ type mcpSettingsDoc struct {
 	Servers []MCPServer `json:"servers"`
 }
 
+type MCPReadOptions struct {
+	TrustProject  bool
+	ExtraReadDirs []string
+}
+
+func (s *Service) mcpReadOptions(workspace string) (MCPReadOptions, error) {
+	opts := MCPReadOptions{TrustProject: s.workspaceTrusted(workspace)}
+	if s.homeDir == "" {
+		return opts, nil
+	}
+	resolved, err := config.Load(config.LoadOptions{HomeDir: s.homeDir, Workspace: workspace, TrustProject: opts.TrustProject})
+	if err == nil && resolved.Effective.Sandbox != nil {
+		opts.ExtraReadDirs = resolved.Effective.Sandbox.ExtraReadDirs
+	}
+	return opts, err
+}
+
 func validateMCPServer(s MCPServer) (MCPServer, error) {
 	s.Name = strings.TrimSpace(s.Name)
 	s.Transport = strings.ToLower(strings.TrimSpace(s.Transport))
@@ -193,7 +210,11 @@ func (s *Service) MCPHealth(ctx context.Context, workspace, sessionID string) ([
 	if err != nil {
 		return nil, err
 	}
-	return s.tools.MCPHealth(ctx, ws, global, s.workspaceTrusted(ws))
+	opts, err := s.mcpReadOptions(ws)
+	if err != nil {
+		return nil, err
+	}
+	return s.tools.MCPHealth(ctx, ws, global, opts)
 }
 
 func (s *Service) MCPResources(ctx context.Context, workspace, sessionID, serverFilter string) (MCPResourceList, error) {
@@ -205,7 +226,11 @@ func (s *Service) MCPResources(ctx context.Context, workspace, sessionID, server
 	if err != nil {
 		return MCPResourceList{}, err
 	}
-	return s.tools.ListMCPResources(ctx, ws, global, s.workspaceTrusted(ws), serverFilter)
+	opts, err := s.mcpReadOptions(ws)
+	if err != nil {
+		return MCPResourceList{}, err
+	}
+	return s.tools.ListMCPResources(ctx, ws, global, opts, serverFilter)
 }
 
 func (s *Service) ReadMCPResource(ctx context.Context, workspace, sessionID, serverName, uri string) (MCPResourceContent, error) {
@@ -220,7 +245,11 @@ func (s *Service) ReadMCPResource(ctx context.Context, workspace, sessionID, ser
 	if err != nil {
 		return MCPResourceContent{}, err
 	}
-	return s.tools.ReadMCPResource(ctx, ws, global, s.workspaceTrusted(ws), serverName, uri)
+	opts, err := s.mcpReadOptions(ws)
+	if err != nil {
+		return MCPResourceContent{}, err
+	}
+	return s.tools.ReadMCPResource(ctx, ws, global, opts, serverName, uri)
 }
 
 func (s *Service) MCPPrompts(ctx context.Context, workspace, sessionID, serverFilter string) (MCPPromptList, error) {
@@ -232,7 +261,11 @@ func (s *Service) MCPPrompts(ctx context.Context, workspace, sessionID, serverFi
 	if err != nil {
 		return MCPPromptList{}, err
 	}
-	return s.tools.ListMCPPrompts(ctx, ws, global, s.workspaceTrusted(ws), serverFilter)
+	opts, err := s.mcpReadOptions(ws)
+	if err != nil {
+		return MCPPromptList{}, err
+	}
+	return s.tools.ListMCPPrompts(ctx, ws, global, opts, serverFilter)
 }
 
 func (s *Service) ExpandMCPPrompt(ctx context.Context, workspace, sessionID, serverName, promptName string, args map[string]string, rawArgs string) (ExpandedMCPPrompt, error) {
@@ -247,7 +280,11 @@ func (s *Service) ExpandMCPPrompt(ctx context.Context, workspace, sessionID, ser
 	if err != nil {
 		return ExpandedMCPPrompt{}, err
 	}
-	return s.tools.ExpandMCPPrompt(ctx, ws, global, s.workspaceTrusted(ws), serverName, promptName, args, rawArgs)
+	opts, err := s.mcpReadOptions(ws)
+	if err != nil {
+		return ExpandedMCPPrompt{}, err
+	}
+	return s.tools.ExpandMCPPrompt(ctx, ws, global, opts, serverName, promptName, args, rawArgs)
 }
 
 func (s *Service) StartMCPOAuth(ctx context.Context, workspace, sessionID, name string) (MCPOAuthStart, error) {

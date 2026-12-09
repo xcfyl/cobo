@@ -24,6 +24,7 @@ type TriggerPreflightOptions struct {
 	Mode          string
 	AllowNetwork  bool
 	WritablePaths []string
+	ExtraReadDirs []string
 }
 
 type cacheResetter interface {
@@ -383,6 +384,7 @@ func (s *Service) evaluateTrigger(ctx context.Context, tr Trigger, now time.Time
 			}
 			if cfgRes.Effective.Sandbox != nil {
 				opts.WritablePaths = cfgRes.Effective.Sandbox.WritablePaths
+				opts.ExtraReadDirs = cfgRes.Effective.Sandbox.ExtraReadDirs
 			}
 			var err error
 			outText, ok, err = s.tools.RunPreflight(ctx, tr.Workspace, cmdStr, opts)

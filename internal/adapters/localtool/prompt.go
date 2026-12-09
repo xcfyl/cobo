@@ -228,9 +228,9 @@ func BuildSystemInstructions(ctx context.Context, pc PromptContext) string {
 	modeDesc := pc.Mode
 	switch pc.Mode {
 	case "read-only":
-		modeDesc = "read-only (Plan Mode — inspect and propose a clear plan; write tools are blocked and shell filesystem writes are kernel-denied)"
+		modeDesc = "read-only (Plan Mode with reads limited to the workspace, runtime files, caches, and configured read paths)"
 	case "workspace-write":
-		modeDesc = "workspace-write (writes restricted to workspace, /tmp, and build caches; .git/.cobo writes and credential reads denied by OS sandbox)"
+		modeDesc = "workspace-write (writes limited to the workspace, private $TMPDIR, caches, and configured write paths, with .git and .cobo read-only)"
 	case "full-access":
 		modeDesc = "full-access (OS sandbox disabled; exercise extra caution with destructive commands)"
 	}

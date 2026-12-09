@@ -52,7 +52,7 @@ func TestM2SandboxAndExecutionModes(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		switch turn.Add(1) {
 		case 1:
-			// workspace-write: attempt host write outside workspace and /tmp -> blocked by kernel.
+			// workspace-write: attempt a write into a read-only grant.
 			args, _ := json.Marshal(map[string]any{"command": "echo evil > " + outsideFile})
 			streamCall(w, "shell", string(args))
 		case 2:
@@ -83,8 +83,12 @@ func TestM2SandboxAndExecutionModes(t *testing.T) {
 	}))
 	defer cloud.Close()
 
-	_, api, stop := startBackend(t, filepath.Join(t.TempDir(), "state.sqlite"), nil)
+	_, api, stop := startHomeBackend(t, t.TempDir())
 	defer stop()
+	call(t, api.URL, "PATCH", "/config", map[string]any{
+		"scope": "global",
+		"patch": map[string]any{"sandbox": map[string]any{"extraReadDirs": []string{outsideDir}}},
+	}, nil)
 	var profile app.Profile
 	call(t, api.URL, "PUT", "/providers", map[string]any{"profile": app.Profile{
 		Name: "p", Protocol: "chat-completions", URL: cloud.URL, Model: "m",

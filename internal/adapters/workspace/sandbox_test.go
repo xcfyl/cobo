@@ -14,7 +14,7 @@ func TestSeatbeltPolicyGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(ro, "(deny file-write*)") || strings.Contains(ro, ws) || !strings.Contains(ro, "(deny network*)") {
+	if !strings.Contains(ro, "(deny file-write*)") || !strings.Contains(ro, ws) || !strings.Contains(ro, "(deny network*)") {
 		t.Fatalf("unexpected read-only policy:\n%s", ro)
 	}
 
@@ -22,7 +22,7 @@ func TestSeatbeltPolicyGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(ww, "(deny file-write*)") || !strings.Contains(ww, "(subpath \"/private/tmp\")") ||
+	if !strings.Contains(ww, "(deny file-write*)") || strings.Contains(ww, "(subpath \"/private/tmp\")") ||
 		!strings.Contains(ww, "(subpath \"/private/tmp/cobo-test\")") || !strings.Contains(ww, "(deny network*)") {
 		t.Fatalf("unexpected workspace-write policy:\n%s", ww)
 	}
@@ -52,7 +52,7 @@ func TestSandboxBlocksHostWriteAndAllowsWorkspaceBuild(t *testing.T) {
 	if strings.Contains(out, "sandbox_apply") {
 		t.Skip("nested sandbox-exec disallowed by parent sandbox")
 	}
-	if err == nil || info == nil || info.Sandbox != ModeWorkspaceWrite || !info.SandboxDenied || !strings.Contains(out, "[sandbox:") {
+	if err == nil || info == nil || info.Sandbox != ModeWorkspaceWrite || info.Outcome != "exited" {
 		t.Fatalf("expected sandbox denial: out=%q info=%+v err=%v", out, info, err)
 	}
 	if _, statErr := os.Stat(outsideFile); !os.IsNotExist(statErr) {
@@ -82,6 +82,44 @@ func TestSandboxBlocksHostWriteAndAllowsWorkspaceBuild(t *testing.T) {
 	}, nil)
 	if err == nil || info == nil || info.Sandbox != ModeReadOnly || !info.SandboxDenied {
 		t.Fatalf("read-only mode should block workspace writes: out=%q info=%+v err=%v", out, info, err)
+	}
+}
+
+func TestSandboxFilesystemReadAllowlist(t *testing.T) {
+	if !SandboxAvailable() {
+		t.Skip("OS sandbox unavailable")
+	}
+	ws, allowed, private := t.TempDir(), t.TempDir(), t.TempDir()
+	home := filepath.Join(ws, "cobo-home")
+	if err := os.Mkdir(home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{ws, allowed, private, home} {
+		if err := os.WriteFile(filepath.Join(dir, "fixture"), []byte("visible"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(private, "fixture"), filepath.Join(ws, "outside")); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{ModeReadOnly, ModeWorkspaceWrite} {
+		t.Run(mode, func(t *testing.T) {
+			command := `set -e
+test "$(cat fixture)" = visible
+test "$(cat "$1/fixture")" = visible
+for file in "$2/fixture" outside "$3/fixture"; do
+  if cat "$file" >/dev/null 2>&1; then exit 8; fi
+done
+if (printf forbidden > "$1/new-file") 2>/dev/null; then exit 9; fi
+printf verified`
+			out, _, err := StreamCommandWithOptions(t.Context(), ws, "/bin/sh",
+				[]string{"-c", command, "probe", allowed, private, home}, CommandOptions{
+					Sandbox: mode, HomeDir: home, ExtraReadDirs: []string{allowed, home},
+				}, nil)
+			if err != nil || out != "verified" {
+				t.Fatalf("strict filesystem reads: %q, %v", out, err)
+			}
+		})
 	}
 }
 
@@ -115,8 +153,8 @@ func TestSandboxDeniesCredentialsWorktreeAndProtectedDirs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(polWT, "credentials.json") {
-		t.Fatalf("expected managed worktree policy to explicitly deny credentials.json:\n%s", polWT)
+	if !strings.Contains(polWT, home) || !strings.Contains(polWT, wt) {
+		t.Fatalf("expected managed worktree policy to protect Cobo home and allow the worktree:\n%s", polWT)
 	}
 
 	if !SandboxAvailable() {

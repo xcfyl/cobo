@@ -36,6 +36,7 @@ func (f Factory) RunPreflight(ctx context.Context, dir, script string, opts app.
 		HomeDir:       f.HomeDir,
 		AllowNetwork:  opts.AllowNetwork,
 		WritablePaths: opts.WritablePaths,
+		ExtraReadDirs: opts.ExtraReadDirs,
 	})
 	if err != nil {
 		return "", false, err

@@ -64,11 +64,11 @@ func TestLinuxSandboxMounts(t *testing.T) {
 	}
 	var selected []linuxMount
 	for _, m := range mounts {
-		if withinLinuxPath(m.path, data) {
+		if pathWithin(m.path, data) {
 			selected = append(selected, m)
 		}
 	}
-	want := []linuxMount{{data, linuxMaskedCoboRoot}, {ws, linuxWritable}, {gitdir, linuxReadOnly}}
+	want := []linuxMount{{path: data, kind: linuxMaskedCoboRoot}, {path: ws, kind: linuxWritable}, {path: gitdir, kind: linuxReadOnly}}
 	if len(selected) != len(want) {
 		t.Fatalf("mounts = %v, want %v", selected, want)
 	}
@@ -97,6 +97,16 @@ func TestLinuxSandboxMounts(t *testing.T) {
 		}
 		t.Fatalf("Cobo data mask missing from %v", mounts)
 	})
+
+	t.Run("metadata symlinks cannot grant access to outside paths", func(t *testing.T) {
+		root, outside := t.TempDir(), t.TempDir()
+		if err := os.Symlink(outside, filepath.Join(root, ".git")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := linuxSandboxMounts(root, "", CommandOptions{Sandbox: ModeWorkspaceWrite}); err == nil {
+			t.Fatal("an external metadata symlink should not produce a mount plan")
+		}
+	})
 }
 
 func TestLinuxSandboxNetwork(t *testing.T) {
@@ -122,7 +132,7 @@ func TestLinuxSandboxNetwork(t *testing.T) {
 	for _, allow := range []bool{true, false} {
 		out, info, err := StreamCommandWithOptions(t.Context(), ws, executable,
 			[]string{"-test.run=^TestLinuxSandboxNetwork$", "--", l.Addr().String()},
-			CommandOptions{Sandbox: ModeReadOnly, AllowNetwork: allow}, nil)
+			CommandOptions{Sandbox: ModeReadOnly, AllowNetwork: allow, ExtraReadDirs: []string{filepath.Dir(executable)}}, nil)
 		if info.Outcome != "exited" || (err == nil) != allow {
 			t.Fatalf("allowNetwork=%v: %q, %+v, %v", allow, out, info, err)
 		}

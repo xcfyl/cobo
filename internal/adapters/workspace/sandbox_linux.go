@@ -29,7 +29,10 @@ func probeBubblewrap() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	args := append(bubblewrapBaseArgs(false, false), "--chdir", "/", "--", "/bin/true")
+	args := bubblewrapBaseArgs(false, false)
+	args = append(args, "--ro-bind", "/usr", "/usr")
+	args = append(args, "--ro-bind-try", "/bin", "/bin", "--ro-bind-try", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64")
+	args = append(args, "--remount-ro", "/", "--chdir", "/", "--", "/bin/true")
 	if out, err := NewCommand(ctx, "/", bwrap, args...).CombinedOutput(); err != nil {
 		return fmt.Errorf("%w: Bubblewrap probe: %v: %s", errSandboxUnavailable, err, strings.TrimSpace(string(out)))
 	}
@@ -45,17 +48,21 @@ func bubblewrapBaseArgs(allowNetwork, hasPTY bool) []string {
 	if !hasPTY {
 		args = append(args, "--new-session")
 	}
-	args = append(args, "--ro-bind", "/", "/", "--proc", "/proc", "--remount-ro", "/proc",
-		"--dev", "/dev", "--remount-ro", "/dev")
-	if !allowNetwork {
-		args = append(args, "--tmpfs", "/run", "--remount-ro", "/run")
-	}
-	return args
+	return append(args, "--proc", "/proc", "--remount-ro", "/proc", "--dev", "/dev", "--remount-ro", "/dev")
+}
+
+var linuxRuntimePaths = []string{
+	"/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32",
+	"/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib64", "/usr/libexec", "/usr/share", "/usr/include",
+	"/usr/local/bin", "/usr/local/sbin", "/usr/local/lib", "/usr/local/share", "/usr/local/include", "/usr/local/go",
+	"/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/ssl/certs", "/etc/ssl/openssl.cnf", "/etc/pki/tls/certs",
+	"/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/passwd", "/etc/group", "/etc/localtime",
 }
 
 type linuxMount struct {
-	path string
-	kind linuxMountKind
+	path   string
+	kind   linuxMountKind
+	target string // symlink destination, otherwise empty
 }
 
 type linuxMountKind int
@@ -66,26 +73,49 @@ const (
 	linuxHiddenDir
 	linuxHiddenFile
 	linuxMaskedCoboRoot
+	linuxSymlink
 )
 
-func withinLinuxPath(path, dir string) bool {
-	return path == dir || strings.HasPrefix(path, strings.TrimRight(dir, "/")+"/")
-}
-
 func linuxSandboxPath(root, path string) (string, error) {
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(root, path)
-	}
-	return filepath.EvalSymlinks(path)
-}
-
-func linuxSystemPath(path string) bool {
-	return path == "/" || withinLinuxPath(path, "/dev") || withinLinuxPath(path, "/proc") ||
-		withinLinuxPath(path, "/sys") || withinLinuxPath(path, "/run")
+	return filepath.EvalSymlinks(absoluteSandboxPath(root, path))
 }
 
 func linuxSandboxMounts(root, scratch string, opts CommandOptions) ([]linuxMount, error) {
 	mounts := make(map[string]linuxMountKind)
+	aliases := make(map[string]string)
+	addGrant := func(raw string, kind linuxMountKind) {
+		path, err := filepath.EvalSymlinks(raw)
+		if err != nil || path == "/" {
+			return
+		}
+		mounts[path] = kind
+		if path != raw {
+			aliases[raw] = path
+		}
+	}
+	for _, path := range linuxRuntimePaths {
+		addGrant(path, linuxReadOnly)
+	}
+	for _, path := range toolchainReadPaths(opts.HomeDir) {
+		addGrant(path, linuxReadOnly)
+	}
+	for _, path := range sandboxExtraPaths(root, opts.HomeDir, opts.ExtraReadDirs, true) {
+		addGrant(path, linuxReadOnly)
+	}
+	cacheMode := linuxReadOnly
+	if opts.Sandbox == ModeWorkspaceWrite {
+		cacheMode = linuxWritable
+		for _, path := range sandboxExtraPaths(root, opts.HomeDir, opts.WritablePaths, false) {
+			addGrant(path, linuxWritable)
+		}
+	}
+	for _, path := range sandboxExtraPaths(root, opts.HomeDir, commonCacheDirs(), true) {
+		addGrant(path, cacheMode)
+	}
+	mounts[root] = cacheMode
+	if scratch != "" {
+		mounts[scratch] = cacheMode
+	}
 	var hiddenDirs []string
 	var readOnlyPaths []string
 	var maskedRoots []string
@@ -102,20 +132,20 @@ func linuxSandboxMounts(root, scratch string, opts CommandOptions) ([]linuxMount
 		if err != nil {
 			return nil, err
 		}
-		if linuxSystemPath(path) {
+		if !externalSandboxPath(path) {
 			return nil, fmt.Errorf("cannot mask system path %q in the Linux sandbox", path)
 		}
 		kind := linuxHiddenFile
 		if info.IsDir() {
 			kind = linuxHiddenDir
-			if withinLinuxPath(root, path) {
+			if pathWithin(root, path) {
 				worktrees := filepath.Join(path, "worktrees")
-				if !slices.Contains(coboRoots, path) || root == worktrees || !withinLinuxPath(root, worktrees) {
+				if !slices.Contains(coboRoots, path) || root == worktrees || !pathWithin(root, worktrees) {
 					return nil, fmt.Errorf("workspace %q is inside protected path %q", root, path)
 				}
 				kind = linuxMaskedCoboRoot
 			}
-			if opts.GlobalExtensionDir != "" && slices.Contains(coboRoots, path) && withinLinuxPath(opts.GlobalExtensionDir, path) {
+			if opts.GlobalExtensionDir != "" && slices.Contains(coboRoots, path) && pathWithin(opts.GlobalExtensionDir, path) {
 				kind = linuxMaskedCoboRoot
 			}
 			if kind == linuxMaskedCoboRoot {
@@ -128,35 +158,16 @@ func linuxSandboxMounts(root, scratch string, opts CommandOptions) ([]linuxMount
 	}
 
 	if opts.Sandbox == ModeWorkspaceWrite {
-		for _, rawPath := range append(commonCacheDirs(), opts.WritablePaths...) {
-			if rawPath == "" {
-				continue
-			}
-			path, err := linuxSandboxPath(root, rawPath)
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				return nil, err
-			}
-			if linuxSystemPath(path) {
-				return nil, fmt.Errorf("cannot make system path %q writable in the Linux sandbox", path)
-			}
-			if _, protected := mounts[path]; !protected {
-				mounts[path] = linuxWritable
-			}
-		}
-		mounts[root] = linuxWritable
-		mounts[scratch] = linuxWritable
 		for _, name := range []string{".git", ".cobo"} {
-			path, err := linuxSandboxPath(root, name)
+			path := filepath.Join(root, name)
+			info, err := os.Lstat(path)
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
 			if err != nil {
 				return nil, err
 			}
-			if linuxSystemPath(path) || withinLinuxPath(root, path) {
+			if info.Mode()&os.ModeSymlink != 0 {
 				return nil, fmt.Errorf("cannot protect workspace metadata path %q", path)
 			}
 			if kind, exists := mounts[path]; !exists || kind == linuxWritable {
@@ -164,8 +175,6 @@ func linuxSandboxMounts(root, scratch string, opts CommandOptions) ([]linuxMount
 			}
 			readOnlyPaths = append(readOnlyPaths, path)
 		}
-	} else if slices.ContainsFunc(maskedRoots, func(parent string) bool { return withinLinuxPath(root, parent) }) {
-		mounts[root] = linuxReadOnly
 	}
 	if opts.GlobalExtensionDir != "" {
 		mounts[opts.GlobalExtensionDir] = linuxReadOnly
@@ -177,17 +186,25 @@ func linuxSandboxMounts(root, scratch string, opts CommandOptions) ([]linuxMount
 	var result []linuxMount
 	for path, kind := range mounts {
 		masked := slices.ContainsFunc(hiddenDirs, func(parent string) bool {
-			return parent != path && withinLinuxPath(path, parent)
+			return parent != path && pathWithin(path, parent)
 		}) || slices.ContainsFunc(maskedRoots, func(parent string) bool {
-			return parent != path && withinLinuxPath(path, parent) && !withinLinuxPath(path, root) && path != opts.GlobalExtensionDir
+			return parent != path && pathWithin(path, parent) && !pathWithin(path, root) && path != opts.GlobalExtensionDir
 		})
 		if kind == linuxWritable {
 			masked = masked || slices.ContainsFunc(readOnlyPaths, func(parent string) bool {
-				return withinLinuxPath(path, parent)
+				return pathWithin(path, parent)
 			})
 		}
 		if !masked {
-			result = append(result, linuxMount{path, kind})
+			result = append(result, linuxMount{path: path, kind: kind})
+		}
+	}
+	physical := result
+	for path, target := range aliases {
+		// Bind mounts carry their own symlinks. Recreate only aliases in the
+		// synthetic portion of the filesystem, without duplicating mounts.
+		if !slices.ContainsFunc(physical, func(m linuxMount) bool { return pathWithin(path, m.path) }) {
+			result = append(result, linuxMount{path: path, kind: linuxSymlink, target: target})
 		}
 	}
 	slices.SortFunc(result, func(a, b linuxMount) int { return strings.Compare(a.path, b.path) })
@@ -199,44 +216,19 @@ func prepareSandbox(c *toolCommand, root, dir string, opts CommandOptions, hasPT
 	if err != nil {
 		return err
 	}
-	root, err = filepath.Abs(root)
-	if err != nil {
-		return err
-	}
-	root, err = filepath.EvalSymlinks(root)
-	if err != nil {
-		return err
-	}
-	if linuxSystemPath(root) {
-		return fmt.Errorf("cannot sandbox system path %q as a workspace", root)
-	}
-	dir, err = filepath.EvalSymlinks(dir)
-	if err != nil {
-		return err
-	}
-	dir, err = filepath.Abs(dir)
-	if err != nil {
-		return err
-	}
-	if !withinLinuxPath(dir, root) {
-		return fmt.Errorf("working directory %q is outside workspace %q", dir, root)
-	}
-	// Keep the credential mask on the host's read-only mount, separate from TMPDIR.
+	// Keep the credential mask separate from the writable scratch directory.
 	c.tmpDir, err = os.MkdirTemp("/tmp", "cobo-cmd-*")
 	if err != nil {
 		return err
 	}
 	scratch := filepath.Join(c.tmpDir, "tmp")
+	if err := os.Mkdir(scratch, 0700); err != nil {
+		return err
+	}
 	if opts.Sandbox == ModeWorkspaceWrite {
-		if err := os.Mkdir(scratch, 0700); err != nil {
-			return err
-		}
+		workspaceWriteEnvironment(c, scratch)
+	} else {
 		c.env = withEnvOverride(c.env, "TMPDIR", scratch)
-		if os.Getenv("GOCACHE") == "" {
-			if _, err := os.Stat(goCacheDir()); errors.Is(err, os.ErrNotExist) {
-				c.env = withEnvOverride(c.env, "GOCACHE", filepath.Join(scratch, "go-build"))
-			}
-		}
 	}
 	mounts, err := linuxSandboxMounts(root, scratch, opts)
 	if err != nil {
@@ -246,7 +238,7 @@ func prepareSandbox(c *toolCommand, root, dir string, opts CommandOptions, hasPT
 	if err := os.WriteFile(mask, nil, 0000); err != nil {
 		return err
 	}
-	args := bubblewrapBaseArgs(opts.AllowNetwork, hasPTY)
+	args := append(bubblewrapBaseArgs(opts.AllowNetwork, hasPTY), "--dir", "/tmp")
 	var remount []string
 	for _, m := range mounts {
 		switch m.kind {
@@ -261,10 +253,12 @@ func prepareSandbox(c *toolCommand, root, dir string, opts CommandOptions, hasPT
 		case linuxMaskedCoboRoot:
 			args = append(args, "--tmpfs", m.path)
 			remount = append(remount, "--remount-ro", m.path)
+		case linuxSymlink:
+			args = append(args, "--symlink", m.target, m.path)
 		}
 	}
 	args = append(args, remount...)
-	args = append(args, "--chdir", dir, "--", c.program)
+	args = append(args, "--remount-ro", "/", "--chdir", dir, "--", c.program)
 	c.program, c.args = bwrap, append(args, c.args...)
 	return nil
 }

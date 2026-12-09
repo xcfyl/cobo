@@ -200,7 +200,7 @@ func TestReadFileSpillAndExtraReadDirs(t *testing.T) {
 	}
 
 	// Extra read dirs (skipping non-existent entries gracefully).
-	ws.SetExtraReadDirs([]string{filepath.Join(t.TempDir(), "does-not-exist"), extraDir})
+	ws.SetExtraReadDirs([]string{filepath.Join(t.TempDir(), "does-not-exist"), extraDir}, "")
 	extRes, err := ws.ReadFile(filepath.Join(extraDir, "plan.md"), 1, 10, 0)
 	if err != nil || !strings.Contains(extRes.Text, "step 1") {
 		t.Fatalf("extra dir read = %+v, %v", extRes, err)

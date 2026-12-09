@@ -536,7 +536,7 @@ func TestSandboxedManagerRunsLSPInReadOnlyMode(t *testing.T) {
 		Command: "/bin/sh",
 		Args: []string{"-c", `if (printf blocked > marker) 2>/dev/null; then exit 8; fi
 COBO_TEST_MOCK_LSP=1 exec "$1" -test.run='^TestMockLSPHelper$'`, "lsp", executable},
-	}}, workspace.CommandOptions{Sandbox: workspace.ModeReadOnly})
+	}}, workspace.CommandOptions{Sandbox: workspace.ModeReadOnly, ExtraReadDirs: []string{filepath.Dir(executable)}})
 	defer func() { _ = mgr.Close() }()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
