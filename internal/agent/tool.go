@@ -107,10 +107,11 @@ func (r Result) Message(callID string) Message {
 	}
 }
 
-// Parallelizable may be implemented by non-ReadOnly tools whose specific call
-// arguments are safe to execute concurrently within a turn batch (for example,
-// read-only subagent roles or worktree-isolated subtasks) while retaining their
-// crash-recovery Effect classification.
+// Parallelizable overrides default same-turn batch concurrency for specific call
+// arguments while retaining the tool's crash-recovery Effect classification.
+// Non-ReadOnly tools may opt in for read-only/isolated invocations (e.g. explore
+// subagents or worktree tasks), and ReadOnly tools may opt out when a call alters
+// run-scoped state (e.g. activating a skill with runtime constraints).
 type Parallelizable interface {
 	CanParallel(args json.RawMessage) bool
 }

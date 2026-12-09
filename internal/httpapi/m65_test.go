@@ -462,6 +462,7 @@ You are CUSTOM_AUDITOR_AGENT. Report succinctly.
 
 	_, api, stop := startHomeBackend(t, home)
 	defer stop()
+	call(t, api.URL, "PUT", "/workspaces/trust", map[string]any{"workspace": ws, "trusted": true}, nil)
 	var prof app.Profile
 	call(t, api.URL, "PUT", "/providers", map[string]any{"profile": app.Profile{
 		Name: "p", Protocol: "chat-completions", URL: cloud.URL, Model: "gpt-5",
@@ -671,6 +672,7 @@ Tag and verify version $ARGUMENTS cleanly.
 	defer cloud.Close()
 
 	_, api1, stop1 := startHomeBackend(t, home)
+	call(t, api1.URL, "PUT", "/workspaces/trust", map[string]any{"workspace": ws, "trusted": true}, nil)
 	var skills []app.SkillInfo
 	call(t, api1.URL, "GET", "/skills?workspace="+ws, nil, &skills)
 	if len(skills) != 1 || skills[0].Name != "release" || skills[0].Context != "fork" {
@@ -680,7 +682,7 @@ Tag and verify version $ARGUMENTS cleanly.
 	call(t, api1.URL, "POST", "/skills/expand", map[string]string{
 		"workspace": ws, "name": "release", "args": "v1.2.3",
 	}, &expanded)
-	if !strings.Contains(expanded.Prompt, "v1.2.3") || !strings.Contains(expanded.Prompt, "run_subagent") {
+	if !strings.Contains(expanded.Prompt, "v1.2.3") || expanded.Context != "fork" {
 		t.Fatalf("unexpected expanded skill: %+v", expanded)
 	}
 

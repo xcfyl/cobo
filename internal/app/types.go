@@ -41,6 +41,11 @@ type (
 	ExtensionInfo    = run.ExtensionInfo
 	SkillInfo        = run.SkillInfo
 	ExpandedSkill    = run.ExpandedSkill
+	SkillSpec        = run.SkillSpec
+	SkillGrant       = run.SkillGrant
+	SkillActivation  = run.SkillActivation
+	SkillController  = run.SkillController
+	SkillCatalog     = run.SkillCatalog
 	LifecycleHooks   = run.LifecycleHooks
 	ToolPolicy       = run.ToolPolicy
 	ToolSnapshot     = run.ToolSnapshot

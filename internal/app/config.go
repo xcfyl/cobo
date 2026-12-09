@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -46,14 +48,22 @@ func canonicalDir(dir string) string {
 }
 
 // ProjectConfigHash computes a deterministic SHA-256 fingerprint over project
-// executable config surfaces, including both workspace config layers.
-// It returns ("", false) when none exist.
+// executable and prompt-privileged config surfaces: workspace config layers,
+// project MCP manifests, extensions, skills, and custom subagent definitions.
+// Symlinked skill/agent entries are traversed with cycle detection and pinned
+// by target path plus bounded file contents so upstream edits or symlink retargets
+// revoke prior trust automatically. Returns ("", false) when none exist.
 func ProjectConfigHash(workspace string) (string, bool) {
 	ws := canonicalDir(workspace)
 	if ws == "" {
 		return "", false
 	}
-	var files []string
+	type hashEntry struct {
+		key        string
+		filePath   string
+		linkTarget string
+	}
+	var entries []hashEntry
 	for _, p := range []string{
 		config.ProjectPath(ws),
 		config.LocalPath(ws),
@@ -61,33 +71,102 @@ func ProjectConfigHash(workspace string) (string, bool) {
 		filepath.Join(ws, ".mcp.json"),
 	} {
 		if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() {
-			files = append(files, p)
+			rel, _ := filepath.Rel(ws, p)
+			entries = append(entries, hashEntry{key: filepath.ToSlash(rel), filePath: p})
 		}
 	}
-	extRoot := filepath.Join(ws, ".cobo", "extensions")
-	if info, err := os.Stat(extRoot); err == nil && info.IsDir() {
-		_ = filepath.WalkDir(extRoot, func(p string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
-				return nil
+	const maxHashedFileBytes = 1 << 20
+	const maxHashedEntries = 2048
+	var walkSurface func(dir, keyPrefix string, followSymlinks bool, stack map[string]bool)
+	walkSurface = func(dir, keyPrefix string, followSymlinks bool, stack map[string]bool) {
+		if len(entries) >= maxHashedEntries {
+			return
+		}
+		resolvedDir := dir
+		if r, err := filepath.EvalSymlinks(dir); err == nil {
+			resolvedDir = r
+		}
+		if stack[resolvedDir] {
+			return
+		}
+		dirEntries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		stack[resolvedDir] = true
+		defer delete(stack, resolvedDir)
+		for _, d := range dirEntries {
+			if len(entries) >= maxHashedEntries {
+				return
+			}
+			full := filepath.Join(dir, d.Name())
+			key := keyPrefix + "/" + d.Name()
+			if d.Type()&fs.ModeSymlink != 0 {
+				if !followSymlinks {
+					continue
+				}
+				target, _ := filepath.EvalSymlinks(full)
+				if target == "" {
+					target, _ = os.Readlink(full)
+				}
+				entries = append(entries, hashEntry{key: key, linkTarget: filepath.ToSlash(target)})
+				info, err := os.Stat(full)
+				if err != nil {
+					continue
+				}
+				if info.IsDir() {
+					walkSurface(full, key, true, stack)
+				} else if info.Mode().IsRegular() {
+					entries = append(entries, hashEntry{key: key + "#content", filePath: full})
+				}
+				continue
+			}
+			if d.IsDir() {
+				walkSurface(full, key, followSymlinks, stack)
+				continue
 			}
 			if d.Type().IsRegular() {
-				files = append(files, p)
+				entries = append(entries, hashEntry{key: key, filePath: full})
 			}
-			return nil
-		})
+		}
 	}
-	if len(files) == 0 {
+	surfaceDirs := []struct {
+		rel            string
+		followSymlinks bool
+	}{
+		{filepath.Join(".cobo", "extensions"), false},
+		{filepath.Join(".cobo", "skills"), true},
+		{filepath.Join(".agents", "skills"), true},
+		{filepath.Join(".claude", "skills"), true},
+		{filepath.Join(".codex", "skills"), true},
+		{filepath.Join(".cobo", "agents"), true},
+		{filepath.Join(".claude", "agents"), true},
+	}
+	for _, sd := range surfaceDirs {
+		root := filepath.Join(ws, sd.rel)
+		if info, err := os.Stat(root); err == nil && info.IsDir() {
+			walkSurface(root, filepath.ToSlash(sd.rel), sd.followSymlinks, map[string]bool{})
+		}
+	}
+	if len(entries) == 0 {
 		return "", false
 	}
-	sort.Strings(files)
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].key != entries[j].key {
+			return entries[i].key < entries[j].key
+		}
+		return entries[i].linkTarget < entries[j].linkTarget
+	})
 	h := sha256.New()
-	for _, p := range files {
-		rel, _ := filepath.Rel(ws, p)
-		h.Write([]byte(filepath.ToSlash(rel)))
+	for _, e := range entries {
+		h.Write([]byte(e.key))
 		h.Write([]byte{0})
-		data, err := os.ReadFile(p)
-		if err == nil {
-			h.Write(data)
+		if e.linkTarget != "" {
+			h.Write([]byte("symlink:"))
+			h.Write([]byte(e.linkTarget))
+		} else if f, err := os.Open(e.filePath); err == nil {
+			_, _ = io.Copy(h, io.LimitReader(f, maxHashedFileBytes))
+			_ = f.Close()
 		}
 		h.Write([]byte{0})
 	}

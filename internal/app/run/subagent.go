@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -32,15 +31,18 @@ type SubagentEvent struct {
 }
 
 type SubagentConfig struct {
-	Profile      model.Profile
-	Mode         string
-	MaxTurns     int
-	AllowNetwork bool
-	Workspace    string // optional isolated worktree path
-	Branch       string // optional isolated worktree branch
-	RolePrompt   string // optional custom agent prompt
-	AllowedTools []string
-	DeniedTools  []string
+	Profile                       model.Profile
+	Mode                          string
+	MaxTurns                      int
+	AllowNetwork                  bool
+	Workspace                     string     // optional isolated worktree path
+	Branch                        string     // optional isolated worktree branch
+	RolePrompt                    string     // optional custom agent prompt
+	AllowedTools                  []string
+	InheritedAllowedSets          [][]string `json:"inheritedAllowedSets,omitempty"`
+	DeniedTools                   []string
+	ActiveSkillName               string `json:"activeSkillName,omitempty"`
+	ActiveSkillHasSupportingFiles bool   `json:"activeSkillHasSupportingFiles,omitempty"`
 }
 
 type SubagentJob struct {
@@ -174,6 +176,7 @@ type subagentTool struct {
 	policy       ToolPolicy
 	wsCfg        WorkspaceConfig
 	customAgents map[string]CustomAgentDef
+	skillRT      *skillRuntime
 }
 
 // CanParallel unlocks true same-turn fan-out for read-only roles (explore, review,
@@ -324,12 +327,13 @@ func (t subagentTool) Run(ctx context.Context, inv agent.Invocation) (agent.Resu
 	}
 
 	cfg := SubagentConfig{
-		Profile:      profile,
-		Mode:         mode,
-		MaxTurns:     maxTurns,
-		AllowNetwork: t.policy.AllowNetwork,
-		Workspace:    targetWS,
-		Branch:       branch,
+		Profile:              profile,
+		Mode:                 mode,
+		MaxTurns:             maxTurns,
+		AllowNetwork:         t.policy.AllowNetwork,
+		Workspace:            targetWS,
+		Branch:               branch,
+		InheritedAllowedSets: t.skillRT.inheritedAllowedSets(),
 	}
 	if isCustom {
 		cfg.RolePrompt = customDef.Prompt
@@ -492,13 +496,26 @@ func (s *Service) executeSubagent(ctx context.Context, workspace string, child S
 		if opts.Mode == "read-only" && spec.Effect != agent.ReadOnly {
 			return false
 		}
-		if len(cfg.AllowedTools) > 0 && !slices.Contains(cfg.AllowedTools, spec.Name) {
-			return false
-		}
-		return !slices.Contains(cfg.DeniedTools, spec.Name)
+		return true
 	})
 	hideDeniedTools(env.Tools, policy.Deny)
+	hideDeniedTools(env.Tools, cfg.DeniedTools)
+	for _, inherited := range cfg.InheritedAllowedSets {
+		applyAllowedToolVisibility(env.Tools, inherited, cfg.ActiveSkillHasSupportingFiles)
+	}
+	applyAllowedToolVisibility(env.Tools, cfg.AllowedTools, cfg.ActiveSkillHasSupportingFiles)
 	subToolset := env.Tools
+	wrappedModel := newSwitchableModel(subModel)
+	subWS := s.workspaceConfig(workspace)
+	subSkillRT := newSkillRuntime(s, Job{Run: child.Parent, Workspace: workspace, Mode: opts.Mode, Profile: profile}, opts.Mode, opts.MCPServers, policy, subWS, subToolset, wrappedModel, false, nil)
+	subSkillRT.MarkActive(cfg.ActiveSkillName)
+	if env.Skills != nil {
+		env.Skills.Bind(subSkillRT)
+	}
+	activeSkillSet := map[string]bool{}
+	if cfg.ActiveSkillName != "" {
+		activeSkillSet[cfg.ActiveSkillName] = true
+	}
 
 	rolePrompt := cfg.RolePrompt
 	if rolePrompt == "" {
@@ -529,8 +546,27 @@ func (s *Service) executeSubagent(ctx context.Context, workspace string, child S
 		seq:       seq,
 	}
 	// Inherit parent policy, deny rules, extension guardrail hooks, and custom Before hook!
+	// Also enforce scoped allowed/denied rules (e.g. shell:go test, apply_patch:docs/**)
+	// and any inline skill loaded inside the subagent across both raw and hook-rewritten args.
 	// Because subagents cannot pause for interactive approval, Ask verdicts degrade cleanly to Deny.
-	parentBefore := s.beforeHook(child.Parent.SessionID, child.Parent.ID, opts.Mode, policy, env.Hooks)
+	subGuard := func(ch agent.Check) (agent.Decision, bool) {
+		if opts.Mode == "read-only" && ch.Spec.Effect != agent.ReadOnly {
+			return agent.Decision{Verdict: agent.Deny, Reason: "Read-only subagent cannot invoke non-readonly tools."}, true
+		}
+		if matchesAny(cfg.DeniedTools, ch) {
+			return agent.Decision{Verdict: agent.Deny, Reason: "Call denied by subagent disallowedTools rule."}, true
+		}
+		for _, inherited := range cfg.InheritedAllowedSets {
+			if len(inherited) > 0 && !isAllowedSkillSupportCall(activeSkillSet, ch) && !matchesAllow(inherited, ch) {
+				return agent.Decision{Verdict: agent.Deny, Reason: fmt.Sprintf("Call denied by inherited skill allowed-tools policy (%s).", strings.Join(inherited, ", "))}, true
+			}
+		}
+		if len(cfg.AllowedTools) > 0 && !isAllowedSkillSupportCall(activeSkillSet, ch) && !matchesAllow(cfg.AllowedTools, ch) {
+			return agent.Decision{Verdict: agent.Deny, Reason: fmt.Sprintf("Call denied by subagent allowed-tools policy (%s).", strings.Join(cfg.AllowedTools, ", "))}, true
+		}
+		return subSkillRT.Check(ch)
+	}
+	parentBefore := s.beforeHookWithGuard(child.Parent.SessionID, child.Parent.ID, opts.Mode, policy, env.Hooks, subGuard)
 	var afterFn agent.AfterToolCall
 	if env.Hooks != nil {
 		afterFn = func(actx context.Context, c agent.Call, res agent.Result) (agent.Result, error) {
@@ -544,7 +580,7 @@ func (s *Service) executeSubagent(ctx context.Context, workspace string, child S
 			return res, nil
 		}
 	}
-	wsEff := s.workspaceConfig(workspace).Resolved.Effective
+	wsEff := subWS.Resolved.Effective
 	doomThreshold := 3
 	if wsEff.DoomLoopThreshold != nil {
 		doomThreshold = *wsEff.DoomLoopThreshold
@@ -564,7 +600,7 @@ func (s *Service) executeSubagent(ctx context.Context, workspace string, child S
 		return cost
 	}
 	loop := &agent.Loop{
-		Model:    subModel,
+		Model:    wrappedModel,
 		Tools:    subToolset,
 		Recorder: rec,
 		Observe: func(ev agent.Event) {

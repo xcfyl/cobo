@@ -30,11 +30,10 @@ type preparedCall struct {
 }
 
 func isParallelSafe(tool Tool, args json.RawMessage) bool {
-	if tool.Spec().Effect == ReadOnly {
-		return true
+	if parallel, ok := tool.(Parallelizable); ok {
+		return parallel.CanParallel(args)
 	}
-	parallel, ok := tool.(Parallelizable)
-	return ok && parallel.CanParallel(args)
+	return tool.Spec().Effect == ReadOnly
 }
 
 func validCallArgs(args json.RawMessage) bool {

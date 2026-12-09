@@ -196,21 +196,66 @@ type ExtensionInfo struct {
 }
 
 type SkillInfo struct {
-	Name                   string `json:"name"`
-	Description            string `json:"description"`
-	Source                 string `json:"source"`
-	Context                string `json:"context,omitempty"`
-	Model                  string `json:"model,omitempty"`
-	ArgumentHint           string `json:"argumentHint,omitempty"`
-	UserInvocable          bool   `json:"userInvocable"`
-	DisableModelInvocation bool   `json:"disableModelInvocation,omitempty"`
+	Name                   string   `json:"name"`
+	Description            string   `json:"description"`
+	Source                 string   `json:"source"`
+	Context                string   `json:"context,omitempty"`
+	Model                  string   `json:"model,omitempty"`
+	AllowedTools           []string `json:"allowedTools,omitempty"`
+	ArgumentHint           string   `json:"argumentHint,omitempty"`
+	UserInvocable          bool     `json:"userInvocable"`
+	DisableModelInvocation bool     `json:"disableModelInvocation,omitempty"`
 }
 
 type ExpandedSkill struct {
-	Name    string `json:"name"`
-	Prompt  string `json:"prompt"`
-	Context string `json:"context,omitempty"`
-	Model   string `json:"model,omitempty"`
+	Name         string   `json:"name"`
+	Prompt       string   `json:"prompt"`
+	Context      string   `json:"context,omitempty"`
+	Model        string   `json:"model,omitempty"`
+	AllowedTools []string `json:"allowedTools,omitempty"`
+}
+
+// SkillSpec describes the runtime-enforced metadata of a discovered skill.
+type SkillSpec struct {
+	Name               string
+	Context            string // "" or "fork"
+	Model              string
+	AllowedTools       []string
+	UserInvocable      bool
+	HasSupportingFiles bool
+}
+
+// SkillGrant persists an activated inline skill's runtime constraints on a run's
+// ToolSnapshot so allowed-tools narrowing and model overrides survive approval
+// pauses, compaction, and daemon restarts.
+type SkillGrant struct {
+	Name               string   `json:"name"`
+	AllowedTools       []string `json:"allowedTools,omitempty"`
+	Model              string   `json:"model,omitempty"`
+	HasSupportingFiles bool     `json:"hasSupportingFiles,omitempty"`
+}
+
+// SkillActivation captures a single read_skill or /skill:<name> invocation.
+type SkillActivation struct {
+	CallID    string
+	Spec      SkillSpec
+	Body      string
+	Arguments string
+}
+
+// SkillController enforces context:fork isolation, model overrides, and monotonic
+// allowed-tools narrowing for skills loaded during a run.
+type SkillController interface {
+	RunFork(ctx context.Context, act SkillActivation) (agent.Result, error)
+	ActivateInline(act SkillActivation) (resolvedModel string, err error)
+	IsActive(name string) bool
+}
+
+// SkillCatalog exposes trusted run-scoped skill inspection, expansion, and controller binding.
+type SkillCatalog interface {
+	Lookup(name string) (SkillSpec, bool)
+	Expand(name, args string) (string, SkillSpec, error)
+	Bind(ctrl SkillController)
 }
 
 // LifecycleHooks are optional per-run hooks contributed by loaded extensions.
@@ -256,11 +301,13 @@ type ToolPolicy struct {
 // ToolSnapshot captures the exact tool definitions, MCP config, policy, and
 // execution mode bound to a run on its first execution so resumes preserve them.
 type ToolSnapshot struct {
-	Digests    map[string]string `json:"digests"`
-	MCP        MCPConfig         `json:"mcp,omitempty"`
-	MCPServers []MCPServer       `json:"mcpServers,omitempty"`
-	Policy     ToolPolicy        `json:"policy,omitempty"`
-	Mode       string            `json:"mode,omitempty"`
+	Digests      map[string]string `json:"digests"`
+	MCP          MCPConfig         `json:"mcp,omitempty"`
+	MCPServers   []MCPServer       `json:"mcpServers,omitempty"`
+	Policy       ToolPolicy        `json:"policy,omitempty"`
+	Mode         string            `json:"mode,omitempty"`
+	StartSeq     int64             `json:"startSeq,omitempty"`
+	ActiveSkills []SkillGrant      `json:"activeSkills,omitempty"`
 }
 
 type BuildOptions struct {
@@ -298,6 +345,7 @@ type BlobStore interface {
 // Environment is the per-run execution context prepared by ToolFactory.
 type Environment struct {
 	Tools            *agent.Toolset
+	Skills           SkillCatalog
 	Instructions     string
 	ToolInstructions func([]agent.Spec) string
 	Hooks            LifecycleHooks
@@ -339,6 +387,7 @@ type runLifecycleStore interface {
 	Run(string) (Run, error)
 	Claim(excludeWorkspaces []string) (Job, error)
 	SaveTools(runID string, snapshot ToolSnapshot) error
+	SaveActiveSkills(runID string, skills []SkillGrant) error
 	AnswerApproval(id string, ans ApprovalAnswer) (approval Approval, sessionID string, changed bool, err error)
 	Finish(Run, string, string) error
 	CancelQueuedOrWaiting(string) (bool, error)

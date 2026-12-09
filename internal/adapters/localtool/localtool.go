@@ -786,13 +786,14 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 		WorkspaceDir:      dir,
 		GlobalSkillsDir:   skillsDir,
 		IncludeUserCompat: opts.IncludeUserSkills,
+		TrustProject:      opts.TrustProject,
 	})
 	closeResources = append(closeResources, skillBundle.Cleanup)
 	if skillBundle.Tool != nil {
 		all = append(all, skillBundle.Tool)
 	}
 	if skillsDir != "" || dir != "" {
-		all = append(all, skill.NewManageTool(dir, skillsDir))
+		all = append(all, skill.NewManageTool(dir, skillsDir, opts.TrustProject))
 	}
 
 	// Lightweight lazy-started LSP tool (diagnostics / definition / references).
@@ -903,10 +904,11 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 			AllowNetwork:     opts.AllowNetwork,
 			Protocol:         opts.Protocol,
 			ModelName:        opts.ModelName,
-			TrustProject:     opts.TrustProject,
-			HasProjectConfig: opts.HasProjectConfig,
-			IgnoredUntrusted: opts.IgnoredUntrusted,
-			MCPWarnings:      mcpWarnings,
+			TrustProject:           opts.TrustProject,
+			HasProjectConfig:       opts.HasProjectConfig,
+			IgnoredUntrusted:       opts.IgnoredUntrusted,
+			SkippedUntrustedSkills: skillBundle.SkippedUntrusted,
+			MCPWarnings:            mcpWarnings,
 		}),
 	}
 	if projectInstructions := workspace.DiscoverInstructions(dir, f.HomeDir); projectInstructions != "" {
@@ -918,9 +920,14 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 	if skillBundle.Instructions != "" {
 		parts = append(parts, skillBundle.Instructions)
 	}
+	var skillCatalog app.SkillCatalog
+	if skillBundle.Catalog != nil {
+		skillCatalog = skillCatalogAdapter{catalog: skillBundle.Catalog}
+	}
 	ready = true
 	return app.Environment{
 		Tools:        set,
+		Skills:       skillCatalog,
 		Instructions: strings.Join(parts, "\n\n"),
 		ToolInstructions: func(specs []agent.Spec) string {
 			active := make(map[string]bool, len(specs))
@@ -1074,11 +1081,77 @@ func (f Factory) ListExtensions(dir string) ([]app.ExtensionInfo, error) {
 	return out, nil
 }
 
-func (f Factory) ListSkills(dir string) ([]app.SkillInfo, error) {
+func toSkillSpec(e skill.Entry) app.SkillSpec {
+	return app.SkillSpec{
+		Name:               e.Meta.Name,
+		Context:            e.Meta.Context,
+		Model:              e.Meta.Model,
+		AllowedTools:       e.Meta.AllowedToolList(),
+		UserInvocable:      e.Meta.IsUserInvocable(),
+		HasSupportingFiles: e.HasSupportingFiles,
+	}
+}
+
+type skillCatalogAdapter struct {
+	catalog *skill.Catalog
+}
+
+func (a skillCatalogAdapter) Lookup(name string) (app.SkillSpec, bool) {
+	e, ok := a.catalog.Lookup(name)
+	if !ok {
+		return app.SkillSpec{}, false
+	}
+	return toSkillSpec(e), true
+}
+
+func (a skillCatalogAdapter) Expand(name, args string) (string, app.SkillSpec, error) {
+	body, e, err := a.catalog.Expand(name, args)
+	if err != nil {
+		return "", app.SkillSpec{}, err
+	}
+	return body, toSkillSpec(e), nil
+}
+
+func (a skillCatalogAdapter) Bind(ctrl app.SkillController) {
+	if ctrl == nil {
+		a.catalog.Bind(nil)
+		return
+	}
+	a.catalog.Bind(skillControllerBridge{ctrl: ctrl})
+}
+
+type skillControllerBridge struct {
+	ctrl app.SkillController
+}
+
+func (b skillControllerBridge) RunFork(ctx context.Context, act skill.Activation) (agent.Result, error) {
+	return b.ctrl.RunFork(ctx, app.SkillActivation{
+		CallID:    act.CallID,
+		Spec:      toSkillSpec(act.Entry),
+		Body:      act.Body,
+		Arguments: act.Arguments,
+	})
+}
+
+func (b skillControllerBridge) ActivateInline(act skill.Activation) (string, error) {
+	return b.ctrl.ActivateInline(app.SkillActivation{
+		CallID:    act.CallID,
+		Spec:      toSkillSpec(act.Entry),
+		Body:      act.Body,
+		Arguments: act.Arguments,
+	})
+}
+
+func (b skillControllerBridge) IsActive(name string) bool {
+	return b.ctrl.IsActive(name)
+}
+
+func (f Factory) ListSkills(dir string, trustProject bool) ([]app.SkillInfo, error) {
 	b := skill.LoadWithOptions(skill.LoadOptions{
 		WorkspaceDir:      dir,
 		GlobalSkillsDir:   f.SkillsDir,
 		IncludeUserCompat: f.HomeDir != "",
+		TrustProject:      trustProject,
 	})
 	defer b.Cleanup()
 	out := make([]app.SkillInfo, 0, len(b.Entries))
@@ -1089,6 +1162,7 @@ func (f Factory) ListSkills(dir string) ([]app.SkillInfo, error) {
 			Source:                 e.Source,
 			Context:                e.Meta.Context,
 			Model:                  e.Meta.Model,
+			AllowedTools:           e.Meta.AllowedToolList(),
 			ArgumentHint:           e.Meta.ArgumentHint,
 			UserInvocable:          e.Meta.IsUserInvocable(),
 			DisableModelInvocation: e.Meta.DisableModelInvocation,
@@ -1097,11 +1171,12 @@ func (f Factory) ListSkills(dir string) ([]app.SkillInfo, error) {
 	return out, nil
 }
 
-func (f Factory) ExpandSkill(dir, name, args string) (app.ExpandedSkill, error) {
+func (f Factory) ExpandSkill(dir, name, args string, trustProject bool) (app.ExpandedSkill, error) {
 	b := skill.LoadWithOptions(skill.LoadOptions{
 		WorkspaceDir:      dir,
 		GlobalSkillsDir:   f.SkillsDir,
 		IncludeUserCompat: f.HomeDir != "",
+		TrustProject:      trustProject,
 	})
 	defer b.Cleanup()
 	for _, e := range b.Entries {
@@ -1115,19 +1190,16 @@ func (f Factory) ExpandSkill(dir, name, args string) (app.ExpandedSkill, error) 
 		if err != nil {
 			return app.ExpandedSkill{}, err
 		}
-		if strings.EqualFold(strings.TrimSpace(e.Meta.Context), "fork") {
-			modelHint := ""
-			if strings.TrimSpace(e.Meta.Model) != "" {
-				modelHint = fmt.Sprintf(" with profileId=%q", e.Meta.Model)
-			}
-			prompt = fmt.Sprintf("Execute this skill in an isolated subagent using run_subagent (role=\"task\"%s) and summarize the result:\n\n%s", modelHint, prompt)
-		}
 		return app.ExpandedSkill{
-			Name:    e.Meta.Name,
-			Prompt:  prompt,
-			Context: e.Meta.Context,
-			Model:   e.Meta.Model,
+			Name:         e.Meta.Name,
+			Prompt:       prompt,
+			Context:      e.Meta.Context,
+			Model:        e.Meta.Model,
+			AllowedTools: e.Meta.AllowedToolList(),
 		}, nil
+	}
+	if !trustProject && skill.HasProjectSkill(dir, name) {
+		return app.ExpandedSkill{}, app.InputError("workspace is untrusted; run /trust allow to enable project skill " + name)
 	}
 	return app.ExpandedSkill{}, app.ErrNotFound
 }

@@ -65,6 +65,31 @@ func (s *Store) SaveTools(runID string, snapshot app.ToolSnapshot) error {
 	return err
 }
 
+// SaveActiveSkills updates only the activeSkills field on an existing persisted
+// run ToolSnapshot without altering its immutable digests, MCP servers, policy, or mode.
+func (s *Store) SaveActiveSkills(runID string, skills []run.SkillGrant) error {
+	return s.tx(func(tx *transaction) error {
+		var raw string
+		if err := tx.QueryRow("SELECT tools FROM runs WHERE id=?", runID).Scan(&raw); err != nil {
+			return missing(err)
+		}
+		if raw == "" {
+			return nil
+		}
+		snap, err := parseToolSnapshot(raw)
+		if err != nil || snap == nil {
+			return err
+		}
+		snap.ActiveSkills = append([]run.SkillGrant(nil), skills...)
+		data, err := json.Marshal(snap)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec("UPDATE runs SET tools=? WHERE id=?", string(data), runID)
+		return err
+	})
+}
+
 func (s *Store) AddInput(runID, submission, text, kind string, attachments []agent.Attachment) (app.RunInput, error) {
 	if kind == "" {
 		kind = run.InputKindFollowup

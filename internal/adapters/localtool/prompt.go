@@ -17,10 +17,11 @@ type PromptContext struct {
 	AllowNetwork     bool
 	Protocol         string
 	ModelName        string
-	TrustProject     bool
-	HasProjectConfig bool
-	IgnoredUntrusted []string
-	MCPWarnings      []string
+	TrustProject           bool
+	HasProjectConfig       bool
+	IgnoredUntrusted       []string
+	SkippedUntrustedSkills int
+	MCPWarnings            []string
 }
 
 type toolPromptOptions struct {
@@ -236,7 +237,10 @@ func BuildSystemInstructions(ctx context.Context, pc PromptContext) string {
 		fmt.Fprintf(&env, "- Active model: %s (%s)\n", pc.ModelName, pc.Protocol)
 	}
 	if pc.HasProjectConfig && !pc.TrustProject {
-		env.WriteString("- Workspace trust: UNTRUSTED — project .cobo/mcp.json, .mcp.json, .cobo/extensions, and privileged .cobo/config.json fields were skipped. Tell the user to run `/trust allow` if needed.\n")
+		env.WriteString("- Workspace trust: UNTRUSTED — project MCP configs, extensions, skills, custom agents, and privileged .cobo/config.json fields were skipped. Tell the user to run `/trust allow` if needed.\n")
+	}
+	if pc.SkippedUntrustedSkills > 0 && !pc.TrustProject {
+		fmt.Fprintf(&env, "- Skipped untrusted project skills: %d (run `/trust allow` to enable).\n", pc.SkippedUntrustedSkills)
 	}
 	if len(pc.IgnoredUntrusted) > 0 {
 		fmt.Fprintf(&env, "- Ignored untrusted config fields: %s\n", strings.Join(pc.IgnoredUntrusted, ", "))

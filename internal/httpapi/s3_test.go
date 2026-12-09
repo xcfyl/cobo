@@ -209,6 +209,7 @@ You are FAST_CUSTOM_ROLE. Reply briefly.
 
 	_, api, stop := startHomeBackend(t, home)
 	defer stop()
+	call(t, api.URL, "PUT", "/workspaces/trust", map[string]any{"workspace": ws, "trusted": true}, nil)
 	call(t, api.URL, "PATCH", "/config", map[string]any{
 		"scope": "global",
 		"patch": map[string]any{"reasoningEffort": "high"},
@@ -313,8 +314,14 @@ console.log(JSON.stringify({ appendInstructions: 'CTX_HOOK_MARKER', messages: ms
 	}
 	var rel2 app.ReloadResult
 	call(t, api.URL, "POST", "/reload", map[string]string{"workspace": ws}, &rel2)
-	if rel2.Skills != 1 {
-		t.Fatalf("expected /reload to pick up newly added skill, got %+v", rel2)
+	if rel2.Trusted || rel2.Skills != 0 {
+		t.Fatalf("adding a project skill must invalidate hash-pinned trust until re-approved, got %+v", rel2)
+	}
+	call(t, api.URL, "PUT", "/workspaces/trust", map[string]any{"workspace": ws, "trusted": true}, nil)
+	var rel3 app.ReloadResult
+	call(t, api.URL, "POST", "/reload", map[string]string{"workspace": ws}, &rel3)
+	if !rel3.Trusted || rel3.Skills != 1 {
+		t.Fatalf("expected /reload after re-trust to pick up newly added skill, got %+v", rel3)
 	}
 
 	var prof app.Profile

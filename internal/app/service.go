@@ -24,8 +24,8 @@ type ToolFactory interface {
 	MCPHealth(ctx context.Context, workspace string, global []MCPServer, trustProject bool) ([]MCPServerStatus, error)
 	ListMCPServers(workspace string, global []MCPServer) ([]MCPServer, error)
 	ListExtensions(workspace string) ([]ExtensionInfo, error)
-	ListSkills(workspace string) ([]SkillInfo, error)
-	ExpandSkill(workspace, name, args string) (ExpandedSkill, error)
+	ListSkills(workspace string, trustProject bool) ([]SkillInfo, error)
+	ExpandSkill(workspace, name, args string, trustProject bool) (ExpandedSkill, error)
 }
 
 // Service coordinates the session, model and run use-case services and serves
@@ -393,6 +393,17 @@ func (s *Service) Submit(sessionID, submission, input string, attachments []Atta
 	p, err := s.models.Profile(profileID)
 	if err != nil {
 		return Run{}, err
+	}
+	if name, args, ok := run.ParseSlashSkill(input); ok {
+		exp, err := s.ExpandSkill(entry.Workspace, sessionID, name, args)
+		if err != nil {
+			return Run{}, err
+		}
+		if ref := strings.TrimSpace(exp.Model); ref != "" {
+			if _, err := s.models.ResolveProfile(ref); err != nil {
+				return Run{}, InputError("skill " + name + " model " + ref + ": " + err.Error())
+			}
+		}
 	}
 	return s.runs.Submit(entry.Workspace, sessionID, submission, input, resolved, p)
 }

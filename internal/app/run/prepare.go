@@ -144,7 +144,7 @@ func (s *Service) prepareRun(j Job) (runPreparation, error) {
 	}, nil
 }
 
-func (s *Service) addSessionTools(j Job, prep runPreparation, env *Environment) error {
+func (s *Service) addSessionTools(j Job, prep runPreparation, env *Environment, skillRT *skillRuntime) error {
 	var extraTools []agent.Tool
 	var deferredTools []string
 	register := func(tool agent.Tool, canDefer bool) {
@@ -153,7 +153,7 @@ func (s *Service) addSessionTools(j Job, prep runPreparation, env *Environment) 
 			deferredTools = append(deferredTools, tool.Spec().Name)
 		}
 	}
-	customAgents := DiscoverCustomAgents(j.Workspace, prep.workspace.HomeDir)
+	customAgents := DiscoverCustomAgents(j.Workspace, prep.workspace.HomeDir, prep.workspace.Trusted)
 	if !slices.Contains(prep.policy.Disabled, "run_subagent") {
 		extraTools = append(extraTools, subagentTool{
 			s:            s,
@@ -163,6 +163,7 @@ func (s *Service) addSessionTools(j Job, prep runPreparation, env *Environment) 
 			policy:       prep.policy,
 			wsCfg:        prep.workspace,
 			customAgents: customAgents,
+			skillRT:      skillRT,
 		})
 		if !slices.Contains(prep.policy.Disabled, "send_subagent_message") {
 			register(subagentMessageTool{s: s, sessionID: j.SessionID}, true)

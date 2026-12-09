@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 
 	"cobo.local/agent/internal/agent"
@@ -22,7 +23,15 @@ import (
 const (
 	maxDiscoveredSkills = 120
 	maxSkillFileBytes   = 128 * 1024
+	maxSkillArgBytes    = 32 * 1024
 )
+
+var projectSkillRelDirs = []string{
+	filepath.Join(".cobo", "skills"),
+	filepath.Join(".agents", "skills"),
+	filepath.Join(".claude", "skills"),
+	filepath.Join(".codex", "skills"),
+}
 
 var validSkillNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
@@ -48,11 +57,36 @@ func (m Metadata) IsUserInvocable() bool {
 func (m Metadata) AllowedToolList() []string {
 	switch v := m.AllowedTools.(type) {
 	case string:
-		return strings.Fields(strings.ReplaceAll(v, ",", " "))
+		raw := strings.TrimSpace(v)
+		if raw == "" {
+			return nil
+		}
+		if strings.Contains(raw, ",") {
+			parts := strings.Split(raw, ",")
+			out := make([]string, 0, len(parts))
+			for _, part := range parts {
+				if s := strings.TrimSpace(part); s != "" {
+					out = append(out, s)
+				}
+			}
+			return out
+		}
+		if strings.HasPrefix(raw, "shell:") || strings.HasPrefix(raw, "start_terminal:") {
+			return []string{raw}
+		}
+		return strings.Fields(raw)
 	case []any:
 		out := make([]string, 0, len(v))
 		for _, item := range v {
 			if s := strings.TrimSpace(fmt.Sprint(item)); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []string:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s := strings.TrimSpace(item); s != "" {
 				out = append(out, s)
 			}
 		}
@@ -62,46 +96,162 @@ func (m Metadata) AllowedToolList() []string {
 	}
 }
 
+func (m Metadata) IsFork() bool {
+	return strings.EqualFold(strings.TrimSpace(m.Context), "fork")
+}
+
+func (m Metadata) HasRuntimeConstraints() bool {
+	return m.IsFork() || len(m.AllowedToolList()) > 0 || strings.TrimSpace(m.Model) != ""
+}
+
+// Activation describes a read_skill invocation targeting a skill's SKILL.md.
+type Activation struct {
+	CallID    string
+	Entry     Entry
+	Body      string
+	Arguments string
+}
+
+// Controller enforces skill runtime semantics (context:fork, model, allowed-tools)
+// supplied by the orchestrating run service.
+type Controller interface {
+	RunFork(ctx context.Context, act Activation) (agent.Result, error)
+	ActivateInline(act Activation) (resolvedModel string, err error)
+	IsActive(name string) bool
+}
+
+// Catalog holds the opened skills for a single run and binds their runtime controller.
+type Catalog struct {
+	byName map[string]source
+	mu     sync.RWMutex
+	ctrl   Controller
+}
+
+func (c *Catalog) Bind(ctrl Controller) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.ctrl = ctrl
+	c.mu.Unlock()
+}
+
+func (c *Catalog) controller() Controller {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	ctrl := c.ctrl
+	c.mu.RUnlock()
+	return ctrl
+}
+
+func (c *Catalog) Lookup(name string) (Entry, bool) {
+	if c == nil {
+		return Entry{}, false
+	}
+	src, ok := c.byName[name]
+	if !ok {
+		return Entry{}, false
+	}
+	return src.entry, true
+}
+
+func (c *Catalog) Expand(name, args string) (string, Entry, error) {
+	if c == nil {
+		return "", Entry{}, os.ErrNotExist
+	}
+	src, ok := c.byName[name]
+	if !ok {
+		return "", Entry{}, os.ErrNotExist
+	}
+	raw, err := readFile(src.root, "SKILL.md")
+	if err != nil {
+		return "", Entry{}, err
+	}
+	var ignored Metadata
+	body, err := frontmatter(raw, &ignored)
+	if err != nil {
+		return "", Entry{}, err
+	}
+	return formatExpandedBody(src.meta.Name, body, args), src.entry, nil
+}
+
 // Entry describes one discovered skill for catalog display and slash expansion.
 type Entry struct {
-	Meta   Metadata
-	Source string // "project" or "global"
-	Dir    string // absolute resolved directory path
+	Meta               Metadata
+	Source             string // "project" or "global"
+	Dir                string // absolute resolved directory path
+	HasSupportingFiles bool
 }
 
 type source struct {
-	root *os.Root
-	dir  string // absolute path to skill directory
-	meta Metadata
+	root  *os.Root
+	dir   string // absolute path to skill directory
+	meta  Metadata
+	entry Entry
 }
 
 type readTool struct {
-	byName map[string]source
+	catalog *Catalog
 }
 
 func (t readTool) Spec() agent.Spec {
 	return agent.Spec{
 		Name:        "read_skill",
-		Description: "Load instructions for an available skill, read a supporting file relative to that skill directory, or list all files inside the skill directory (listFiles=true).",
-		Schema:      json.RawMessage(`{"type":"object","properties":{"name":{"type":"string"},"file":{"type":"string","description":"Optional supporting file path relative to the skill directory"},"listFiles":{"type":"boolean","description":"List all supporting files inside the skill directory"}},"required":["name"],"additionalProperties":false}`),
+		Description: "Load instructions for an available skill (executing context:fork skills directly in an isolated subagent and enforcing allowed-tools/model at runtime), read a supporting file relative to that skill directory, or list all files inside the skill directory (listFiles=true).",
+		Schema:      json.RawMessage(`{"type":"object","properties":{"name":{"type":"string"},"file":{"type":"string","description":"Optional supporting file path relative to the skill directory"},"listFiles":{"type":"boolean","description":"List all supporting files inside the skill directory"},"arguments":{"type":"string","description":"Optional arguments or task context substituted into $ARGUMENTS when invoking a skill"}},"required":["name"],"additionalProperties":false}`),
 		Effect:      agent.ReadOnly,
 	}
 }
 
-func (t readTool) Run(_ context.Context, inv agent.Invocation) (agent.Result, error) {
+// CanParallel keeps plain skill reads and supporting-file access concurrent while
+// forcing skills that declare runtime constraints (context:fork, allowed-tools, or
+// model) to run serially so tool narrowing applies before sibling calls in the turn.
+func (t readTool) CanParallel(raw json.RawMessage) bool {
 	var args struct {
 		Name      string `json:"name"`
 		File      string `json:"file"`
 		ListFiles bool   `json:"listFiles"`
+	}
+	if json.Unmarshal(raw, &args) != nil {
+		return false
+	}
+	if args.ListFiles || (args.File != "" && args.File != "SKILL.md") {
+		return true
+	}
+	src, ok := t.catalog.byName[args.Name]
+	if !ok {
+		return false
+	}
+	return !src.meta.HasRuntimeConstraints()
+}
+
+func (t readTool) Run(ctx context.Context, inv agent.Invocation) (agent.Result, error) {
+	var args struct {
+		Name      string `json:"name"`
+		File      string `json:"file"`
+		ListFiles bool   `json:"listFiles"`
+		Arguments string `json:"arguments"`
 	}
 	decoder := json.NewDecoder(bytes.NewReader(inv.Args))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&args); err != nil {
 		return agent.Result{Status: agent.Invalid}, fmt.Errorf("arguments: %w", err)
 	}
-	src, ok := t.byName[args.Name]
+	if len(args.Arguments) > maxSkillArgBytes {
+		return agent.Result{Status: agent.Invalid}, errors.New("arguments exceed size limit")
+	}
+	src, ok := t.catalog.byName[args.Name]
 	if !ok {
 		return agent.Result{}, fmt.Errorf("no skill named %q", args.Name)
+	}
+	ctrl := t.catalog.controller()
+	isMainDoc := !args.ListFiles && (args.File == "" || args.File == "SKILL.md")
+	if src.meta.DisableModelInvocation {
+		if isMainDoc || ctrl == nil || !ctrl.IsActive(src.meta.Name) {
+			return agent.Result{Status: agent.Denied}, fmt.Errorf("skill %q disables model invocation; the user must run /skill:%s explicitly", src.meta.Name, src.meta.Name)
+		}
 	}
 	if args.ListFiles {
 		var files []string
@@ -123,29 +273,48 @@ func (t readTool) Run(_ context.Context, inv agent.Invocation) (agent.Result, er
 		}
 		return agent.Result{Text: strings.Join(files, "\n")}, nil
 	}
-	if args.File == "" || args.File == "SKILL.md" {
+	if isMainDoc {
 		raw, err := readFile(src.root, "SKILL.md")
 		if err != nil {
 			return agent.Result{}, err
 		}
-		var meta Metadata
-		body, err := frontmatter(raw, &meta)
+		// Keep load-time src.meta so mid-run edits to SKILL.md cannot drop constraints.
+		var ignored Metadata
+		body, err := frontmatter(raw, &ignored)
 		if err != nil {
 			return agent.Result{}, err
 		}
-		var header strings.Builder
-		fmt.Fprintf(&header, "[skill: %s", src.meta.Name)
-		if tools := src.meta.AllowedToolList(); len(tools) > 0 {
-			fmt.Fprintf(&header, " | allowed-tools: %s", strings.Join(tools, ", "))
+		act := Activation{
+			CallID:    inv.CallID,
+			Entry:     src.entry,
+			Body:      applyArguments(strings.TrimLeft(body, "\n"), args.Arguments),
+			Arguments: strings.TrimSpace(args.Arguments),
 		}
-		if src.meta.Context != "" {
-			fmt.Fprintf(&header, " | context: %s", src.meta.Context)
+		if src.meta.IsFork() {
+			if ctrl == nil {
+				return agent.Result{Status: agent.Denied}, fmt.Errorf("skill %q requires isolated execution (context: fork), which is unavailable in this execution context", src.meta.Name)
+			}
+			act.Body = formatExpandedBody(src.meta.Name, body, args.Arguments)
+			return ctrl.RunFork(ctx, act)
 		}
-		if src.meta.Model != "" {
-			fmt.Fprintf(&header, " | model: %s", src.meta.Model)
+		resolvedModel := strings.TrimSpace(src.meta.Model)
+		enforced := false
+		if src.meta.HasRuntimeConstraints() {
+			if ctrl == nil {
+				return agent.Result{Status: agent.Denied}, fmt.Errorf("skill %q declares allowed-tools or model constraints that cannot be enforced in this execution context", src.meta.Name)
+			}
+			rm, err := ctrl.ActivateInline(act)
+			if err != nil {
+				return agent.Result{Status: agent.Failed}, err
+			}
+			if rm != "" {
+				resolvedModel = rm
+			}
+			enforced = true
+		} else if ctrl != nil {
+			_, _ = ctrl.ActivateInline(act)
 		}
-		header.WriteString("]\n")
-		return agent.Result{Text: header.String() + strings.TrimLeft(body, "\n")}, nil
+		return agent.Result{Text: FormatHeader(src.meta, resolvedModel, enforced) + act.Body}, nil
 	}
 	if !filepath.IsLocal(args.File) {
 		return agent.Result{}, fmt.Errorf("file must be relative to the skill directory")
@@ -154,19 +323,52 @@ func (t readTool) Run(_ context.Context, inv agent.Invocation) (agent.Result, er
 	return agent.Result{Text: text}, err
 }
 
+// FormatHeader renders the bracketed status banner prepended to an inline skill body.
+func FormatHeader(meta Metadata, resolvedModel string, enforced bool) string {
+	var header strings.Builder
+	fmt.Fprintf(&header, "[skill: %s", meta.Name)
+	if tools := meta.AllowedToolList(); len(tools) > 0 {
+		suffix := ""
+		if enforced {
+			suffix = " (enforced)"
+		}
+		fmt.Fprintf(&header, " | allowed-tools: %s%s", strings.Join(tools, ", "), suffix)
+	}
+	if meta.Context != "" {
+		fmt.Fprintf(&header, " | context: %s", meta.Context)
+	}
+	modelLabel := strings.TrimSpace(resolvedModel)
+	if modelLabel == "" {
+		modelLabel = strings.TrimSpace(meta.Model)
+	}
+	if modelLabel != "" {
+		suffix := ""
+		if enforced && strings.TrimSpace(meta.Model) != "" {
+			suffix = " (active)"
+		}
+		fmt.Fprintf(&header, " | model: %s%s", modelLabel, suffix)
+	}
+	header.WriteString("]\n")
+	return header.String()
+}
+
 // LoadOptions controls cross-ecosystem skill discovery paths.
+// Project-scoped skills inside WorkspaceDir load only when TrustProject is true.
 type LoadOptions struct {
 	WorkspaceDir      string
 	GlobalSkillsDir   string // e.g. ~/.cobo/skills
 	IncludeUserCompat bool   // include ~/.agents/skills, ~/.claude/skills, ~/.codex/skills
+	TrustProject      bool   // allow loading project skills inside WorkspaceDir
 }
 
-// Bundle contains the progressive index, read_skill tool, entries metadata, and cleanup.
+// Bundle contains the progressive index, read_skill tool, runtime catalog, metadata, and cleanup.
 type Bundle struct {
-	Instructions string
-	Tool         agent.Tool
-	Entries      []Entry
-	Cleanup      func()
+	Instructions     string
+	Tool             agent.Tool
+	Catalog          *Catalog
+	Entries          []Entry
+	SkippedUntrusted int
+	Cleanup          func()
 }
 
 // Load keeps compatibility for workspace-root + global skillsDir callers.
@@ -179,8 +381,66 @@ func Load(ws *os.Root, home string) (string, agent.Tool, func()) {
 		WorkspaceDir:      wsDir,
 		GlobalSkillsDir:   home,
 		IncludeUserCompat: false,
+		TrustProject:      false,
 	})
 	return b.Instructions, b.Tool, b.Cleanup
+}
+
+func countProjectSkillCandidates(ws string) int {
+	seen := map[string]bool{}
+	count := 0
+	for _, rel := range projectSkillRelDirs {
+		dir := filepath.Join(ws, rel)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, de := range entries {
+			name := de.Name()
+			if seen[name] {
+				continue
+			}
+			cand := filepath.Join(dir, name)
+			info, err := os.Stat(cand)
+			if err != nil || !info.IsDir() {
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(cand, "SKILL.md")); err == nil {
+				seen[name] = true
+				count++
+			}
+		}
+	}
+	return count
+}
+
+// HasProjectSkill reports whether workspaceDir defines a project-scoped skill with name.
+func HasProjectSkill(workspaceDir, name string) bool {
+	ws := strings.TrimSpace(workspaceDir)
+	name = strings.TrimSpace(name)
+	if ws == "" || !validSkillNameRe.MatchString(name) {
+		return false
+	}
+	b := LoadWithOptions(LoadOptions{
+		WorkspaceDir: ws,
+		TrustProject: true,
+	})
+	defer b.Cleanup()
+	_, ok := b.Catalog.Lookup(name)
+	return ok
+}
+
+func dirHasSupportingFiles(root *os.Root) bool {
+	found := false
+	errStop := errors.New("found")
+	_ = fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || p == "SKILL.md" {
+			return nil
+		}
+		found = true
+		return errStop
+	})
+	return found
 }
 
 // LoadWithOptions discovers skills across Cobo and cross-agent standard folders
@@ -192,14 +452,14 @@ func LoadWithOptions(opts LoadOptions) Bundle {
 		source string
 	}
 	var scanRoots []scanRoot
+	skippedUntrusted := 0
 	if ws := strings.TrimSpace(opts.WorkspaceDir); ws != "" {
-		for _, rel := range []string{
-			filepath.Join(".cobo", "skills"),
-			filepath.Join(".agents", "skills"),
-			filepath.Join(".claude", "skills"),
-			filepath.Join(".codex", "skills"),
-		} {
-			scanRoots = append(scanRoots, scanRoot{dir: filepath.Join(ws, rel), source: "project"})
+		if opts.TrustProject {
+			for _, rel := range projectSkillRelDirs {
+				scanRoots = append(scanRoots, scanRoot{dir: filepath.Join(ws, rel), source: "project"})
+			}
+		} else {
+			skippedUntrusted = countProjectSkillCandidates(ws)
 		}
 	}
 	if g := strings.TrimSpace(opts.GlobalSkillsDir); g != "" {
@@ -287,16 +547,32 @@ func LoadWithOptions(opts LoadOptions) Bundle {
 				continue
 			}
 			opened = append(opened, skillRoot)
-			byName[meta.Name] = source{root: skillRoot, dir: resolvedCand, meta: meta}
-			entries = append(entries, Entry{Meta: meta, Source: sr.source, Dir: resolvedCand})
+			entry := Entry{
+				Meta:               meta,
+				Source:             sr.source,
+				Dir:                resolvedCand,
+				HasSupportingFiles: dirHasSupportingFiles(skillRoot),
+			}
+			byName[meta.Name] = source{root: skillRoot, dir: resolvedCand, meta: meta, entry: entry}
+			entries = append(entries, entry)
 			if !meta.DisableModelInvocation {
 				desc := strings.Join(strings.Fields(meta.Description), " ")
 				if len(desc) > 300 {
 					desc = strings.ToValidUTF8(desc[:300], "") + "…"
 				}
+				var tags []string
+				if meta.IsFork() {
+					tags = append(tags, "context:fork")
+				}
+				if len(meta.AllowedToolList()) > 0 {
+					tags = append(tags, "allowed-tools:"+strings.Join(meta.AllowedToolList(), ","))
+				}
+				if strings.TrimSpace(meta.Model) != "" {
+					tags = append(tags, "model:"+strings.TrimSpace(meta.Model))
+				}
 				extra := ""
-				if meta.Context == "fork" {
-					extra = " [context:fork]"
+				if len(tags) > 0 {
+					extra = " [" + strings.Join(tags, " | ") + "]"
 				}
 				fmt.Fprintf(&index, "- %s%s: %s\n", meta.Name, extra, desc)
 			}
@@ -309,18 +585,37 @@ func LoadWithOptions(opts LoadOptions) Bundle {
 		}
 	}
 	if len(byName) == 0 {
-		return Bundle{Cleanup: cleanup}
+		return Bundle{SkippedUntrusted: skippedUntrusted, Cleanup: cleanup}
 	}
 	instr := ""
 	if index.Len() > 0 {
 		instr = "Available skills. Call read_skill before following a relevant skill's workflow:\n" + index.String()
 	}
+	catalog := &Catalog{byName: byName}
 	return Bundle{
-		Instructions: instr,
-		Tool:         readTool{byName: byName},
-		Entries:      entries,
-		Cleanup:      cleanup,
+		Instructions:     instr,
+		Tool:             readTool{catalog: catalog},
+		Catalog:          catalog,
+		Entries:          entries,
+		SkippedUntrusted: skippedUntrusted,
+		Cleanup:          cleanup,
 	}
+}
+
+func applyArguments(body, args string) string {
+	args = strings.TrimSpace(args)
+	if strings.Contains(body, "$ARGUMENTS") {
+		return strings.ReplaceAll(body, "$ARGUMENTS", args)
+	}
+	if args != "" {
+		return strings.TrimRight(body, "\n") + "\n\nUser arguments: " + args
+	}
+	return body
+}
+
+func formatExpandedBody(name, body, args string) string {
+	body = applyArguments(strings.TrimSpace(body), args)
+	return fmt.Sprintf("Follow the skill %q instructions below:\n\n%s", name, body)
 }
 
 // ExpandInvocation loads a skill body and substitutes $ARGUMENTS (or appends args).
@@ -334,25 +629,19 @@ func ExpandInvocation(entry Entry, args string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	body = strings.TrimSpace(body)
-	args = strings.TrimSpace(args)
-	if strings.Contains(body, "$ARGUMENTS") {
-		body = strings.ReplaceAll(body, "$ARGUMENTS", args)
-	} else if args != "" {
-		body += "\n\nUser arguments: " + args
-	}
-	return fmt.Sprintf("Follow the skill %q instructions below:\n\n%s", entry.Meta.Name, body), nil
+	return formatExpandedBody(entry.Meta.Name, body, args), nil
 }
 
 // NewManageTool returns the `skill_manage` procedural-memory tool (Effect: Writes,
 // guarded by RequireApproval in default config.json).
-func NewManageTool(workspaceDir, globalSkillsDir string) agent.Tool {
-	return manageTool{workspaceDir: workspaceDir, globalSkillsDir: globalSkillsDir}
+func NewManageTool(workspaceDir, globalSkillsDir string, trustProject bool) agent.Tool {
+	return manageTool{workspaceDir: workspaceDir, globalSkillsDir: globalSkillsDir, trustProject: trustProject}
 }
 
 type manageTool struct {
 	workspaceDir    string
 	globalSkillsDir string
+	trustProject    bool
 }
 
 func (t manageTool) Spec() agent.Spec {
@@ -398,7 +687,12 @@ func (t manageTool) Run(_ context.Context, inv agent.Invocation) (agent.Result, 
 		return agent.Result{Status: agent.Invalid}, fmt.Errorf("arguments: %w", err)
 	}
 	if args.Action == "list" {
-		b := LoadWithOptions(LoadOptions{WorkspaceDir: t.workspaceDir, GlobalSkillsDir: t.globalSkillsDir, IncludeUserCompat: true})
+		b := LoadWithOptions(LoadOptions{
+			WorkspaceDir:      t.workspaceDir,
+			GlobalSkillsDir:   t.globalSkillsDir,
+			IncludeUserCompat: true,
+			TrustProject:      t.trustProject,
+		})
 		defer b.Cleanup()
 		if len(b.Entries) == 0 {
 			return agent.Result{Status: agent.Completed, Text: "No skills installed."}, nil
@@ -456,7 +750,11 @@ func (t manageTool) Run(_ context.Context, inv agent.Invocation) (agent.Result, 
 		if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
 			return agent.Result{Status: agent.Failed}, err
 		}
-		return agent.Result{Status: agent.Completed, Text: fmt.Sprintf("Created skill file %s (available starting next run).", target)}, nil
+		note := "available starting next run"
+		if strings.EqualFold(strings.TrimSpace(args.Scope), "project") && !t.trustProject {
+			note = "trust this workspace with /trust allow to activate project skills"
+		}
+		return agent.Result{Status: agent.Completed, Text: fmt.Sprintf("Created skill file %s (%s).", target, note)}, nil
 
 	case "patch":
 		if args.Old == "" {

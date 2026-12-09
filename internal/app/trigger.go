@@ -66,7 +66,7 @@ func (s *Service) Reload(ctx context.Context, workspace, sessionID string) (Relo
 	} else {
 		res.Warnings = append(res.Warnings, "extensions: "+eErr.Error())
 	}
-	res.CustomAgents = len(run.DiscoverCustomAgents(ws, s.homeDir))
+	res.CustomAgents = len(run.DiscoverCustomAgents(ws, s.homeDir, trust.Trusted))
 	if mcps, mErr := s.EffectiveMCP(ws, ""); mErr == nil {
 		res.MCPServers = len(mcps)
 	} else {

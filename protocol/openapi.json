@@ -224,6 +224,12 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "allowedTools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "context": {
             "type": "string"
           },
@@ -889,6 +895,12 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "allowedTools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "argumentHint": {
             "type": "string"
           },

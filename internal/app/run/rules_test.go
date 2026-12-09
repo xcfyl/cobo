@@ -105,3 +105,75 @@ func TestSuggestedRuleAndMatchesRule(t *testing.T) {
 		t.Fatal("ext rule matched wrong tool")
 	}
 }
+
+func TestApplyPatchUnifiedPathRulesAndStrictAllow(t *testing.T) {
+	makePatch := func(text string) agent.Check {
+		raw, err := json.Marshal(map[string]string{"patch": text})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return agent.Check{
+			Call: agent.Call{Name: "apply_patch", Args: raw},
+			Spec: agent.Spec{Name: "apply_patch", Effect: agent.Writes},
+		}
+	}
+
+	updateEnv := makePatch("*** Begin Patch\r\n*** Update File: config/.env\r\n@@\r\n-A=1\r\n+A=2\r\n*** End Patch\r\n")
+	addSQL := makePatch("*** Begin Patch\n*** Add File: migrations/001.sql\n+DROP TABLE users;\n*** End Patch")
+	deleteSecret := makePatch("*** Begin Patch\n*** Delete File: secrets/prod/key.pem\n*** End Patch")
+	moveToEnv := makePatch("*** Begin Patch\n*** Update File: sample.txt\n*** Move to: ./.env\n@@\n-x\n+y\n*** End Patch")
+	contextMention := makePatch("*** Begin Patch\n*** Update File: main.go\n@@\n *** Add File: .env\n-old\n+new\n*** End Patch")
+
+	if !MatchesRule("apply_patch:.env", updateEnv) {
+		t.Fatal("expected apply_patch:.env to catch *** Update File: config/.env (with CRLF)")
+	}
+	if !MatchesRule("apply_patch:*.sql", addSQL) {
+		t.Fatal("expected apply_patch:*.sql to catch *** Add File")
+	}
+	if !MatchesRule("apply_patch:secrets/**", deleteSecret) {
+		t.Fatal("expected apply_patch:secrets/** to catch nested *** Delete File")
+	}
+	if !MatchesRule("apply_patch:.env", moveToEnv) {
+		t.Fatal("expected apply_patch:.env to catch *** Move to destination")
+	}
+	if MatchesRule("apply_patch:.env", contextMention) {
+		t.Fatal("indented hunk context line must not false-positive as patch header")
+	}
+
+	// Strict allow rules require every touched path to match and a complete patch envelope.
+	mixedPatch := makePatch("*** Begin Patch\n*** Update File: main.go\n@@\n-a\n+b\n*** Update File: .env\n@@\n-x\n+y\n*** End Patch")
+	goAndMD := makePatch("*** Begin Patch\n*** Update File: main.go\n@@\n-a\n+b\n*** Add File: docs/guide.md\n+hi\n*** End Patch")
+	malformedGo := makePatch("*** Update File: main.go\n@@\n-a\n+b")
+	bothForms := agent.Check{
+		Call: agent.Call{Name: "apply_patch", Args: json.RawMessage(`{"files":[{"path":"main.go"}],"patch":"*** Begin Patch\n*** Update File: .env\n*** End Patch"}`)},
+		Spec: agent.Spec{Name: "apply_patch", Effect: agent.Writes},
+	}
+
+	if matchesAllow([]string{"apply_patch:*.go"}, mixedPatch) {
+		t.Fatal("mixed multi-file patch touching .env MUST NOT be auto-allowed by apply_patch:*.go")
+	}
+	if !matchesAllow([]string{"apply_patch:*.go"}, contextMention) {
+		t.Fatal("single Go patch should be allowed by apply_patch:*.go")
+	}
+	if !matchesAllow([]string{"apply_patch:*.go", "apply_patch:docs/**"}, goAndMD) {
+		t.Fatal("multi-file patch covered by union of allow rules should pass")
+	}
+	if matchesAllow([]string{"apply_patch:*.go"}, malformedGo) {
+		t.Fatal("malformed patch envelope must fail closed under strict allow")
+	}
+	if matchesAllow([]string{"apply_patch:*.go"}, bothForms) {
+		t.Fatal("ambiguous files+patch payload must fail closed under strict allow")
+	}
+	if !MatchesRule("apply_patch:.env", bothForms) {
+		t.Fatal("deny check must still inspect patch headers even when files[] is also present")
+	}
+
+	// Structured multi-file rename escaping allow pattern must be rejected.
+	mixedFiles := agent.Check{
+		Call: agent.Call{Name: "apply_patch", Args: json.RawMessage(`{"files":[{"path":"main.go","renameTo":".env"}]}`)},
+		Spec: agent.Spec{Name: "apply_patch", Effect: agent.Writes},
+	}
+	if matchesAllow([]string{"apply_patch:*.go"}, mixedFiles) {
+		t.Fatal("rename destination escaping allow glob MUST NOT be auto-allowed")
+	}
+}

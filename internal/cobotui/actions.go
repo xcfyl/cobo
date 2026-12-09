@@ -444,13 +444,17 @@ func (r *Root) execSkillCommand(ctx *scene.Context, name, args string) {
 	sid := r.state.Snap.Session.ID
 	ws := r.state.Snap.Session.Workspace
 	go func() {
-		exp, err := r.client.ExpandSkill(r.appCtx, ws, sid, name, args)
+		_, err := r.client.ExpandSkill(r.appCtx, ws, sid, name, args)
 		ctx.Post(func(c *scene.Context) {
 			if err != nil {
 				c.ShowToast("展开 skill 失败："+err.Error(), scene.ToastError)
 				return
 			}
-			r.sendPrompt(c, exp.Prompt, "")
+			directive := "/skill:" + name
+			if trimmed := strings.TrimSpace(args); trimmed != "" {
+				directive += " " + trimmed
+			}
+			r.sendPrompt(c, directive, "")
 		})
 	}()
 }

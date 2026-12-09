@@ -308,41 +308,173 @@ func segmentMatchesPrefix(seg, prefixTokens []string) bool {
 	return true
 }
 
-func matchesPathRule(toolName, pattern string, args json.RawMessage) bool {
-	pattern = strings.TrimSpace(pattern)
+func matchPathPattern(pattern, rawPath string) bool {
+	pattern = filepath.ToSlash(strings.TrimSpace(pattern))
+	pattern = strings.TrimPrefix(pattern, "./")
 	if pattern == "" {
 		return false
 	}
-	checkOne := func(p string) bool {
-		p = filepath.ToSlash(filepath.Clean(strings.TrimSpace(p)))
-		if ok, _ := path.Match(pattern, p); ok {
+	p := filepath.ToSlash(filepath.Clean(strings.TrimSpace(rawPath)))
+	p = strings.TrimPrefix(p, "./")
+	if p == "" {
+		return false
+	}
+	if prefix, ok := strings.CutSuffix(pattern, "/**"); ok {
+		prefix = strings.TrimSuffix(prefix, "/")
+		if prefix == "" || p == prefix || strings.HasPrefix(p, prefix+"/") {
 			return true
 		}
+	}
+	if ok, _ := path.Match(pattern, p); ok {
+		return true
+	}
+	if !strings.Contains(pattern, "/") {
 		if ok, _ := path.Match(pattern, path.Base(p)); ok {
 			return true
 		}
-		return p == pattern
+	}
+	return p == pattern
+}
+
+// extractApplyPatchPaths returns all target/destination workspace paths touched
+// by an apply_patch invocation across both structured files[] and Codex-style
+// unified patch headers (*** Add/Update/Delete File: and *** Move to:).
+// wellFormed reports whether the payload specifies exactly one non-empty form
+// (and, for patch text, a complete *** Begin Patch ... *** End Patch envelope),
+// so strict allow-rules fail closed on malformed or ambiguous payloads while
+// deny/requireApproval rules still inspect any column-0 patch header paths.
+func extractApplyPatchPaths(args json.RawMessage, includeDelete bool) (paths []string, wellFormed bool) {
+	var a struct {
+		Files []struct {
+			Path     string `json:"path"`
+			RenameTo string `json:"renameTo"`
+			Delete   bool   `json:"delete"`
+		} `json:"files"`
+		Patch string `json:"patch"`
+	}
+	if json.Unmarshal(args, &a) != nil {
+		return nil, false
+	}
+	hasFiles := len(a.Files) > 0
+	hasPatch := strings.TrimSpace(a.Patch) != ""
+	add := func(raw string) {
+		if p := strings.TrimSpace(raw); p != "" {
+			paths = append(paths, p)
+		}
+	}
+	filesValid := hasFiles
+	for _, f := range a.Files {
+		if strings.TrimSpace(f.Path) == "" {
+			filesValid = false
+		}
+		if includeDelete || !f.Delete {
+			add(f.Path)
+			add(f.RenameTo)
+		}
+	}
+	patchValid := false
+	if hasPatch {
+		lines := strings.Split(strings.ReplaceAll(a.Patch, "\r\n", "\n"), "\n")
+		first, last := -1, -1
+		emptyHeader := false
+		addHeader := func(raw string) {
+			if strings.TrimSpace(raw) == "" {
+				emptyHeader = true
+				return
+			}
+			add(raw)
+		}
+		for i, line := range lines {
+			trimmed := strings.TrimSpace(line)
+			if trimmed != "" {
+				if first < 0 {
+					first = i
+				}
+				last = i
+			}
+			// Match column-0 headers identically to workspace.ParseUnifiedPatch
+			// so indented diff context lines (" *** Add File: ...") never match.
+			switch {
+			case strings.HasPrefix(line, "*** Add File:"):
+				addHeader(strings.TrimPrefix(line, "*** Add File:"))
+			case strings.HasPrefix(line, "*** Update File:"):
+				addHeader(strings.TrimPrefix(line, "*** Update File:"))
+			case strings.HasPrefix(line, "*** Move to:"):
+				addHeader(strings.TrimPrefix(line, "*** Move to:"))
+			case strings.HasPrefix(line, "*** Delete File:"):
+				val := strings.TrimPrefix(line, "*** Delete File:")
+				if strings.TrimSpace(val) == "" {
+					emptyHeader = true
+				} else if includeDelete {
+					add(val)
+				}
+			}
+		}
+		patchValid = !emptyHeader && first >= 0 && last > first &&
+			strings.TrimSpace(lines[first]) == "*** Begin Patch" &&
+			strings.TrimSpace(lines[last]) == "*** End Patch"
+	}
+	wellFormed = hasFiles != hasPatch && ((hasFiles && filesValid) || (hasPatch && patchValid)) && len(paths) > 0
+	return paths, wellFormed
+}
+
+func matchesPathRule(toolName, pattern string, args json.RawMessage, strictAllow bool) bool {
+	pattern = strings.TrimSpace(pattern)
+	if pattern == "" {
+		return false
 	}
 	switch toolName {
 	case "edit_file", "read_file":
 		var a struct {
 			Path string `json:"path"`
 		}
-		return json.Unmarshal(args, &a) == nil && a.Path != "" && checkOne(a.Path)
+		return json.Unmarshal(args, &a) == nil && a.Path != "" && matchPathPattern(pattern, a.Path)
 	case "apply_patch":
-		var a struct {
-			Files []struct {
-				Path     string `json:"path"`
-				RenameTo string `json:"renameTo"`
-			} `json:"files"`
-		}
-		if json.Unmarshal(args, &a) != nil {
+		paths, wellFormed := extractApplyPatchPaths(args, true)
+		if len(paths) == 0 {
 			return false
 		}
-		for _, f := range a.Files {
-			if (f.Path != "" && checkOne(f.Path)) || (f.RenameTo != "" && checkOne(f.RenameTo)) {
+		if strictAllow {
+			if !wellFormed {
+				return false
+			}
+			for _, p := range paths {
+				if !matchPathPattern(pattern, p) {
+					return false
+				}
+			}
+			return true
+		}
+		for _, p := range paths {
+			if matchPathPattern(pattern, p) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// toolMayMatchAllowRules reports whether a tool could satisfy at least one rule
+// in rules at runtime. Argument-scoped rules keep their base tool visible so
+// per-call enforcement validates the actual arguments.
+func toolMayMatchAllowRules(rules []string, spec agent.Spec) bool {
+	ch := agent.Check{Call: agent.Call{Name: spec.Name}, Spec: spec}
+	for _, raw := range rules {
+		rule := strings.TrimSpace(raw)
+		if rule == "" {
+			continue
+		}
+		if toolPrefix, rest, ok := strings.Cut(rule, ":"); ok && strings.TrimSpace(rest) != "" {
+			switch toolPrefix {
+			case "shell", "start_terminal", "edit_file", "read_file", "apply_patch":
+				if spec.Name == toolPrefix {
+					return true
+				}
+				continue
+			}
+		}
+		if matchRuleMode(rule, ch, true) {
+			return true
 		}
 	}
 	return false
@@ -448,7 +580,7 @@ func matchRuleMode(rule string, ch agent.Check, strictAllow bool) bool {
 	}
 	for _, ft := range []string{"edit_file", "read_file", "apply_patch"} {
 		if pat, ok := strings.CutPrefix(rule, ft+":"); ok && ch.Call.Name == ft {
-			return matchesPathRule(ft, pat, ch.Call.Args)
+			return matchesPathRule(ft, pat, ch.Call.Args, strictAllow)
 		}
 	}
 	switch strings.ToLower(rule) {
@@ -473,15 +605,38 @@ func matchesAny(rules []string, ch agent.Check) bool {
 // matchesAllow reports whether ch is fully authorized by allow rules. For compound
 // shell commands (e.g. "go test ./... && git status"), EVERY subcommand must match
 // at least one allow rule and no dynamic syntax ($(), backticks, >) may be present.
+// For multi-file apply_patch calls, EVERY touched source and destination path must
+// match at least one allow rule and the patch envelope must be well-formed.
 func matchesAllow(rules []string, ch agent.Check) bool {
 	if len(rules) == 0 {
 		return false
 	}
 	for _, rule := range rules {
 		r := strings.TrimSpace(rule)
-		if !strings.HasPrefix(r, "shell:") && matchRuleMode(r, ch, true) {
+		if !strings.HasPrefix(r, "shell:") && !strings.HasPrefix(r, "apply_patch:") && matchRuleMode(r, ch, true) {
 			return true
 		}
+	}
+	if ch.Call.Name == "apply_patch" {
+		paths, wellFormed := extractApplyPatchPaths(ch.Call.Args, true)
+		if !wellFormed || len(paths) == 0 {
+			return false
+		}
+		for _, p := range paths {
+			matched := false
+			for _, rule := range rules {
+				if pat, ok := strings.CutPrefix(strings.TrimSpace(rule), "apply_patch:"); ok {
+					if matchPathPattern(pat, p) {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
+				return false
+			}
+		}
+		return true
 	}
 	if ch.Call.Name != "shell" {
 		return false

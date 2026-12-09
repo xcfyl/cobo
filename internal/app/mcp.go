@@ -190,12 +190,20 @@ func (s *Service) Extensions(workspace, sessionID string) ([]ExtensionInfo, erro
 	return s.tools.ListExtensions(ws)
 }
 
+func (s *Service) workspaceTrusted(ws string) bool {
+	if ws == "" {
+		return false
+	}
+	st, err := s.WorkspaceTrustStatus(ws)
+	return err == nil && st.Trusted
+}
+
 func (s *Service) Skills(workspace, sessionID string) ([]SkillInfo, error) {
 	ws, err := s.resolveWorkspace(workspace, sessionID)
 	if err != nil {
 		return nil, err
 	}
-	return s.tools.ListSkills(ws)
+	return s.tools.ListSkills(ws, s.workspaceTrusted(ws))
 }
 
 func (s *Service) ExpandSkill(workspace, sessionID, name, args string) (ExpandedSkill, error) {
@@ -207,7 +215,7 @@ func (s *Service) ExpandSkill(workspace, sessionID, name, args string) (Expanded
 	if name == "" {
 		return ExpandedSkill{}, InputError("skill name is required")
 	}
-	return s.tools.ExpandSkill(ws, name, args)
+	return s.tools.ExpandSkill(ws, name, args, s.workspaceTrusted(ws))
 }
 
 func (s *Service) resolveWorkspace(workspace, sessionID string) (string, error) {

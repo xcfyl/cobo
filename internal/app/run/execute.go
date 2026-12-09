@@ -3,10 +3,13 @@ package run
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 
 	"cobo.local/agent/internal/agent"
+	"cobo.local/agent/internal/app/model"
 )
 
 // collectReadPaths extracts workspace-relative paths previously read, edited,
@@ -50,25 +53,9 @@ func collectReadPaths(state agent.State) []string {
 					add(a.Path)
 				}
 			case "apply_patch":
-				var a struct {
-					Files []struct {
-						Path     string `json:"path"`
-						RenameTo string `json:"renameTo"`
-					} `json:"files"`
-					Patch string `json:"patch"`
-				}
-				if json.Unmarshal(c.Args, &a) == nil {
-					for _, f := range a.Files {
-						add(f.Path)
-						add(f.RenameTo)
-					}
-					for _, line := range strings.Split(a.Patch, "\n") {
-						for _, pfx := range []string{"*** Add File: ", "*** Update File: ", "*** Move to: "} {
-							if strings.HasPrefix(line, pfx) {
-								add(strings.TrimPrefix(line, pfx))
-							}
-						}
-					}
+				paths, _ := extractApplyPatchPaths(c.Args, false)
+				for _, p := range paths {
+					add(p)
 				}
 			}
 		}
@@ -112,7 +99,14 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 	if env.Cleanup != nil {
 		defer env.Cleanup()
 	}
-	if err := s.addSessionTools(j, prep, &env); err != nil {
+	wrappedModel := newSwitchableModel(prep.model)
+	skillRT := newSkillRuntime(s, j, prep.build.Mode, prep.build.MCPServers, prep.policy, prep.workspace, env.Tools, wrappedModel, true, func(grants []SkillGrant) error {
+		return s.runs.SaveActiveSkills(j.ID, grants)
+	})
+	if env.Skills != nil {
+		env.Skills.Bind(skillRT)
+	}
+	if err := s.addSessionTools(j, prep, &env, skillRT); err != nil {
 		return agent.Outcome{}, env.Hooks, err
 	}
 	hideDeniedTools(env.Tools, prep.policy.Deny)
@@ -120,32 +114,121 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 	state := prep.state
 	eff := prep.workspace.Resolved.Effective
 
+	var lastSeq int64
+	lastUserIdx := -1
+	var latestPrompt string
+	for i := len(state.History) - 1; i >= 0; i-- {
+		if lastSeq == 0 && state.History[i].Role == "assistant" {
+			lastSeq = state.History[i].Seq
+		}
+		if lastUserIdx < 0 && state.History[i].Role == "user" {
+			lastUserIdx = i
+			latestPrompt = state.History[i].Text
+		}
+	}
+	var startSeq int64
+	if prep.resumed {
+		startSeq = j.Tools.StartSeq
+	} else if lastUserIdx >= 0 {
+		startSeq = state.History[lastUserIdx].Seq
+	}
 	if !prep.resumed {
 		if err := s.runs.SaveTools(j.ID, ToolSnapshot{
 			Digests:    env.Tools.Digests(),
 			MCPServers: prep.build.MCPServers,
 			Policy:     prep.policy,
 			Mode:       prep.build.Mode,
+			StartSeq:   startSeq,
 		}); err != nil {
 			return agent.Outcome{}, env.Hooks, err
 		}
 	}
-	var lastSeq int64
-	var latestPrompt string
-	for i := len(state.History) - 1; i >= 0; i-- {
-		if lastSeq == 0 && state.History[i].Role == "assistant" {
-			lastSeq = state.History[i].Seq
-		}
-		if latestPrompt == "" && state.History[i].Role == "user" {
-			latestPrompt = state.History[i].Text
-		}
-	}
+
 	if env.Hooks != nil && !prep.resumed {
 		if state.Turns == 0 {
 			env.Hooks.SessionStart(ctx, j.SessionID, j.ID)
 		}
 		if latestPrompt != "" {
 			env.Hooks.UserPromptSubmit(ctx, j.SessionID, j.ID, latestPrompt)
+		}
+	}
+
+	rec := &journal{
+		s:         s,
+		r:         j.Run,
+		workspace: j.Workspace,
+		mode:      prep.build.Mode,
+		tools:     env.Tools,
+		hooks:     env.Hooks,
+		turn:      state.Turns,
+		lastSeq:   lastSeq,
+	}
+	runCtx := agent.WithSessionCacheKey(ctx, j.SessionID)
+
+	if prep.resumed {
+		if err := skillRT.Restore(j.Tools.ActiveSkills); err != nil {
+			return agent.Outcome{}, env.Hooks, interruptError{err}
+		}
+		if startSeq > 0 {
+			for i := range state.History {
+				if state.History[i].Role == "user" && state.History[i].Seq == startSeq {
+					if slashName, slashArgs, ok := ParseSlashSkill(state.History[i].Text); ok {
+						if env.Skills == nil {
+							return agent.Outcome{}, env.Hooks, interruptError{fmt.Errorf("restore skill %q: skill unavailable (check workspace trust)", slashName)}
+						}
+						expanded, spec, err := env.Skills.Expand(slashName, slashArgs)
+						if err != nil {
+							return agent.Outcome{}, env.Hooks, interruptError{fmt.Errorf("restore skill %q: %w", slashName, err)}
+						}
+						if strings.EqualFold(strings.TrimSpace(spec.Context), "fork") {
+							return agent.Outcome{}, env.Hooks, interruptError{fmt.Errorf("forked skill %q was interrupted before completion; re-run /skill:%s to retry", spec.Name, spec.Name)}
+						}
+						state.History[i].Text = formatSkillHeader(spec, spec.Model) + expanded
+					}
+					break
+				}
+			}
+		}
+	} else if lastUserIdx >= 0 {
+		if slashName, slashArgs, ok := ParseSlashSkill(latestPrompt); ok {
+			if env.Skills == nil {
+				return agent.Outcome{}, env.Hooks, fmt.Errorf("skill %q is unavailable (if it is a project skill, run /trust allow)", slashName)
+			}
+			expanded, spec, err := env.Skills.Expand(slashName, slashArgs)
+			if err != nil {
+				return agent.Outcome{}, env.Hooks, fmt.Errorf("load skill %q: %w", slashName, err)
+			}
+			if !spec.UserInvocable {
+				return agent.Outcome{}, env.Hooks, model.InputError("skill " + slashName + " is not user-invocable")
+			}
+			act := SkillActivation{
+				CallID:    "skill_" + j.ID,
+				Spec:      spec,
+				Body:      expanded,
+				Arguments: slashArgs,
+			}
+			if strings.EqualFold(strings.TrimSpace(spec.Context), "fork") {
+				res, forkErr := skillRT.RunFork(runCtx, act)
+				if forkErr != nil {
+					return agent.Outcome{}, env.Hooks, forkErr
+				}
+				if res.Status != agent.Completed {
+					msg := strings.TrimSpace(res.Text)
+					if msg == "" {
+						msg = fmt.Sprintf("forked skill %q ended with status %s", spec.Name, res.Status)
+					}
+					return agent.Outcome{}, env.Hooks, errors.New(msg)
+				}
+				if _, replyErr := rec.Reply(agent.Message{Role: "assistant", Text: res.Text}); replyErr != nil {
+					return agent.Outcome{}, env.Hooks, replyErr
+				}
+				return agent.Outcome{Kind: agent.Finished}, env.Hooks, nil
+			}
+			resolvedModel, actErr := skillRT.ActivateInline(act)
+			if actErr != nil {
+				return agent.Outcome{}, env.Hooks, actErr
+			}
+			state.History[lastUserIdx].Text = formatSkillHeader(spec, resolvedModel) + expanded
 		}
 	}
 
@@ -166,16 +249,6 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 		doomThreshold = *eff.DoomLoopThreshold
 	}
 
-	rec := &journal{
-		s:         s,
-		r:         j.Run,
-		workspace: j.Workspace,
-		mode:      prep.build.Mode,
-		tools:     env.Tools,
-		hooks:     env.Hooks,
-		turn:      state.Turns,
-		lastSeq:   lastSeq,
-	}
 	var afterFn agent.AfterToolCall
 	var stopFn agent.StopHook
 	var transformFn agent.ContextTransform
@@ -200,13 +273,12 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 		}
 	}
 
-	runCtx := agent.WithSessionCacheKey(ctx, j.SessionID)
 	loop := &agent.Loop{
-		Model:            prep.model,
+		Model:            wrappedModel,
 		Tools:            env.Tools,
 		Recorder:         rec,
 		Observe:          rec.observe,
-		Before:           s.beforeHook(j.SessionID, j.ID, prep.build.Mode, prep.policy, env.Hooks),
+		Before:           s.beforeHookWithGuard(j.SessionID, j.ID, prep.build.Mode, prep.policy, env.Hooks, skillRT.Check),
 		After:            afterFn,
 		OnStop:           stopFn,
 		TransformContext: transformFn,
