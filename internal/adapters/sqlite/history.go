@@ -31,11 +31,13 @@ func (s *Store) CompactionState(sessionID string) (app.Run, agent.Checkpoint, []
 			}
 			return err
 		}
-		err = tx.QueryRow("SELECT through_seq,summary,focus FROM checkpoints WHERE session=?", sessionID).
-			Scan(&cp.Through, &cp.Summary, &cp.Focus)
+		var ledgerRaw string
+		err = tx.QueryRow("SELECT through_seq,summary,focus,ledger FROM checkpoints WHERE session=?", sessionID).
+			Scan(&cp.Through, &cp.Summary, &cp.Focus, &ledgerRaw)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		cp.Ledger = decodeLedger(ledgerRaw)
 		history, err = list(tx, "SELECT seq,body FROM messages WHERE session=? AND seq>? ORDER BY seq", readEntry, sessionID, cp.Through)
 		return err
 	})
@@ -61,8 +63,8 @@ func (s *Store) CompactSession(sessionID string, r app.Run, cp agent.Checkpoint,
 			return app.ErrConflict
 		}
 		if _, err := tx.Exec(
-			"INSERT INTO checkpoints(session,through_seq,summary,focus) VALUES(?,?,?,?) ON CONFLICT(session) DO UPDATE SET through_seq=excluded.through_seq,summary=excluded.summary,focus=excluded.focus",
-			sessionID, cp.Through, cp.Summary, cp.Focus,
+			"INSERT INTO checkpoints(session,through_seq,summary,focus,ledger) VALUES(?,?,?,?,?) ON CONFLICT(session) DO UPDATE SET through_seq=excluded.through_seq,summary=excluded.summary,focus=excluded.focus,ledger=excluded.ledger",
+			sessionID, cp.Through, cp.Summary, cp.Focus, encodeLedger(cp.Ledger),
 		); err != nil {
 			return err
 		}
@@ -172,11 +174,13 @@ func (s *Store) ForkSessionWithMeta(sourceSessionID string, throughSeq int64, ti
 			return err
 		}
 		var cp agent.Checkpoint
-		cpErr := tx.QueryRow("SELECT through_seq,summary,focus FROM checkpoints WHERE session=?", sourceSessionID).
-			Scan(&cp.Through, &cp.Summary, &cp.Focus)
+		var cpLedgerRaw string
+		cpErr := tx.QueryRow("SELECT through_seq,summary,focus,ledger FROM checkpoints WHERE session=?", sourceSessionID).
+			Scan(&cp.Through, &cp.Summary, &cp.Focus, &cpLedgerRaw)
 		if cpErr != nil && !errors.Is(cpErr, sql.ErrNoRows) {
 			return cpErr
 		}
+		cp.Ledger = decodeLedger(cpLedgerRaw)
 		hasCP := cpErr == nil && cp.Through > 0 && cp.Through <= effectiveThrough
 
 		var mappedCPThrough int64
@@ -191,8 +195,8 @@ func (s *Store) ForkSessionWithMeta(sourceSessionID string, throughSeq int64, ti
 		}
 		if hasCP && mappedCPThrough > 0 {
 			if _, err := tx.Exec(
-				"INSERT INTO checkpoints(session,through_seq,summary,focus) VALUES(?,?,?,?)",
-				newID, mappedCPThrough, cp.Summary, cp.Focus,
+				"INSERT INTO checkpoints(session,through_seq,summary,focus,ledger) VALUES(?,?,?,?,?)",
+				newID, mappedCPThrough, cp.Summary, cp.Focus, encodeLedger(cp.Ledger),
 			); err != nil {
 				return err
 			}

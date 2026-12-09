@@ -497,12 +497,13 @@ func (s *Service) executeSubagent(ctx context.Context, workspace string, child S
 		}
 		return !slices.Contains(cfg.DeniedTools, spec.Name)
 	})
+	hideDeniedTools(env.Tools, policy.Deny)
 	subToolset := env.Tools
 
 	rolePrompt := cfg.RolePrompt
 	if rolePrompt == "" {
 		rolePrompt = map[string]string{
-			"explore": "You are a read-only exploration subagent. Batch parallel search/glob/read_file calls to inspect the codebase thoroughly, then return a concise, high-signal report with exact file paths, line numbers, and findings.",
+			"explore": "You are a read-only exploration subagent. Batch parallel read-only calls to inspect the codebase thoroughly, then return a concise, high-signal report with exact file paths, line numbers, and findings.",
 			"review":  "You are a read-only code review subagent. Inspect changes and relevant code, then return a concise list of concrete bugs, security risks, and edge cases with file paths and line numbers.",
 			"task":    "You are a focused subtask agent. Complete the delegated subtask cleanly within the workspace, run relevant verification checks, and report the exact changes and test results concisely.",
 		}[status.Role]
@@ -606,11 +607,15 @@ func (s *Service) executeSubagent(ctx context.Context, workspace string, child S
 		CheckBudget:      s.budgetChecker(child.Parent.ID, wsEff, pendingSubCost),
 		Config: agent.Config{
 			Instructions:      rolePrompt + "\n\n" + env.Instructions,
+			ToolInstructions:  env.ToolInstructions,
+			LedgerUpdater:     UpdateWorkLedger,
+			ClassifyStep:      ClassifyStep,
 			OutputSpillDir:    opts.SpillDir,
 			MaxContinuations:  1,
 			Window:            profile.Context,
 			Output:            profile.Output,
 			MaxTurns:          maxTurns,
+			TurnBudgetWarn:    2,
 			DoomLoopThreshold: doomThreshold,
 			FinalSummary:      true,
 		},

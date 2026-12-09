@@ -78,4 +78,25 @@ func TestEvalCLIRunListAndCompareGate(t *testing.T) {
 	if !strings.Contains(out.String(), "REGRESSION") {
 		t.Fatalf("expected REGRESSION in compare output:\n%s", out.String())
 	}
+
+	// 6. --trace writes JSONL for benchmark suite and rejects invalid flag combinations
+	traceFile := filepath.Join(tmp, "bench.trace.jsonl")
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI(context.Background(), []string{"run", "--suite", "benchmark", "--tasks", tasksDir, "--oracle", "--filter", "bench-01", "--out", benchJSON, "--trace", traceFile}, &out, &errBuf); code != 0 {
+		t.Fatalf("bench trace run exit=%d stderr=%s", code, errBuf.String())
+	}
+	traceRaw, err := os.ReadFile(traceFile)
+	if err != nil {
+		t.Fatalf("read trace: %v", err)
+	}
+	if !strings.Contains(string(traceRaw), `"kind":"case_finished"`) || !strings.Contains(string(traceRaw), `"stopReason":"passed"`) {
+		t.Fatalf("unexpected trace contents:\n%s", traceRaw)
+	}
+	if code := runCLI(context.Background(), []string{"run", "--suite", "offline", "--trace", traceFile}, &out, &errBuf); code != 2 {
+		t.Fatalf("expected exit 2 for --trace with offline suite, got %d", code)
+	}
+	if code := runCLI(context.Background(), []string{"run", "--suite", "benchmark", "--oracle", "--out", traceFile, "--trace", traceFile}, &out, &errBuf); code != 2 {
+		t.Fatalf("expected exit 2 when --trace collides with --out, got %d", code)
+	}
 }

@@ -122,6 +122,12 @@ type Tool interface {
 	Run(context.Context, Invocation) (Result, error)
 }
 
+// ArgumentValidator checks the exact arguments that would be executed or shown
+// for approval. It must not perform I/O or modify the arguments.
+type ArgumentValidator interface {
+	ValidateArgs(json.RawMessage) error
+}
+
 // Reconciler is implemented by tools that can confirm the outcome of a call
 // whose result was not recorded, for example through an idempotency key.
 type Reconciler interface {
@@ -135,6 +141,7 @@ type Toolset struct {
 	lookup    map[string]toolEntry
 	mu        sync.RWMutex
 	activated map[string]bool
+	visible   func(Spec) bool
 }
 
 type toolEntry struct {
@@ -212,23 +219,60 @@ func (s *Toolset) Restrict(keep func(Spec) bool) {
 // Specs returns a read-only view of all tool specifications, including deferred ones.
 func (s *Toolset) Specs() []Spec { return s.specs }
 
+// FilterModelTools narrows the model's view of the catalog during assembly.
+// Multiple calls compose with logical AND. Lookup and digests still include
+// filtered tools for policy checks and recovery.
+func (s *Toolset) FilterModelTools(visible func(Spec) bool) {
+	if visible == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.visible == nil {
+		s.visible = visible
+		return
+	}
+	prev := s.visible
+	s.visible = func(spec Spec) bool {
+		return prev(spec) && visible(spec)
+	}
+}
+
+// ModelSpecs includes deferred tools that the model is allowed to discover.
+func (s *Toolset) ModelSpecs() []Spec {
+	s.mu.RLock()
+	visible := s.visible
+	s.mu.RUnlock()
+	if visible == nil {
+		return s.specs
+	}
+	var out []Spec
+	for _, spec := range s.specs {
+		if visible(spec) {
+			out = append(out, spec)
+		}
+	}
+	return out
+}
+
 // ActiveSpecs returns non-deferred tool specifications plus any deferred tools
 // explicitly activated during the current run.
 func (s *Toolset) ActiveSpecs() []Spec {
+	specs := s.ModelSpecs()
 	hasDeferred := false
-	for _, sp := range s.specs {
+	for _, sp := range specs {
 		if sp.Deferred {
 			hasDeferred = true
 			break
 		}
 	}
 	if !hasDeferred {
-		return s.specs
+		return specs
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make([]Spec, 0, len(s.specs))
-	for _, sp := range s.specs {
+	out := make([]Spec, 0, len(specs))
+	for _, sp := range specs {
 		if !sp.Deferred || s.activated[sp.Name] {
 			out = append(out, sp)
 		}
@@ -242,10 +286,16 @@ func (s *Toolset) Activate(names ...string) []string {
 	defer s.mu.Unlock()
 	var added []string
 	for _, n := range names {
-		if entry, ok := s.lookup[n]; ok && s.specs[entry.index].Deferred && !s.activated[n] {
-			s.activated[n] = true
-			added = append(added, n)
+		entry, ok := s.lookup[n]
+		if !ok || s.activated[n] {
+			continue
 		}
+		spec := s.specs[entry.index]
+		if !spec.Deferred || (s.visible != nil && !s.visible(spec)) {
+			continue
+		}
+		s.activated[n] = true
+		added = append(added, n)
 	}
 	return added
 }

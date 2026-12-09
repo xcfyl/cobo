@@ -206,6 +206,11 @@ func (r *runner) prepareCall(ctx context.Context, state CallState, tool Tool) (p
 		}
 		plan.call.Args = bytes.TrimSpace(decision.UpdatedArgs)
 	}
+	if validator, ok := tool.(ArgumentValidator); ok {
+		if err := validator.ValidateArgs(plan.call.Args); err != nil {
+			return plan.finish(Invalid, err.Error()), nil
+		}
+	}
 	switch decision.Verdict {
 	case Allow:
 	case Ask:

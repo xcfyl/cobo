@@ -315,9 +315,9 @@ func TestLongTaskTwoProvidersDisconnectCompactFollowUpAndRestart(t *testing.T) {
 		case 1:
 			streamCall(w, "read_file", `{"path":"calc.go"}`)
 		case 2:
-			// Run failing test with enough stdout noise to trigger compaction on the next turn (window=4096).
+			// Run failing test with enough stdout noise to genuinely exceed the 10240-token window.
 			args, _ := json.Marshal(map[string]any{
-				"command": "go test ./...; i=0; while [ $i -lt 350 ]; do echo 'verbose-test-diagnostic-line-padding-0123456789'; i=$((i+1)); done; exit 1",
+				"command": "go test ./...; i=0; while [ $i -lt 520 ]; do echo 'verbose-test-diagnostic-line-padding-0123456789'; i=$((i+1)); done; exit 1",
 			})
 			streamCall(w, "shell", string(args))
 		case 3:

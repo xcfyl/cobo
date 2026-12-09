@@ -115,6 +115,7 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 	if err := s.addSessionTools(j, prep, &env); err != nil {
 		return agent.Outcome{}, env.Hooks, err
 	}
+	hideDeniedTools(env.Tools, prep.policy.Deny)
 
 	state := prep.state
 	eff := prep.workspace.Resolved.Effective
@@ -212,6 +213,9 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 		CheckBudget:      s.budgetChecker(j.ID, eff, nil),
 		Config: agent.Config{
 			Instructions:      env.Instructions,
+			ToolInstructions:  env.ToolInstructions,
+			LedgerUpdater:     UpdateWorkLedger,
+			ClassifyStep:      ClassifyStep,
 			CompactModel:      prep.compactModel,
 			OutputSpillDir:    prep.build.SpillDir,
 			InitialRatio:      initRatio,
@@ -219,6 +223,8 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 			Window:            prep.profile.Context,
 			Output:            prep.profile.Output,
 			MaxTurns:          maxTurns,
+			FinalSummary:      true,
+			TurnBudgetWarn:    3,
 			MaxParallel:       maxParallel,
 			DoomLoopThreshold: doomThreshold,
 			DynamicContext: func() string {

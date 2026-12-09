@@ -185,7 +185,6 @@ func (s *Service) addSessionTools(j Job, prep runPreparation, env *Environment) 
 	}
 	if len(deferredTools) > 0 {
 		env.Tools.Defer(deferredTools...)
-		env.Instructions += "\n- Deferred session tools (call search_tools to activate): " + strings.Join(deferredTools, ", ")
 	}
 
 	return nil

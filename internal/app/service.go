@@ -361,7 +361,7 @@ func (s *Service) CompactWithInstructions(ctx context.Context, sessionID, instru
 		return Compaction{}, err
 	}
 	budget := max(2048, p.Context-p.Output)
-	next, stats, err := agent.CompactNowWithInstructions(ctx, m, "", nil, history, cp, budget, instructions)
+	next, stats, err := agent.CompactNowWithOptions(ctx, m, "", nil, history, cp, budget, instructions, run.UpdateWorkLedger)
 	if err != nil {
 		if errors.Is(err, agent.ErrNothingToCompact) {
 			return Compaction{}, InputError("nothing new to compact since last compaction")

@@ -215,9 +215,13 @@ func Open(path string) (*Store, error) {
 			}
 			fallthrough
 		case 11:
-			_, err := tx.Exec(callArgumentsMigration)
-			return err
+			if _, err := tx.Exec(callArgumentsMigration); err != nil {
+				return err
+			}
+			fallthrough
 		case 12:
+			return migrateCheckpointLedger(tx)
+		case 13:
 			return nil
 		default:
 			return fmt.Errorf("unsupported database version %d", version)
@@ -719,9 +723,47 @@ func appendMessage(tx *transaction, r app.Run, m agent.Message) (int64, error) {
 	}
 	return n, event(tx, r, "message.added", agent.Entry{Seq: n, Message: m})
 }
+func migrateCheckpointLedger(tx *transaction) error {
+	if ok, err := hasColumn(tx, "checkpoints", "ledger"); err != nil {
+		return err
+	} else if !ok {
+		if _, err := tx.Exec("ALTER TABLE checkpoints ADD COLUMN ledger TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec("PRAGMA user_version=13")
+	return err
+}
+
+func encodeLedger(l *agent.WorkLedger) string {
+	if l.IsEmpty() {
+		return ""
+	}
+	raw, err := json.Marshal(l)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func decodeLedger(raw string) *agent.WorkLedger {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var l agent.WorkLedger
+	if err := json.Unmarshal([]byte(raw), &l); err != nil || l.IsEmpty() {
+		return nil
+	}
+	return &l
+}
+
 func (s *Store) Compact(r app.Run, cp agent.Checkpoint, stats agent.CompactStats) error {
 	return s.tx(func(tx *transaction) error {
-		_, err := tx.Exec("INSERT INTO checkpoints(session,through_seq,summary,focus) VALUES(?,?,?,?) ON CONFLICT(session) DO UPDATE SET through_seq=excluded.through_seq,summary=excluded.summary,focus=excluded.focus", r.SessionID, cp.Through, cp.Summary, cp.Focus)
+		_, err := tx.Exec(
+			"INSERT INTO checkpoints(session,through_seq,summary,focus,ledger) VALUES(?,?,?,?,?) ON CONFLICT(session) DO UPDATE SET through_seq=excluded.through_seq,summary=excluded.summary,focus=excluded.focus,ledger=excluded.ledger",
+			r.SessionID, cp.Through, cp.Summary, cp.Focus, encodeLedger(cp.Ledger),
+		)
 		if err != nil {
 			return err
 		}

@@ -65,20 +65,25 @@ func EstimateCostUSD(model string, u agent.Usage, override *Pricing) float64 {
 }
 
 type CaseResult struct {
-	ID            string      `json:"id"`
-	Title         string      `json:"title"`
-	Category      string      `json:"category"`
-	Passed        bool        `json:"passed"`
-	Skipped       bool        `json:"skipped,omitempty"`
-	Turns         int         `json:"turns"`
-	ToolCalls     int         `json:"toolCalls"`
-	ToolErrors    int         `json:"toolErrors"`
-	Compactions   int         `json:"compactions"`
-	DurationMs    int64       `json:"durationMs"`
-	Usage         agent.Usage `json:"usage"`
-	EstimatedCost float64     `json:"estimatedCostUsd"`
-	Error         string      `json:"error,omitempty"`
-	VerifyOutput  string      `json:"verifyOutput,omitempty"`
+	ID               string        `json:"id"`
+	Title            string        `json:"title"`
+	Category         string        `json:"category"`
+	Passed           bool          `json:"passed"`
+	Skipped          bool          `json:"skipped,omitempty"`
+	Turns            int           `json:"turns"`
+	ToolCalls        int           `json:"toolCalls"`
+	ToolErrors       int           `json:"toolErrors"`
+	Compactions      int           `json:"compactions"`
+	MicroCompactions int           `json:"microCompactions,omitempty"`
+	CompactionMs     int64         `json:"compactionMs,omitempty"`
+	DurationMs       int64         `json:"durationMs"`
+	Usage            agent.Usage   `json:"usage"`
+	EstimatedCost    float64       `json:"estimatedCostUsd"`
+	Error            string        `json:"error,omitempty"`
+	StopReason       string        `json:"stopReason,omitempty"`
+	VerifyOutput     string        `json:"verifyOutput,omitempty"`
+	ToolOutcomes     *ToolOutcomes `json:"toolOutcomes,omitempty"`
+	Trace            []TraceEvent  `json:"-"`
 }
 
 type CategorySummary struct {
@@ -89,23 +94,26 @@ type CategorySummary struct {
 }
 
 type Metrics struct {
-	Total            int               `json:"total"`
-	Passed           int               `json:"passed"`
-	Failed           int               `json:"failed"`
-	Skipped          int               `json:"skipped"`
-	PassRate         float64           `json:"passRate"`
-	AvgTurns         float64           `json:"avgTurns"`
-	TotalToolCalls   int               `json:"totalToolCalls"`
-	TotalToolErrors  int               `json:"totalToolErrors"`
-	ToolErrorRate    float64           `json:"toolErrorRate"`
-	TotalCompactions int               `json:"totalCompactions"`
-	TotalUsage       agent.Usage       `json:"totalUsage"`
-	CacheHitRate     float64           `json:"cacheHitRate"`
-	TotalDurationMs  int64             `json:"totalDurationMs"`
-	AvgDurationMs    float64           `json:"avgDurationMs"`
-	P95DurationMs    int64             `json:"p95DurationMs"`
-	EstimatedCostUSD float64           `json:"estimatedCostUsd"`
-	ByCategory       []CategorySummary `json:"byCategory,omitempty"`
+	Total             int               `json:"total"`
+	Passed            int               `json:"passed"`
+	Failed            int               `json:"failed"`
+	Skipped           int               `json:"skipped"`
+	PassRate          float64           `json:"passRate"`
+	AvgTurns          float64           `json:"avgTurns"`
+	TotalToolCalls    int               `json:"totalToolCalls"`
+	TotalToolErrors   int               `json:"totalToolErrors"`
+	ToolErrorRate     float64           `json:"toolErrorRate"`
+	ToolOutcomes      *ToolOutcomes     `json:"toolOutcomes,omitempty"`
+	TotalCompactions  int               `json:"totalCompactions"`
+	MicroCompactions  int               `json:"microCompactions,omitempty"`
+	TotalCompactionMs int64             `json:"totalCompactionMs,omitempty"`
+	TotalUsage        agent.Usage       `json:"totalUsage"`
+	CacheHitRate      float64           `json:"cacheHitRate"`
+	TotalDurationMs   int64             `json:"totalDurationMs"`
+	AvgDurationMs     float64           `json:"avgDurationMs"`
+	P95DurationMs     int64             `json:"p95DurationMs"`
+	EstimatedCostUSD  float64           `json:"estimatedCostUsd"`
+	ByCategory        []CategorySummary `json:"byCategory,omitempty"`
 }
 
 type Report struct {
@@ -124,6 +132,8 @@ func Summarize(results []CaseResult) Metrics {
 	var m Metrics
 	var durations []int64
 	var totalTurns int
+	var outcomes ToolOutcomes
+	hasOutcomes := false
 	byCat := map[string]*CategorySummary{}
 
 	for _, r := range results {
@@ -140,7 +150,13 @@ func Summarize(results []CaseResult) Metrics {
 		totalTurns += r.Turns
 		m.TotalToolCalls += r.ToolCalls
 		m.TotalToolErrors += r.ToolErrors
+		if r.ToolOutcomes != nil {
+			outcomes.Add(*r.ToolOutcomes)
+			hasOutcomes = true
+		}
 		m.TotalCompactions += r.Compactions
+		m.MicroCompactions += r.MicroCompactions
+		m.TotalCompactionMs += r.CompactionMs
 		m.TotalUsage.Add(r.Usage)
 		m.TotalDurationMs += r.DurationMs
 		m.EstimatedCostUSD += r.EstimatedCost
@@ -169,6 +185,9 @@ func Summarize(results []CaseResult) Metrics {
 	}
 	if m.TotalToolCalls > 0 {
 		m.ToolErrorRate = round4(float64(m.TotalToolErrors) / float64(m.TotalToolCalls))
+	}
+	if hasOutcomes {
+		m.ToolOutcomes = &outcomes
 	}
 	if m.TotalUsage.InputTokens > 0 {
 		m.CacheHitRate = round4(float64(m.TotalUsage.CacheReadTokens) / float64(m.TotalUsage.InputTokens))

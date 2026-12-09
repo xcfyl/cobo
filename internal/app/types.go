@@ -72,18 +72,18 @@ type Compaction struct {
 }
 
 type Snapshot struct {
-	Session     Session          `json:"session"`
-	Messages    []agent.Entry    `json:"messages"`
-	Runs        []Run            `json:"runs"`
-	Tools       []ToolRecord     `json:"tools"`
-	Approvals   []Approval       `json:"approvals,omitempty"`
-	Compactions []Compaction     `json:"compactions"`
-	Undo        []UndoCheckpoint `json:"undo,omitempty"`
+	Session       Session          `json:"session"`
+	Messages      []agent.Entry    `json:"messages"`
+	Runs          []Run            `json:"runs"`
+	Tools         []ToolRecord     `json:"tools"`
+	Approvals     []Approval       `json:"approvals,omitempty"`
+	Compactions   []Compaction     `json:"compactions"`
+	Undo          []UndoCheckpoint `json:"undo,omitempty"`
 	Subagents     []SubagentEvent  `json:"subagents,omitempty"`
 	Todos         []TodoItem       `json:"todos,omitempty"`
 	PendingInputs []RunInput       `json:"pendingInputs,omitempty"`
 	After         int64            `json:"after"`
-	Partial     Partial          `json:"partial"`
+	Partial       Partial          `json:"partial"`
 }
 
 type SubagentSnapshot struct {
@@ -156,4 +156,12 @@ type TriggerRunResult struct {
 	SessionID string  `json:"sessionId,omitempty"`
 	RunID     string  `json:"runId,omitempty"`
 	Error     string  `json:"error,omitempty"`
+}
+
+func ClassifyShellCommand(cmd string) agent.StepInfo { return run.ClassifyShellCommand(cmd) }
+func ClassifyStep(call agent.Call, res agent.Result) agent.StepInfo {
+	return run.ClassifyStep(call, res)
+}
+func UpdateWorkLedger(prev *agent.WorkLedger, compacted []agent.Entry) *agent.WorkLedger {
+	return run.UpdateWorkLedger(prev, compacted)
 }

@@ -897,8 +897,14 @@ func (w *Workspace) EditWithOptions(ctx context.Context, opts EditOptions) (stri
 
 	switch {
 	case opts.Create:
-		if !errors.Is(err, fs.ErrNotExist) || opts.Old != "" {
-			return "", errors.New("create requires a missing file and an empty old value")
+		if opts.Old != "" {
+			return "", errors.New("create requires a missing file and an empty old value (omit old when creating a new file)")
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			if err == nil {
+				return "", fmt.Errorf("create requires a missing file: %s already exists (pass old/new to edit, or set overwrite=true)", name)
+			}
+			return "", err
 		}
 		if dir := filepath.Dir(name); dir != "." {
 			if err := w.root.MkdirAll(dir, 0755); err != nil {
@@ -948,13 +954,13 @@ func (w *Workspace) EditWithOptions(ctx context.Context, opts EditOptions) (stri
 		if opts.ReplaceAll {
 			count := strings.Count(beforeStr, opts.Old)
 			if count == 0 {
-				return "", errors.New("old text must match at least once")
+				return "", fmt.Errorf("old text must match at least once%s", matchFailureHint(beforeStr, opts.Old, "", 0, false))
 			}
 			after = strings.ReplaceAll(beforeStr, opts.Old, opts.New)
 		} else {
-			updated, _, count := applyUniqueMatch(beforeStr, opts.Old, opts.New)
+			updated, tier, count := applyUniqueMatch(beforeStr, opts.Old, opts.New)
 			if count != 1 {
-				return "", fmt.Errorf("old text must match exactly once (matched %d times)", count)
+				return "", fmt.Errorf("old text must match exactly once (matched %d times)%s", count, matchFailureHint(beforeStr, opts.Old, tier, count, true))
 			}
 			after = updated
 		}
@@ -1274,6 +1280,148 @@ func applyUniqueMatch(content, old, replacement string) (updated, tier string, c
 		rep = strings.ReplaceAll(rep, "\n", "\r\n")
 	}
 	return content[:start] + rep + content[end:], tier, 1
+}
+
+func lineNumberAt(content string, byteOffset int) int {
+	if byteOffset <= 0 {
+		return 1
+	}
+	if byteOffset > len(content) {
+		byteOffset = len(content)
+	}
+	return 1 + strings.Count(content[:byteOffset], "\n")
+}
+
+func formatLineNumbers(lines []int, total int) string {
+	parts := make([]string, len(lines))
+	for i, n := range lines {
+		parts[i] = strconv.Itoa(n)
+	}
+	s := strings.Join(parts, ", ")
+	if total > len(lines) {
+		s += fmt.Sprintf(" (+%d more)", total-len(lines))
+	}
+	return s
+}
+
+func findMatchLines(content, old, tier string, limit int) []int {
+	if limit <= 0 || old == "" {
+		return nil
+	}
+	var lines []int
+	switch tier {
+	case "exact":
+		for off := 0; off <= len(content)-len(old) && len(lines) < limit; {
+			pos := strings.Index(content[off:], old)
+			if pos < 0 {
+				break
+			}
+			idx := off + pos
+			lines = append(lines, lineNumberAt(content, idx))
+			off = idx + len(old)
+		}
+	case "whitespace":
+		spans := splitLineSpans(content)
+		normOld, oldStrippedEnd := normalizeTrailingWS(old)
+		var normBytes []byte
+		var normStart []int
+		for _, sp := range spans {
+			trimmed := strings.TrimRight(content[sp.start:sp.textEnd], " \t")
+			for j := 0; j < len(trimmed); j++ {
+				normBytes = append(normBytes, trimmed[j])
+				normStart = append(normStart, sp.start+j)
+			}
+			if sp.eol != "" {
+				nlStart := sp.textEnd
+				if len(trimmed) == 0 {
+					nlStart = sp.start
+				}
+				normBytes = append(normBytes, '\n')
+				normStart = append(normStart, nlStart)
+			}
+		}
+		normContent := string(normBytes)
+		for off := 0; off <= len(normContent)-len(normOld) && len(lines) < limit; {
+			pos := strings.Index(normContent[off:], normOld)
+			if pos < 0 {
+				break
+			}
+			idx := off + pos
+			endIdx := idx + len(normOld)
+			if oldStrippedEnd && endIdx < len(normContent) && normContent[endIdx] != '\n' {
+				off = idx + 1
+				continue
+			}
+			lines = append(lines, lineNumberAt(content, normStart[idx]))
+			off = endIdx
+		}
+	case "indent":
+		spans := splitLineSpans(content)
+		oldLF := strings.TrimSuffix(strings.ReplaceAll(old, "\r\n", "\n"), "\n")
+		oldLines := strings.Split(oldLF, "\n")
+		for i, l := range oldLines {
+			oldLines[i] = strings.TrimSpace(l)
+		}
+		for i := 0; i <= len(spans)-len(oldLines) && len(lines) < limit; i++ {
+			ok := true
+			for k := 0; k < len(oldLines); k++ {
+				sp := spans[i+k]
+				if strings.TrimSpace(content[sp.start:sp.textEnd]) != oldLines[k] {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				lines = append(lines, i+1)
+			}
+		}
+	}
+	return lines
+}
+
+// matchFailureHint adds compact, actionable line guidance when old fails to
+// match uniquely so the model can correct its next edit in one turn.
+func matchFailureHint(content, old, tier string, count int, allowReplaceAll bool) string {
+	if count > 1 {
+		lines := findMatchLines(content, old, tier, 5)
+		var b strings.Builder
+		if len(lines) > 0 {
+			fmt.Fprintf(&b, " at lines %s", formatLineNumbers(lines, count))
+		}
+		b.WriteString("; include more surrounding lines in old to match uniquely")
+		if allowReplaceAll {
+			b.WriteString(", or set replaceAll=true")
+		}
+		return b.String()
+	}
+	anchor := ""
+	for _, line := range strings.Split(strings.ReplaceAll(old, "\r\n", "\n"), "\n") {
+		if t := strings.TrimSpace(line); t != "" {
+			anchor = t
+			break
+		}
+	}
+	if anchor != "" {
+		spans := splitLineSpans(content)
+		var near []int
+		total := 0
+		for i, sp := range spans {
+			if strings.Contains(strings.TrimSpace(content[sp.start:sp.textEnd]), anchor) {
+				total++
+				if len(near) < 3 {
+					near = append(near, i+1)
+				}
+			}
+		}
+		if len(near) > 0 {
+			preview := anchor
+			if len(preview) > 60 {
+				preview = string(trimIncompleteUTF8End([]byte(preview[:60]))) + "..."
+			}
+			return fmt.Sprintf("; nearest line matching %q: %s — call read_file and copy old verbatim", preview, formatLineNumbers(near, total))
+		}
+	}
+	return "; call read_file and copy old verbatim"
 }
 
 type diffOp struct {

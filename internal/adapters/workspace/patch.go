@@ -61,25 +61,25 @@ type preparedPatch struct {
 	hunks     int
 }
 
-func (w *Workspace) preparePatch(files []FilePatch, requireRead bool) ([]preparedPatch, error) {
+// ValidateFilePatches checks the pure structural invariants of a patch batch
+// without performing any filesystem I/O, so callers can reject malformed patch
+// arguments before prompting for approval.
+func ValidateFilePatches(files []FilePatch) error {
 	if len(files) == 0 {
-		return nil, errors.New("provide at least one file operation")
+		return errors.New("provide at least one file operation")
 	}
 	if len(files) > 32 {
-		return nil, errors.New("patch exceeds maximum of 32 files")
+		return errors.New("patch exceeds maximum of 32 files")
 	}
-
-	plans := make([]preparedPatch, 0, len(files))
 	seenSrc := make(map[string]bool, len(files))
 	seenDest := make(map[string]bool, len(files))
-
 	for _, fp := range files {
 		clean, err := CleanPath(fp.Path)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", fp.Path, err)
+			return fmt.Errorf("%s: %w", fp.Path, err)
 		}
 		if seenSrc[clean] {
-			return nil, fmt.Errorf("duplicate target %s in patch", clean)
+			return fmt.Errorf("duplicate target %s in patch", clean)
 		}
 		seenSrc[clean] = true
 
@@ -94,14 +94,82 @@ func (w *Workspace) preparePatch(files []FilePatch, requireRead bool) ([]prepare
 			modeCount++
 		}
 		if modeCount > 1 {
-			return nil, fmt.Errorf("%s: create, delete, and overwrite are mutually exclusive", clean)
+			return fmt.Errorf("%s: create, delete, and overwrite are mutually exclusive", clean)
 		}
 
 		var renameTo string
 		if strings.TrimSpace(fp.RenameTo) != "" {
 			if fp.Create || fp.Delete {
-				return nil, fmt.Errorf("%s: renameTo cannot be combined with create or delete", clean)
+				return fmt.Errorf("%s: renameTo cannot be combined with create or delete", clean)
 			}
+			rt, err := CleanPath(fp.RenameTo)
+			if err != nil {
+				return fmt.Errorf("%s: renameTo %s: %w", clean, fp.RenameTo, err)
+			}
+			renameTo = rt
+		}
+		dest := clean
+		if renameTo != "" {
+			dest = renameTo
+		}
+		if !fp.Delete {
+			if seenDest[dest] {
+				return fmt.Errorf("duplicate destination %s in patch", dest)
+			}
+			seenDest[dest] = true
+		}
+
+		switch {
+		case fp.Create:
+			if len(fp.Hunks) > 0 {
+				return fmt.Errorf("%s: create uses content rather than hunks", clean)
+			}
+			if len(fp.Content) > 1<<20 {
+				return fmt.Errorf("%s: content exceeds file size limit", clean)
+			}
+		case fp.Overwrite:
+			if len(fp.Hunks) > 0 {
+				return fmt.Errorf("%s: overwrite uses content rather than hunks", clean)
+			}
+			if len(fp.Content) > 1<<20 {
+				return fmt.Errorf("%s: content exceeds file size limit", clean)
+			}
+		case fp.Delete:
+			if len(fp.Hunks) > 0 || fp.Content != "" {
+				return fmt.Errorf("%s: delete does not accept content or hunks", clean)
+			}
+		default:
+			if fp.Content != "" {
+				return fmt.Errorf("%s: supply hunks (or set overwrite) to edit an existing file", clean)
+			}
+			isMove := renameTo != "" && renameTo != clean
+			if len(fp.Hunks) == 0 && !isMove {
+				return fmt.Errorf("%s: supply one or more hunks to edit an existing file", clean)
+			}
+			for idx, h := range fp.Hunks {
+				if h.Old == "" {
+					return fmt.Errorf("%s: hunk %d requires non-empty old text", clean, idx+1)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (w *Workspace) preparePatch(files []FilePatch, requireRead bool) ([]preparedPatch, error) {
+	if err := ValidateFilePatches(files); err != nil {
+		return nil, err
+	}
+
+	plans := make([]preparedPatch, 0, len(files))
+
+	for _, fp := range files {
+		clean, err := CleanPath(fp.Path)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", fp.Path, err)
+		}
+		var renameTo string
+		if strings.TrimSpace(fp.RenameTo) != "" {
 			rt, err := CleanPath(fp.RenameTo)
 			if err != nil {
 				return nil, fmt.Errorf("%s: renameTo %s: %w", clean, fp.RenameTo, err)
@@ -117,28 +185,14 @@ func (w *Workspace) preparePatch(files []FilePatch, requireRead bool) ([]prepare
 			}
 		}
 
-		dest := clean
-		if renameTo != "" {
-			dest = renameTo
-		}
-		if !fp.Delete {
-			if seenDest[dest] {
-				return nil, fmt.Errorf("duplicate destination %s in patch", dest)
-			}
-			seenDest[dest] = true
-		}
-
 		info, statErr := w.root.Lstat(clean)
 		switch {
 		case fp.Create:
 			if !errors.Is(statErr, fs.ErrNotExist) {
-				return nil, fmt.Errorf("%s: create requires a missing file", clean)
-			}
-			if len(fp.Hunks) > 0 {
-				return nil, fmt.Errorf("%s: create uses content rather than hunks", clean)
-			}
-			if len(fp.Content) > 1<<20 {
-				return nil, fmt.Errorf("%s: content exceeds file size limit", clean)
+				if statErr == nil {
+					return nil, fmt.Errorf("%s: create requires a missing file (file already exists; pass hunks to edit or set overwrite=true)", clean)
+				}
+				return nil, fmt.Errorf("%s: %w", clean, statErr)
 			}
 			plans = append(plans, preparedPatch{path: clean, create: true, perm: 0644, after: fp.Content})
 
@@ -246,9 +300,9 @@ func (w *Workspace) preparePatch(files []FilePatch, requireRead bool) ([]prepare
 				if h.Old == "" {
 					return nil, fmt.Errorf("%s: hunk %d requires non-empty old text", clean, idx+1)
 				}
-				next, _, matches := applyUniqueMatch(updated, h.Old, h.New)
+				next, tier, matches := applyUniqueMatch(updated, h.Old, h.New)
 				if matches != 1 {
-					return nil, fmt.Errorf("%s: hunk %d old text matched %d times (must match exactly once)", clean, idx+1, matches)
+					return nil, fmt.Errorf("%s: hunk %d old text matched %d times (must match exactly once)%s", clean, idx+1, matches, matchFailureHint(updated, h.Old, tier, matches, false))
 				}
 				updated = next
 				if len(updated) > 1<<20 {

@@ -37,12 +37,24 @@ type Compacting struct {
 	Estimate, Budget int
 }
 
+// Compacted reports the outcome of a micro-compaction or durable checkpoint
+// compaction pass, including its tier, token estimates, and wall time.
+type Compacted struct {
+	Tier       string // "micro", "summary", "full_fold", "fallback"
+	Reason     string // "budget" or "overflow"
+	Before     int
+	After      int
+	Budget     int
+	DurationMs int64
+}
+
 func (TurnStarted) event()   {}
 func (ModelRequest) event()  {}
 func (ModelDelta) event()    {}
 func (ModelRetry) event()    {}
 func (ModelFinished) event() {}
 func (Compacting) event()    {}
+func (Compacted) event()     {}
 
 type Verdict int
 

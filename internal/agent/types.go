@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
+	"strings"
 )
 
 type Call struct {
@@ -84,10 +86,116 @@ type Model interface {
 	Generate(context.Context, string, []Message, []Spec, func(Fragment)) (Reply, error)
 }
 
+// CheckRecord records the latest known outcome of a redacted verification family
+// (for example "go:test" or "pytest") in Checkpoint.Ledger.
+type CheckRecord struct {
+	Family string `json:"family"`
+	Passed bool   `json:"passed"`
+	Stale  bool   `json:"stale,omitempty"`
+}
+
+// WorkLedger stores deterministic, program-owned working state extracted across
+// compactions so files read/modified and verification status survive without
+// relying on LLM recall or fragile Markdown parsing.
+type WorkLedger struct {
+	Read     []string      `json:"read,omitempty"`
+	Modified []string      `json:"modified,omitempty"`
+	Checks   []CheckRecord `json:"checks,omitempty"`
+}
+
+func (l *WorkLedger) IsEmpty() bool {
+	return l == nil || (len(l.Read) == 0 && len(l.Modified) == 0 && len(l.Checks) == 0)
+}
+
+func (l *WorkLedger) Clone() *WorkLedger {
+	if l.IsEmpty() {
+		return nil
+	}
+	return &WorkLedger{
+		Read:     slices.Clone(l.Read),
+		Modified: slices.Clone(l.Modified),
+		Checks:   slices.Clone(l.Checks),
+	}
+}
+
+func (l *WorkLedger) Equal(other *WorkLedger) bool {
+	if l.IsEmpty() && other.IsEmpty() {
+		return true
+	}
+	if l.IsEmpty() || other.IsEmpty() {
+		return false
+	}
+	return slices.Equal(l.Read, other.Read) &&
+		slices.Equal(l.Modified, other.Modified) &&
+		slices.Equal(l.Checks, other.Checks)
+}
+
+func (l *WorkLedger) Format() string {
+	if l.IsEmpty() {
+		return ""
+	}
+	var lines []string
+	if len(l.Read) > 0 {
+		lines = append(lines, "- Files already read (avoid re-reading unless changed): "+strings.Join(l.Read, ", "))
+	}
+	if len(l.Modified) > 0 {
+		lines = append(lines, "- Files modified: "+strings.Join(l.Modified, ", "))
+	}
+	if len(l.Checks) > 0 {
+		parts := make([]string, 0, len(l.Checks))
+		for _, c := range l.Checks {
+			status := "failed"
+			if c.Passed {
+				status = "passed"
+			}
+			if c.Stale {
+				status += " (stale after later edit)"
+			}
+			parts = append(parts, c.Family+"="+status)
+		}
+		lines = append(lines, "- Verification checks: "+strings.Join(parts, "; "))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// LedgerUpdater deterministically folds compacted entries into the structured
+// WorkLedger without LLM involvement or raw secrets/outputs.
+type LedgerUpdater func(prev *WorkLedger, compacted []Entry) *WorkLedger
+
+// StepKind classifies a tool call for domain-agnostic churn guidance without
+// coupling internal/agent to concrete tool names or shell syntax.
+type StepKind uint8
+
+const (
+	StepOther StepKind = iota
+	StepRead
+	StepWrite
+	StepCheck
+)
+
+// StepInfo holds redacted semantic metadata for a completed tool call.
+type StepInfo struct {
+	Kind   StepKind
+	Family string // normalized verification family, e.g. "go:test"
+	Piped  bool   // whether a command used pipes/redirections
+	Label  string // redacted subcategory, e.g. "test", "lint_vet", "build", "inspect"
+}
+
+// StepClassifier maps a tool invocation and its outcome to redacted StepInfo.
+type StepClassifier func(Call, Result) StepInfo
+
 type Checkpoint struct {
-	Through int64
-	Summary string
-	Focus   string
+	Through int64       `json:"through"`
+	Summary string      `json:"summary"`
+	Focus   string      `json:"focus"`
+	Ledger  *WorkLedger `json:"ledger,omitempty"`
+}
+
+func (c Checkpoint) Equal(other Checkpoint) bool {
+	return c.Through == other.Through &&
+		c.Summary == other.Summary &&
+		c.Focus == other.Focus &&
+		c.Ledger.Equal(other.Ledger)
 }
 
 func ID() string {

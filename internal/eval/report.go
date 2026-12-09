@@ -105,11 +105,20 @@ func FormatReportMarkdown(r Report) string {
 	fmt.Fprintf(&b, "| Pass Rate | **%.1f%%** (%d/%d passed, %d skipped) |\n", m.PassRate*100, m.Passed, m.Total-m.Skipped, m.Skipped)
 	fmt.Fprintf(&b, "| Avg Turns | %.2f |\n", m.AvgTurns)
 	fmt.Fprintf(&b, "| Tool Error Rate | %.1f%% (%d/%d calls) |\n", m.ToolErrorRate*100, m.TotalToolErrors, m.TotalToolCalls)
+	if m.ToolOutcomes != nil && m.ToolOutcomes.Any() {
+		fmt.Fprintf(&b, "| Tool Outcomes | invalid=%d / denied=%d / nonzero=%d / other=%d / repeatedExact=%d / repeatedFamily=%d |\n",
+			m.ToolOutcomes.InvalidArguments, m.ToolOutcomes.Denied, m.ToolOutcomes.CommandNonzero,
+			m.ToolOutcomes.OtherFailures, m.ToolOutcomes.RepeatedChecks, m.ToolOutcomes.RepeatedFamilyChecks)
+	}
 	fmt.Fprintf(&b, "| Total Tokens | in=%d / out=%d / cacheRead=%d / reasoning=%d |\n",
 		m.TotalUsage.InputTokens, m.TotalUsage.OutputTokens, m.TotalUsage.CacheReadTokens, m.TotalUsage.ReasoningTokens)
 	fmt.Fprintf(&b, "| Cache Hit Rate | %.1f%% |\n", m.CacheHitRate*100)
 	fmt.Fprintf(&b, "| Avg / P95 Latency | %.0fms / %dms |\n", m.AvgDurationMs, m.P95DurationMs)
-	fmt.Fprintf(&b, "| Compactions | %d |\n", m.TotalCompactions)
+	if m.MicroCompactions > 0 || m.TotalCompactionMs > 0 {
+		fmt.Fprintf(&b, "| Compactions | %d (micro=%d, %dms) |\n", m.TotalCompactions, m.MicroCompactions, m.TotalCompactionMs)
+	} else {
+		fmt.Fprintf(&b, "| Compactions | %d |\n", m.TotalCompactions)
+	}
 	fmt.Fprintf(&b, "| Estimated Cost | $%.4f |\n\n", m.EstimatedCostUSD)
 
 	if len(m.ByCategory) > 0 {

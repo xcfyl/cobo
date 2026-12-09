@@ -94,3 +94,18 @@ func guardToolCall(ctx context.Context, mode string, policy ToolPolicy, check ag
 	}
 	return agent.Decision{Verdict: agent.Allow}, nil
 }
+
+// hideDeniedTools removes unconditionally denied tools (e.g. bare tool names,
+// "writes", "external", "mcp:server:*") from the model's visible catalog while
+// keeping Lookup and Digests intact for runtime policy enforcement and resume.
+// Argument-scoped rules (e.g. "shell:rm", "edit_file:*.env") do not match an
+// empty Call.Args and therefore stay visible.
+func hideDeniedTools(tools *agent.Toolset, deny []string) {
+	if tools == nil || len(deny) == 0 {
+		return
+	}
+	rules := append([]string(nil), deny...)
+	tools.FilterModelTools(func(spec agent.Spec) bool {
+		return !matchesAny(rules, agent.Check{Call: agent.Call{Name: spec.Name}, Spec: spec})
+	})
+}

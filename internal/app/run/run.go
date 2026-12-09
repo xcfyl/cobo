@@ -297,10 +297,11 @@ type BlobStore interface {
 
 // Environment is the per-run execution context prepared by ToolFactory.
 type Environment struct {
-	Tools        *agent.Toolset
-	Instructions string
-	Hooks        LifecycleHooks
-	Cleanup      func()
+	Tools            *agent.Toolset
+	Instructions     string
+	ToolInstructions func([]agent.Spec) string
+	Hooks            LifecycleHooks
+	Cleanup          func()
 }
 
 type ToolFactory interface {

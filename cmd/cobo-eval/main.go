@@ -163,9 +163,28 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	priceCacheWrite := fs.Float64("price-cache-write", -1, "Override USD per 1M cache-write tokens")
 	outPath := fs.String("out", "", "Write JSON report to path")
 	mdPath := fs.String("md", "", "Write Markdown report to path")
+	tracePath := fs.String("trace", "", "Write benchmark timings and outcomes as JSONL (no prompts, arguments, or output)")
 	failOnFail := fs.Bool("fail-on-fail", true, "Return non-zero exit code if any case fails")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	suiteName := strings.ToLower(strings.TrimSpace(*suite))
+	if *tracePath != "" {
+		if suiteName != "benchmark" {
+			fmt.Fprintln(stderr, "error: --trace requires --suite benchmark")
+			return 2
+		}
+		traceFile, resolveErr := filepath.Abs(*tracePath)
+		if resolveErr != nil {
+			fmt.Fprintln(stderr, "error resolving trace path:", resolveErr)
+			return 2
+		}
+		for _, reportPath := range []string{*outPath, *mdPath} {
+			if outputFile, err := filepath.Abs(reportPath); reportPath != "" && err == nil && outputFile == traceFile {
+				fmt.Fprintln(stderr, "error: --trace must use a separate output file")
+				return 2
+			}
+		}
 	}
 
 	commit := gitShortCommit()
@@ -174,7 +193,7 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		err    error
 	)
 
-	switch strings.ToLower(strings.TrimSpace(*suite)) {
+	switch suiteName {
 	case "offline":
 		report = eval.RunOfflineSuite(ctx, *filter, *label, commit)
 	case "benchmark":
@@ -190,6 +209,7 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			MaxBudgetUSD:         *maxBudgetUSD,
 			DisableDeferBuiltins: !*deferBuiltins,
 			DoomLoopThreshold:    &dl,
+			Trace:                *tracePath != "",
 		}
 		if *priceIn >= 0 || *priceOut >= 0 || *priceCacheRead >= 0 || *priceCacheWrite >= 0 {
 			p := eval.DefaultPricing(*modelID)
@@ -276,12 +296,38 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 	}
+	if *tracePath != "" {
+		if err := writeTrace(*tracePath, report); err != nil {
+			fmt.Fprintln(stderr, "error writing trace:", err)
+			return 1
+		}
+	}
 	fmt.Fprint(stdout, md)
 
 	if *failOnFail && report.Metrics.Failed > 0 {
 		return 1
 	}
 	return 0
+}
+
+func writeTrace(path string, report eval.Report) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".cobo-eval-trace-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	writeErr := eval.WriteTrace(f, report)
+	if closeErr := f.Close(); writeErr == nil {
+		writeErr = closeErr
+	}
+	if writeErr != nil {
+		return writeErr
+	}
+	return os.Rename(f.Name(), path)
 }
 
 func cmdCompare(args []string, stdout, stderr io.Writer) int {

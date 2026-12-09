@@ -375,11 +375,13 @@ func (s *Store) CancelQueuedOrWaiting(id string) (bool, error) {
 func (s *Store) LoadState(runID, sessionID string) (agent.State, error) {
 	var state agent.State
 	err := s.tx(func(tx *transaction) error {
-		err := tx.QueryRow("SELECT through_seq,summary,focus FROM checkpoints WHERE session=?", sessionID).
-			Scan(&state.Checkpoint.Through, &state.Checkpoint.Summary, &state.Checkpoint.Focus)
+		var ledgerRaw string
+		err := tx.QueryRow("SELECT through_seq,summary,focus,ledger FROM checkpoints WHERE session=?", sessionID).
+			Scan(&state.Checkpoint.Through, &state.Checkpoint.Summary, &state.Checkpoint.Focus, &ledgerRaw)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		state.Checkpoint.Ledger = decodeLedger(ledgerRaw)
 		state.History, err = list(tx, "SELECT seq,body FROM messages WHERE session=? AND seq>? ORDER BY seq", readEntry, sessionID, state.Checkpoint.Through)
 		if err != nil {
 			return err

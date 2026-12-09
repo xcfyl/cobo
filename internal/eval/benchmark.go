@@ -108,6 +108,7 @@ type BenchmarkOptions struct {
 	MaxBudgetUSD         float64 // optional suite-wide hard USD cap (0 disables)
 	DisableDeferBuiltins bool    // false (default) defers low-frequency built-in tools like cobod
 	DoomLoopThreshold    *int    // nil defaults to 3; 0 disables
+	Trace                bool
 }
 
 type suiteBudget struct {
@@ -201,11 +202,17 @@ func buildOracleModel(task BenchmarkTask) agent.Model {
 		if i > 0 {
 			cacheRead = 800 + i*200
 		}
+		inTok := 1200 + i*300
+		if task.ContextWindow > 0 {
+			// Keep oracle token accounting realistic on tight-window compaction tasks
+			// so Loop's ratio calibration stays near 1.0 instead of halving to 0.5.
+			inTok = 2600 + i*1600
+		}
 		steps = append(steps, agenttest.Step{
 			Reply: agent.Reply{
 				Calls: []agent.Call{{Name: s.Tool, Args: args}},
 				Usage: agent.Usage{
-					InputTokens:     1200 + i*300,
+					InputTokens:     inTok,
 					OutputTokens:    80,
 					CacheReadTokens: cacheRead,
 				},
@@ -232,9 +239,9 @@ func buildOracleModel(task BenchmarkTask) agent.Model {
 	}
 }
 
-func runBenchmarkTask(ctx context.Context, task BenchmarkTask, opts BenchmarkOptions, budget *suiteBudget) CaseResult {
+func runBenchmarkTask(ctx context.Context, task BenchmarkTask, opts BenchmarkOptions, budget *suiteBudget) (res CaseResult) {
 	start := time.Now()
-	res := CaseResult{
+	res = CaseResult{
 		ID:       task.ID,
 		Title:    task.Title,
 		Category: task.Category,
@@ -248,6 +255,7 @@ func runBenchmarkTask(ctx context.Context, task BenchmarkTask, opts BenchmarkOpt
 	tmpDir, err := os.MkdirTemp("", "cobo-bench-"+task.ID+"-*")
 	if err != nil {
 		res.Error = err.Error()
+		res.StopReason = "setup_error"
 		res.DurationMs = time.Since(start).Milliseconds()
 		return res
 	}
@@ -256,6 +264,7 @@ func runBenchmarkTask(ctx context.Context, task BenchmarkTask, opts BenchmarkOpt
 	srcWS := filepath.Join(task.Dir, "workspace")
 	if err := copyTree(srcWS, tmpDir); err != nil {
 		res.Error = fmt.Sprintf("copy workspace: %v", err)
+		res.StopReason = "setup_error"
 		res.DurationMs = time.Since(start).Milliseconds()
 		return res
 	}
@@ -277,6 +286,7 @@ func runBenchmarkTask(ctx context.Context, task BenchmarkTask, opts BenchmarkOpt
 		mdl, openErr = provider.New().New(opts.Profile, opts.APIKey)
 		if openErr != nil {
 			res.Error = fmt.Sprintf("open model: %v", openErr)
+			res.StopReason = "setup_error"
 			res.DurationMs = time.Since(start).Milliseconds()
 			return res
 		}
@@ -297,6 +307,7 @@ func runBenchmarkTask(ctx context.Context, task BenchmarkTask, opts BenchmarkOpt
 	})
 	if err != nil {
 		res.Error = fmt.Sprintf("build workspace tools: %v", err)
+		res.StopReason = "setup_error"
 		res.DurationMs = time.Since(start).Milliseconds()
 		return res
 	}
@@ -304,7 +315,13 @@ func runBenchmarkTask(ctx context.Context, task BenchmarkTask, opts BenchmarkOpt
 		defer env.Cleanup()
 	}
 
-	rec := agenttest.NewRecorder(agent.Message{Role: "user", Text: task.Prompt})
+	rec := newBenchmarkRecorder(task.Prompt, env.Tools, start, opts.Trace)
+	defer func() {
+		res.ToolOutcomes = &rec.outcomes
+		res.MicroCompactions = rec.microCompactions
+		res.CompactionMs = rec.compactionMs
+		res.Trace = rec.timeline
+	}()
 	var usage agent.Usage
 	window := opts.Profile.Context
 	if task.ContextWindow > 0 && (window == 0 || task.ContextWindow < window) {
@@ -341,6 +358,7 @@ func runBenchmarkTask(ctx context.Context, task BenchmarkTask, opts BenchmarkOpt
 		Recorder:    rec,
 		CheckBudget: checkBudget,
 		Observe: func(ev agent.Event) {
+			rec.observe(ev)
 			if f, ok := ev.(agent.ModelFinished); ok {
 				usage.Add(f.Usage)
 				if budget != nil {
@@ -356,6 +374,9 @@ func runBenchmarkTask(ctx context.Context, task BenchmarkTask, opts BenchmarkOpt
 		},
 		Config: agent.Config{
 			Instructions:      env.Instructions,
+			ToolInstructions:  env.ToolInstructions,
+			LedgerUpdater:     app.UpdateWorkLedger,
+			ClassifyStep:      app.ClassifyStep,
 			OutputSpillDir:    spillDir,
 			Window:            window,
 			Output:            outBudget,
@@ -365,7 +386,7 @@ func runBenchmarkTask(ctx context.Context, task BenchmarkTask, opts BenchmarkOpt
 	}
 
 	out, runErr := loop.Run(runCtx, rec.State(env.Tools.Digests()))
-	metrics := collectRecorderMetrics(rec, usage)
+	metrics := collectRecorderMetrics(rec.Recorder, usage)
 	res.Turns = metrics.Turns
 	res.ToolCalls = metrics.ToolCalls
 	res.ToolErrors = metrics.ToolErrors
@@ -376,10 +397,12 @@ func runBenchmarkTask(ctx context.Context, task BenchmarkTask, opts BenchmarkOpt
 
 	if runErr != nil {
 		res.Error = fmt.Sprintf("agent loop: %v", runErr)
+		res.StopReason = classifyRunError(runErr)
 		return res
 	}
 	if out.Kind != agent.Finished {
 		res.Error = fmt.Sprintf("unexpected loop outcome: %v", out.Kind)
+		res.StopReason = "paused"
 		return res
 	}
 
@@ -396,6 +419,7 @@ func runBenchmarkTask(ctx context.Context, task BenchmarkTask, opts BenchmarkOpt
 		for _, needle := range task.ExpectResponseContains {
 			if !strings.Contains(lower, strings.ToLower(needle)) {
 				res.Error = fmt.Sprintf("final response missing expected finding %q", needle)
+				res.StopReason = "missing_finding"
 				return res
 			}
 		}
@@ -403,7 +427,9 @@ func runBenchmarkTask(ctx context.Context, task BenchmarkTask, opts BenchmarkOpt
 
 	// Run automated verification command in the modified workspace.
 	if task.Verify != nil && strings.TrimSpace(task.Verify.Program) != "" {
+		verifyStart := time.Now()
 		vOut, vErr := runVerify(taskCtx, tmpDir, *task.Verify)
+		rec.verification(verifyStart, vErr)
 		res.VerifyOutput = vOut
 		if vErr != nil {
 			if vOut != "" {
@@ -411,11 +437,13 @@ func runBenchmarkTask(ctx context.Context, task BenchmarkTask, opts BenchmarkOpt
 			} else {
 				res.Error = fmt.Sprintf("verify failed: %v", vErr)
 			}
+			res.StopReason = "verify_failed"
 			return res
 		}
 	}
 
 	res.Passed = true
+	res.StopReason = "passed"
 	return res
 }
 

@@ -375,7 +375,7 @@ func evalApprovalBoundaries(ctx context.Context) (CaseResult, error) {
 }
 
 func evalContinuousCompaction(ctx context.Context) (CaseResult, error) {
-	bigOutput := strings.Repeat("DIAGNOSTIC_LOG_LINE_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ\n", 45)
+	bigOutput := strings.Repeat("DIAGNOSTIC_LOG_LINE_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ\n", 75)
 	readTool := &agenttest.Tool{
 		ToolSpec: agent.Spec{Name: "dump_log", Effect: agent.ReadOnly},
 		RunFn: func(context.Context, agent.Invocation) (agent.Result, error) {
