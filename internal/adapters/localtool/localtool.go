@@ -124,6 +124,7 @@ func (t shellTool) Spec() agent.Spec {
 			"type":"object",
 			"properties":{
 				"command":{"type":"string","description":"Shell command string to run"},
+				"description":{"type":"string","description":"Short human-readable summary of what this command does (5-12 words)"},
 				"cwd":{"type":"string","description":"Optional subdirectory relative to workspace"},
 				"timeoutSeconds":{"type":"integer","minimum":1,"maximum":600,"description":"Timeout in seconds (default 90, max 600)"}
 			},
@@ -137,6 +138,7 @@ func (t shellTool) Spec() agent.Spec {
 func (t shellTool) Run(ctx context.Context, inv agent.Invocation) (agent.Result, error) {
 	var args struct {
 		Command        string `json:"command"`
+		Description    string `json:"description"`
 		Cwd            string `json:"cwd"`
 		TimeoutSeconds int    `json:"timeoutSeconds"`
 	}

@@ -188,7 +188,14 @@ func (ts *TodoStrip) Rows() int {
 	if ts.hasLiveWorkbench() {
 		body := 0
 		if ts.wb.ActiveTool != nil {
-			body = 1 + min(len(ts.wb.ActiveTool.Preview), 2)
+			// When operating without a Todo list or explicit headline, promote the
+			// live tool description directly onto row 0 (no generic filler row).
+			inlineHead := !hasTodos && strings.TrimSpace(ts.wb.Headline) == ""
+			if inlineHead {
+				body = min(len(ts.wb.ActiveTool.Preview), 2)
+			} else {
+				body = 1 + min(len(ts.wb.ActiveTool.Preview), 2)
+			}
 		} else if strings.TrimSpace(ts.wb.ThoughtLine) != "" {
 			body = 1
 		}
@@ -327,23 +334,23 @@ func (ts *TodoStrip) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 		}
 	}
 
-	// Left header cluster on Chronicle axes.
-	if showTodos {
-		caret := "▸"
-		if ts.expanded {
-			caret = "▾"
-		}
-		caretCol := th.TextMuted
-		if ctx.Hovered || ts.expanded {
-			caretCol = th.Accent
-		}
-		buf.DrawText(spineX, card.Y, 2, caret, caretCol, color.None, 0)
-	} else {
+	// Left header cluster on Chronicle axes: single clean geometric anchor (no redundant double glyph).
+	if showTodos && ts.expanded {
+		buf.DrawText(spineX, card.Y, 2, "◈ ", th.Accent, color.None, 0)
+	} else if !showTodos || active > 0 || ts.wb.Active {
 		dotCol := th.Accent
-		if !ctx.ReducedMotion() {
+		if (ts.status.Running || ts.wb.Active) && !ctx.ReducedMotion() {
 			dotCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
 		}
 		buf.DrawText(spineX, card.Y, 2, "● ", dotCol, color.None, 0)
+	} else if done == total && total > 0 {
+		buf.DrawText(spineX, card.Y, 2, "✓ ", th.Success, color.None, 0)
+	} else {
+		glyphCol := th.TextMuted
+		if ctx.Hovered {
+			glyphCol = th.Accent
+		}
+		buf.DrawText(spineX, card.Y, 2, "◇ ", glyphCol, color.None, 0)
 	}
 
 	leftMax := max(4, rx-textX-2)
@@ -358,30 +365,10 @@ func (ts *TodoStrip) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	} else if showTodos {
 		cx := textX
 		rem := leftMax
-		var glyph string
-		var glyphCol color.RGBA
 		titleCol := th.TextSecondary
 		var titleAttr buffer.Attr
-		switch {
-		case active > 0 || ts.wb.Active:
-			glyph = "● "
-			if (ts.status.Running || ts.wb.Active) && !ctx.ReducedMotion() {
-				glyphCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
-			} else {
-				glyphCol = th.Accent
-			}
+		if active > 0 || ts.wb.Active {
 			titleCol = th.TextPrimary
-		case done == total && total > 0:
-			glyph = "✓ "
-			glyphCol = th.Success
-		default:
-			glyph = "○ "
-			glyphCol = th.TextMuted
-		}
-		if rem > 3 {
-			buf.DrawText(cx, card.Y, 2, glyph, glyphCol, color.None, 0)
-			cx += 2
-			rem -= 2
 		}
 		label := focus
 		if label == "" {
@@ -400,8 +387,12 @@ func (ts *TodoStrip) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 			buf.DrawTextTrunc(cx, card.Y, rem, label, titleCol, color.None, titleAttr)
 		}
 	} else {
-		// Pure Living Workbench header (no active Todo): phase label + shared-grammar micro-counters.
+		// Pure Living Workbench header (no active Todo): promote active tool label
+		// directly onto row 0 when no custom headline is set, eliminating redundant filler.
 		head := workbenchPhaseLabel(ts.wb, ctx.Locale)
+		if ts.wb.ActiveTool != nil && strings.TrimSpace(ts.wb.Headline) == "" {
+			head = ts.formatLiveToolLabel(*ts.wb.ActiveTool, ctx.Locale)
+		}
 		if metrics != "" {
 			tail := " · " + metrics
 			tw := text.StringWidth(tail, mode)
@@ -461,8 +452,11 @@ func (ts *TodoStrip) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	if ts.hasLiveWorkbench() && cardH > 1 {
 		y := card.Y + 1
 		if ts.wb.ActiveTool != nil && y < card.Bottom() {
-			ts.paintLiveToolRow(buf, spineX, textX, insetRight, y, *ts.wb.ActiveTool, ctx)
-			y++
+			inlineHead := !showTodos && strings.TrimSpace(ts.wb.Headline) == ""
+			if !inlineHead {
+				ts.paintLiveToolRow(buf, spineX, textX, insetRight, y, *ts.wb.ActiveTool, ctx)
+				y++
+			}
 			shownPrev := min(len(ts.wb.ActiveTool.Preview), min(2, card.Bottom()-y))
 			for pi := range shownPrev {
 				line := ts.wb.ActiveTool.Preview[pi]
@@ -477,27 +471,25 @@ func (ts *TodoStrip) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	}
 }
 
+func (ts *TodoStrip) formatLiveToolLabel(c ToolCall, loc i18n.Bundle) string {
+	info := c.ToCallInfo()
+	if ts.tools.Locale().ID != loc.ID && loc.ID != "" {
+		ts.tools.SetLocale(loc)
+	}
+	if lbl, _ := ts.tools.ShellHeadline(info); lbl != "" {
+		return lbl
+	}
+	desc := ts.tools.Describe(info)
+	if ts.tools.Lookup(c.Name).Category() == toolrender.CatCommand && desc != "" && !strings.HasPrefix(desc, "$ ") {
+		desc = "$ " + desc
+	}
+	return desc
+}
+
 func (ts *TodoStrip) paintLiveToolRow(buf *buffer.Buffer, spineX, textX, insetRight, y int, c ToolCall, ctx *ui.PaintCtx) {
 	th := ctx.Theme
 	buf.DrawText(spineX, y, 3, "└─ ", th.Rail, color.None, 0)
-	info := c.ToCallInfo()
-	if ts.tools.Locale().ID != ctx.Locale.ID && ctx.Locale.ID != "" {
-		ts.tools.SetLocale(ctx.Locale)
-	}
-	var desc string
-	if sh, ok := ts.tools.ClassifyCall(info); ok && sh.CoreCmd != "" {
-		if sh.Kind == toolrender.ShellVerify {
-			desc = verifyVerbLabel(sh.Verb, ctx.Locale) + " · " + sh.CoreCmd
-		} else {
-			desc = "$ " + sh.CoreCmd
-		}
-	} else {
-		desc = ts.tools.Describe(info)
-		if ts.tools.Lookup(c.Name).Category() == toolrender.CatCommand && desc != "" && !strings.HasPrefix(desc, "$ ") {
-			desc = "$ " + desc
-		}
-	}
-	buf.DrawTextTrunc(textX, y, max(0, insetRight-textX), desc, th.TextPrimary, color.None, 0)
+	buf.DrawTextTrunc(textX, y, max(0, insetRight-textX), ts.formatLiveToolLabel(c, ctx.Locale), th.TextPrimary, color.None, 0)
 }
 
 func workbenchPhaseLabel(wb WorkbenchState, loc i18n.Bundle) string {

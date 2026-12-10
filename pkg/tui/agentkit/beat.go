@@ -61,19 +61,22 @@ func FormatBeatHeader(loc i18n.Bundle, beat *WorkBeatSummary) (main, meta string
 	metrics := FormatWorkMetrics(loc, beat.Reads, beat.Searches, beat.Lists, beat.Commands, beat.Edits, beat.RecoveredErrors)
 	title := strings.TrimSpace(beat.Title)
 	if title == "" {
-		if beat.Edits > 0 || (beat.Reads == 0 && beat.Searches == 0 && beat.Lists == 0 && beat.Commands > 0) {
-			title = loc.T(i18n.KeyBeatExplore)
+		// Honest labeling: only claim "Explored" when every folded step is a
+		// deterministically typed read/search/list tool; if any shell command or edit
+		// is included, use the neutral factual KeyBeatWorking title.
+		if beat.Commands > 0 || beat.Edits > 0 || beat.Other > 0 {
+			title = loc.T(i18n.KeyBeatWorking)
 		} else {
 			title = loc.T(i18n.KeyBeatExplore)
-		}
-		if len(beat.SampleFiles) > 0 {
-			files := beat.SampleFiles
-			if len(files) > 2 {
-				files = files[:2]
-			}
-			title += " " + strings.Join(files, ", ")
-			if len(beat.SampleFiles) > 2 {
-				title += "…"
+			if len(beat.SampleFiles) > 0 {
+				files := beat.SampleFiles
+				if len(files) > 2 {
+					files = files[:2]
+				}
+				title += " " + strings.Join(files, ", ")
+				if len(beat.SampleFiles) > 2 {
+					title += "…"
+				}
 			}
 		}
 	}
@@ -182,13 +185,16 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 	beat := b.Beat
 	exp := tr.beatExpanded(b)
 
-	caret := "▸ "
+	// Cobo Chronicle Tape geometric spine: ◇ (settled chapter) / ◈ (opened X-Ray) / ✕ (error),
+	// pairing naturally with ◆ (Assistant Prose) instead of generic tree triangles.
+	caret := "◇ "
 	caretCol := th.TextMuted
 	if exp {
-		caret = "▾ "
+		caret = "◈ "
 		caretCol = th.Accent
 	}
 	if beat.HasUnresolvedError {
+		caret = "✕ "
 		caretCol = th.Danger
 	}
 	buf.DrawText(r.X+g.PadX+g.SpineOff, r.Y, 2, caret, caretCol, color.None, 0)
@@ -197,7 +203,7 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 	mainSum, metaSum := FormatBeatHeader(ctx.Locale, beat)
 	failTag := ""
 	if beat.HasUnresolvedError {
-		failTag = "✕ " + ctx.T(i18n.KeyToolFailed)
+		failTag = ctx.T(i18n.KeyToolFailed)
 	}
 	var suffixParts []string
 	if failTag != "" {
@@ -328,36 +334,15 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 	}
 }
 
-func (tr *transcriptRenderer) describeCallCompact(c ToolCall, info toolrender.CallInfo, loc i18n.Bundle) string {
-	if sh, ok := tr.tv.tools.ClassifyCall(info); ok && sh.CoreCmd != "" {
-		switch sh.Kind {
-		case toolrender.ShellVerify:
-			return verifyVerbLabel(sh.Verb, loc) + " · " + sh.CoreCmd
-		default:
-			if strings.HasPrefix(sh.CoreCmd, "$ ") {
-				return sh.CoreCmd
-			}
-			return "$ " + sh.CoreCmd
-		}
+func (tr *transcriptRenderer) describeCallCompact(c ToolCall, info toolrender.CallInfo, _ i18n.Bundle) string {
+	if lbl, ok := tr.tv.tools.ShellHeadline(info); ok || lbl != "" {
+		return lbl
 	}
 	desc := tr.tv.tools.Describe(info)
 	if tr.tv.tools.Lookup(c.Name).Category() == toolrender.CatCommand && desc != "" && !strings.HasPrefix(desc, "$ ") {
 		desc = "$ " + desc
 	}
 	return desc
-}
-
-func verifyVerbLabel(verb string, loc i18n.Bundle) string {
-	switch verb {
-	case "test":
-		return loc.T(i18n.KeyVerifyTest)
-	case "build":
-		return loc.T(i18n.KeyVerifyBuild)
-	case "lint":
-		return loc.T(i18n.KeyVerifyLint)
-	default:
-		return "$"
-	}
 }
 
 func shortBeatFile(raw string) string {

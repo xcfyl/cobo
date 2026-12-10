@@ -28,7 +28,7 @@ func TestDistillTurnStepsCoalescesReconAndSurfacesVerifyEvidence(t *testing.T) {
 			Calls: []agentkit.ToolCall{{
 				ID:         "c1",
 				Name:       "shell",
-				Args:       map[string]any{"command": `cd cobo && go version; ls build 2>&1 | head`},
+				Args:       map[string]any{"command": `cd cobo && go version; ls build 2>&1 | head`, "description": "检查 Go 版本与构建产物"},
 				State:      "completed",
 				DurationMs: 25,
 			}},
@@ -39,8 +39,8 @@ func TestDistillTurnStepsCoalescesReconAndSurfacesVerifyEvidence(t *testing.T) {
 			Reasoning: "Let me grep gallery flags.",
 			Calls: []agentkit.ToolCall{{
 				ID:         "c2",
-				Name:       "shell",
-				Args:       map[string]any{"command": `cd cobo && grep -rn "gallery" cmd/cobo-tui 2>/dev/null | head -20`},
+				Name:       "search",
+				Args:       map[string]any{"pattern": "gallery", "path": "cmd/cobo-tui"},
 				State:      "completed",
 				DurationMs: 32,
 			}},
@@ -61,15 +61,24 @@ func TestDistillTurnStepsCoalescesReconAndSurfacesVerifyEvidence(t *testing.T) {
 		{
 			ID:        "s4",
 			Seq:       8,
-			Reasoning: "Sandbox blocked /tmp, run go test instead.",
-			Calls: []agentkit.ToolCall{{
-				ID:         "c4",
-				Name:       "shell",
-				Args:       map[string]any{"command": `cd cobo && go test ./pkg/tui/... 2>&1 | tail -40`},
-				Result:     "ok  \tgithub.com/xcfyl/cobo/pkg/tui/render\t0.14s\nok  \tgithub.com/xcfyl/cobo/pkg/tui/scene\t0.18s\n",
-				State:      "completed",
-				DurationMs: 320,
-			}},
+			Reasoning: "Fix file and run go test to verify.",
+			Calls: []agentkit.ToolCall{
+				{
+					ID:         "c4",
+					Name:       "edit_file",
+					Args:       map[string]any{"path": "pkg/tui/term/term.go", "old": "false", "new": "true"},
+					State:      "completed",
+					DurationMs: 18,
+				},
+				{
+					ID:         "c5",
+					Name:       "shell",
+					Args:       map[string]any{"command": `cd cobo && go test ./pkg/tui/... 2>&1 | tail -40`, "description": "运行 TUI 单元测试"},
+					Result:     "ok  \tgithub.com/xcfyl/cobo/pkg/tui/render\t0.14s\nok  \tgithub.com/xcfyl/cobo/pkg/tui/scene\t0.18s\n",
+					State:      "completed",
+					DurationMs: 320,
+				},
+			},
 		},
 		{
 			ID:        "s5",
@@ -80,28 +89,29 @@ func TestDistillTurnStepsCoalescesReconAndSurfacesVerifyEvidence(t *testing.T) {
 	}
 
 	res := agentkit.DistillTurnSteps(steps, "勘察 cobo 仓库基线", reg, false)
-	// Expected Chronicle structure:
-	//   [0] BlockWorkBeat (coalesces s1 recon + s2 recon + s3 recovered detour + s4 pre-verify reasoning)
-	//   [1] BlockToolGroup (Tier 3 Verify: go test ./pkg/tui/... with Outcome Echo "2 个包通过")
-	//   [2] BlockAssistant (Tier 4 Prose with attached s5 reasoning for X-Ray)
-	if len(res.Blocks) != 3 {
-		t.Fatalf("expected 3 distilled blocks (beat + verify + prose), got %d: %+v", len(res.Blocks), res.Blocks)
+	// Expected zero-guesswork Chronicle structure:
+	//   [0] BlockWorkBeat (coalesces s1 cmd + s2 search + s3 recovered detour)
+	//   [1] BlockToolGroup (Tier 3 Hard Anchor: edit_file with attached s4 reasoning)
+	//   [2] BlockToolGroup (Single standalone command promoted after edit: go test with Outcome Echo "2 个包通过")
+	//   [3] BlockAssistant (Tier 4 Prose with attached s5 reasoning for X-Ray)
+	if len(res.Blocks) != 4 {
+		t.Fatalf("expected 4 distilled blocks (beat + edit + single-cmd + prose), got %d: %+v", len(res.Blocks), res.Blocks)
 	}
 	if res.Blocks[0].Kind != agentkit.BlockWorkBeat || res.Blocks[0].Beat == nil {
 		t.Fatalf("block[0] want BlockWorkBeat, got %+v", res.Blocks[0])
 	}
 	beat := res.Blocks[0].Beat
-	if beat.Title != "勘察 cobo 仓库基线" || beat.Commands != 3 || beat.RecoveredErrors != 1 || beat.HasUnresolvedError {
+	if beat.Title != "勘察 cobo 仓库基线" || beat.Searches != 1 || beat.Commands != 2 || beat.RecoveredErrors != 1 || beat.HasUnresolvedError {
 		t.Fatalf("unexpected distilled beat summary: %+v", beat)
 	}
-	if res.Blocks[1].Kind != agentkit.BlockToolGroup || len(res.Blocks[1].Calls) != 1 {
-		t.Fatalf("block[1] want Tier-3 BlockToolGroup, got %+v", res.Blocks[1])
+	if res.Blocks[1].Kind != agentkit.BlockToolGroup || res.Blocks[1].Calls[0].Name != "edit_file" {
+		t.Fatalf("block[1] want Tier-3 edit_file BlockToolGroup, got %+v", res.Blocks[1])
 	}
-	if !strings.Contains(res.Blocks[1].Calls[0].Outcome, "2 个包通过") {
-		t.Fatalf("expected Outcome Echo on verify call, got %q", res.Blocks[1].Calls[0].Outcome)
+	if res.Blocks[2].Kind != agentkit.BlockToolGroup || len(res.Blocks[2].Calls) != 1 || !strings.Contains(res.Blocks[2].Calls[0].Outcome, "2 个包通过") {
+		t.Fatalf("block[2] want promoted standalone command with 2-pkg Outcome Echo, got %+v", res.Blocks[2])
 	}
-	if res.Blocks[2].Kind != agentkit.BlockAssistant || res.Blocks[2].Reasoning == "" {
-		t.Fatalf("block[2] want BlockAssistant with attached X-Ray reasoning, got %+v", res.Blocks[2])
+	if res.Blocks[3].Kind != agentkit.BlockAssistant || res.Blocks[3].Reasoning == "" {
+		t.Fatalf("block[3] want BlockAssistant with attached X-Ray reasoning, got %+v", res.Blocks[3])
 	}
 }
 
@@ -299,41 +309,41 @@ func TestDistillNeverEmitsEmptyGhostBeatsAndPreservesCausalOrder(t *testing.T) {
 			Reasoning: "First plan the steps with todo.",
 			Calls:     []agentkit.ToolCall{{ID: "t0", Name: "todo", State: "completed"}},
 		},
-		// Step 2: prose + recon call -> prose appears BEFORE calls, recon coalesces with Step 3!
+		// Step 2: prose + command -> prose appears BEFORE calls, commands coalesce honestly without bash allowlist!
 		{
 			ID:        "s1",
 			Seq:       2,
 			Reasoning: "Announce start and inspect repo.",
 			Text:      "开始检查代码结构。",
 			Calls: []agentkit.ToolCall{
-				{ID: "c1", Name: "shell", Args: map[string]any{"command": "for f in go.mod go.work; do head -5 $f; done"}, State: "completed", DurationMs: 12},
+				{ID: "c1", Name: "shell", Args: map[string]any{"command": "./scripts/custom-check.sh", "description": "运行仓库自定义检查"}, State: "completed", DurationMs: 12},
 			},
 		},
-		// Step 3: more recon (awk/xargs/gh) -> merges into the SAME beat as Step 2!
+		// Step 3: arbitrary second shell command -> merges into ONE honest "执行过程" WorkBeat (zero allowlist!).
 		{
 			ID:        "s2",
 			Seq:       3,
-			Reasoning: "Count lines with xargs wc and awk.",
+			Reasoning: "Inspect with python script.",
 			Calls: []agentkit.ToolCall{
-				{ID: "c2", Name: "shell", Args: map[string]any{"command": "find pkg -name '*.go' | xargs wc -l | awk '{print $1}'"}, State: "completed", DurationMs: 18},
+				{ID: "c2", Name: "shell", Args: map[string]any{"command": "python3 -c 'print(42)'", "description": "统计模块数量"}, State: "completed", DurationMs: 18},
 			},
 		},
-		// Step 4: reasoning + ShellMutate -> flushes beat, attaches reasoning to BlockToolGroup (NO empty ghost beat!).
+		// Step 4: reasoning + edit_file (Hard Tier-3 Anchor!) -> flushes beat, attaches reasoning to BlockToolGroup (NO empty ghost beat!).
 		{
 			ID:        "s3",
 			Seq:       4,
-			Reasoning: "Create output directory.",
+			Reasoning: "Patch calc.go bug.",
 			Calls: []agentkit.ToolCall{
-				{ID: "c3", Name: "shell", Args: map[string]any{"command": "mkdir -p out"}, State: "completed", DurationMs: 5},
+				{ID: "c3", Name: "edit_file", Args: map[string]any{"path": "pkg/calc/calc.go", "old": "a - b", "new": "a + b"}, State: "completed", DurationMs: 5},
 			},
 		},
-		// Step 5: reasoning + ShellVerify -> attaches reasoning to BlockToolGroup (NO empty ghost beat!).
+		// Step 5: single standalone post-edit verification command -> promotes cleanly with reasoning attached!
 		{
 			ID:        "s4",
 			Seq:       5,
 			Reasoning: "Run unit tests now.",
 			Calls: []agentkit.ToolCall{
-				{ID: "c4", Name: "shell", Args: map[string]any{"command": "go test ./..."}, Result: "ok  a/b  0.1s\n", State: "completed", DurationMs: 110},
+				{ID: "c4", Name: "shell", Args: map[string]any{"command": "go test ./...", "description": "运行全部单元测试"}, Result: "ok  a/b  0.1s\n", State: "completed", DurationMs: 110},
 			},
 		},
 	}
@@ -341,9 +351,9 @@ func TestDistillNeverEmitsEmptyGhostBeatsAndPreservesCausalOrder(t *testing.T) {
 	res := agentkit.DistillTurnSteps(steps, "", reg, false)
 	// Expected EXACT sequence:
 	//   [0] BlockAssistant ("开始检查代码结构。", Reasoning contains s0+s1)
-	//   [1] BlockWorkBeat (Commands: 2 coalesced from s1+s2)
-	//   [2] BlockToolGroup (mkdir -p out, Reasoning: "Create output directory.")
-	//   [3] BlockToolGroup (go test ./..., Reasoning: "Run unit tests now.")
+	//   [1] BlockWorkBeat (honest "执行过程 · 跑 2" coalescing arbitrary commands s1+s2, NEVER falsely labeled "勘察")
+	//   [2] BlockToolGroup (edit_file, Reasoning: "Patch calc.go bug.")
+	//   [3] BlockToolGroup (promoted standalone go test with description + ⎿ echo, Reasoning: "Run unit tests now.")
 	if len(res.Blocks) != 4 {
 		t.Fatalf("expected 4 blocks with ZERO empty ghost beats, got %d: %+v", len(res.Blocks), res.Blocks)
 	}
@@ -351,16 +361,20 @@ func TestDistillNeverEmitsEmptyGhostBeatsAndPreservesCausalOrder(t *testing.T) {
 		t.Fatalf("block[0] must be BlockAssistant in causal order, got %+v", res.Blocks[0])
 	}
 	if res.Blocks[1].Kind != agentkit.BlockWorkBeat || res.Blocks[1].Beat == nil || res.Blocks[1].Beat.Commands != 2 {
-		t.Fatalf("block[1] must coalesce s1+s2 recon into 1 beat (Commands=2), got %+v", res.Blocks[1])
+		t.Fatalf("block[1] must coalesce s1+s2 commands into 1 honest beat (Commands=2), got %+v", res.Blocks[1])
 	}
-	if res.Blocks[2].Kind != agentkit.BlockToolGroup || res.Blocks[2].Reasoning != "Create output directory." {
-		t.Fatalf("block[2] must be mkdir BlockToolGroup with attached reasoning, got %+v", res.Blocks[2])
+	hdr, _ := agentkit.FormatBeatHeader(i18n.ZhCN, res.Blocks[1].Beat)
+	if !strings.HasPrefix(hdr, "执行过程") {
+		t.Fatalf("beat containing shell commands must use honest '执行过程' label, not '勘察': got %q", hdr)
+	}
+	if res.Blocks[2].Kind != agentkit.BlockToolGroup || res.Blocks[2].Reasoning != "Patch calc.go bug." {
+		t.Fatalf("block[2] must be edit_file BlockToolGroup with attached reasoning, got %+v", res.Blocks[2])
 	}
 	if res.Blocks[3].Kind != agentkit.BlockToolGroup || res.Blocks[3].Reasoning != "Run unit tests now." {
-		t.Fatalf("block[3] must be go test BlockToolGroup with attached reasoning, got %+v", res.Blocks[3])
+		t.Fatalf("block[3] must be promoted go test BlockToolGroup with attached reasoning, got %+v", res.Blocks[3])
 	}
 
-	// Verify Clean Chronicle hides BlockToolGroup.Reasoning, and X-Ray (SetShowReasoning(true)) reveals it!
+	// Verify Clean Chronicle hides BlockToolGroup.Reasoning, renders geometric spine (◇/▪/◆), and X-Ray reveals reasoning!
 	tv := agentkit.NewTranscriptView(reg)
 	tv.SetBlocks(res.Blocks)
 	rt := ui.NewRuntime(tv.Node(), theme.Builtins[0])
@@ -368,13 +382,16 @@ func TestDistillNeverEmitsEmptyGhostBeatsAndPreservesCausalOrder(t *testing.T) {
 	defer rt.Close()
 	h := testkit.New(110, 26, rt, theme.Builtins[0], nil)
 	clean := h.PlainText()
-	if strings.Contains(clean, "Create output directory.") || strings.Contains(clean, "Run unit tests now.") {
+	if strings.Contains(clean, "Patch calc.go bug.") || strings.Contains(clean, "Run unit tests now.") {
 		t.Fatalf("Clean Chronicle must hide tool-attached reasoning:\n%s", clean)
+	}
+	if !strings.Contains(clean, "◇") || !strings.Contains(clean, "▪") || !strings.Contains(clean, "运行全部单元测试") {
+		t.Fatalf("expected Cobo geometric Chronicle spine (◇/▪) and shell description:\n%s", clean)
 	}
 	tv.SetShowReasoning(true)
 	h.Render()
 	xray := h.PlainText()
-	if !strings.Contains(xray, "Create output directory.") || !strings.Contains(xray, "Run unit tests now.") {
+	if !strings.Contains(xray, "Patch calc.go bug.") || !strings.Contains(xray, "Run unit tests now.") {
 		t.Fatalf("X-Ray mode must unfold tool-attached reasoning:\n%s", xray)
 	}
 }

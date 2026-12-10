@@ -32,11 +32,13 @@ type DistillResult struct {
 }
 
 // DistillTurnSteps converts a turn's raw chronological assistant steps into
-// Chronicle Tape's Four-Tier Evidence Pyramid:
+// Chronicle Tape's deterministic, zero-guesswork Evidence Pyramid:
 //   - Tier 4: Assistant prose (BlockAssistant, with optional attached Reasoning for X-Ray)
-//   - Tier 3: World changes & verification (edit_file/Diff, ShellVerify, ShellMutate, Subagents, unresolved errors)
-//   - Tier 2: Cross-step distilled WorkBeat (consecutive read/search/list/ShellRecon & recovered failures)
-//   - Tier 1: Raw CoT reasoning nested inside beats or attached to prose (revealed in X-Ray mode)
+//   - Tier 3: Hard milestones (file edits + inline diffs, subagent trees, unresolved errors,
+//     and single standalone shell commands with factual ⎿ outcome echo)
+//   - Tier 2: Honest cross-step WorkBeat folding consecutive intermediate reads, searches,
+//     lists, commands, and recovered detours (never guessing whether shell commands are read-only)
+//   - Tier 1: Raw CoT reasoning tucked inside beats/milestones/prose (revealed in Ctrl+R X-Ray)
 func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.Registry, turnRunning bool) DistillResult {
 	if reg == nil {
 		reg = toolrender.NewDefaultRegistry()
@@ -99,18 +101,61 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 		return openBeat
 	}
 
-	beatHasCalls := func(b *WorkBeatSummary) bool {
+	beatTotalCalls := func(b *WorkBeatSummary) int {
 		if b == nil {
-			return false
+			return 0
 		}
-		return b.Reads+b.Searches+b.Lists+b.Commands+b.Edits+b.Subagents+b.Other+b.RecoveredErrors > 0
+		n := 0
+		for _, st := range b.Steps {
+			n += len(st.Calls)
+		}
+		return n
+	}
+
+	beatHasCalls := func(b *WorkBeatSummary) bool {
+		return beatTotalCalls(b) > 0
 	}
 
 	flushBeat := func() {
 		if openBeat == nil {
 			return
 		}
-		if beatHasCalls(openBeat) {
+		totalCalls := beatTotalCalls(openBeat)
+		if totalCalls == 1 {
+			// Single standalone command promotion: when a stretch contains exactly 1
+			// shell command (e.g. a verification command after an edit, or a direct
+			// user-requested command), surface it cleanly as a 1-line milestone with ⎿ echo.
+			var only ToolCall
+			var reasons []string
+			for _, st := range openBeat.Steps {
+				if rs := strings.TrimSpace(st.Reasoning); rs != "" {
+					reasons = append(reasons, rs)
+				}
+				if len(st.Calls) == 1 {
+					only = st.Calls[0]
+				}
+			}
+			if reg.Lookup(only.Name).Category() == toolrender.CatCommand {
+				id := openBeatID
+				if only.ID != "" {
+					id = fmt.Sprintf("tool:%s", only.ID)
+				}
+				res.Blocks = append(res.Blocks, Block{
+					ID:        id,
+					Kind:      BlockToolGroup,
+					Calls:     []ToolCall{only},
+					Reasoning: strings.Join(reasons, "\n\n"),
+				})
+				for _, seq := range openBeatSeqs {
+					recordSeq(seq, id)
+				}
+				openBeat = nil
+				openBeatID = ""
+				openBeatSeqs = nil
+				return
+			}
+		}
+		if totalCalls > 0 {
 			b := openBeat
 			id := openBeatID
 			res.Blocks = append(res.Blocks, Block{
@@ -207,32 +252,6 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 			}
 		}
 
-		// Partition calls in this step into:
-		//  - beatCalls: Tier-2 recon + recovered failed detours (fold into WorkBeat)
-		//  - evidenceCalls: Tier-3 edits, ShellVerify, non-recovered ShellMutate, active running tools (when not hidden by workbench)
-		var beatCalls []ToolCall
-		var evidenceCalls []ToolCall
-		for _, c := range enriched {
-			// Skip pure UI-meta calls that already render via dedicated strips/docks.
-			if c.Name == "todo" || c.Name == "ask_user" {
-				continue
-			}
-			// In-flight running/pending tools are displayed by the Living Workbench while
-			// the turn is actively running, avoiding duplicate stacked blocks & height jumps.
-			if turnRunning && (c.State == "running" || c.State == "pending") {
-				continue
-			}
-			info := c.ToCallInfo()
-			isRecon := reg.IsReconCall(info)
-			isRecoveredDetour := c.State == "failed" && recoveredCall[c.ID]
-
-			if (isRecon && c.State != "failed") || isRecoveredDetour {
-				beatCalls = append(beatCalls, c)
-			} else {
-				evidenceCalls = append(evidenceCalls, c)
-			}
-		}
-
 		// True causal order: when an assistant message contains BOTH prose and tool calls,
 		// the model spoke BEFORE invoking those calls. Emit prose first (attaching any
 		// pre-prose reasoning for X-Ray) so it never splits this step's calls from the next step.
@@ -249,98 +268,125 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 			reason = ""
 		}
 
-		// Tier-2 recon & recovered detours coalesce across consecutive steps into a
-		// single WorkBeat. Never spawn an empty 0-call WorkBeat purely from reasoning.
-		if len(beatCalls) > 0 {
+		// Process calls in exact chronological order using deterministic structural rules
+		// (zero bash allowlist guessing):
+		//  - Hard Tier-3 anchors (CatEdit, unresolved failures, non-workbench running calls)
+		//    flush any preceding beat and render explicitly (with paired inline diffs).
+		//  - Intermediate calls (typed read/search/list, completed/recovered commands) fold
+		//    into the open WorkBeat; single standalone commands promote cleanly on flush.
+		emittedDiff := make([]bool, len(step.InlineDiffs))
+		var pendingBeatCalls []ToolCall
+		var pendingBeatDur int64
+		flushStepBeatCalls := func() {
+			if len(pendingBeatCalls) == 0 {
+				return
+			}
 			beat := ensureBeat(step)
-			var stepDur int64
-			for _, c := range beatCalls {
-				tallyCall(beat, c)
-				stepDur += c.DurationMs
+			for _, bc := range pendingBeatCalls {
+				tallyCall(beat, bc)
 			}
 			beat.Steps = append(beat.Steps, BeatStep{
 				Reasoning:  takeReasoning(reason),
-				Calls:      beatCalls,
-				DurationMs: stepDur,
+				Calls:      pendingBeatCalls,
+				DurationMs: pendingBeatDur,
 			})
 			reason = ""
+			pendingBeatCalls = nil
+			pendingBeatDur = 0
 		}
 
-		// Tier-3 evidence flushes any preceding open WorkBeat first so chronological
-		// causality reads cleanly: [Explored ...] -> [Edited + Diff] -> [Verified + Echo] -> [Prose].
-		if len(evidenceCalls) > 0 || len(step.Subagents) > 0 || len(step.InlineDiffs) > 0 {
-			if len(evidenceCalls) == 0 && openBeat != nil && beatHasCalls(openBeat) && (reason != "" || pendingReasoning != "") {
-				openBeat.Steps = append(openBeat.Steps, BeatStep{Reasoning: takeReasoning(reason)})
-				reason = ""
+		for idx, c := range enriched {
+			// Skip pure UI-meta calls that already render via dedicated strips/docks.
+			if c.Name == "todo" || c.Name == "ask_user" {
+				continue
+			}
+			// In-flight running/pending tools are displayed by the Living Workbench while
+			// the turn is actively running, avoiding duplicate stacked blocks & height jumps.
+			if turnRunning && (c.State == "running" || c.State == "pending") {
+				continue
+			}
+
+			cat := reg.Lookup(c.Name).Category()
+			isUnresolvedFail := c.State == "failed" && !recoveredCall[c.ID]
+			isActiveInTranscript := c.State == "running" || c.State == "pending"
+			isHardAnchor := cat == toolrender.CatEdit || isUnresolvedFail || isActiveInTranscript
+
+			if !isHardAnchor {
+				pendingBeatCalls = append(pendingBeatCalls, c)
+				pendingBeatDur += c.DurationMs
+				continue
+			}
+
+			// Flush any preceding beat calls before emitting this hard Tier-3 anchor.
+			flushStepBeatCalls()
+			flushBeat()
+
+			id := fmt.Sprintf("seq:%d:tools", step.Seq)
+			if len(enriched) > 1 {
+				if c.ID != "" {
+					id = fmt.Sprintf("seq:%d:tool:%s", step.Seq, c.ID)
+				} else {
+					id = fmt.Sprintf("seq:%d:tool:%d", step.Seq, idx)
+				}
+			}
+			blk := Block{
+				ID:        id,
+				Kind:      BlockToolGroup,
+				Calls:     []ToolCall{c},
+				Reasoning: takeReasoning(reason),
+			}
+			reason = ""
+			res.Blocks = append(res.Blocks, blk)
+			recordSeq(step.Seq, id)
+
+			// Pair each edit call immediately with its matching inline diff.
+			if c.ID != "" {
+				for di := range step.InlineDiffs {
+					if !emittedDiff[di] && di < len(step.DiffIDs) && step.DiffIDs[di] == c.ID {
+						emittedDiff[di] = true
+						d := step.InlineDiffs[di]
+						did := fmt.Sprintf("seq:%d:diff:%s", step.Seq, step.DiffIDs[di])
+						res.Blocks = append(res.Blocks, Block{
+							ID:   did,
+							Kind: BlockDiff,
+							Diff: &d,
+						})
+						recordSeq(step.Seq, did)
+					}
+				}
+			}
+		}
+		flushStepBeatCalls()
+
+		if len(step.Subagents) > 0 {
+			flushBeat()
+			id := fmt.Sprintf("seq:%d:subagents", step.Seq)
+			res.Blocks = append(res.Blocks, Block{
+				ID:        id,
+				Kind:      BlockSubagentTree,
+				Subagents: step.Subagents,
+				Reasoning: takeReasoning(reason),
+			})
+			reason = ""
+			recordSeq(step.Seq, id)
+		}
+		for i := range step.InlineDiffs {
+			if emittedDiff[i] {
+				continue
 			}
 			flushBeat()
-			emittedDiff := make([]bool, len(step.InlineDiffs))
-			for idx, c := range evidenceCalls {
-				id := fmt.Sprintf("seq:%d:tools", step.Seq)
-				if len(evidenceCalls) > 1 {
-					if c.ID != "" {
-						id = fmt.Sprintf("seq:%d:tool:%s", step.Seq, c.ID)
-					} else {
-						id = fmt.Sprintf("seq:%d:tool:%d", step.Seq, idx)
-					}
-				}
-				blk := Block{
-					ID:    id,
-					Kind:  BlockToolGroup,
-					Calls: []ToolCall{c},
-				}
-				if idx == 0 {
-					blk.Reasoning = takeReasoning(reason)
-					reason = ""
-				}
-				res.Blocks = append(res.Blocks, blk)
-				recordSeq(step.Seq, id)
-				// Pair each edit call immediately with its matching inline diff so a
-				// follow-up verify command (e.g. `go test`) never separates edit & diff.
-				if c.ID != "" {
-					for di := range step.InlineDiffs {
-						if !emittedDiff[di] && di < len(step.DiffIDs) && step.DiffIDs[di] == c.ID {
-							emittedDiff[di] = true
-							d := step.InlineDiffs[di]
-							did := fmt.Sprintf("seq:%d:diff:%s", step.Seq, step.DiffIDs[di])
-							res.Blocks = append(res.Blocks, Block{
-								ID:   did,
-								Kind: BlockDiff,
-								Diff: &d,
-							})
-							recordSeq(step.Seq, did)
-						}
-					}
-				}
+			d := step.InlineDiffs[i]
+			diffID := fmt.Sprintf("%d", i)
+			if i < len(step.DiffIDs) && step.DiffIDs[i] != "" {
+				diffID = step.DiffIDs[i]
 			}
-			if len(step.Subagents) > 0 {
-				id := fmt.Sprintf("seq:%d:subagents", step.Seq)
-				res.Blocks = append(res.Blocks, Block{
-					ID:        id,
-					Kind:      BlockSubagentTree,
-					Subagents: step.Subagents,
-					Reasoning: takeReasoning(reason),
-				})
-				reason = ""
-				recordSeq(step.Seq, id)
-			}
-			for i := range step.InlineDiffs {
-				if emittedDiff[i] {
-					continue
-				}
-				d := step.InlineDiffs[i]
-				diffID := fmt.Sprintf("%d", i)
-				if i < len(step.DiffIDs) && step.DiffIDs[i] != "" {
-					diffID = step.DiffIDs[i]
-				}
-				id := fmt.Sprintf("seq:%d:diff:%s", step.Seq, diffID)
-				res.Blocks = append(res.Blocks, Block{
-					ID:   id,
-					Kind: BlockDiff,
-					Diff: &d,
-				})
-				recordSeq(step.Seq, id)
-			}
+			id := fmt.Sprintf("seq:%d:diff:%s", step.Seq, diffID)
+			res.Blocks = append(res.Blocks, Block{
+				ID:   id,
+				Kind: BlockDiff,
+				Diff: &d,
+			})
+			recordSeq(step.Seq, id)
 		}
 
 		// Carry forward any leftover reasoning (e.g. pure todo update or active running
@@ -354,7 +400,7 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 		}
 	}
 
-	// Flush any trailing WorkBeat with real recon calls.
+	// Flush any trailing WorkBeat with real calls.
 	flushBeat()
 	return res
 }

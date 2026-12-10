@@ -94,9 +94,9 @@ func renderToolInstructions(opts toolPromptOptions, specs []agent.Spec) string {
 	if available["shell"] {
 		var rule string
 		if len(nav) > 0 || available["read_file"] || available["edit_file"] || available["apply_patch"] {
-			rule = "Reserve shell for builds, tests, git, and commands not covered by dedicated tools."
+			rule = "Reserve shell for builds, tests, git, and commands not covered by dedicated tools (provide a concise description summarizing intent)."
 		} else {
-			rule = "Use shell for builds, tests, and commands."
+			rule = "Use shell for builds, tests, and commands (provide a concise description summarizing intent)."
 		}
 		if opts.Mode == "read-only" {
 			rule += " Filesystem writes are blocked in read-only mode."

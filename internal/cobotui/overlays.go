@@ -860,7 +860,7 @@ func (so *subagentsOverlay) Paint(ctx *scene.Context, screen buffer.Rect) {
 			for i, cl := range m.Calls {
 				names[i] = cl.Name
 			}
-			line := "▸ 调用：" + strings.Join(names, ", ")
+			line := "▪ 调用：" + strings.Join(names, ", ")
 			rows = append(rows, widget.ScrollRow{Paint: func(c *scene.Context, x, y, rw int) {
 				c.Buf.DrawTextTrunc(x, y, rw, line, t.TextMuted, color.None, 0)
 			}})

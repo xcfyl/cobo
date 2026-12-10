@@ -125,15 +125,16 @@ A terminal interface must **never flicker under any condition** — not during h
    - When an active `Todo` exists, its title serves directly as the authentic chapter headline (zero hallucinated copy) alongside a slender hairline gauge and shared-grammar micro-counters (`读 3 · 搜 2 · 跑 2 · 18s`).
    - Below the header, at most 1–2 live rows stream either the latest rolling reasoning sentence or the active tool command and tail preview.
 
-2. **Four-Tier Evidence Pyramid (Cool State)**
-   - **Tier 4 · Primary Voice**: Assistant prose (`◆`) and User turns (`01`) own the visual hierarchy with generous breathing room.
-   - **Tier 3 · World Changes & Verification Evidence**: File edits (`edit_file`/`write_file`, paired with inline diff), builds/tests (`ShellVerify`), mutating commands (`ShellMutate`), delegated subagents, and **any unresolved error** remain explicitly visible with a crisp `⎿` outcome echo.
-   - **Tier 2 · Distilled Work Beats (`BlockWorkBeat`)**: Consecutive multi-step read-only reconnaissance (`read_file`, `search`, `glob`, `list_files`, and `ShellRecon` commands classified by `toolrender.ClassifyShell`) plus intermediate recovered retries collapse across assistant steps into a single honest chronicle beat (`▸ 勘察… · 读 3 · 搜 2 · 1.2s`).
-   - **Tier 1 · Raw Chain-of-Thought**: Hidden from the main settled spine by default and nested inside each Work Beat / X-Ray layer so English/raw CoT never produces monotonous alternating stripes.
+2. **Distilled Chronicle (Cool State, Zero-Guesswork Evidence Pyramid & Original Geometric Spine)**
+   - **Signature Geometric Spine** (strictly single-cell Unicode geometry, zero generic tree triangles): `┃` User Turn card · `◇` / `◈` Distilled WorkBeat (settled / X-Ray opened) · `▪` / `▫` Tier-3 Milestone (edit / standalone command) · `✕` Unresolved Failure · `◆` Assistant Prose · `●` Live Workbench LED.
+   - **Tier 4 · Primary Voice**: Assistant prose (`◆`, emitted in true causal order before any same-step tool calls) and User turns (`┃ 01`) own the visual hierarchy with generous breathing room.
+   - **Tier 3 · Hard Milestones (`▪` / `✕`)**: File edits (`edit_file`/`write_file`/`apply_patch`, paired immediately with inline diff), delegated subagent trees, **any unresolved error** (stays open with rose-red `✕` + `⎿` diagnostic echo), and **single standalone shell commands** (preferring the model's explicit `description` arg over raw command text, paired with factual `⎿` post-execution output echo).
+   - **Tier 2 · Honest Cross-Step Work Beats (`◇` / `◈`)**: Consecutive intermediate steps (typed reads/searches/lists, multi-step shell commands, and recovered retries) fold across steps using deterministic structural rules with **zero bash keyword allowlists**. Purely typed read/search/list beats display `勘察…`; any beat containing shell commands honestly displays `执行过程…` (or the active `Todo` headline) — never falsely claiming arbitrary shell commands were read-only.
+   - **Tier 1 · Raw Chain-of-Thought**: Hidden from the main settled spine by default (zero empty ghost beats) and attached to its beat, milestone, or prose; pressing `Ctrl+R` (X-Ray Audit Mode) unfolds every step and reasoning trail in place (`◈ 思考过程`).
 
 3. **Attention Respect, Safety & Direct Manipulation**
    - **Attention Lock**: If the user manually opens a Workbench or Beat during execution, settling respects that focus instead of snapping it shut; **unresolved failures never auto-collapse**.
-   - **In-Place Expansion & X-Ray Audit (`Ctrl+O`)**: Clicking any Work Beat expands its chronological steps in place (long reasoning folds softly at 12 lines with expand-all protection); `Ctrl+O` toggles global X-Ray Audit Mode across the entire session.
+   - **In-Place Expansion & X-Ray Audit (`Ctrl+R`)**: Clicking any Work Beat expands its chronological steps in place (long reasoning folds softly at 12 lines with expand-all protection); `Ctrl+R` toggles global X-Ray Audit Mode across the entire session.
    - **Approval Anti-Misfire Guard**: Newly mounted `ApprovalDock` and `QuestionWizard` docks ignore premature buffered confirmation keys (`Enter` / `y` / `1..9`) during an initial `250ms` safety grace window.
    - **In-TUI Drag Selection & Logical Copy**: Left-button dragging inside `TranscriptView` highlights cells directly and copies logical lines on release (joining `Buffer.RowWrapped` soft-wrapped rows cleanly via native clipboard + `OSC 52`) without fighting wheel scroll or click-to-expand.
 

@@ -409,7 +409,7 @@ var ZhCN = Bundle{
 		KeyOutcomeBuildPassed:  "构建通过",
 		KeyOutcomeCheckPassed:  "检查通过",
 		KeyBeatExplore:         "勘察",
-		KeyBeatWorking:         "执行",
+		KeyBeatWorking:         "执行过程",
 		KeyBeatReadCount:       "读 {n}",
 		KeyBeatSearchCount:     "搜 {n}",
 		KeyBeatListCount:       "列 {n}",

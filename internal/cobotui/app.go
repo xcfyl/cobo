@@ -531,9 +531,7 @@ func (r *Root) syncWorkbench(now time.Time) {
 			}
 			args = decodeArgs(rawArgs)
 			info := toolrender.CallInfo{Name: activeRec.Name, Args: args}
-			if sh, ok := r.tools.ClassifyCall(info); ok && sh.Kind == toolrender.ShellVerify {
-				activePhase = "verifying"
-			} else if r.tools.IsReconCall(info) {
+			if r.tools.IsTypedReadOnly(info) {
 				activePhase = "exploring"
 			} else {
 				activePhase = "working"

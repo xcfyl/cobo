@@ -418,7 +418,7 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 	case BlockAssistant:
 		yOff := 0
 		if tr.tv.showReasoning && strings.TrimSpace(b.Reasoning) != "" && r.H > 0 {
-			buf.DrawText(r.X+g.PadX+g.SpineOff, r.Y, 2, "▾ ", th.TextMuted, color.None, 0)
+			buf.DrawText(r.X+g.PadX+g.SpineOff, r.Y, 2, "◈ ", th.TextMuted, color.None, 0)
 			buf.DrawTextTrunc(r.X+g.PadX+g.TextOff, r.Y, g.ProseW, ctx.T(i18n.KeyReasoningOpen), th.TextMuted, color.None, 0)
 			lines := wrapSimple(b.Reasoning, max(10, g.ProseW-2), mode)
 			shown := min(len(lines), maxXRayReasoningLines)
@@ -443,11 +443,11 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 
 	case BlockReasoning:
 		exp := tr.tv.showReasoning || tr.tv.expanded[b.ID]
-		caret := "▸ "
+		caret := "◇ "
 		caretCol := th.TextMuted
 		summary := b.Title
 		if exp {
-			caret = "▾ "
+			caret = "◈ "
 			if summary == "" {
 				summary = ctx.T(i18n.KeyReasoningOpen)
 			}
@@ -483,7 +483,7 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 	case BlockToolGroup:
 		baseY := r.Y
 		if tr.tv.showReasoning && strings.TrimSpace(b.Reasoning) != "" && r.H > 0 {
-			buf.DrawText(r.X+g.PadX+g.SpineOff, baseY, 2, "▾ ", th.TextMuted, color.None, 0)
+			buf.DrawText(r.X+g.PadX+g.SpineOff, baseY, 2, "◈ ", th.TextMuted, color.None, 0)
 			buf.DrawTextTrunc(r.X+g.PadX+g.TextOff, baseY, g.ProseW, ctx.T(i18n.KeyReasoningOpen), th.TextMuted, color.None, 0)
 			lines := wrapSimple(b.Reasoning, max(10, g.ProseW-2), mode)
 			shown := min(len(lines), maxXRayReasoningLines)
@@ -505,6 +505,7 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 		}
 		hasActive := false
 		anyFail := false
+		anyEdit := false
 		for i, c := range b.Calls {
 			infos[i] = c.ToCallInfo()
 			if c.State == "running" || c.State == "pending" {
@@ -513,14 +514,23 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 			if c.State == "failed" {
 				anyFail = true
 			}
+			if tr.tv.tools.Lookup(c.Name).Category() == toolrender.CatEdit {
+				anyEdit = true
+			}
 		}
 		exp := hasActive || tr.tv.expanded[b.ID]
-		caret := "▸ "
-		if exp {
-			caret = "▾ "
-		}
+		// Cobo Chronicle Tape Tier-3 milestone mark: ▪ (settled) / ▫ (expanded) / ✕ (failed).
+		caret := "▪ "
 		dotCol := th.TextMuted
+		if anyEdit {
+			dotCol = th.AccentSoft
+		}
+		if exp {
+			caret = "▫ "
+			dotCol = th.Accent
+		}
 		if anyFail {
+			caret = "✕ "
 			dotCol = th.Danger
 		}
 		buf.DrawText(r.X+g.PadX+g.SpineOff, baseY, 2, caret, dotCol, color.None, 0)
@@ -532,7 +542,7 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 			mainSum, metaSum := tr.collapsedToolSummary(b, infos, ctx.Locale)
 			failTag := ""
 			if anyFail {
-				failTag = "✕ " + ctx.T(i18n.KeyToolFailed)
+				failTag = ctx.T(i18n.KeyToolFailed)
 			}
 			suffixParts := make([]string, 0, 2)
 			if failTag != "" {
@@ -575,7 +585,7 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 				if c.State == "failed" {
 					echoCol = th.Danger
 					glyphCol = th.Danger
-				} else if sh, ok := tr.tv.tools.ClassifyCall(infos[0]); ok && sh.Kind == toolrender.ShellVerify {
+				} else if outcomeLooksPositive(c.Outcome, ctx.Locale) {
 					echoCol = th.Success
 					glyphCol = th.Success
 				}
@@ -768,6 +778,23 @@ func (tr *transcriptRenderer) OnClick(b Block, idx int, _ uint32, ctx *ui.EventC
 	_ = idx
 }
 
+func outcomeLooksPositive(s string, loc i18n.Bundle) bool {
+	trimmed := strings.TrimSpace(s)
+	low := strings.ToLower(trimmed)
+	if strings.Contains(low, "passed") || strings.HasPrefix(low, "ok ") || low == "pass" {
+		return true
+	}
+	if pkgSuffix := strings.TrimSpace(loc.T(i18n.KeyOutcomePkgsPassed, "n", "")); pkgSuffix != "" && strings.Contains(trimmed, pkgSuffix) {
+		return true
+	}
+	for _, k := range []i18n.Key{i18n.KeyOutcomeTestsPassed, i18n.KeyOutcomeBuildPassed, i18n.KeyOutcomeCheckPassed} {
+		if v := strings.TrimSpace(loc.T(k)); v != "" && strings.Contains(trimmed, v) {
+			return true
+		}
+	}
+	return false
+}
+
 func (tr *transcriptRenderer) hasCollapsedOutcome(b Block) bool {
 	if len(b.Calls) != 1 {
 		return false
@@ -779,35 +806,24 @@ func (tr *transcriptRenderer) hasCollapsedOutcome(b Block) bool {
 	if c.State == "failed" {
 		return true
 	}
-	if sh, ok := tr.tv.tools.ClassifyCall(c.ToCallInfo()); ok && sh.Kind == toolrender.ShellVerify {
-		return true
-	}
-	return false
+	return tr.tv.tools.Lookup(c.Name).Category() == toolrender.CatCommand
 }
 
 func (tr *transcriptRenderer) showOutcomeLine(_ Block, c ToolCall) bool {
 	if c.State == "failed" {
 		return true
 	}
-	if sh, ok := tr.tv.tools.ClassifyCall(c.ToCallInfo()); ok && (sh.Kind == toolrender.ShellVerify || sh.Kind == toolrender.ShellMutate) {
-		return true
-	}
-	return false
+	return tr.tv.tools.Lookup(c.Name).Category() == toolrender.CatCommand
 }
 
-func (tr *transcriptRenderer) collapsedToolSummary(b Block, infos []toolrender.CallInfo, loc i18n.Bundle) (main, meta string) {
+func (tr *transcriptRenderer) collapsedToolSummary(b Block, infos []toolrender.CallInfo, _ i18n.Bundle) (main, meta string) {
 	if len(b.Calls) == 1 {
 		c := b.Calls[0]
-		if sh, ok := tr.tv.tools.ClassifyCall(infos[0]); ok && sh.CoreCmd != "" {
-			if sh.Kind == toolrender.ShellVerify {
-				main = verifyVerbLabel(sh.Verb, loc) + " · " + sh.CoreCmd
-			} else {
-				main = "$ " + sh.CoreCmd
-			}
+		if lbl, _ := tr.tv.tools.ShellHeadline(infos[0]); lbl != "" {
 			if c.DurationMs > 0 {
 				meta = toolrender.FormatDuration(c.DurationMs)
 			}
-			return main, meta
+			return lbl, meta
 		}
 	}
 	return tr.tv.tools.SplitNarrativeSummary(infos, false)
