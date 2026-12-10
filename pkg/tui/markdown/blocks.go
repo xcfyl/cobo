@@ -62,6 +62,7 @@ type parsedBlock struct {
 	start         int  // byte offset in normalized source
 	end           int  // exclusive byte offset in normalized source
 	gapBefore     bool // insert a blank visual line when preceded by another block
+	gapAfter      bool // insert a blank visual line when followed by another block
 	streamSafe    bool // appending arbitrary bytes at safeEnd cannot alter this block
 	safeEnd       int  // byte offset in normalized source up to which prefix is immutable
 	safeEndsBlank bool // whether a blank line occurred right before safeEnd
@@ -149,10 +150,12 @@ func parseInternalBlocks(s string, initBlank bool) []parsedBlock {
 				start:     start,
 				end:       end,
 				gapBefore: true,
+				gapAfter:  true,
 			}
 			if closed && endNL {
 				pb.streamSafe = true
 				pb.safeEnd = pos
+				pb.safeEndsBlank = true
 			}
 			out = append(out, pb)
 			hadBlank = false
@@ -236,6 +239,7 @@ func parseInternalBlocks(s string, initBlank bool) []parsedBlock {
 					start:     start,
 					end:       end,
 					gapBefore: true,
+					gapAfter:  true,
 				})
 				hadBlank = false
 				continue
@@ -274,6 +278,7 @@ func parseInternalBlocks(s string, initBlank bool) []parsedBlock {
 				start:     start,
 				end:       end,
 				gapBefore: true,
+				gapAfter:  true,
 			})
 			hadBlank = false
 			continue

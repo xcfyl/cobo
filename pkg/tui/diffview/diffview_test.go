@@ -438,6 +438,38 @@ func TestFindHunkRows(t *testing.T) {
 	}
 }
 
+func TestPaintSplitRowMonotonicOldAndNewLineNumbers(t *testing.T) {
+	oldSrc := "ctx1\nctx2\ndel3\nctx4\n"
+	newSrc := "ins1\nins2\nctx1\nctx2\nadd5\nctx4\n"
+	d := Compute("sample.go", oldSrc, newSrc, false)
+	srows := d.SplitRows()
+	pool := text.NewGraphemePool()
+	buf := buffer.New(80, len(srows)+2, pool)
+	th := theme.Default(false)
+	for i, sr := range srows {
+		PaintSplitRow(buf, 0, i, 80, sr, th)
+	}
+	lines := buf.PlainLines()
+	// After 2 inserted lines on the right, ctx1 is OldLine=1 on the left and NewLine=3 on the right!
+	foundCtx1 := false
+	for _, line := range lines {
+		if strings.Contains(line, "ctx1") {
+			foundCtx1 = true
+			if !strings.HasPrefix(strings.TrimSpace(line), "1") {
+				t.Fatalf("expected left pane of ctx1 to show OldLine 1 (not NewLine 3): %q", line)
+			}
+			// Right pane after │ must show NewLine 3.
+			parts := strings.Split(line, "│")
+			if len(parts) < 2 || !strings.HasPrefix(strings.TrimSpace(parts[1]), "3") {
+				t.Fatalf("expected right pane of ctx1 to show NewLine 3: %q", line)
+			}
+		}
+	}
+	if !foundCtx1 {
+		t.Fatalf("expected ctx1 row in split diff:\n%s", strings.Join(lines, "\n"))
+	}
+}
+
 func BenchmarkDiff10KLines(b *testing.B) {
 	oldUnique, newUnique := make10KLineFixture(10_000, 210, false)
 	oldRepeat, newRepeat := make10KLineFixture(10_000, 150, true)

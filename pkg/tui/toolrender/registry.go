@@ -492,23 +492,57 @@ func (patchRenderer) BadgeLocalized(CallInfo, i18n.Bundle) string { return "" }
 func (patchRenderer) DescribeLocalized(c CallInfo, loc i18n.Bundle) string {
 	files, _ := c.Args["files"].([]any)
 	var names []string
+	seen := make(map[string]bool, 4)
+	addName := func(p string) {
+		p = strings.TrimSpace(p)
+		if p != "" && !seen[p] {
+			seen[p] = true
+			names = append(names, p)
+		}
+	}
 	for _, raw := range files {
 		if m, ok := raw.(map[string]any); ok {
-			if p := strArg(m, "path"); p != "" {
-				names = append(names, p)
+			addName(strArg(m, "path"))
+		}
+	}
+	if len(names) == 0 {
+		if p := strArg(c.Args, "path"); p != "" {
+			addName(p)
+		}
+	}
+	if len(names) == 0 {
+		for _, key := range []string{"patch", "input", "diff"} {
+			rawPatch := strArg(c.Args, key)
+			if rawPatch == "" {
+				continue
+			}
+			for _, ln := range strings.Split(rawPatch, "\n") {
+				t := strings.TrimSpace(ln)
+				for _, pref := range []string{"*** Update File: ", "*** Add File: ", "*** Delete File: ", "+++ b/", "+++ "} {
+					if strings.HasPrefix(t, pref) {
+						cand := strings.TrimSpace(strings.TrimPrefix(t, pref))
+						if cand != "" && cand != "/dev/null" {
+							addName(cand)
+						}
+					}
+				}
 			}
 		}
 	}
-	preview := strings.Join(names[:min(3, len(names))], ", ")
-	if len(names) > 3 {
-		preview += "…"
+	if len(names) == 1 {
+		return loc.T(i18n.KeyToolEdit, "target", names[0])
 	}
+	n := max(len(files), len(names))
 	key := i18n.KeyToolPatch
-	if len(files) == 1 {
+	if n == 1 {
 		key = i18n.KeyToolPatchOne
 	}
-	head := loc.T(key, "n", len(files))
-	if preview != "" {
+	head := loc.T(key, "n", n)
+	if len(names) > 0 {
+		preview := strings.Join(names[:min(3, len(names))], ", ")
+		if len(names) > 3 {
+			preview += "…"
+		}
 		return head + " · " + preview
 	}
 	return head

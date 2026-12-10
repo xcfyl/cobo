@@ -471,6 +471,38 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 			flushStepExploreCalls()
 			flushAll()
 
+			// Check if this edit/create call has a paired inline diff; if so, unify the
+			// edit milestone and diff into ONE architectural Diff Card (zero duplicate path/stats!).
+			pairedIdx := -1
+			if c.ID != "" {
+				for di := range step.InlineDiffs {
+					if !emittedDiff[di] && di < len(step.DiffIDs) && step.DiffIDs[di] == c.ID {
+						pairedIdx = di
+						break
+					}
+				}
+			}
+
+			rText, _ := takeReasoning(reason, reasonDur, step.Seq, step.ID)
+			reason = ""
+			reasonDur = 0
+
+			if pairedIdx >= 0 {
+				emittedDiff[pairedIdx] = true
+				d := step.InlineDiffs[pairedIdx]
+				did := fmt.Sprintf("seq:%d:diff:%s", step.Seq, step.DiffIDs[pairedIdx])
+				res.Blocks = append(res.Blocks, Block{
+					ID:         did,
+					Kind:       BlockDiff,
+					Calls:      []ToolCall{c},
+					Reasoning:  rText,
+					DurationMs: c.DurationMs,
+					Diff:       &d,
+				})
+				recordSeq(step.Seq, did)
+				continue
+			}
+
 			id := fmt.Sprintf("seq:%d:tools", step.Seq)
 			if len(enriched) > 1 {
 				if c.ID != "" {
@@ -479,27 +511,7 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 					id = fmt.Sprintf("seq:%d:tool:%d", step.Seq, idx)
 				}
 			}
-			rText, _ := takeReasoning(reason, reasonDur, step.Seq, step.ID)
-			reason = ""
-			reasonDur = 0
 			emitToolBlock(id, step.Seq, c, rText)
-
-			// Pair each edit/create call immediately with its matching inline diff.
-			if c.ID != "" {
-				for di := range step.InlineDiffs {
-					if !emittedDiff[di] && di < len(step.DiffIDs) && step.DiffIDs[di] == c.ID {
-						emittedDiff[di] = true
-						d := step.InlineDiffs[di]
-						did := fmt.Sprintf("seq:%d:diff:%s", step.Seq, step.DiffIDs[di])
-						res.Blocks = append(res.Blocks, Block{
-							ID:   did,
-							Kind: BlockDiff,
-							Diff: &d,
-						})
-						recordSeq(step.Seq, did)
-					}
-				}
-			}
 		}
 		flushStepExploreCalls()
 

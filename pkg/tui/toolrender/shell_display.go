@@ -139,16 +139,26 @@ func cleanSingleLine(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// trimLeadingCd strips purely visual redundant `cd <dir> && ` prefixes at the start
-// of a command string so the real command fits cleanly inside a single terminal row.
+// trimLeadingCd strips purely visual redundant `cd <dir> && ` or `cd <dir>; ` prefixes
+// at the start of a command string so the real command fits cleanly inside a single row.
 func trimLeadingCd(cmd string) string {
 	cur := strings.TrimSpace(cmd)
 	for strings.HasPrefix(cur, "cd ") {
-		idx := strings.Index(cur, "&&")
-		if idx < 0 {
+		idxAnd := strings.Index(cur, "&&")
+		idxSemi := strings.IndexByte(cur, ';')
+		cut := -1
+		sepLen := 0
+		if idxAnd >= 0 && (idxSemi < 0 || idxAnd < idxSemi) {
+			cut = idxAnd
+			sepLen = 2
+		} else if idxSemi >= 0 {
+			cut = idxSemi
+			sepLen = 1
+		}
+		if cut < 0 {
 			break
 		}
-		next := strings.TrimSpace(cur[idx+2:])
+		next := strings.TrimSpace(cur[cut+sepLen:])
 		if next == "" {
 			break
 		}

@@ -79,11 +79,21 @@ type BlockCache struct {
 	maxStreams   int
 	streams      map[string]*streamCursor
 	streamOrder  []string
+	opts         RenderOptions
 
 	// Internal counters inspected by package tests to verify incremental reuse.
 	blockHits   int
 	blockMisses int
 	parsedBytes int
+}
+
+// SetOptions configures RenderOptions (e.g. ShowLineNumbers) used by RenderCached.
+func (c *BlockCache) SetOptions(opts RenderOptions) {
+	c.opts = opts
+	clear(c.entries)
+	c.order = c.order[:0]
+	clear(c.blockEntries)
+	c.blockOrder = c.blockOrder[:0]
 }
 
 type cacheKey struct {
@@ -162,6 +172,7 @@ func (c *BlockCache) renderDocumentCached(src string, width int, th theme.Theme,
 	blocks := parseInternalBlocks(norm, false)
 	var out []Line
 	codeOffset := 0
+	prevGapAfter := false
 	for i := range blocks {
 		pb := blocks[i]
 		var bl []Line
@@ -169,9 +180,10 @@ func (c *BlockCache) renderDocumentCached(src string, width int, th theme.Theme,
 			bl = c.renderClosedBlock(pb.block, width, th, mode)
 		} else {
 			localCode := 0
-			bl = renderBlock(pb.block, width, th, mode, RenderOptions{}, &localCode)
+			bl = renderBlock(pb.block, width, th, mode, c.opts, &localCode)
 		}
-		out = appendBlockLines(out, bl, pb.gapBefore, &codeOffset)
+		out = appendBlockLines(out, bl, pb.gapBefore || prevGapAfter, &codeOffset)
+		prevGapAfter = pb.gapAfter
 	}
 	return trimTrailingBlankLines(out)
 }
@@ -232,10 +244,12 @@ func (c *BlockCache) renderStreamingCached(id, src string, width int, th theme.T
 
 	var out []Line
 	codeOffset := 0
+	prevGapAfter := false
 	for i := range prefixBlocks {
 		pb := prefixBlocks[i]
 		bl := c.renderClosedBlock(pb.block, width, th, mode)
-		out = appendBlockLines(out, bl, pb.gapBefore, &codeOffset)
+		out = appendBlockLines(out, bl, pb.gapBefore || prevGapAfter, &codeOffset)
+		prevGapAfter = pb.gapAfter
 	}
 	for i := range tailBlocks {
 		pb := tailBlocks[i]
@@ -244,9 +258,10 @@ func (c *BlockCache) renderStreamingCached(id, src string, width int, th theme.T
 			bl = c.renderClosedBlock(pb.block, width, th, mode)
 		} else {
 			localCode := 0
-			bl = renderBlock(pb.block, width, th, mode, RenderOptions{}, &localCode)
+			bl = renderBlock(pb.block, width, th, mode, c.opts, &localCode)
 		}
-		out = appendBlockLines(out, bl, pb.gapBefore, &codeOffset)
+		out = appendBlockLines(out, bl, pb.gapBefore || prevGapAfter, &codeOffset)
+		prevGapAfter = pb.gapAfter
 	}
 	return trimTrailingBlankLines(out)
 }
@@ -259,7 +274,7 @@ func (c *BlockCache) renderClosedBlock(b Block, width int, th theme.Theme, mode 
 	}
 	c.blockMisses++
 	localCode := 0
-	lines := renderBlock(b, width, th, mode, RenderOptions{}, &localCode)
+	lines := renderBlock(b, width, th, mode, c.opts, &localCode)
 	if len(c.blockOrder) >= c.maxBlocks {
 		evict := c.blockOrder[0]
 		c.blockOrder = c.blockOrder[1:]
@@ -354,11 +369,13 @@ func RenderWithOptions(src string, width int, th theme.Theme, mode text.WidthMod
 
 func renderBlocks(blocks []parsedBlock, width int, th theme.Theme, mode text.WidthMode, opts RenderOptions, codeBlockID *int) []Line {
 	var out []Line
+	prevGapAfter := false
 	for i := range blocks {
 		pb := blocks[i]
 		localCode := 0
 		bl := renderBlock(pb.block, width, th, mode, opts, &localCode)
-		out = appendBlockLines(out, bl, pb.gapBefore, codeBlockID)
+		out = appendBlockLines(out, bl, pb.gapBefore || prevGapAfter, codeBlockID)
+		prevGapAfter = pb.gapAfter
 	}
 	return trimTrailingBlankLines(out)
 }
@@ -581,14 +598,17 @@ func renderCodeBlock(lang, body string, hasBody bool, blockID int, width int, th
 	if hasBody {
 		rawLines = strings.Split(body, "\n")
 	}
-	hdrRuns := []Run{{Text: text.Truncate(label, innerW, "…", mode), FG: th.TextSecondary}}
+	hdrRuns := []Run{{Text: text.Truncate(label, innerW, "…", mode), FG: th.TextSecondary, Attr: buffer.AttrBold}}
 	if len(rawLines) > 0 {
-		stat := strconv.Itoa(len(rawLines)) + "L"
+		stat := strconv.Itoa(len(rawLines)) + " lines"
+		if len(rawLines) == 1 {
+			stat = "1 line"
+		}
 		lw := text.StringWidth(label, mode)
 		sw := len(stat)
 		if innerW > lw+sw+4 {
 			hdrRuns = []Run{
-				{Text: label, FG: th.TextSecondary},
+				{Text: label, FG: th.TextSecondary, Attr: buffer.AttrBold},
 				{Text: strings.Repeat(" ", innerW-lw-sw-1), FG: th.TextMuted},
 				{Text: stat, FG: th.TextMuted},
 			}
@@ -597,7 +617,7 @@ func renderCodeBlock(lang, body string, hasBody bool, blockID int, width int, th
 	lines := []Line{{
 		FillBG:      th.Plane,
 		Rail:        '┃',
-		RailFG:      th.Rail,
+		RailFG:      th.Accent.WithAlpha(165),
 		Runs:        hdrRuns,
 		CodeBlockID: blockID,
 		CopyText:    body,
@@ -605,7 +625,11 @@ func renderCodeBlock(lang, body string, hasBody bool, blockID int, width int, th
 	if !hasBody {
 		return lines
 	}
-	showNums := opts.ShowLineNumbers
+	bodyBG := th.Recess
+	if bodyBG.IsNone() {
+		bodyBG = th.Plane
+	}
+	showNums := opts.ShowLineNumbers && len(rawLines) >= 2
 	numW := 0
 	gutterW := 0
 	contPad := ""
@@ -623,13 +647,17 @@ func renderCodeBlock(lang, body string, hasBody bool, blockID int, width int, th
 
 	var lexState syntax.LexState
 	for idx, raw := range rawLines {
-		raw = strings.ReplaceAll(raw, "\t", "    ")
+		raw = strings.ReplaceAll(raw, "\t", "  ")
 		var toks []syntax.Token
 		toks, lexState = syntax.TokenizeLine(raw, label, lexState)
 		runs := make([]Run, 0, len(toks))
 		for _, tok := range toks {
 			fg, bg := syntax.ColorFor(tok.Kind, th)
-			runs = append(runs, Run{Text: tok.Text, FG: fg, BG: bg})
+			var attr buffer.Attr
+			if tok.Kind == syntax.KindComment {
+				attr = buffer.AttrItalic
+			}
+			runs = append(runs, Run{Text: tok.Text, FG: fg, BG: bg, Attr: attr})
 		}
 		wrapped := wrapRuns(runs, codeW, mode)
 		if len(wrapped) == 0 {
@@ -644,12 +672,22 @@ func renderCodeBlock(lang, body string, hasBody bool, blockID int, width int, th
 				}
 				wl.Runs = append([]Run{{Text: gutter, FG: th.TextMuted}}, wl.Runs...)
 			}
-			wl.FillBG = th.Plane
+			wl.FillBG = bodyBG
 			wl.Rail = '│'
 			wl.RailFG = th.Rail
 			wl.CodeBlockID = blockID
 			lines = append(lines, wl)
 		}
+	}
+	// Multi-line code cards receive a subtle 1-row bottom recess cap so closing braces
+	// never look cramped against the bottom edge of the surface.
+	if len(rawLines) >= 3 {
+		lines = append(lines, Line{
+			FillBG:      bodyBG,
+			Rail:        '│',
+			RailFG:      th.Hairline,
+			CodeBlockID: blockID,
+		})
 	}
 	return lines
 }
@@ -854,11 +892,15 @@ func parseInline(s string, baseFG color.RGBA, baseAttr buffer.Attr, th theme.The
 	}
 
 	for i := 0; i < n; {
-		// Inline code `...`
+		// Inline code `...` — tactile recessed pill with refined soft accent ink.
 		if s[i] == '`' {
 			if end := strings.IndexByte(s[i+1:], '`'); end >= 0 {
 				flushPlain(i)
-				emit(s[i+1:i+1+end], th.Accent, color.None, baseAttr, "")
+				codeFG := th.AccentSoft
+				if codeFG.IsNone() {
+					codeFG = th.Accent
+				}
+				emit(s[i+1:i+1+end], codeFG, th.Plane, baseAttr, "")
 				i = i + 2 + end
 				plainStart = i
 				continue
@@ -1003,25 +1045,25 @@ func wrapRuns(runs []Run, width int, mode text.WidthMode) []Line {
 					col = 0
 					continue
 				}
-				// CJK Kinsoku shori: push out trailing grapheme so closing fullwidth
-				// punctuation (commas, periods, colons, closing brackets, ellipsis)
-				// never begins a wrapped line, and opening brackets never dangle.
-				var carry Run
+				// CJK Kinsoku shori: push out trailing grapheme (or short ASCII token so English
+				// identifiers like `true）` never split mid-word into `tru` / `e）`) so closing
+				// fullwidth punctuation never begins a wrapped line.
+				var carry []Run
 				var carryW int
 				if text.IsNoLineStart(g) {
-					if popped, pw, ok := popLastGrapheme(&cur, mode); ok && pw+gw <= width && col-pw > 0 {
+					if popped, pw, ok := popKinsokuTail(&cur, mode, width-gw); ok && col-pw > 0 {
 						carry, carryW = popped, pw
 					}
 				} else if popped, pw, ok := peekPopNoLineEnd(&cur, mode); ok && pw+gw <= width && col-pw > 0 {
-					carry, carryW = popped, pw
+					carry, carryW = []Run{popped}, pw
 				}
 				out = append(out, Line{Runs: cur, Wrapped: true})
 				cur = nil
 				col = 0
-				if carry.Text != "" {
-					appendRun(carry)
-					col = carryW
+				for _, cr := range carry {
+					appendRun(cr)
 				}
+				col = carryW
 			}
 			cp := r
 			cp.Text = g
@@ -1034,6 +1076,53 @@ func wrapRuns(runs []Run, width int, mode text.WidthMode) []Line {
 		out = append(out, Line{Runs: cur, Wrapped: false})
 	}
 	return out
+}
+
+// popKinsokuTail pops either a single trailing CJK/symbol grapheme or a complete
+// short trailing ASCII word (<=16 cols) so CJK closing punctuation like `true）`
+// carries cleanly to the next line without splitting an English word mid-letter.
+func popKinsokuTail(runs *[]Run, mode text.WidthMode, maxW int) ([]Run, int, bool) {
+	if len(*runs) == 0 || maxW <= 0 {
+		return nil, 0, false
+	}
+	last := &(*runs)[len(*runs)-1]
+	gs := text.Graphemes(last.Text)
+	if len(gs) == 0 {
+		return nil, 0, false
+	}
+	tail := gs[len(gs)-1]
+	if tail == " " {
+		return nil, 0, false
+	}
+	isWordByte := func(s string) bool {
+		return len(s) == 1 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= '0' && s[0] <= '9') || s[0] == '_')
+	}
+	if !isWordByte(tail) {
+		p, pw, ok := popLastGrapheme(runs, mode)
+		if !ok || pw > maxW {
+			return nil, 0, false
+		}
+		return []Run{p}, pw, true
+	}
+	// Walk backward inside the trailing run to pop the complete ASCII token if short enough.
+	i := len(gs) - 1
+	wordW := 0
+	for i >= 0 && isWordByte(gs[i]) {
+		wordW += text.MeasureGrapheme(gs[i], mode).Width
+		i--
+	}
+	start := i + 1
+	if wordW > min(maxW, 16) {
+		return nil, 0, false
+	}
+	popped := *last
+	popped.Text = strings.Join(gs[start:], "")
+	if start == 0 {
+		*runs = (*runs)[:len(*runs)-1]
+	} else {
+		last.Text = strings.Join(gs[:start], "")
+	}
+	return []Run{popped}, wordW, true
 }
 
 func popLastGrapheme(runs *[]Run, mode text.WidthMode) (Run, int, bool) {

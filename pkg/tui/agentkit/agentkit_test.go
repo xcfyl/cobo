@@ -259,13 +259,13 @@ func TestHybridGalleryStageGrid(t *testing.T) {
 	if narrow.PadX != 1 || narrow.SpineOff != 0 || narrow.TextOff != 2 {
 		t.Fatalf("unexpected narrow grid: %+v", narrow)
 	}
-	std := agentkit.ComputeTapeGrid(116)
-	if std.PadX != 3 || std.FrameW != 110 || std.DiffX != std.PadX+std.TextOff {
+	std := agentkit.ComputeTapeGrid(104)
+	if std.PadX != 3 || std.FrameW != 98 || std.SpineOff != 3 || std.TextOff != 5 || std.DiffX != std.PadX {
 		t.Fatalf("unexpected standard grid: %+v", std)
 	}
 	wide := agentkit.ComputeTapeGrid(156)
 	if wide.FrameW != agentkit.MaxEditorialFrameW || wide.PadX != (156-agentkit.MaxEditorialFrameW)/2 {
-		t.Fatalf("expected centered 114-col editorial stage at 156 cols, got %+v", wide)
+		t.Fatalf("expected centered editorial stage at 156 cols, got %+v", wide)
 	}
 	if wide.DiffW <= wide.FrameW || wide.DiffX >= wide.PadX {
 		t.Fatalf("expected symmetrical split-diff breakout wider than editorial stage at 156 cols, got %+v", wide)

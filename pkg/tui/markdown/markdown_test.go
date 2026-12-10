@@ -729,6 +729,31 @@ func TestRenderWithOptionsLineNumbersAndBlockRenderer(t *testing.T) {
 	}
 }
 
+func TestKinsokuPreservesWholeASCIIWordAndCodeBlockGap(t *testing.T) {
+	th := theme.Default(false)
+	mode := text.WidthUnicode2027
+
+	// 1. CJK closing parenthesis after ASCII word must carry the whole word `true）`,
+	//    never splitting mid-letter into `tru` / `e）`.
+	src := "模拟结果返回 `true`）继续后续步骤"
+	lines := Render(src, 18, th, mode)
+	joined := linesText(lines)
+	if strings.Contains(joined, "tru\n") || strings.Contains(joined, "\ne）") {
+		t.Fatalf("kinsoku split ASCII word mid-letter:\n%s", joined)
+	}
+	if !strings.Contains(joined, "true）") {
+		t.Fatalf("expected intact `true）` across wrap:\n%s", joined)
+	}
+
+	// 2. Prose immediately following a closing code fence with no blank line must still
+	//    receive a 1-row Canvas breathing gap.
+	md := "```go\nfunc hi() {}\n```\n紧跟在代码块后的正文"
+	clines := Render(md, 60, th, mode)
+	if len(clines) < 4 || !isBlankLine(clines[2]) {
+		t.Fatalf("expected blank breathing line after fenced code block, got %d lines:\n%s", len(clines), linesText(clines))
+	}
+}
+
 func BenchmarkMarkdownStreamingIncremental(b *testing.B) {
 	th := theme.Default(false)
 	mode := text.WidthUnicode2027

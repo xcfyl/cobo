@@ -269,10 +269,11 @@ type TapeGrid struct {
 }
 
 const (
-	// MaxEditorialFrameW caps the centered reading/composer column on wide terminals.
-	MaxEditorialFrameW = 114
+	// MaxEditorialFrameW caps the centered reading/composer column on wide terminals
+	// for optimal editorial reading measure and calm symmetrical side margins.
+	MaxEditorialFrameW = 102
 	// MaxBreakoutDiffW caps centered split-diff breakout width on wide terminals.
-	MaxBreakoutDiffW = 144
+	MaxBreakoutDiffW = 136
 )
 
 // ComputeTapeGrid computes responsive Hybrid Gallery Stage alignment guides for screenW.
@@ -287,13 +288,15 @@ func ComputeTapeGrid(screenW int) TapeGrid {
 			TextOff:  textOff,
 			FrameW:   frameW,
 			ProseW:   proseW,
-			DiffX:    padX + textOff,
-			DiffW:    proseW,
+			DiffX:    padX,
+			DiffW:    frameW,
 			ScrollX:  max(0, screenW-1),
 		}
 	}
 
-	spineOff, textOff := 3, 6
+	// Swiss-grid optical alignment: 1 crisp space between single-cell geometric spine
+	// markers (◇ / ▪ / ● / ◆ / ❯) and the unified vertical reading axis.
+	spineOff, textOff := 3, 5
 	padX := 3
 	frameW := max(12, screenW-padX*2)
 	if screenW > MaxEditorialFrameW+6 {
@@ -302,8 +305,8 @@ func ComputeTapeGrid(screenW int) TapeGrid {
 	}
 	proseW := max(12, frameW-textOff)
 
-	diffX := padX + textOff
-	diffW := proseW
+	diffX := padX
+	diffW := frameW
 	if screenW >= 134 {
 		diffW = min(screenW-8, MaxBreakoutDiffW)
 		diffX = (screenW - diffW) / 2
@@ -357,6 +360,9 @@ func cleanInline(s string) string {
 	}
 	if strings.IndexByte(s, '\n') >= 0 {
 		s = strings.ReplaceAll(s, "\n", " ")
+	}
+	if strings.IndexByte(s, '\t') >= 0 {
+		s = strings.ReplaceAll(s, "\t", "  ")
 	}
 	return strings.TrimSpace(s)
 }

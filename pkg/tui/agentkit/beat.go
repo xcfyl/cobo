@@ -330,11 +330,11 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 				break
 			}
 			seen++
-			conn := "├─ "
+			conn := "├ "
 			if seen == totalItems {
-				conn = "└─ "
+				conn = "└ "
 			}
-			buf.DrawText(r.X+g.PadX+g.SpineOff, y, 3, conn, th.Rail, color.None, 0)
+			buf.DrawText(r.X+g.PadX+g.SpineOff, y, 2, conn, th.Rail, color.None, 0)
 			stGlyph, stCol := "✓", th.Success
 			switch c.State {
 			case "failed":

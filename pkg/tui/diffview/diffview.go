@@ -744,8 +744,14 @@ func PaintSplitRow(b *buffer.Buffer, x, y, w int, row SplitRow, th theme.Theme) 
 	}
 	half := (w - 3) / 2
 	if row.Left != nil {
+		// Left pane always represents the OLD file, so context and deleted lines
+		// must both display monotonic OldLine numbers (never NewLine!).
+		leftLine := *row.Left
+		if leftLine.OldLine > 0 {
+			leftLine.NewLine = leftLine.OldLine
+		}
 		PaintUnifiedRow(b, x, y, half, UnifiedRow{
-			Line:     *row.Left,
+			Line:     leftLine,
 			Gutter:   row.Gutter,
 			Lang:     row.Lang,
 			lexState: row.leftState,

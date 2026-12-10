@@ -402,7 +402,7 @@ func TestDistillNeverEmitsEmptyGhostBeatsAndPreservesCausalOrder(t *testing.T) {
 	defer rt.Close()
 	h := testkit.New(110, 26, rt, theme.Builtins[0], nil)
 	clean := h.PlainText()
-	if !strings.Contains(clean, "◇  Thought · 1.5s") {
+	if !strings.Contains(clean, "◇ Thought · 1.5s") {
 		t.Fatalf("expected whisper-quiet ◇ Thought · 1.5s anchor:\n%s", clean)
 	}
 	if strings.Contains(clean, "First plan the steps") || strings.Contains(clean, "Run unit tests now.") {
@@ -453,7 +453,7 @@ func TestLiveExplorationBeatStaysSingleLineWithZeroHeightJump(t *testing.T) {
 	h := testkit.New(100, 12, rt, theme.Builtins[0], nil)
 	liveH := tv.List().ItemHeight(0)
 	liveText := h.PlainText()
-	if !strings.Contains(liveText, "●  Exploring · Read pkg/tui/term/term.go") {
+	if !strings.Contains(liveText, "● Exploring · Read pkg/tui/term/term.go") {
 		t.Fatalf("expected calm 1-line in-place live exploration pulse:\n%s", liveText)
 	}
 
@@ -467,7 +467,7 @@ func TestLiveExplorationBeatStaysSingleLineWithZeroHeightJump(t *testing.T) {
 	if liveH != settledH {
 		t.Fatalf("expected zero height jump from live (%d) to settled (%d) exploration beat", liveH, settledH)
 	}
-	if !strings.Contains(h.PlainText(), "◇  Explored term.go") {
+	if !strings.Contains(h.PlainText(), "◇ Explored term.go") {
 		t.Fatalf("expected settled clue-rich exploration line:\n%s", h.PlainText())
 	}
 }

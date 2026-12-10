@@ -2,6 +2,7 @@ package agentkit
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/xcfyl/cobo/pkg/tui/buffer"
@@ -12,6 +13,7 @@ import (
 	"github.com/xcfyl/cobo/pkg/tui/layout"
 	"github.com/xcfyl/cobo/pkg/tui/state"
 	"github.com/xcfyl/cobo/pkg/tui/text"
+	"github.com/xcfyl/cobo/pkg/tui/theme"
 	"github.com/xcfyl/cobo/pkg/tui/toolrender"
 	"github.com/xcfyl/cobo/pkg/tui/ui"
 	"github.com/xcfyl/cobo/pkg/tui/widget"
@@ -683,7 +685,7 @@ func (sr *shellRuleEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	}
 	if hintW > 0 && rightEdge-hintW > leftEnd+centerReserve+2 {
 		hx := rightEdge - hintW
-		ctx.Buf.DrawText(hx, r.Y, hintW, rightHint, th.TextMuted, color.None, 0)
+		paintFooterHints(ctx.Buf, hx, r.Y, hintW, rightHint, th)
 		rightUsed = hintW + 3
 	}
 
@@ -727,7 +729,7 @@ func (sr *shellRuleEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 			}
 			sr.ctxX0 = mx
 			if barW > 0 {
-				widget.DrawFineMeter(ctx.Buf, mx, r.Y, barW, ctxRatio, meterCol, th.Hairline)
+				widget.DrawFineMeter(ctx.Buf, mx, r.Y, barW, ctxRatio, meterCol, th.Rail)
 				mx += barW + 1
 			}
 			lw := ctx.Buf.DrawText(mx, r.Y, rightEdge-mx, lbl, th.TextMuted, color.None, 0)
@@ -763,5 +765,32 @@ func (sr *shellRuleEl) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 	if me.X >= sr.ctxX0 && me.X < sr.ctxX1 && sr.sh.cfg.OnClickContext != nil {
 		sr.sh.cfg.OnClickContext()
 		ctx.StopPropagation()
+	}
+}
+
+// paintFooterHints renders "key label · key label" with two-tone keycap typography
+// (keys in crisp TextSecondary, descriptions in quiet TextMuted, dots in subtle Rail).
+func paintFooterHints(buf *buffer.Buffer, x, y, maxW int, hints string, th theme.Theme) {
+	cx := x
+	limit := x + maxW
+	parts := strings.Split(hints, " · ")
+	for i, part := range parts {
+		if cx >= limit {
+			break
+		}
+		if i > 0 {
+			cx += buf.DrawText(cx, y, limit-cx, " · ", th.Rail, color.None, 0)
+			if cx >= limit {
+				break
+			}
+		}
+		if sp := strings.IndexByte(part, ' '); sp > 0 && sp < len(part)-1 {
+			cx += buf.DrawText(cx, y, limit-cx, part[:sp], th.TextSecondary, color.None, 0)
+			if cx < limit {
+				cx += buf.DrawText(cx, y, limit-cx, part[sp:], th.TextMuted, color.None, 0)
+			}
+		} else {
+			cx += buf.DrawText(cx, y, limit-cx, part, th.TextMuted, color.None, 0)
+		}
 	}
 }

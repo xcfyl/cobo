@@ -272,7 +272,7 @@ func (tr *transcriptRenderer) paintSingleToolCall(
 			break
 		}
 		echoCol := th.TextMuted
-		glyphCol := th.Rail
+		glyphCol := th.TextMuted
 		if isFailed {
 			echoCol = th.Danger
 			glyphCol = th.Danger
@@ -281,14 +281,56 @@ func (tr *transcriptRenderer) paintSingleToolCall(
 			glyphCol = th.Success
 		}
 		if li == 0 {
-			buf.DrawText(textX, y, 3, "⎿  ", glyphCol, color.None, 0)
+			buf.DrawText(textX, y, 2, "⎿ ", glyphCol, color.None, 0)
+		} else {
+			railCol := th.Hairline
+			if isFailed {
+				railCol = th.Danger.WithAlpha(150)
+			}
+			buf.SetRune(textX, y, '│', railCol, color.None, 0)
 		}
-		buf.DrawTextTrunc(textX+3, y, max(0, g.ProseW-3), cleanInline(line), echoCol, color.None, 0)
+		cleaned := cleanInline(line)
+		outX := textX + 2
+		outW := max(0, g.ProseW-2)
+		if !isFailed && echoCol == th.TextMuted {
+			if locPrefix, rest, ok := splitFileLinePrefix(cleaned); ok && len(locPrefix)+4 < outW {
+				drawn := buf.DrawTextTrunc(outX, y, outW, locPrefix, th.TextSecondary, color.None, 0)
+				if rem := outW - drawn; rem > 0 {
+					buf.DrawTextTrunc(outX+drawn, y, rem, rest, th.TextMuted, color.None, 0)
+				}
+				y++
+				continue
+			}
+		}
+		buf.DrawTextTrunc(outX, y, outW, cleaned, echoCol, color.None, 0)
 		y++
 	}
 	if omitted > 0 && y < bottom {
-		buf.DrawTextTrunc(textX+3, y, max(0, g.ProseW-3), ctx.T(i18n.KeyMoreLines, "n", omitted), th.TextMuted, color.None, 0)
+		buf.DrawTextTrunc(textX+2, y, max(0, g.ProseW-2), ctx.T(i18n.KeyMoreLines, "n", omitted), th.TextMuted, color.None, 0)
 	}
+}
+
+// splitFileLinePrefix splits grep/compiler style "path/to/file.go:123: rest" so the
+// file:line locator reads cleanly in TextSecondary while matched code stays calm TextMuted.
+func splitFileLinePrefix(s string) (prefix, rest string, ok bool) {
+	colon := strings.IndexByte(s, ':')
+	if colon <= 1 || colon > 72 {
+		return "", "", false
+	}
+	pathPart := s[:colon]
+	if strings.ContainsAny(pathPart, " \t") || (!strings.ContainsRune(pathPart, '/') && !strings.ContainsRune(pathPart, '.')) {
+		return "", "", false
+	}
+	after := s[colon+1:]
+	digits := 0
+	for digits < len(after) && after[digits] >= '0' && after[digits] <= '9' {
+		digits++
+	}
+	if digits == 0 || digits >= len(after) || after[digits] != ':' {
+		return "", "", false
+	}
+	cut := colon + 1 + digits + 1
+	return s[:cut], s[cut:], true
 }
 
 func (tr *transcriptRenderer) paintMultiToolGroup(
@@ -332,11 +374,11 @@ func (tr *transcriptRenderer) paintMultiToolGroup(
 		if y >= bottom {
 			break
 		}
-		conn := "├─ "
+		conn := "├ "
 		if i == len(b.Calls)-1 {
-			conn = "└─ "
+			conn = "└ "
 		}
-		buf.DrawText(spineX, y, 3, conn, th.Rail, color.None, 0)
+		buf.DrawText(spineX, y, 2, conn, th.Rail, color.None, 0)
 		stGlyph, stCol := "✓", th.Success
 		switch c.State {
 		case "failed":

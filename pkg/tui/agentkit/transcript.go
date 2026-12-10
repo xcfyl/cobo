@@ -56,6 +56,7 @@ func NewTranscriptView(tools *toolrender.Registry) *TranscriptView {
 		maxDiffLines:  16,
 		lastPulseStep: -1,
 	}
+	tv.mdCache.SetOptions(markdown.RenderOptions{ShowLineNumbers: true})
 	tv.list = widget.NewVirtualList[Block, string](&transcriptRenderer{tv: tv})
 	tv.list.SetTailSticky(true)
 	tv.list.SetDragCopy(true)
@@ -365,7 +366,11 @@ func (tr *transcriptRenderer) Measure(b Block, width int, ctx *ui.MeasureCtx) in
 	case BlockReasoning:
 		exp := (tr.tv.showReasoning || tr.tv.expanded[b.ID]) && strings.TrimSpace(b.Text) != ""
 		if !exp {
-			// Consistent 1-row collapsed height prevents streaming->settled vertical jump.
+			// Streaming tail pulse keeps +1 Canvas breathing row so it never touches the Composer;
+			// settled ◇ Thought stays 1 tight optical eyebrow directly bonded to ◇/◆ prose below.
+			if b.Streaming {
+				return 2
+			}
 			return 1
 		}
 		lines := wrapSimple(b.Text, max(10, g.ProseW-2), ctx.WidthMode)
@@ -383,24 +388,29 @@ func (tr *transcriptRenderer) Measure(b Block, width int, ctx *ui.MeasureCtx) in
 		if b.Diff == nil {
 			return 1
 		}
+		reasonExtra := 0
+		if tr.tv.showReasoning && strings.TrimSpace(b.Reasoning) != "" {
+			lines := wrapSimple(b.Reasoning, max(10, g.ProseW-2), ctx.WidthMode)
+			reasonExtra = 1 + min(len(lines), maxXRayReasoningLines) + 1
+		}
 		limit := tr.tv.maxDiffLines
 		if tr.tv.expanded[b.ID] {
 			limit = 80
 		}
-		if tr.tv.splitDiff && g.DiffW >= 60 && !isPureCreateDiff(b.Diff) {
+		if tr.tv.splitDiff && g.DiffW >= 64 && !isPureCreateDiff(b.Diff) {
 			rows := b.Diff.SplitRows()
 			n := min(len(rows), limit)
 			if len(rows) > n {
 				n++
 			}
-			return 1 + max(1, n) + 1
+			return reasonExtra + 1 + max(1, n) + 1
 		}
 		rows, omitted := b.Diff.UnifiedRows(limit)
 		extra := 0
 		if omitted > 0 {
 			extra = 1
 		}
-		return 1 + max(1, len(rows)) + extra + 1
+		return reasonExtra + 1 + max(1, len(rows)) + extra + 1
 	case BlockSubagentTree:
 		return max(1, min(len(b.Subagents), 8)) + 1
 	case BlockNotice:
@@ -510,11 +520,6 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 			if summary == "" {
 				summary = ctx.T(i18n.KeyRequestingToken)
 			}
-			if b.DurationMs >= 1000 {
-				if el := formatCompactDuration(time.Duration(b.DurationMs) * time.Millisecond); el != "" {
-					summary += " · " + el
-				}
-			}
 		} else {
 			if exp {
 				caret = "◈ "
@@ -556,46 +561,122 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 		if b.Diff == nil {
 			return
 		}
+		baseY := r.Y
+		if tr.tv.showReasoning && strings.TrimSpace(b.Reasoning) != "" && baseY < r.Bottom() {
+			buf.DrawText(r.X+g.PadX+g.SpineOff, baseY, 2, "◈ ", th.TextMuted, color.None, 0)
+			buf.DrawTextTrunc(r.X+g.PadX+g.TextOff, baseY, g.ProseW, ctx.T(i18n.KeyReasoningOpen), th.TextMuted, color.None, 0)
+			lines := wrapSimple(b.Reasoning, max(10, g.ProseW-2), mode)
+			shown := min(len(lines), maxXRayReasoningLines)
+			for i := 0; i < shown && baseY+1+i < r.Bottom(); i++ {
+				buf.SetRune(r.X+g.PadX+g.TextOff, baseY+1+i, '│', th.Rail, color.None, 0)
+				buf.DrawTextTrunc(r.X+g.PadX+g.TextOff+2, baseY+1+i, max(0, g.ProseW-2), lines[i], th.TextSecondary, color.None, 0)
+			}
+			baseY += 1 + shown + 1
+		}
+		if baseY >= r.Bottom() {
+			return
+		}
+
+		// Unified architectural Diff Card:
+		//   Header strip (th.Plane + left ┃ AccentSoft rail): ▪ Edit path  ...  +N -M · 22ms
+		//   Body surface (th.Recess + left │ Hairline rail): Split Diff (wide) or Unified Diff (create/narrow)
 		dx := r.X + g.DiffX
-		dw := max(12, g.DiffW)
-		// Paint path bold + colored +N (green) / -M (red) counters.
+		dw := max(16, g.DiffW)
+		pureCreate := isPureCreateDiff(b.Diff)
+		railCol := th.AccentSoft
+		if pureCreate {
+			railCol = th.Success
+		}
+		if railCol.IsNone() {
+			railCol = th.Accent
+		}
+
+		// Compute body row count first so we paint one cohesive recessed plate.
+		limit := tr.tv.maxDiffLines
+		if tr.tv.expanded[b.ID] {
+			limit = 80
+		}
+		useSplit := tr.tv.splitDiff && dw >= 64 && !pureCreate
+		var splitRows []diffview.SplitRow
+		var uniRows []diffview.UnifiedRow
+		var shownRows, omittedRows int
+		if useSplit {
+			splitRows = b.Diff.SplitRows()
+			shownRows = min(len(splitRows), limit)
+			omittedRows = max(0, len(splitRows)-shownRows)
+		} else {
+			uniRows, omittedRows = b.Diff.UnifiedRows(limit)
+			shownRows = len(uniRows)
+		}
+		bodyRows := max(1, shownRows)
+		if omittedRows > 0 {
+			bodyRows++
+		}
+		bodyH := min(bodyRows, max(0, r.Bottom()-baseY-1))
+
+		// Paint header bar on th.Plane with crisp left ┃ rail.
+		widget.DrawRailSurface(buf, buffer.Rect{X: dx, Y: baseY, W: dw, H: 1}, th.Plane, railCol)
+		// Build right-aligned telemetry cluster: +N -M · 22ms.
 		addStr := fmt.Sprintf("+%d", b.Diff.Added)
 		delStr := ""
 		if b.Diff.Removed > 0 {
 			delStr = fmt.Sprintf(" -%d", b.Diff.Removed)
 		}
-		statW := len(addStr) + len(delStr) + 2
-		if statW+6 < dw {
-			drawn := buf.DrawTextTrunc(dx, r.Y, dw-statW, b.Diff.Path, th.TextSecondary, color.None, buffer.AttrBold)
-			sx := dx + drawn + 2
-			sx += buf.DrawText(sx, r.Y, max(0, dx+dw-sx), addStr, th.Success, color.None, buffer.AttrBold)
+		durStr := ""
+		if b.DurationMs > 0 {
+			durStr = " · " + toolrender.FormatDuration(b.DurationMs)
+		}
+		rightW := len(addStr) + len(delStr) + len(durStr)
+		rx := dx + dw - 1 - rightW
+		labelX := dx + 2
+		labelMax := max(4, rx-labelX-2)
+
+		// Header left: ▪ + clean localized verb/path (never duplicating path or stats!).
+		buf.DrawText(labelX, baseY, 2, "▪ ", railCol, color.None, 0)
+		titleX := labelX + 2
+		titleMax := max(4, labelMax-2)
+		titleText := b.Diff.Path
+		if len(b.Calls) == 1 {
+			if desc := tr.tv.tools.Describe(b.Calls[0].ToCallInfo()); desc != "" {
+				titleText = desc
+			}
+		}
+		buf.DrawTextTrunc(titleX, baseY, titleMax, titleText, th.TextPrimary, color.None, buffer.AttrBold)
+		if rx > titleX+6 {
+			sx := rx
+			sx += buf.DrawText(sx, baseY, max(0, dx+dw-1-sx), addStr, th.Success, color.None, buffer.AttrBold)
 			if delStr != "" {
-				buf.DrawText(sx, r.Y, max(0, dx+dw-sx), delStr, th.Danger, color.None, buffer.AttrBold)
+				sx += buf.DrawText(sx, baseY, max(0, dx+dw-1-sx), delStr, th.Danger, color.None, buffer.AttrBold)
 			}
-		} else {
-			hdr := fmt.Sprintf("%s  +%d -%d", b.Diff.Path, b.Diff.Added, b.Diff.Removed)
-			buf.DrawTextTrunc(dx, r.Y, dw, hdr, th.TextSecondary, color.None, buffer.AttrBold)
+			if durStr != "" {
+				buf.DrawText(sx, baseY, max(0, dx+dw-1-sx), durStr, th.TextMuted, color.None, 0)
+			}
 		}
-		limit := tr.tv.maxDiffLines
-		if tr.tv.expanded[b.ID] {
-			limit = 80
-		}
-		if tr.tv.splitDiff && dw >= 60 && !isPureCreateDiff(b.Diff) {
-			rows := b.Diff.SplitRows()
-			shown := min(len(rows), limit)
-			for i := 0; i < shown && i+1 < r.H; i++ {
-				diffview.PaintSplitRow(buf, dx, r.Y+1+i, dw, rows[i], th)
+
+		// Paint recessed body plate + subtle left hairline rail + inset diff rows.
+		if bodyH > 0 {
+			bodyY := baseY + 1
+			bodyBG := th.Recess
+			if bodyBG.IsNone() {
+				bodyBG = th.Plane
 			}
-			if len(rows) > shown && shown+1 < r.H {
-				buf.DrawTextTrunc(dx, r.Y+1+shown, dw, ctx.T(i18n.KeyMoreLines, "n", len(rows)-shown), th.TextMuted, color.None, 0)
+			buf.FillRect(buffer.Rect{X: dx, Y: bodyY, W: dw, H: bodyH}, bodyBG)
+			for i := range bodyH {
+				buf.SetRune(dx, bodyY+i, '│', th.Hairline, color.None, 0)
 			}
-		} else {
-			rows, omitted := b.Diff.UnifiedRows(limit)
-			for i := 0; i < len(rows) && i+1 < r.H; i++ {
-				diffview.PaintUnifiedRow(buf, dx, r.Y+1+i, dw, rows[i], th)
+			innerX := dx + 2
+			innerW := max(10, dw-3)
+			if useSplit {
+				for i := 0; i < shownRows && i < bodyH; i++ {
+					diffview.PaintSplitRow(buf, innerX, bodyY+i, innerW, splitRows[i], th)
+				}
+			} else {
+				for i := 0; i < shownRows && i < bodyH; i++ {
+					diffview.PaintUnifiedRow(buf, innerX, bodyY+i, innerW, uniRows[i], th)
+				}
 			}
-			if omitted > 0 && len(rows)+1 < r.H {
-				buf.DrawTextTrunc(dx, r.Y+1+len(rows), dw, ctx.T(i18n.KeyMoreLines, "n", omitted), th.TextMuted, color.None, 0)
+			if omittedRows > 0 && shownRows < bodyH {
+				buf.DrawTextTrunc(innerX, bodyY+shownRows, innerW, ctx.T(i18n.KeyMoreLines, "n", omittedRows), th.TextMuted, color.None, 0)
 			}
 		}
 

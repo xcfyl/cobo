@@ -324,7 +324,7 @@ func (ts *TodoStrip) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	const barW = 6
 	if stage.W >= 54 && rx-barW-2 > textX+10 {
 		rx -= barW + 1
-		widget.DrawFineMeter(buf, rx, card.Y, barW, ratio, meterCol, th.Hairline)
+		widget.DrawFineMeter(buf, rx, card.Y, barW, ratio, meterCol, th.Rail)
 	}
 
 	// Left header cluster on Chronicle axes: single clean geometric anchor.

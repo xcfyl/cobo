@@ -22,7 +22,7 @@ func TestShellHeadlinePrefersDescriptionAndTrimsLeadingCd(t *testing.T) {
 		t.Fatalf("expected explicit description headline, got (%q, %v)", lbl, hasDesc)
 	}
 
-	// Without description, strips redundant leading `cd ... && ` cleanly.
+	// Without description, strips redundant leading `cd ... && ` and `cd ...; ` cleanly.
 	lbl2, hasDesc2 := reg.ShellHeadline(CallInfo{
 		Name: "shell",
 		Args: map[string]any{
@@ -30,7 +30,16 @@ func TestShellHeadlinePrefersDescriptionAndTrimsLeadingCd(t *testing.T) {
 		},
 	})
 	if hasDesc2 || lbl2 != "$ go test -race ./pkg/tui/render" {
-		t.Fatalf("expected trimmed command fallback, got (%q, %v)", lbl2, hasDesc2)
+		t.Fatalf("expected trimmed && command fallback, got (%q, %v)", lbl2, hasDesc2)
+	}
+	lbl3, hasDesc3 := reg.ShellHeadline(CallInfo{
+		Name: "shell",
+		Args: map[string]any{
+			"command": "cd /Users/dql/Try/openagent; go test ./internal/cli/ -count=1",
+		},
+	})
+	if hasDesc3 || lbl3 != "$ go test ./internal/cli/ -count=1" {
+		t.Fatalf("expected trimmed ; command fallback, got (%q, %v)", lbl3, hasDesc3)
 	}
 }
 

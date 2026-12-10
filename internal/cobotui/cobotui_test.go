@@ -488,11 +488,11 @@ func TestS1LayeredCtrlCReasoningCopyFindImageDropHistoryAndOSC(t *testing.T) {
 		t.Fatal("expected Home on empty composer to scroll to top")
 	}
 	topPlain := h.PlainText()
-	if !strings.Contains(topPlain, "◇  Thought") || strings.Contains(topPlain, "DEEP_TAIL_REASONING_MARKER") {
+	if !strings.Contains(topPlain, "◇ Thought") || strings.Contains(topPlain, "DEEP_TAIL_REASONING_MARKER") {
 		t.Fatalf("expected quiet ◇ Thought anchor with raw CoT collapsed in default mode:\n%s", topPlain)
 	}
 	h.Press(input.KeyEvent{Code: input.KeyText, Text: "r", Mod: input.ModCtrl})
-	if !root.Shell().Transcript().ShowReasoning() || !strings.Contains(h.PlainText(), "◈  Thought") || !strings.Contains(h.PlainText(), "DEEP_TAIL_REASONING_MARKER") {
+	if !root.Shell().Transcript().ShowReasoning() || !strings.Contains(h.PlainText(), "◈ Thought") || !strings.Contains(h.PlainText(), "DEEP_TAIL_REASONING_MARKER") {
 		t.Fatalf("expected Ctrl+R X-Ray mode to expand reasoning:\n%s", h.PlainText())
 	}
 

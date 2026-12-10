@@ -193,13 +193,13 @@ func (ac *AgentComposer) stageBounds(r buffer.Rect) (box buffer.Rect, spineX, te
 			spineX = box.X + 2
 			textX = box.X + 4
 		}
-		innerW = max(4, box.Right()-textX-1)
+		innerW = max(4, box.Right()-textX-2)
 		return box, spineX, textX, innerW
 	}
 	box = r
 	spineX = box.X + 2
 	textX = box.X + 4
-	innerW = max(4, box.Right()-textX-1)
+	innerW = max(4, box.Right()-textX-2)
 	return box, spineX, textX, innerW
 }
 
