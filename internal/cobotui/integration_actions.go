@@ -16,7 +16,7 @@ import (
 
 func (r *Root) execReload(ctx *scene.Context) {
 	if r.client == nil {
-		ctx.ShowToast("离线模式无法热重载", scene.ToastWarn)
+		ctx.ShowToast(r.tr("Hot reload unavailable in offline demo", "离线模式无法热重载"), scene.ToastWarn)
 		return
 	}
 	ws, sid := "", ""
@@ -24,16 +24,19 @@ func (r *Root) execReload(ctx *scene.Context) {
 		ws = r.state.Snap.Session.Workspace
 		sid = r.state.Snap.Session.ID
 	}
-	ctx.ShowToast("正在热重载配置、Skills、扩展与角色…", scene.ToastInfo)
+	ctx.ShowToast(r.tr("Reloading config, skills, extensions, and roles…", "正在热重载配置、Skills、扩展与角色…"), scene.ToastInfo)
 	go func() {
 		res, err := r.client.Reload(r.appCtx, ws, sid)
 		ctx.Post(func(c *scene.Context) {
 			if err != nil {
-				c.ShowToast("热重载失败："+err.Error(), scene.ToastError)
+				c.ShowToast(r.tr("Reload failed: ", "热重载失败：")+err.Error(), scene.ToastError)
 				return
 			}
 			go r.refreshSessionMeta(r.appCtx, c, sid, ws)
-			msg := fmt.Sprintf("已热重载：%d skills · %d ext · %d roles · %d MCP", res.Skills, res.Extensions, res.CustomAgents, res.MCPServers)
+			msg := r.tr(
+				fmt.Sprintf("Reloaded: %d skills · %d ext · %d roles · %d MCP", res.Skills, res.Extensions, res.CustomAgents, res.MCPServers),
+				fmt.Sprintf("已热重载：%d skills · %d ext · %d roles · %d MCP", res.Skills, res.Extensions, res.CustomAgents, res.MCPServers),
+			)
 			c.ShowToast(msg, scene.ToastOK)
 		})
 	}()
@@ -41,29 +44,29 @@ func (r *Root) execReload(ctx *scene.Context) {
 
 func (r *Root) openTriggers(ctx *scene.Context, arg string) {
 	if r.client == nil {
-		ctx.ShowToast("离线模式无法管理触发器", scene.ToastWarn)
+		ctx.ShowToast(r.tr("Triggers unavailable in offline demo", "离线模式无法管理触发器"), scene.ToastWarn)
 		return
 	}
 	fields := strings.Fields(strings.TrimSpace(arg))
 	if len(fields) >= 2 && fields[0] == "run" {
 		id := fields[1]
-		ctx.ShowToast("正在执行零 token 预检…", scene.ToastInfo)
+		ctx.ShowToast(r.tr("Running zero-token preflight check…", "正在执行零 token 预检…"), scene.ToastInfo)
 		go func() {
 			res, err := r.client.RunTriggerNow(r.appCtx, id)
 			ctx.Post(func(c *scene.Context) {
 				if err != nil {
-					c.ShowToast("执行失败："+err.Error(), scene.ToastError)
+					c.ShowToast(r.tr("Preflight failed: ", "执行失败：")+err.Error(), scene.ToastError)
 					return
 				}
 				switch res.Status {
 				case "skipped":
-					c.ShowToast("预检无变化，已跳过（0 token）", scene.ToastInfo)
+					c.ShowToast(r.tr("No change detected — skipped (0 tokens)", "预检无变化，已跳过（0 token）"), scene.ToastInfo)
 				case "fired":
-					c.ShowToast("预检命中，已启动 Run "+res.RunID, scene.ToastOK)
+					c.ShowToast(r.tr("Preflight matched — started run "+res.RunID, "预检命中，已启动 Run "+res.RunID), scene.ToastOK)
 				case "budget_blocked":
-					c.ShowToast("已达每日费用上限，跳过触发", scene.ToastWarn)
+					c.ShowToast(r.tr("Daily budget reached — trigger skipped", "已达每日费用上限，跳过触发"), scene.ToastWarn)
 				default:
-					c.ShowToast("预检异常："+CleanText(res.Error), scene.ToastError)
+					c.ShowToast(r.tr("Preflight error: ", "预检异常：")+CleanText(res.Error), scene.ToastError)
 				}
 			})
 		}()
@@ -73,15 +76,15 @@ func (r *Root) openTriggers(ctx *scene.Context, arg string) {
 		items, err := r.client.Triggers(r.appCtx)
 		ctx.Post(func(c *scene.Context) {
 			if err != nil {
-				c.ShowToast("读取触发器失败："+err.Error(), scene.ToastError)
+				c.ShowToast(r.tr("Failed to load triggers: ", "读取触发器失败：")+err.Error(), scene.ToastError)
 				return
 			}
-			d := newListDialog(r.alloc, "定时触发器 (/triggers)", "Enter 立即执行零 token 预检 · 用 `cobo trigger add` 新建 · Esc 关闭", 26)
+			d := newListDialog(r.alloc, r.locale, r.tr("Scheduled Triggers (/triggers)", "定时触发器 (/triggers)"), r.tr("Enter run preflight · Esc close", "Enter 立即预检 · Esc 关闭"), 26)
 			if len(items) == 0 {
 				d.list.SetItems([]widget.ListItem{{
 					ID:          "empty",
-					Label:       "暂无定时触发器",
-					Description: "示例：cobo trigger add --name ci --schedule '*/10 * * * *' --preflight 'git status -s' --prompt '检查变更'",
+					Label:       r.tr("No scheduled triggers", "暂无定时触发器"),
+					Description: r.tr("Example: cobo trigger add --name ci --schedule '*/10 * * * *' --preflight 'git status -s'", "示例：cobo trigger add --name ci --schedule '*/10 * * * *' --preflight 'git status -s'"),
 					Tag:         "0 token preflight",
 				}})
 				c.PushOverlay(d)
@@ -128,13 +131,13 @@ func (r *Root) openMCP(ctx *scene.Context) {
 		ws = r.state.Snap.Session.Workspace
 		sid = r.state.Snap.Session.ID
 	}
-	d := newListDialog(r.alloc, "MCP 服务与健康状态", "Enter/Space 启停 · l OAuth 登录 · r 刷新健康 · Esc 关闭", 32)
-	d.list.EmptyText = "加载中…"
+	d := newListDialog(r.alloc, r.locale, r.tr("MCP Servers & Health", "MCP 服务与健康状态"), r.tr("Enter toggle · l OAuth · r refresh · Esc close", "Enter 启停 · l OAuth · r 刷新 · Esc 关闭"), 32)
+	d.list.EmptyText = r.tr("Loading…", "加载中…")
 
 	var servers []app.MCPServer
 	healthMap := map[string]app.MCPServerStatus{}
 	renderList := func() {
-		d.list.EmptyText = "未配置 MCP 服务"
+		d.list.EmptyText = r.tr("No MCP servers configured", "未配置 MCP 服务")
 		items := make([]widget.ListItem, len(servers))
 		for i, s := range servers {
 			enabled := s.Enabled == nil || *s.Enabled
@@ -142,14 +145,14 @@ func (r *Root) openMCP(ctx *scene.Context) {
 			if s.URL != "" {
 				desc = s.URL
 			}
-			tag := "○ 已禁用"
+			tag := r.tr("○ disabled", "○ 已禁用")
 			if enabled {
-				tag = "● 已启用"
+				tag = r.tr("● enabled", "● 已启用")
 				if st, ok := healthMap[s.Name]; ok {
 					if st.Healthy {
 						tag = fmt.Sprintf("● %d tools · %dms", len(st.Tools), st.LatencyMs)
 					} else {
-						tag = "✕ 异常"
+						tag = r.tr("✕ error", "✕ 异常")
 					}
 				}
 			}
@@ -162,7 +165,7 @@ func (r *Root) openMCP(ctx *scene.Context) {
 			srvs, err := r.client.MCPServers(r.appCtx, ws, sid)
 			ctx.Post(func(*scene.Context) {
 				if err != nil {
-					d.list.EmptyText = "读取失败：" + err.Error()
+					d.list.EmptyText = r.tr("Load failed: ", "读取失败：") + err.Error()
 					return
 				}
 				servers = srvs
@@ -198,7 +201,7 @@ func (r *Root) openMCP(ctx *scene.Context) {
 			_, err := r.client.ToggleMCPServer(r.appCtx, s.Name, !enabled)
 			c.Post(func(uc *scene.Context) {
 				if err != nil {
-					uc.ShowToast("切换失败："+err.Error(), scene.ToastError)
+					uc.ShowToast(r.tr("Toggle failed: ", "切换失败：")+err.Error(), scene.ToastError)
 					return
 				}
 				reload(true)
@@ -212,33 +215,33 @@ func (r *Root) openMCP(ctx *scene.Context) {
 		}
 		s := it.Data.(app.MCPServer)
 		if strings.TrimSpace(s.URL) == "" {
-			c.ShowToast("仅远程 HTTP MCP 服务支持浏览器 OAuth 登录", scene.ToastInfo)
+			c.ShowToast(r.tr("Browser OAuth is only supported for remote HTTP MCP servers", "仅远程 HTTP MCP 服务支持浏览器 OAuth 登录"), scene.ToastInfo)
 			return
 		}
-		c.ShowToast("正在启动 "+s.Name+" OAuth 登录…", scene.ToastInfo)
+		c.ShowToast(r.tr("Starting OAuth sign-in for "+s.Name+"…", "正在启动 "+s.Name+" OAuth 登录…"), scene.ToastInfo)
 		go func() {
 			sctx, cancel := context.WithTimeout(r.appCtx, 20*time.Second)
 			started, err := r.client.StartMCPOAuth(sctx, ws, sid, s.Name)
 			cancel()
 			if err != nil {
-				c.Post(func(uc *scene.Context) { uc.ShowToast("OAuth 启动失败："+err.Error(), scene.ToastError) })
+				c.Post(func(uc *scene.Context) { uc.ShowToast(r.tr("OAuth start failed: ", "OAuth 启动失败：")+err.Error(), scene.ToastError) })
 				return
 			}
 			_ = launchBrowser(started.AuthURL)
-			c.Post(func(uc *scene.Context) { uc.ShowToast("请在浏览器完成 "+s.Name+" 授权…", scene.ToastInfo) })
+			c.Post(func(uc *scene.Context) { uc.ShowToast(r.tr("Finish "+s.Name+" authorization in browser…", "请在浏览器完成 "+s.Name+" 授权…"), scene.ToastInfo) })
 			wctx, wcancel := context.WithTimeout(r.appCtx, 3*time.Minute)
 			st, werr := r.client.WaitMCPOAuth(wctx, s.Name, started.State)
 			wcancel()
 			c.Post(func(uc *scene.Context) {
 				if werr != nil {
-					uc.ShowToast("OAuth 等待失败："+werr.Error(), scene.ToastError)
+					uc.ShowToast(r.tr("OAuth wait failed: ", "OAuth 等待失败：")+werr.Error(), scene.ToastError)
 					return
 				}
 				if st.Status != "completed" {
-					uc.ShowToast("OAuth 未完成："+st.Error, scene.ToastError)
+					uc.ShowToast(r.tr("OAuth incomplete: ", "OAuth 未完成：")+st.Error, scene.ToastError)
 					return
 				}
-				uc.ShowToast("已完成 "+s.Name+" OAuth 授权", scene.ToastInfo)
+				uc.ShowToast(r.tr("Completed OAuth sign-in for "+s.Name, "已完成 "+s.Name+" OAuth 授权"), scene.ToastInfo)
 				reload(true)
 			})
 		}()
@@ -255,7 +258,7 @@ func (r *Root) openMCP(ctx *scene.Context) {
 				return true
 			}
 			if ev.Text == "r" {
-				c.ShowToast("正在检查 MCP 健康状态…", scene.ToastInfo)
+				c.ShowToast(r.tr("Checking MCP health…", "正在检查 MCP 健康状态…"), scene.ToastInfo)
 				reload(true)
 				return true
 			}
@@ -285,8 +288,8 @@ func (r *Root) openExtensions(ctx *scene.Context) {
 		ws = r.state.Snap.Session.Workspace
 		sid = r.state.Snap.Session.ID
 	}
-	d := newListDialog(r.alloc, "已加载本地扩展", "↑↓ 浏览 · Esc 关闭", 32)
-	d.list.EmptyText = "未加载本地扩展"
+	d := newListDialog(r.alloc, r.locale, r.tr("Loaded Extensions", "已加载本地扩展"), r.tr("↑↓ browse · Esc close", "↑↓ 浏览 · Esc 关闭"), 32)
+	d.list.EmptyText = r.tr("No local extensions loaded", "未加载本地扩展")
 	fill := func(exts []app.ExtensionInfo) {
 		items := make([]widget.ListItem, len(exts))
 		for i, e := range exts {

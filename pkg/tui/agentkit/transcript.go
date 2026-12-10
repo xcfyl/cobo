@@ -3,6 +3,7 @@ package agentkit
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/xcfyl/cobo/pkg/tui/buffer"
 	"github.com/xcfyl/cobo/pkg/tui/color"
@@ -35,6 +36,7 @@ type TranscriptView struct {
 	showReasoning bool
 	splitDiff     bool
 	maxDiffLines  int
+	lastPulseStep int64
 
 	OnLoadToolLog     func(call ToolCall)
 	OnInspectSubagent func(sub SubagentInfo)
@@ -46,18 +48,83 @@ func NewTranscriptView(tools *toolrender.Registry) *TranscriptView {
 		tools = toolrender.NewDefaultRegistry()
 	}
 	tv := &TranscriptView{
-		mdCache:      markdown.NewBlockCache(512),
-		tools:        tools,
-		expanded:     make(map[string]bool, 32),
-		custom:       make(map[string]CustomBlockRenderer),
-		splitDiff:    true,
-		maxDiffLines: 16,
+		mdCache:       markdown.NewBlockCache(512),
+		tools:         tools,
+		expanded:      make(map[string]bool, 32),
+		custom:        make(map[string]CustomBlockRenderer),
+		splitDiff:     true,
+		maxDiffLines:  16,
+		lastPulseStep: -1,
 	}
 	tv.list = widget.NewVirtualList[Block, string](&transcriptRenderer{tv: tv})
 	tv.list.SetTailSticky(true)
 	tv.list.SetDragCopy(true)
+	tv.list.SetLiveTick(
+		func(_ time.Time) bool {
+			if tv.isQuiet() {
+				return false
+			}
+			return tv.HasLiveBlock()
+		},
+		func(now time.Time) bool {
+			if tv.isQuiet() || !tv.HasLiveBlock() {
+				tv.lastPulseStep = -1
+				return false
+			}
+			step := widget.PulseStep(now)
+			if step == tv.lastPulseStep {
+				return false
+			}
+			tv.lastPulseStep = step
+			return true
+		},
+	)
 	tv.list.Node().SetDebugName("TranscriptView")
 	return tv
+}
+
+func (tv *TranscriptView) isQuiet() bool {
+	n := tv.list.Node()
+	return n != nil && n.Runtime() != nil && n.Runtime().ReducedMotion()
+}
+
+// HasLiveBlock reports whether the transcript currently contains an actively
+// pulsing block (streaming pulse/prose, running tool, live exploration beat, or running subagent).
+func (tv *TranscriptView) HasLiveBlock() bool {
+	for i := len(tv.blocks) - 1; i >= 0; i-- {
+		b := tv.blocks[i]
+		if b.Streaming {
+			return true
+		}
+		switch b.Kind {
+		case BlockToolGroup:
+			for _, c := range b.Calls {
+				if c.State == "running" || c.State == "pending" {
+					return true
+				}
+			}
+		case BlockWorkBeat:
+			if b.Beat != nil {
+				if b.Beat.ActiveCall != nil {
+					return true
+				}
+				for _, st := range b.Beat.Steps {
+					for _, c := range st.Calls {
+						if c.State == "running" || c.State == "pending" {
+							return true
+						}
+					}
+				}
+			}
+		case BlockSubagentTree:
+			for _, sa := range b.Subagents {
+				if sa.State == "running" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // Node returns the underlying retained ui.Node.
@@ -296,54 +363,39 @@ func (tr *transcriptRenderer) Measure(b Block, width int, ctx *ui.MeasureCtx) in
 		md := tr.tv.mdCache.RenderCached(b.ID, b.Text, g.ProseW, ctx.Theme, ctx.WidthMode, b.Streaming)
 		return extra + max(1, len(md)) + 1
 	case BlockReasoning:
-		exp := tr.tv.showReasoning || tr.tv.expanded[b.ID]
+		exp := (tr.tv.showReasoning || tr.tv.expanded[b.ID]) && strings.TrimSpace(b.Text) != ""
 		if !exp {
 			// Consistent 1-row collapsed height prevents streaming->settled vertical jump.
 			return 1
 		}
 		lines := wrapSimple(b.Text, max(10, g.ProseW-2), ctx.WidthMode)
-		return 1 + min(len(lines), 64) + 1
+		shown := min(len(lines), maxXRayReasoningLines)
+		extra := 0
+		if len(lines) > shown {
+			extra = 1
+		}
+		return 1 + shown + extra + 1
 	case BlockWorkBeat:
 		return tr.measureWorkBeat(b, g, ctx)
 	case BlockToolGroup:
-		reasonExtra := 0
-		if tr.tv.showReasoning && strings.TrimSpace(b.Reasoning) != "" {
-			lines := wrapSimple(b.Reasoning, max(10, g.ProseW-2), ctx.WidthMode)
-			reasonExtra = 1 + min(len(lines), maxXRayReasoningLines) + 1
-		}
-		hasActive := false
-		extra := 0
-		for _, c := range b.Calls {
-			if c.State == "running" || c.State == "pending" {
-				hasActive = true
-				extra += min(len(c.Preview), 3)
-			}
-		}
-		if hasActive || tr.tv.expanded[b.ID] {
-			for _, c := range b.Calls {
-				if c.State != "running" && c.State != "pending" && strings.TrimSpace(c.Outcome) != "" && tr.showOutcomeLine(b, c) {
-					extra++
-				}
-			}
-			return reasonExtra + 1 + len(b.Calls) + extra + 1
-		}
-		if tr.hasCollapsedOutcome(b) {
-			return reasonExtra + 3 // headline + ⎿ outcome echo + breathing line
-		}
-		return reasonExtra + 2
+		return tr.measureToolGroup(b, g, ctx)
 	case BlockDiff:
 		if b.Diff == nil {
 			return 1
 		}
-		if tr.tv.splitDiff && g.DiffW >= 60 {
+		limit := tr.tv.maxDiffLines
+		if tr.tv.expanded[b.ID] {
+			limit = 80
+		}
+		if tr.tv.splitDiff && g.DiffW >= 60 && !isPureCreateDiff(b.Diff) {
 			rows := b.Diff.SplitRows()
-			n := min(len(rows), tr.tv.maxDiffLines)
+			n := min(len(rows), limit)
 			if len(rows) > n {
 				n++
 			}
 			return 1 + max(1, n) + 1
 		}
-		rows, omitted := b.Diff.UnifiedRows(tr.tv.maxDiffLines)
+		rows, omitted := b.Diff.UnifiedRows(limit)
 		extra := 0
 		if omitted > 0 {
 			extra = 1
@@ -442,38 +494,55 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 		}
 
 	case BlockReasoning:
-		exp := tr.tv.showReasoning || tr.tv.expanded[b.ID]
+		exp := (tr.tv.showReasoning || tr.tv.expanded[b.ID]) && strings.TrimSpace(b.Text) != ""
 		caret := "◇ "
 		caretCol := th.TextMuted
-		summary := b.Title
-		if exp {
-			caret = "◈ "
-			if summary == "" {
-				summary = ctx.T(i18n.KeyReasoningOpen)
-			}
-		} else if summary == "" {
-			summary = ctx.T(i18n.KeyReasoningFold)
-		}
-		if !exp && b.Streaming {
+		labelCol := th.TextMuted
+		var summary string
+		if b.Streaming {
 			caret = "● "
 			if ctx.ReducedMotion() {
 				caretCol = th.Accent
 			} else {
 				caretCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
 			}
-		}
-		preview := ""
-		if !exp {
-			preview = " · " + cleanInline(b.Text)
+			summary = strings.TrimSpace(b.Title)
+			if summary == "" {
+				summary = ctx.T(i18n.KeyRequestingToken)
+			}
+			if b.DurationMs >= 1000 {
+				if el := formatCompactDuration(time.Duration(b.DurationMs) * time.Millisecond); el != "" {
+					summary += " · " + el
+				}
+			}
+		} else {
+			if exp {
+				caret = "◈ "
+				caretCol = th.Accent
+				labelCol = th.TextSecondary
+			}
+			summary = strings.TrimSpace(b.Title)
+			if summary == "" {
+				if b.DurationMs >= 500 {
+					summary = ctx.T(i18n.KeyThoughtDur, "dur", toolrender.FormatDuration(b.DurationMs))
+				} else {
+					summary = ctx.T(i18n.KeyThought)
+				}
+			}
 		}
 		buf.DrawText(r.X+g.PadX+g.SpineOff, r.Y, 2, caret, caretCol, color.None, 0)
-		// Align to the shared TextOff axis and unified ProseW right edge (DESIGN.md §1.3).
-		buf.DrawTextTrunc(r.X+g.PadX+g.TextOff, r.Y, g.ProseW, summary+preview, th.TextMuted, color.None, 0)
+		// Never leak raw CoT fragments onto the collapsed 1-line anchor; click or Ctrl+R unfolds in-place.
+		buf.DrawTextTrunc(r.X+g.PadX+g.TextOff, r.Y, g.ProseW, summary, labelCol, color.None, 0)
 		if exp {
 			lines := wrapSimple(b.Text, max(10, g.ProseW-2), mode)
-			for i := 0; i < len(lines) && i < 64 && i+1 < r.H; i++ {
+			shown := min(len(lines), maxXRayReasoningLines)
+			for i := 0; i < shown && i+1 < r.H; i++ {
 				buf.SetRune(r.X+g.PadX+g.TextOff, r.Y+1+i, '│', th.Rail, color.None, 0)
 				buf.DrawTextTrunc(r.X+g.PadX+g.TextOff+2, r.Y+1+i, max(0, g.ProseW-2), lines[i], th.TextSecondary, color.None, 0)
+			}
+			if len(lines) > shown && shown+1 < r.H {
+				buf.SetRune(r.X+g.PadX+g.TextOff, r.Y+1+shown, '│', th.Rail, color.None, 0)
+				buf.DrawTextTrunc(r.X+g.PadX+g.TextOff+2, r.Y+1+shown, max(0, g.ProseW-2), ctx.T(i18n.KeyMoreLines, "n", len(lines)-shown), th.TextMuted, color.None, 0)
 			}
 		}
 
@@ -481,196 +550,7 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 		tr.paintWorkBeat(b, r, g, ctx)
 
 	case BlockToolGroup:
-		baseY := r.Y
-		if tr.tv.showReasoning && strings.TrimSpace(b.Reasoning) != "" && r.H > 0 {
-			buf.DrawText(r.X+g.PadX+g.SpineOff, baseY, 2, "◈ ", th.TextMuted, color.None, 0)
-			buf.DrawTextTrunc(r.X+g.PadX+g.TextOff, baseY, g.ProseW, ctx.T(i18n.KeyReasoningOpen), th.TextMuted, color.None, 0)
-			lines := wrapSimple(b.Reasoning, max(10, g.ProseW-2), mode)
-			shown := min(len(lines), maxXRayReasoningLines)
-			for i := 0; i < shown && baseY+1+i < r.Bottom(); i++ {
-				buf.SetRune(r.X+g.PadX+g.TextOff, baseY+1+i, '│', th.Rail, color.None, 0)
-				buf.DrawTextTrunc(r.X+g.PadX+g.TextOff+2, baseY+1+i, max(0, g.ProseW-2), lines[i], th.TextSecondary, color.None, 0)
-			}
-			baseY += 1 + shown + 1
-		}
-		if baseY >= r.Bottom() {
-			return
-		}
-		var infoStack [8]toolrender.CallInfo
-		var infos []toolrender.CallInfo
-		if len(b.Calls) <= len(infoStack) {
-			infos = infoStack[:len(b.Calls)]
-		} else {
-			infos = make([]toolrender.CallInfo, len(b.Calls))
-		}
-		hasActive := false
-		anyFail := false
-		anyEdit := false
-		for i, c := range b.Calls {
-			infos[i] = c.ToCallInfo()
-			if c.State == "running" || c.State == "pending" {
-				hasActive = true
-			}
-			if c.State == "failed" {
-				anyFail = true
-			}
-			if tr.tv.tools.Lookup(c.Name).Category() == toolrender.CatEdit {
-				anyEdit = true
-			}
-		}
-		exp := hasActive || tr.tv.expanded[b.ID]
-		// Cobo Chronicle Tape Tier-3 milestone mark: ▪ (settled) / ▫ (expanded) / ✕ (failed).
-		caret := "▪ "
-		dotCol := th.TextMuted
-		if anyEdit {
-			dotCol = th.AccentSoft
-		}
-		if exp {
-			caret = "▫ "
-			dotCol = th.Accent
-		}
-		if anyFail {
-			caret = "✕ "
-			dotCol = th.Danger
-		}
-		buf.DrawText(r.X+g.PadX+g.SpineOff, baseY, 2, caret, dotCol, color.None, 0)
-		textX := r.X + g.PadX + g.TextOff
-		if exp {
-			sum := tr.tv.tools.OverviewSummary(infos)
-			buf.DrawTextTrunc(textX, baseY, g.ProseW, sum, th.TextSecondary, color.None, 0)
-		} else {
-			mainSum, metaSum := tr.collapsedToolSummary(b, infos, ctx.Locale)
-			failTag := ""
-			if anyFail {
-				failTag = ctx.T(i18n.KeyToolFailed)
-			}
-			suffixParts := make([]string, 0, 2)
-			if failTag != "" {
-				suffixParts = append(suffixParts, failTag)
-			}
-			if metaSum != "" {
-				suffixParts = append(suffixParts, metaSum)
-			}
-			mainCol := th.TextSecondary
-			if tr.hasCollapsedOutcome(b) {
-				mainCol = th.TextPrimary
-			}
-			if len(suffixParts) == 0 {
-				buf.DrawTextTrunc(textX, baseY, g.ProseW, mainSum, mainCol, color.None, 0)
-			} else {
-				tail := " · " + strings.Join(suffixParts, " · ")
-				tw := text.StringWidth(tail, mode)
-				if tw+12 < g.ProseW {
-					mainW := g.ProseW - tw
-					drawn := buf.DrawTextTrunc(textX, baseY, mainW, mainSum, mainCol, color.None, 0)
-					mx := textX + drawn
-					mx += buf.DrawText(mx, baseY, g.ProseW-drawn, " · ", th.TextMuted, color.None, 0)
-					if failTag != "" {
-						mx += buf.DrawText(mx, baseY, max(0, textX+g.ProseW-mx), failTag, th.Danger, color.None, buffer.AttrBold)
-						if metaSum != "" {
-							mx += buf.DrawText(mx, baseY, max(0, textX+g.ProseW-mx), " · ", th.TextMuted, color.None, 0)
-						}
-					}
-					if metaSum != "" {
-						buf.DrawTextTrunc(mx, baseY, max(0, textX+g.ProseW-mx), metaSum, th.TextMuted, color.None, 0)
-					}
-				} else {
-					buf.DrawTextTrunc(textX, baseY, g.ProseW, mainSum+tail, mainCol, color.None, 0)
-				}
-			}
-			if tr.hasCollapsedOutcome(b) && baseY+1 < r.Bottom() {
-				c := b.Calls[0]
-				echoCol := th.TextMuted
-				glyphCol := th.Rail
-				if c.State == "failed" {
-					echoCol = th.Danger
-					glyphCol = th.Danger
-				} else if outcomeLooksPositive(c.Outcome, ctx.Locale) {
-					echoCol = th.Success
-					glyphCol = th.Success
-				}
-				buf.DrawText(textX, baseY+1, 3, "⎿  ", glyphCol, color.None, 0)
-				buf.DrawTextTrunc(textX+3, baseY+1, max(0, g.ProseW-3), cleanInline(c.Outcome), echoCol, color.None, 0)
-			}
-		}
-		if exp {
-			y := baseY + 1
-			for i, c := range b.Calls {
-				if y >= r.Bottom() {
-					break
-				}
-				conn := "├─ "
-				if i == len(b.Calls)-1 {
-					conn = "└─ "
-				}
-				buf.DrawText(r.X+g.PadX+g.SpineOff, y, 3, conn, th.Rail, color.None, 0)
-				stGlyph, stCol := "✓", th.Success
-				switch c.State {
-				case "failed":
-					stGlyph, stCol = "✕", th.Danger
-				case "running", "pending":
-					stGlyph = "●"
-					if ctx.ReducedMotion() {
-						stCol = th.Accent
-					} else {
-						stCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
-					}
-				}
-				buf.DrawText(textX, y, 2, stGlyph+" ", stCol, color.None, 0)
-				desc := tr.tv.tools.Describe(infos[i])
-				if tr.tv.tools.Lookup(c.Name).Category() == toolrender.CatCommand && desc != "" && !strings.HasPrefix(desc, "$ ") {
-					desc = "$ " + desc
-				}
-				var metaParts []string
-				if badge := tr.tv.tools.Badge(infos[i]); badge != "" {
-					metaParts = append(metaParts, badge)
-				}
-				if c.DurationMs > 0 {
-					metaParts = append(metaParts, toolrender.FormatDuration(c.DurationMs))
-				}
-				rowW := max(0, g.ProseW-2)
-				descCol := th.TextSecondary
-				if c.State == "running" || c.State == "pending" {
-					descCol = th.TextPrimary
-				}
-				if len(metaParts) > 0 {
-					tail := " · " + strings.Join(metaParts, " · ")
-					tw := text.StringWidth(tail, mode)
-					if tw+12 < rowW {
-						drawn := buf.DrawTextTrunc(textX+2, y, rowW-tw, desc, descCol, color.None, 0)
-						buf.DrawTextTrunc(textX+2+drawn, y, rowW-drawn, tail, th.TextMuted, color.None, 0)
-					} else {
-						buf.DrawTextTrunc(textX+2, y, rowW, desc+tail, descCol, color.None, 0)
-					}
-				} else {
-					buf.DrawTextTrunc(textX+2, y, rowW, desc, descCol, color.None, 0)
-				}
-				y++
-				if c.State == "running" || c.State == "pending" {
-					shownPrev := min(len(c.Preview), 3)
-					if shownPrev > 0 && y < r.Bottom() {
-						wellH := min(shownPrev, r.Bottom()-y)
-						wellW := max(8, g.ProseW)
-						buf.FillRect(buffer.Rect{X: textX, Y: y, W: wellW, H: wellH}, th.Recess)
-						for pi := range wellH {
-							line := c.Preview[pi]
-							lineCol := previewLineColor(line, th)
-							buf.SetRune(textX, y, '│', th.Rail, color.None, 0)
-							buf.DrawTextTrunc(textX+2, y, max(0, wellW-3), line, lineCol, color.None, 0)
-							y++
-						}
-					}
-				} else if strings.TrimSpace(c.Outcome) != "" && tr.showOutcomeLine(b, c) && y < r.Bottom() {
-					echoCol := th.TextMuted
-					if c.State == "failed" {
-						echoCol = th.Danger
-					}
-					buf.DrawText(textX+2, y, 3, "⎿  ", echoCol, color.None, 0)
-					buf.DrawTextTrunc(textX+5, y, max(0, g.ProseW-5), cleanInline(c.Outcome), echoCol, color.None, 0)
-					y++
-				}
-			}
-		}
+		tr.paintToolGroup(b, r, g, ctx)
 
 	case BlockDiff:
 		if b.Diff == nil {
@@ -678,24 +558,44 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 		}
 		dx := r.X + g.DiffX
 		dw := max(12, g.DiffW)
-		hdr := fmt.Sprintf("%s  +%d -%d", b.Diff.Path, b.Diff.Added, b.Diff.Removed)
-		buf.DrawTextTrunc(dx, r.Y, dw, hdr, th.TextSecondary, color.None, buffer.AttrBold)
-		if tr.tv.splitDiff && dw >= 60 {
+		// Paint path bold + colored +N (green) / -M (red) counters.
+		addStr := fmt.Sprintf("+%d", b.Diff.Added)
+		delStr := ""
+		if b.Diff.Removed > 0 {
+			delStr = fmt.Sprintf(" -%d", b.Diff.Removed)
+		}
+		statW := len(addStr) + len(delStr) + 2
+		if statW+6 < dw {
+			drawn := buf.DrawTextTrunc(dx, r.Y, dw-statW, b.Diff.Path, th.TextSecondary, color.None, buffer.AttrBold)
+			sx := dx + drawn + 2
+			sx += buf.DrawText(sx, r.Y, max(0, dx+dw-sx), addStr, th.Success, color.None, buffer.AttrBold)
+			if delStr != "" {
+				buf.DrawText(sx, r.Y, max(0, dx+dw-sx), delStr, th.Danger, color.None, buffer.AttrBold)
+			}
+		} else {
+			hdr := fmt.Sprintf("%s  +%d -%d", b.Diff.Path, b.Diff.Added, b.Diff.Removed)
+			buf.DrawTextTrunc(dx, r.Y, dw, hdr, th.TextSecondary, color.None, buffer.AttrBold)
+		}
+		limit := tr.tv.maxDiffLines
+		if tr.tv.expanded[b.ID] {
+			limit = 80
+		}
+		if tr.tv.splitDiff && dw >= 60 && !isPureCreateDiff(b.Diff) {
 			rows := b.Diff.SplitRows()
-			shown := min(len(rows), tr.tv.maxDiffLines)
+			shown := min(len(rows), limit)
 			for i := 0; i < shown && i+1 < r.H; i++ {
 				diffview.PaintSplitRow(buf, dx, r.Y+1+i, dw, rows[i], th)
 			}
 			if len(rows) > shown && shown+1 < r.H {
-				buf.DrawTextTrunc(dx, r.Y+1+shown, dw, fmt.Sprintf("··· %d more rows ···", len(rows)-shown), th.TextMuted, color.None, 0)
+				buf.DrawTextTrunc(dx, r.Y+1+shown, dw, ctx.T(i18n.KeyMoreLines, "n", len(rows)-shown), th.TextMuted, color.None, 0)
 			}
 		} else {
-			rows, omitted := b.Diff.UnifiedRows(tr.tv.maxDiffLines)
+			rows, omitted := b.Diff.UnifiedRows(limit)
 			for i := 0; i < len(rows) && i+1 < r.H; i++ {
 				diffview.PaintUnifiedRow(buf, dx, r.Y+1+i, dw, rows[i], th)
 			}
 			if omitted > 0 && len(rows)+1 < r.H {
-				buf.DrawTextTrunc(dx, r.Y+1+len(rows), dw, fmt.Sprintf("··· %d more rows ···", omitted), th.TextMuted, color.None, 0)
+				buf.DrawTextTrunc(dx, r.Y+1+len(rows), dw, ctx.T(i18n.KeyMoreLines, "n", omitted), th.TextMuted, color.None, 0)
 			}
 		}
 
@@ -766,7 +666,7 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 
 func (tr *transcriptRenderer) OnClick(b Block, idx int, _ uint32, ctx *ui.EventCtx) {
 	switch b.Kind {
-	case BlockReasoning, BlockToolGroup, BlockWorkBeat:
+	case BlockReasoning, BlockToolGroup, BlockWorkBeat, BlockDiff:
 		tr.tv.ToggleExpand(b.ID)
 		ctx.MarkHandled()
 	case BlockSubagentTree:
@@ -787,7 +687,7 @@ func outcomeLooksPositive(s string, loc i18n.Bundle) bool {
 	if pkgSuffix := strings.TrimSpace(loc.T(i18n.KeyOutcomePkgsPassed, "n", "")); pkgSuffix != "" && strings.Contains(trimmed, pkgSuffix) {
 		return true
 	}
-	for _, k := range []i18n.Key{i18n.KeyOutcomeTestsPassed, i18n.KeyOutcomeBuildPassed, i18n.KeyOutcomeCheckPassed} {
+	for _, k := range []i18n.Key{i18n.KeyOutcomePkgPassed, i18n.KeyOutcomeTestsPassed, i18n.KeyOutcomeBuildPassed, i18n.KeyOutcomeCheckPassed} {
 		if v := strings.TrimSpace(loc.T(k)); v != "" && strings.Contains(trimmed, v) {
 			return true
 		}

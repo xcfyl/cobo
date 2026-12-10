@@ -15,10 +15,12 @@ This charter codifies the visual grammar, spatial geometry, material elevation, 
    At most one element on screen animates rhythmically at a time (typically the active tool `●` or status LED). Never pulse labels, titles, or multiple simultaneous indicators; typography remains steady so live agency stands out effortlessly.
 
 3. **Single-Axis Vertical Spine (单轴秩序律)**
-   Every block in the conversation stage aligns along one shared geometric spine (`StageGrid`):
-   - `01 ›` — User turn anchor (elevated `Plane` band + bold primary text)
-   - `▸` — Collapsed reasoning & completed tool trail (quiet `TextMuted` / `TextSecondary`)
-   - `●` — Active in-flight work (single breathing accent dot + `├─ └─` rail tree)
+   Every block in the conversation stage aligns along one shared geometric spine (`StageGrid`), using cohesive single-cell geometric marks (never generic tree triangles `▸`/`▾`):
+   - `┃` `01` — User turn anchor (elevated `Plane` band + bold primary text)
+   - `◇` / `◈` — Subtle thought anchor (`◇ Thought · 2.4s`) & collapsed/expanded exploration groups
+   - `▪` / `▫` — Standalone action milestones (file edits, shell commands, subagent runs)
+   - `✕` — Unresolved error (stays open with diagnostic echo)
+   - `●` — Active in-flight work (single breathing accent dot)
    - `◆` — Assistant response anchor (`BrandMid` mark on line 0 of prose)
 
 4. **Dark / Light / Glass Parity (暗/亮/透三态等权律)**
@@ -65,8 +67,9 @@ All built-in themes are enforced by `pkg/tui/theme/theme_test.go` for WCAG contr
 
 ### Open-Source Layer Boundaries (`pkg/tui`)
 - **`pkg/tui/widget`** — Domain-agnostic visual primitives reusable by *any* Go TUI application:
-  - `PaintDialogFrame`: dark / light / glass-aware floating modal frame (left accent rail, crisp `Rail` closing edges, light-aware subtle shadow without muddy double-scrim rings).
+  - `PaintDialogFrame` & `PaintDialogFooter`: seamless 45° top-left specular rounded bezel (`╭─╮ / │ │ / ╰─╯`), sub-cell feathered drop shadow (`▀`/`▄` half-block elevation with 2-stage penumbra), single uniform backdrop scrim (zero rectangular double-scrim halos), and intact bottom border with an interior recessed keycap footer bar (`PaintKeyHints`).
   - `DrawRailSurface`: frameless elevated surface plane (`bg`) paired with a 1-cell left semantic light rail (`┃`).
+  - `SelectList`: precision 1/4-width `▎` active indicator bar on tinted `Selected` plane, clean separated palette swatches (`● ● ●` / framed pill without row-to-row dark collisions), and CJK-safe column alignment.
   - `DrawBrandMark` / `MeasureBrandMark`: 3-row architectural half-block (`▀▄█`) geometric wordmark rendered with the theme's 3-stop vertical gradient (`BrandTop → BrandMid → BrandDeep`) for any short ASCII brand name.
   - `DrawFineMeter`: optical hairline meter (`━` over `─`).
   - `VirtualList`: Fenwick-tree virtualized list with zero-idle-tick auto-fade `'▕'` overlay scrollbar and `ScrollProgress()`.
@@ -81,8 +84,10 @@ All built-in themes are enforced by `pkg/tui/theme/theme_test.go` for WCAG contr
 - Completely invisible when resting at the bottom (`AtBottom()`) so idle reading has zero edge noise.
 - Fades in smoothly via `PushOpacity` when scrolled or hovered, using the slender right-aligned `'▕'` glyph with 1-row top/bottom clearance and capped thumb proportion.
 
-### Unified Floating Dialogs & Popovers
-- All modals share `widget.PaintDialogFrame`: left `Accent` rail, crisp `Rail` closing edges, light-theme-aware subtle drop shadow (no double-scrim muddy frame on light themes), header counter (`N 项`) separated from row shortcut tags, dynamic column widths measured across visible items (CJK-safe), and an embedded bottom hint bar.
+### Unified Floating Dialogs & Popovers (Optical Precision Craft)
+- All modals share `widget.PaintDialogFrame`: **continuous rounded bezel (`╭ ╮ ╰ ╯`)** with 45° directional specular rim lighting (subtle brighter top/left bevel, softer right/bottom edge — zero broken `┃─` corners), **feathered sub-cell drop shadow** (`DrawDropShadow` with 2-stage right penumbra, `▄` top-right onset, and `▀` half-row bottom elevation), and a single unified scene scrim (never double-scrimmed rectangular cutouts).
+- Footer hints sit inside an interior 1-row recessed footer band (`PaintDialogFooter`) above the intact `╰───╯` bottom rule using two-tone keycap typography (bright keys + muted action labels) — never chopping holes into the bottom border.
+- Search inputs inside modals sit in a subtly recessed well (`Recess`) with a crisp `▎` left bar; list selection rows use a precision `▎` indicator bar rather than coarse `>` arrows; theme swatches render as cleanly spaced color tokens rather than colliding solid black columns.
 - Every overlay that accepts text input implements `scene.CursorOwner` backed by `edit.Buffer` so OS CJK IME candidate windows anchor accurately to the hardware cursor.
 - Toasts render at `y = 2` aligned to the stage right edge, never overlapping the `TopBar` header or divider.
 
@@ -116,27 +121,36 @@ A terminal interface must **never flicker under any condition** — not during h
 
 ---
 
-## 6. Living Workbench × Distilled Chronicle (Agent Interaction Model)
+## 6. First-Principles Single-Stage Chronicle (Agent Interaction Model)
 
-> *While an agent is working, humans need a calm live instrument panel; once a step settles, humans need an editorial chronicle — never raw machine traces fossilized 1:1 in the conversation stream.*
+> *Grounded in primary-source synthesis of Claude Code (tool-contract dual representation & read/search grouping), OpenCode (zero-shift 1-line thinking, flicker-free status labels & uncluttered planar craft), and Codex (3.5s status hysteresis & concrete exploration transparency).*
 
-1. **Living Workbench (Hot State, Merged with Todo)**
-   - In-flight thinking, first-token waits, retries, active tool execution, and active `Todo` progress converge into **one steady focal stage** anchored directly above the Composer Cockpit — eliminating stacked multi-strip height thrashing.
-   - When an active `Todo` exists, its title serves directly as the authentic chapter headline (zero hallucinated copy) alongside a slender hairline gauge and shared-grammar micro-counters (`读 3 · 搜 2 · 跑 2 · 18s`).
-   - Below the header, at most 1–2 live rows stream either the latest rolling reasoning sentence or the active tool command and tail preview.
+1. **Single Chronological Stage & Rock-Steady 1-Line Pulse (Zero Spatial Split)**
+   - **In-Place Growth**: Active exploration, shell commands, and edits grow and settle **in place at the tail of the single transcript timeline** — never extracted into a separate bottom card separated by 20 lines of empty void.
+   - **Zero-Jump 1-Line Live Pulse**: While the agent is busy and no tool is visibly running in the transcript, a single fixed-height `1`-row heartbeat sits directly in flow at the tail of the timeline (`● Thinking…` / `● Compacting context…` / `● Retrying (attempt N)…` — falling back above the Composer only on an empty Welcome screen). Underlying protocol states (`requesting` and `thinking`) merge into one human state (`Thinking…`) with hysteresis — **never exposing API jargon (`Waiting for first token`) or flickering raw CoT fragments (`│ Let`)**.
+   - **Persistent Drawers Only**: Multi-row recessed bottom docks are reserved strictly for persistent/interruptive surfaces: **Todo checklist**, **Approval card**, and **Question wizard**.
 
-2. **Distilled Chronicle (Cool State, Zero-Guesswork Evidence Pyramid & Original Geometric Spine)**
-   - **Signature Geometric Spine** (strictly single-cell Unicode geometry, zero generic tree triangles): `┃` User Turn card · `◇` / `◈` Distilled WorkBeat (settled / X-Ray opened) · `▪` / `▫` Tier-3 Milestone (edit / standalone command) · `✕` Unresolved Failure · `◆` Assistant Prose · `●` Live Workbench LED.
-   - **Tier 4 · Primary Voice**: Assistant prose (`◆`, emitted in true causal order before any same-step tool calls) and User turns (`┃ 01`) own the visual hierarchy with generous breathing room.
-   - **Tier 3 · Hard Milestones (`▪` / `✕`)**: File edits (`edit_file`/`write_file`/`apply_patch`, paired immediately with inline diff), delegated subagent trees, **any unresolved error** (stays open with rose-red `✕` + `⎿` diagnostic echo), and **single standalone shell commands** (preferring the model's explicit `description` arg over raw command text, paired with factual `⎿` post-execution output echo).
-   - **Tier 2 · Honest Cross-Step Work Beats (`◇` / `◈`)**: Consecutive intermediate steps (typed reads/searches/lists, multi-step shell commands, and recovered retries) fold across steps using deterministic structural rules with **zero bash keyword allowlists**. Purely typed read/search/list beats display `勘察…`; any beat containing shell commands honestly displays `执行过程…` (or the active `Todo` headline) — never falsely claiming arbitrary shell commands were read-only.
-   - **Tier 1 · Raw Chain-of-Thought**: Hidden from the main settled spine by default (zero empty ghost beats) and attached to its beat, milestone, or prose; pressing `Ctrl+R` (X-Ray Audit Mode) unfolds every step and reasoning trail in place (`◈ 思考过程`).
+2. **Evidence-Proportional Choreography & Original Geometric Spine**
+   - **Signature Geometric Spine** (strictly single-cell Unicode geometry, zero generic tree triangles): `┃` User Turn card · `◇` / `◈` Thought anchor & Exploration group · `▪` / `▫` Action milestone (edit, shell command, subagent) · `✕` Unresolved failure · `●` Active pulse · `◆` Assistant prose.
+   - **Thinking (Light Epistemic Presence, Zero Layout Shift)**: Never hidden completely and never dumped raw into the live stream. Settled reasoning renders as a whisper-quiet, clickable 1-line anchor (`◇ Thought · 2.4s` or `◇ Thought`) right before the action/prose it drove; clicking it unfolds that single thought in place, and `Ctrl+R` toggles full-session expansion.
+   - **Read-Only Exploration (`read_file`, `grep`, `glob`, `list_dir`) — Concrete Single, Clue-Rich Group**:
+     - A single read/search/list renders concretely on 1 line (`◇ Read diff.go · 120 lines`) — never anonymized to bare counters.
+     - 2+ consecutive read-only calls fold into 1 **object-rich** summary naming concrete targets (`◇ Explored 3 files, 1 search · diff.go, term.go, scene.go · 42ms`), clickable to expand into a clean tree.
+   - **Shell Commands (`shell`) — Standalone with Short Echo**:
+     - Never buried inside a vague "Worked" black box. Each command renders as its own milestone line (preferring the model's explicit `description`, falling back to cleaned `$ cmd`).
+     - While running: in-place 3-line rolling output preview rail.
+     - When settled: collapses to 1–3 lines of factual `⎿` output echo + `+N more lines` click-to-expand indicator; unresolved failures stay open with red `✕`.
+     - Anti-flood guard: if a single stretch runs >3 consecutive successful intermediate shell commands with no prose/edit between them, earlier commands compact into one expandable summary while keeping the latest 2 visible.
+   - **Code Mutations (`edit_file`, `write_file`)**: Always first-class visible evidence — wide Split Diff with automatic narrow Unified Diff fallback; `write_file` renders a compact syntax-highlighted creation preview (`+N lines`).
 
-3. **Attention Respect, Safety & Direct Manipulation**
-   - **Attention Lock**: If the user manually opens a Workbench or Beat during execution, settling respects that focus instead of snapping it shut; **unresolved failures never auto-collapse**.
-   - **In-Place Expansion & X-Ray Audit (`Ctrl+R`)**: Clicking any Work Beat expands its chronological steps in place (long reasoning folds softly at 12 lines with expand-all protection); `Ctrl+R` toggles global X-Ray Audit Mode across the entire session.
-   - **Approval Anti-Misfire Guard**: Newly mounted `ApprovalDock` and `QuestionWizard` docks ignore premature buffered confirmation keys (`Enter` / `y` / `1..9`) during an initial `250ms` safety grace window.
-   - **In-TUI Drag Selection & Logical Copy**: Left-button dragging inside `TranscriptView` highlights cells directly and copies logical lines on release (joining `Buffer.RowWrapped` soft-wrapped rows cleanly via native clipboard + `OSC 52`) without fighting wheel scroll or click-to-expand.
+3. **International-First Bilingual Craft (`en` Default ↔ `zh` Live Switch)**
+   - Default locale is clean, idiomatic English (`en-US`); users switch live between English and Simplified Chinese (`zh-CN`) via `/lang` or Command Palette (`Ctrl+P`), persisted in user preferences (`tui_prefs.json`) and overridable via `COBO_LANG`.
+   - Zero machine-translated engineering jargon in either language.
+
+4. **Attention Respect, Safety & Direct Manipulation**
+   - **Attention Lock**: Manually expanded blocks stay open as turns settle; **unresolved failures never auto-collapse**.
+   - **Approval Anti-Misfire Guard**: Newly mounted `ApprovalDock` and `QuestionWizard` docks ignore premature buffered confirmation keys during an initial `250ms` safety grace window.
+   - **In-TUI Drag Selection & Logical Copy**: Left-button dragging inside `TranscriptView` highlights cells directly and copies logical lines on release (joining `Buffer.RowWrapped` soft-wrapped rows cleanly via native clipboard + `OSC 52`).
 
 ---
 

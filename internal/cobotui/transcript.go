@@ -19,75 +19,224 @@ import (
 )
 
 type streamingTranscript struct {
-	start   int
-	count   int
-	blocks  [1]agentkit.Block
-	partial app.Partial
-	undo    []agentkit.Block
+	start        int
+	count        int
+	blocks       [2]agentkit.Block
+	partial      app.Partial
+	pulseElapsed int64
+	undo         []agentkit.Block
 }
 
-func (r *Root) syncTranscript(rebuild bool) {
+func (r *Root) syncTranscript(rebuild bool, now time.Time) {
+	if now.IsZero() {
+		now = time.Now()
+	}
 	var partial app.Partial
+	var metaVer uint64
+	var ar *app.Run
 	if r.state != nil && r.state.Loaded {
 		partial = r.state.Snap.Partial
+		metaVer = r.state.MetaVersion
+		ar = r.state.ActiveRun()
 	}
+	runActive := ar != nil && ar.State != "waiting"
+
+	// Track live thinking duration for calm "◇ Thought · 2.4s" labels.
+	if runActive {
+		if strings.TrimSpace(partial.Reasoning) != "" {
+			if r.thoughtStart.IsZero() || r.thoughtRunID != partial.RunID {
+				r.thoughtStart = now
+				r.thoughtRunID = partial.RunID
+				r.thoughtFrozenMs = 0
+			}
+			if strings.TrimSpace(partial.Text) != "" && r.thoughtFrozenMs == 0 {
+				r.thoughtFrozenMs = max(int64(1), now.Sub(r.thoughtStart).Milliseconds())
+			}
+		} else if rebuild && !r.thoughtStart.IsZero() && r.state != nil {
+			// Freeze measured thinking duration onto the newly committed assistant message.
+			for i := len(r.state.Snap.Messages) - 1; i >= 0; i-- {
+				m := r.state.Snap.Messages[i]
+				if m.Role == "assistant" {
+					if strings.TrimSpace(m.Reasoning) != "" && r.thoughtDurBySeq[m.Seq] == 0 {
+						dur := r.thoughtFrozenMs
+						if dur <= 0 {
+							dur = now.Sub(r.thoughtStart).Milliseconds()
+						}
+						if dur > 0 {
+							r.thoughtDurBySeq[m.Seq] = dur
+						}
+					}
+					break
+				}
+				if m.Role == "user" {
+					break
+				}
+			}
+			r.thoughtStart = time.Time{}
+			r.thoughtRunID = ""
+			r.thoughtFrozenMs = 0
+		}
+	} else {
+		r.thoughtStart = time.Time{}
+		r.thoughtRunID = ""
+		r.thoughtFrozenMs = 0
+	}
+
+	// Fast O(log N) in-place update for live tool stdout preview chunks without
+	// rebuilding the transcript Version or reallocating the backing block slice.
+	if !rebuild && r.liveToolIdx >= 0 && r.liveToolCallID != "" && metaVer != r.lastToolPreviewVer {
+		r.lastToolPreviewVer = metaVer
+		r.syncLiveToolPreview()
+	}
+
+	pulseElapsedMs := r.runElapsed(now).Truncate(time.Second).Milliseconds()
+	thoughtDurMs := r.thoughtFrozenMs
+	if thoughtDurMs <= 0 && !r.thoughtStart.IsZero() {
+		thoughtDurMs = now.Sub(r.thoughtStart).Truncate(time.Second).Milliseconds()
+	}
+
 	stream := &r.streaming
-	if !rebuild && stream.partial.RunID == partial.RunID && stream.partial.Text == partial.Text {
+	if !rebuild &&
+		stream.partial.RunID == partial.RunID &&
+		stream.partial.Text == partial.Text &&
+		stream.partial.Reasoning == partial.Reasoning &&
+		stream.partial.Phase == partial.Phase &&
+		stream.partial.Attempt == partial.Attempt &&
+		stream.pulseElapsed == pulseElapsedMs {
 		stream.partial = partial
 		return
 	}
-	var blocks [1]agentkit.Block
-	live := appendStreamingBlocks(blocks[:0], r.state)
+
+	var blocks [2]agentkit.Block
 	switch {
 	case rebuild:
-		history, liveBeat, activeBeatID := projectBlocksWithBeat(r.state, r.connState, r.connErr, r.blockBySeq, r.tools)
+		history, liveBeat, activeBeatID, liveToolIdx, liveToolCallID := projectBlocksWithBeat(
+			r.state, r.connState, r.connErr, r.blockBySeq, r.tools, r.thoughtDurBySeq,
+		)
 		r.liveBeat = liveBeat
 		r.activeBeatID = activeBeatID
+		r.liveToolIdx = liveToolIdx
+		r.liveToolCallID = liveToolCallID
+		r.lastToolPreviewVer = metaVer
 		stream.start = len(history)
-		stream.undo = projectUndoNotices(r.state)
+		stream.undo = projectUndoNoticesLoc(r.locale, r.state)
+		hasActiveInHist := hasActiveBlockInSlice(history)
+		live := appendStreamingBlocks(blocks[:0], r.state, r.locale, len(history) > 0, hasActiveInHist, pulseElapsedMs, thoughtDurMs)
 		history = append(history, live...)
 		r.shell.SetTranscript(append(history, stream.undo...))
-	case len(live) != stream.count:
-		if len(stream.undo) > 0 {
-			r.shell.ReplaceTranscriptTail(stream.start, slices.Concat(live, stream.undo)...)
-		} else {
-			r.shell.ReplaceTranscriptTail(stream.start, live...)
-		}
+		stream.count, stream.blocks, stream.partial, stream.pulseElapsed = len(live), blocks, partial, pulseElapsedMs
 	default:
-		for i, block := range live {
-			if old := stream.blocks[i]; old.ID != block.ID || old.Text != block.Text {
-				r.shell.Transcript().UpdateBlock(stream.start+i, block)
+		existing := r.shell.Transcript().Blocks()
+		histSlice := existing
+		if stream.start >= 0 && stream.start <= len(existing) {
+			histSlice = existing[:stream.start]
+		}
+		hasActiveInHist := hasActiveBlockInSlice(histSlice)
+		live := appendStreamingBlocks(blocks[:0], r.state, r.locale, stream.start > 0, hasActiveInHist, pulseElapsedMs, thoughtDurMs)
+		if len(live) != stream.count {
+			if len(stream.undo) > 0 {
+				r.shell.ReplaceTranscriptTail(stream.start, slices.Concat(live, stream.undo)...)
+			} else {
+				r.shell.ReplaceTranscriptTail(stream.start, live...)
+			}
+		} else {
+			for i, block := range live {
+				old := stream.blocks[i]
+				if old.ID != block.ID || old.Text != block.Text || old.Title != block.Title ||
+					old.Streaming != block.Streaming || old.DurationMs != block.DurationMs {
+					r.shell.Transcript().UpdateBlock(stream.start+i, block)
+				}
+			}
+		}
+		stream.count, stream.blocks, stream.partial, stream.pulseElapsed = len(live), blocks, partial, pulseElapsedMs
+	}
+}
+
+func (r *Root) syncLiveToolPreview() {
+	if r.state == nil || r.liveToolIdx < 0 || r.liveToolCallID == "" {
+		return
+	}
+	blks := r.shell.Transcript().Blocks()
+	if r.liveToolIdx >= len(blks) {
+		return
+	}
+	b := blks[r.liveToolIdx]
+	if b.Kind != agentkit.BlockToolGroup || len(b.Calls) != 1 || b.Calls[0].ID != r.liveToolCallID {
+		return
+	}
+	for i := len(r.state.Snap.Tools) - 1; i >= 0; i-- {
+		rec := &r.state.Snap.Tools[i]
+		if rec.ID != r.liveToolCallID {
+			continue
+		}
+		preview := previewTailLines(rec.Preview, 3)
+		if slices.Equal(b.Calls[0].Preview, preview) {
+			return
+		}
+		calls := append([]agentkit.ToolCall(nil), b.Calls...)
+		calls[0].Preview = preview
+		b.Calls = calls
+		r.shell.Transcript().UpdateBlock(r.liveToolIdx, b)
+		return
+	}
+}
+
+func hasActiveBlockInSlice(blocks []agentkit.Block) bool {
+	for i := len(blocks) - 1; i >= 0; i-- {
+		b := blocks[i]
+		if b.Streaming {
+			return true
+		}
+		switch b.Kind {
+		case agentkit.BlockToolGroup:
+			for _, c := range b.Calls {
+				if c.State == "running" || c.State == "pending" {
+					return true
+				}
+			}
+		case agentkit.BlockWorkBeat:
+			if b.Beat != nil && b.Beat.ActiveCall != nil {
+				return true
+			}
+		case agentkit.BlockSubagentTree:
+			for _, sa := range b.Subagents {
+				if sa.State == "running" {
+					return true
+				}
 			}
 		}
 	}
-	stream.count, stream.blocks, stream.partial = len(live), blocks, partial
+	return false
 }
 
 // projectBlocks maps Cobo's hydrated SessionState into distilled Chronicle Tape
 // agentkit.Block entries rendered lazily by TranscriptView's Fenwick-tree VirtualList.
 // When blockBySeq is non-nil, it records each message Seq's first block ID for /find jumps.
 func projectBlocks(s *SessionState, connState, connErr string, blockBySeq map[int64]string) []agentkit.Block {
-	blocks, _, _ := projectBlocksWithBeat(s, connState, connErr, blockBySeq, toolrender.NewLocalizedRegistry(i18n.ZhCN))
+	blocks, _, _, _, _ := projectBlocksWithBeat(s, connState, connErr, blockBySeq, toolrender.NewLocalizedRegistry(i18n.EnUS), nil)
 	return blocks
 }
 
-func projectBlocksWithBeat(s *SessionState, connState, connErr string, blockBySeq map[int64]string, reg *toolrender.Registry) ([]agentkit.Block, agentkit.WorkBeatSummary, string) {
+func projectBlocksWithBeat(
+	s *SessionState, connState, connErr string, blockBySeq map[int64]string, reg *toolrender.Registry, thoughtDurs map[int64]int64,
+) ([]agentkit.Block, agentkit.WorkBeatSummary, string, int, string) {
 	if blockBySeq != nil {
 		clear(blockBySeq)
 	}
 	if reg == nil {
-		reg = toolrender.NewLocalizedRegistry(i18n.ZhCN)
+		reg = toolrender.NewLocalizedRegistry(i18n.EnUS)
 	}
+	loc := reg.Locale()
 	if s == nil || !s.Loaded {
 		if connState == "error" && connErr != "" {
 			return []agentkit.Block{{
 				ID:   "conn:error",
 				Kind: agentkit.BlockNotice,
-				Text: "无法连接 cobod：" + CleanText(connErr),
+				Text: trLoc(loc, "Cannot connect to cobod: ", "无法连接 cobod：") + CleanText(connErr),
 				Tone: widget.ToneDanger,
-			}}, agentkit.WorkBeatSummary{}, ""
+			}}, agentkit.WorkBeatSummary{}, "", -1, ""
 		}
-		return nil, agentkit.WorkBeatSummary{}, ""
+		return nil, agentkit.WorkBeatSummary{}, "", -1, ""
 	}
 
 	var blocks []agentkit.Block
@@ -95,14 +244,14 @@ func projectBlocksWithBeat(s *SessionState, connState, connErr string, blockBySe
 		blocks = append(blocks, agentkit.Block{
 			ID:   "conn:error",
 			Kind: agentkit.BlockNotice,
-			Text: "连接断开：" + CleanText(connErr),
+			Text: trLoc(loc, "Disconnected: ", "连接断开：") + CleanText(connErr),
 			Tone: widget.ToneDanger,
 		})
 	} else if connState == "reconnecting" {
 		blocks = append(blocks, agentkit.Block{
 			ID:   "conn:reconnecting",
 			Kind: agentkit.BlockNotice,
-			Text: "正在重连 cobod…",
+			Text: trLoc(loc, "Reconnecting to cobod…", "正在重连 cobod…"),
 			Tone: widget.ToneWarning,
 		})
 	}
@@ -130,18 +279,10 @@ func projectBlocksWithBeat(s *SessionState, connState, connErr string, blockBySe
 		}
 	}
 
-	activeTodoTitle := ""
-	for _, td := range s.Snap.Todos {
-		if td.Status == "in_progress" && strings.TrimSpace(td.Content) != "" {
-			activeTodoTitle = CleanText(td.Content)
-			break
-		}
-	}
 	ar := s.ActiveRun()
 	runActive := ar != nil && ar.State != "waiting"
 
-	// Find index of the final user turn so active Todo title & running-tool suppression
-	// apply only to the live tail turn without mutating historical turns.
+	// Find index of the final user turn so live telemetry applies only to the tail turn.
 	lastUserIdx := -1
 	for i, m := range s.Snap.Messages {
 		if m.Role == "user" {
@@ -161,31 +302,36 @@ func projectBlocksWithBeat(s *SessionState, connState, connErr string, blockBySe
 			blocks = append(blocks, agentkit.Block{
 				ID:   fmt.Sprintf("compact:%d", cp.Through),
 				Kind: agentkit.BlockNotice,
-				Text: fmt.Sprintf("上下文已压缩 · 至 #%d", cp.Through),
+				Text: trLoc(loc, fmt.Sprintf("Context compacted · through #%d", cp.Through), fmt.Sprintf("上下文已压缩 · 至 #%d", cp.Through)),
 				Tone: widget.ToneNeutral,
 			})
 		}
 	}
 
 	var (
-		pendingSteps []agentkit.RawStep
-		pendingIsTail bool
-		liveBeat     agentkit.WorkBeatSummary
-		activeBeatID string
+		pendingSteps   []agentkit.RawStep
+		pendingIsTail  bool
+		liveBeat       agentkit.WorkBeatSummary
+		activeBeatID   string
+		liveToolIdx    = -1
+		liveToolCallID string
 	)
 
 	flushTurnSteps := func() {
 		if len(pendingSteps) == 0 {
 			return
 		}
-		todoTitle := ""
-		if pendingIsTail {
-			todoTitle = activeTodoTitle
-		}
-		res := agentkit.DistillTurnSteps(pendingSteps, todoTitle, reg, pendingIsTail && runActive)
+		baseIdx := len(blocks)
+		// Pass empty Todo title so exploration beats always display concrete filenames/targets
+		// while the dedicated TodoStrip displays the Todo checklist cleanly.
+		res := agentkit.DistillTurnSteps(pendingSteps, "", reg, pendingIsTail && runActive)
 		blocks = append(blocks, res.Blocks...)
 		for seq, id := range res.FirstByID {
 			recordSeq(seq, id)
+		}
+		if res.LiveToolIdx >= 0 {
+			liveToolIdx = baseIdx + res.LiveToolIdx
+			liveToolCallID = res.LiveToolCallID
 		}
 		if pendingIsTail {
 			liveBeat = res.LiveBeat
@@ -232,11 +378,16 @@ func projectBlocksWithBeat(s *SessionState, connState, connErr string, blockBySe
 
 		case "assistant":
 			pendingIsTail = idx > lastUserIdx
+			var reasonDurMs int64
+			if thoughtDurs != nil {
+				reasonDurMs = thoughtDurs[m.Seq]
+			}
 			step := agentkit.RawStep{
-				ID:        fmt.Sprintf("seq:%d", m.Seq),
-				Seq:       m.Seq,
-				Reasoning: strings.TrimSpace(m.Reasoning),
-				Text:      strings.TrimSpace(m.Text),
+				ID:                  fmt.Sprintf("seq:%d", m.Seq),
+				Seq:                 m.Seq,
+				Reasoning:           strings.TrimSpace(m.Reasoning),
+				ReasoningDurationMs: reasonDurMs,
+				Text:                strings.TrimSpace(m.Text),
 			}
 			for _, c := range m.Calls {
 				rec := tools[c.ID]
@@ -294,26 +445,85 @@ func projectBlocksWithBeat(s *SessionState, connState, connErr string, blockBySe
 		}
 	}
 	flushTurnSteps()
-	return blocks, liveBeat, activeBeatID
+	return blocks, liveBeat, activeBeatID, liveToolIdx, liveToolCallID
 }
 
-func appendStreamingBlocks(blocks []agentkit.Block, s *SessionState) []agentkit.Block {
-	if s == nil || !s.Loaded || s.ActiveRun() == nil {
+func appendStreamingBlocks(
+	blocks []agentkit.Block,
+	s *SessionState,
+	loc i18n.Bundle,
+	hasHistory bool,
+	hasActiveInHistory bool,
+	pulseElapsedMs int64,
+	thoughtDurMs int64,
+) []agentkit.Block {
+	if s == nil || !s.Loaded {
+		return blocks
+	}
+	ar := s.ActiveRun()
+	if ar == nil || ar.State == "waiting" {
 		return blocks
 	}
 	partial := s.Snap.Partial
-	// Live reasoning routes to the unified Living Workbench (zero transcript jump);
-	// live assistant prose streams smoothly at the transcript tail.
+	// When assistant prose is streaming: show a quiet 1-line ◇ Thought anchor above it
+	// (if reasoning arrived) followed by the live streaming BlockAssistant — zero height jump.
 	if text := strings.TrimSpace(partial.Text); text != "" {
+		if reason := strings.TrimSpace(partial.Reasoning); reason != "" {
+			blocks = append(blocks, agentkit.Block{
+				ID:         "partial:thought:" + partial.RunID,
+				Kind:       agentkit.BlockReasoning,
+				Text:       reason,
+				DurationMs: thoughtDurMs,
+			})
+		}
 		blocks = append(blocks, agentkit.Block{
-			ID: "partial:text:" + partial.RunID, Kind: agentkit.BlockAssistant,
-			Text: text, Streaming: true,
+			ID:        "partial:text:" + partial.RunID,
+			Kind:      agentkit.BlockAssistant,
+			Text:      text,
+			Streaming: true,
 		})
+		return blocks
 	}
+
+	// Single chronological stage: when a turn has history and no tool/subagent is
+	// already visibly active in the transcript, place one calm 1-line live pulse
+	// directly in flow below the latest step (eliminating any 20-line bottom void).
+	if !hasHistory || hasActiveInHistory {
+		return blocks
+	}
+	// Avoid flashing a 1ms ghost "Thinking…" after a final prose-only assistant message
+	// commits right before run.completed arrives.
+	if partial.Phase == "" && strings.TrimSpace(partial.Reasoning) == "" && len(s.Snap.Messages) > 0 {
+		last := s.Snap.Messages[len(s.Snap.Messages)-1]
+		if last.Role == "assistant" && len(last.Calls) == 0 && strings.TrimSpace(last.Text) != "" {
+			return blocks
+		}
+	}
+	var title string
+	switch partial.Phase {
+	case "compacting":
+		title = loc.T(i18n.KeyWorkbenchCompacting)
+	case "retrying":
+		title = loc.T(i18n.KeyRetryingAttempt, "attempt", max(1, partial.Attempt))
+	default:
+		title = loc.T(i18n.KeyRequestingToken)
+	}
+	blocks = append(blocks, agentkit.Block{
+		ID:         "partial:pulse:" + partial.RunID,
+		Kind:       agentkit.BlockReasoning,
+		Title:      title,
+		Text:       strings.TrimSpace(partial.Reasoning),
+		DurationMs: pulseElapsedMs,
+		Streaming:  true,
+	})
 	return blocks
 }
 
 func projectUndoNotices(s *SessionState) []agentkit.Block {
+	return projectUndoNoticesLoc(i18n.EnUS, s)
+}
+
+func projectUndoNoticesLoc(loc i18n.Bundle, s *SessionState) []agentkit.Block {
 	if s == nil || !s.Loaded || len(s.Undone) == 0 {
 		return nil
 	}
@@ -322,7 +532,7 @@ func projectUndoNotices(s *SessionState) []agentkit.Block {
 		notices = append(notices, agentkit.Block{
 			ID:   fmt.Sprintf("undo:%d:%d", u.Event, i),
 			Kind: agentkit.BlockNotice,
-			Text: "⟲ " + FormatUndoSummary(u.Result),
+			Text: "⟲ " + FormatUndoSummaryLoc(loc, u.Result),
 			Tone: widget.ToneAccent,
 		})
 	}
@@ -359,37 +569,60 @@ func buildEditDiff(toolName string, args map[string]any) *diffview.Diff {
 		return nil
 	}
 	path, _ := args["path"].(string)
-	oldText, _ := args["old"].(string)
-	newText, _ := args["new"].(string)
-	if toolName == "edit_file" && path != "" && (oldText != "" || newText != "") {
-		d := diffview.Compute(path, oldText, newText, false)
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	if toolName == "edit_file" {
+		oldText, _ := args["old"].(string)
+		newText, _ := args["new"].(string)
+		create, _ := args["create"].(bool)
+		if oldText != "" || newText != "" {
+			d := diffview.Compute(path, oldText, newText, create)
+			return &d
+		}
+		return nil
+	}
+	// write_file creation/overwrite preview: render crisp added lines (capped cleanly in BlockDiff).
+	content, _ := args["content"].(string)
+	if content == "" {
+		content, _ = args["new"].(string)
+	}
+	if content != "" {
+		d := diffview.Compute(path, "", content, true)
 		return &d
 	}
 	return nil
 }
 
-func localizeApprovalReason(reason string) string {
+func localizeApprovalReason(loc i18n.Bundle, reason string) string {
 	clean := strings.TrimSpace(CleanText(reason))
 	switch strings.ToLower(clean) {
 	case "approval required by tool policy.", "approval required by tool policy":
-		return "安全策略要求确认此操作"
+		return trLoc(loc, "Tool policy requires confirmation", "安全策略要求确认此操作")
 	case "write outside workspace requires approval.", "write outside workspace requires approval":
-		return "工作区外写入需要确认"
+		return trLoc(loc, "Writing outside workspace requires approval", "工作区外写入需要确认")
 	case "destructive action requires approval.", "destructive action requires approval":
-		return "高风险操作需要确认"
+		return trLoc(loc, "Destructive action requires confirmation", "高风险操作需要确认")
 	default:
 		return clean
 	}
 }
 
-var zhApprovalTools = toolrender.NewLocalizedRegistry(i18n.ZhCN)
+var enApprovalTools = toolrender.NewLocalizedRegistry(i18n.EnUS)
 
 func projectApproval(appr *app.Approval, pendingCount int) *agentkit.ApprovalRequest {
+	return projectApprovalLoc(i18n.EnUS, enApprovalTools, appr, pendingCount)
+}
+
+func projectApprovalLoc(loc i18n.Bundle, reg *toolrender.Registry, appr *app.Approval, pendingCount int) *agentkit.ApprovalRequest {
 	if appr == nil || isQuestionApproval(appr) {
 		return nil
 	}
+	if reg == nil {
+		reg = toolrender.NewLocalizedRegistry(loc)
+	}
 	args := decodeArgs(appr.Args)
-	actionTitle := zhApprovalTools.ApprovalHeadline(toolrender.CallInfo{Name: appr.Tool, Args: args})
+	actionTitle := reg.ApprovalHeadline(toolrender.CallInfo{Name: appr.Tool, Args: args})
 	target := ""
 	if p, _ := args["path"].(string); strings.TrimSpace(p) != "" {
 		target = p
@@ -399,7 +632,7 @@ func projectApproval(appr *app.Approval, pendingCount int) *agentkit.ApprovalReq
 		target = singleLineSnippet(CleanText(u), 72)
 	}
 	headline := actionTitle
-	if target != "" {
+	if target != "" && !strings.Contains(headline, target) {
 		if headline != "" {
 			headline += " · " + target
 		} else {
@@ -417,7 +650,7 @@ func projectApproval(appr *app.Approval, pendingCount int) *agentkit.ApprovalReq
 		ID:            appr.ID,
 		ToolName:      appr.Tool,
 		Headline:      headline,
-		Detail:        localizeApprovalReason(appr.Reason),
+		Detail:        localizeApprovalReason(loc, appr.Reason),
 		SuggestedRule: strings.TrimSpace(appr.SuggestedRule),
 		AllowSession:  true,
 		PendingCount:  pendingCount,
@@ -427,6 +660,10 @@ func projectApproval(appr *app.Approval, pendingCount int) *agentkit.ApprovalReq
 }
 
 func parseQuestionSet(appr *app.Approval) *agentkit.QuestionSet {
+	return parseQuestionSetLoc(i18n.EnUS, appr)
+}
+
+func parseQuestionSetLoc(loc i18n.Bundle, appr *app.Approval) *agentkit.QuestionSet {
 	if !isQuestionApproval(appr) {
 		return nil
 	}
@@ -442,7 +679,7 @@ func parseQuestionSet(appr *app.Approval) *agentkit.QuestionSet {
 	if json.Unmarshal(appr.Args, &doc) != nil || len(doc.Questions) == 0 {
 		doc.Questions = []rawQ{{
 			Question: appr.Reason,
-			Options:  []string{"采用推荐方案继续"},
+			Options:  []string{trLoc(loc, "Proceed with recommended approach", "采用推荐方案继续")},
 		}}
 	}
 	if len(doc.Questions) > 4 {
@@ -617,22 +854,24 @@ func singleLineSnippet(s string, maxChars int) string {
 	return s
 }
 
-func subagentPhaseZH(phase string) string {
+func subagentPhaseLoc(loc i18n.Bundle, phase string) string {
 	switch phase {
 	case "queued":
-		return "排队"
+		return trLoc(loc, "queued", "排队")
 	case "started", "running", "streaming", "tool":
-		return "运行中"
+		return trLoc(loc, "running", "运行中")
 	case "completed":
-		return "完成"
+		return trLoc(loc, "done", "完成")
 	case "failed", "error":
-		return "失败"
+		return trLoc(loc, "failed", "失败")
 	case "cancelled", "interrupted":
-		return "已取消"
+		return trLoc(loc, "cancelled", "已取消")
 	default:
 		return CleanText(phase)
 	}
 }
+
+func subagentPhaseZH(phase string) string { return subagentPhaseLoc(i18n.ZhCN, phase) }
 
 func parseRunTimestamp(raw string) time.Time {
 	raw = strings.TrimSpace(raw)
@@ -648,6 +887,10 @@ func parseRunTimestamp(raw string) time.Time {
 }
 
 func formatLocalTimestamp(raw string) string {
+	return formatLocalTimestampLoc(i18n.EnUS, raw)
+}
+
+func formatLocalTimestampLoc(locB i18n.Bundle, raw string) string {
 	ts := parseRunTimestamp(raw)
 	if ts.IsZero() {
 		return strings.TrimSpace(raw)
@@ -657,11 +900,12 @@ func formatLocalTimestamp(raw string) string {
 	age := now.Sub(loc)
 	switch {
 	case age >= 0 && age < time.Minute:
-		return "刚刚"
+		return trLoc(locB, "just now", "刚刚")
 	case age >= 0 && age < time.Hour:
-		return fmt.Sprintf("%d 分钟前", int(age.Minutes()))
+		m := int(age.Minutes())
+		return trLoc(locB, fmt.Sprintf("%dm ago", m), fmt.Sprintf("%d 分钟前", m))
 	case loc.Year() == now.Year() && loc.YearDay() == now.YearDay():
-		return "今天 " + loc.Format("15:04")
+		return trLoc(locB, "Today ", "今天 ") + loc.Format("15:04")
 	case loc.Year() == now.Year():
 		return loc.Format("01-02 15:04")
 	default:
@@ -670,34 +914,42 @@ func formatLocalTimestamp(raw string) string {
 }
 
 func formatApprovalScope(scope string) string {
+	return formatApprovalScopeLoc(i18n.EnUS, scope)
+}
+
+func formatApprovalScopeLoc(loc i18n.Bundle, scope string) string {
 	switch scope {
 	case "allow_once":
-		return "仅本次"
+		return trLoc(loc, "once", "仅本次")
 	case "allow_session":
-		return "本会话"
+		return trLoc(loc, "session", "本会话")
 	case "allow_rule":
-		return "永久规则"
+		return trLoc(loc, "rule", "永久规则")
 	case "allow_always":
-		return "始终允许"
+		return trLoc(loc, "always", "始终允许")
 	default:
 		return CleanText(scope)
 	}
 }
 
 func localizeToolState(state string) string {
+	return localizeToolStateLoc(i18n.EnUS, state)
+}
+
+func localizeToolStateLoc(loc i18n.Bundle, state string) string {
 	switch state {
 	case "completed":
-		return "已完成"
+		return trLoc(loc, "done", "已完成")
 	case "failed":
-		return "失败"
+		return trLoc(loc, "failed", "失败")
 	case "running":
-		return "运行中"
+		return trLoc(loc, "running", "运行中")
 	case "pending":
-		return "等待中"
+		return trLoc(loc, "pending", "等待中")
 	case "denied":
-		return "已拒绝"
+		return trLoc(loc, "denied", "已拒绝")
 	case "cancelled":
-		return "已取消"
+		return trLoc(loc, "cancelled", "已取消")
 	default:
 		return CleanText(state)
 	}

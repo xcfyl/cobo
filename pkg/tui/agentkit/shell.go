@@ -104,6 +104,7 @@ func NewShell(cfg ShellConfig) *Shell {
 	sh.transcript.OnLoadToolLog = cfg.OnLoadToolLog
 	sh.transcript.OnInspectSubagent = cfg.OnInspectSubagent
 	sh.todos.SetTools(cfg.Tools)
+	sh.todos.SetSuppressFallback(sh.transcript.HasLiveBlock)
 	sh.todos.SetOnPinBeat(func(beatID string) {
 		sh.transcript.SetExpanded(beatID, true)
 	})
@@ -300,12 +301,14 @@ func (sh *Shell) Transcript() *TranscriptView { return sh.transcript }
 // SetTranscript replaces the full transcript and shows the welcome view when empty.
 func (sh *Shell) SetTranscript(blocks []Block) {
 	sh.transcript.SetBlocks(blocks)
+	sh.todos.SyncFallback()
 	sh.syncBody()
 }
 
 // ReplaceTranscriptTail applies a suffix change without rebuilding earlier rows.
 func (sh *Shell) ReplaceTranscriptTail(start int, blocks ...Block) {
 	sh.transcript.ReplaceTail(start, blocks...)
+	sh.todos.SyncFallback()
 	sh.syncBody()
 }
 
@@ -337,6 +340,33 @@ func (sh *Shell) showWelcome(recent []RecentSession) {
 
 // Composer returns the embedded AgentComposer for history, draft, or attachment calls.
 func (sh *Shell) Composer() *AgentComposer { return sh.composer }
+
+// SetLocale switches the shell's active localization bundle and welcome subtitle live.
+func (sh *Shell) SetLocale(loc i18n.Bundle, subtitle string) {
+	if loc.ID == "" {
+		loc = i18n.EnUS
+	}
+	sh.cfg.Locale = loc
+	if subtitle != "" {
+		sh.cfg.Subtitle = subtitle
+	}
+	if sh.transcript != nil && sh.transcript.Tools() != nil {
+		sh.transcript.Tools().SetLocale(loc)
+	}
+	if !sh.showingTx {
+		recent := sh.cfg.Recent
+		if sh.cfg.RecentSignal != nil {
+			recent = sh.cfg.RecentSignal.Peek()
+		}
+		sh.showWelcome(recent)
+	}
+	if sh.trustBanner != nil {
+		sh.trustBanner = nil
+		sh.trustSlot.Padding(layout.Insets{}).ClearChildren()
+		sh.ResetTrustDismiss()
+	}
+	sh.root.MarkDirty(ui.DirtyLayout | ui.DirtyPaint)
+}
 
 // Todos returns the embedded collapsible TodoStrip.
 func (sh *Shell) Todos() *TodoStrip { return sh.todos }

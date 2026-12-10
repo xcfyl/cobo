@@ -21,7 +21,7 @@ const (
 	maxXRayReasoningLines = 64
 )
 
-// FormatWorkMetrics formats shared hot/cool micro-counters (e.g. "read 3 · search 2 · cmd 4").
+// FormatWorkMetrics formats shared hot/cool micro-counters (e.g. "read 3 · search 2").
 func FormatWorkMetrics(loc i18n.Bundle, reads, searches, lists, cmds, edits, recovered int) string {
 	if loc.ID == "" {
 		loc = i18n.EnUS
@@ -48,9 +48,8 @@ func FormatWorkMetrics(loc i18n.Bundle, reads, searches, lists, cmds, edits, rec
 	return strings.Join(parts, " · ")
 }
 
-// FormatBeatHeader formats the honest, right-budget-friendly headline + meta suffix
-// for a BlockWorkBeat. Authentic Todo titles take priority; otherwise factual counts
-// and up to 2 sample filenames are used without hallucinated prose.
+// FormatBeatHeader formats the honest, clue-rich headline + right-budgeted meta suffix
+// for a BlockWorkBeat (read-only exploration chapter or anti-flood earlier commands).
 func FormatBeatHeader(loc i18n.Bundle, beat *WorkBeatSummary) (main, meta string) {
 	if beat == nil {
 		return "", ""
@@ -58,12 +57,20 @@ func FormatBeatHeader(loc i18n.Bundle, beat *WorkBeatSummary) (main, meta string
 	if loc.ID == "" {
 		loc = i18n.EnUS
 	}
+	if beat.Kind == "commands" {
+		main = loc.T(i18n.KeyEarlierCmds, "n", max(1, beat.Commands))
+		if beat.RecoveredErrors > 0 {
+			main += " · " + loc.T(i18n.KeyBeatRecovered, "n", beat.RecoveredErrors)
+		}
+		if beat.TotalMs > 0 {
+			meta = toolrender.FormatDuration(beat.TotalMs)
+		}
+		return main, meta
+	}
+
 	metrics := FormatWorkMetrics(loc, beat.Reads, beat.Searches, beat.Lists, beat.Commands, beat.Edits, beat.RecoveredErrors)
 	title := strings.TrimSpace(beat.Title)
 	if title == "" {
-		// Honest labeling: only claim "Explored" when every folded step is a
-		// deterministically typed read/search/list tool; if any shell command or edit
-		// is included, use the neutral factual KeyBeatWorking title.
 		if beat.Commands > 0 || beat.Edits > 0 || beat.Other > 0 {
 			title = loc.T(i18n.KeyBeatWorking)
 		} else {
@@ -74,9 +81,6 @@ func FormatBeatHeader(loc i18n.Bundle, beat *WorkBeatSummary) (main, meta string
 					files = files[:2]
 				}
 				title += " " + strings.Join(files, ", ")
-				if len(beat.SampleFiles) > 2 {
-					title += "…"
-				}
 			}
 		}
 	}
@@ -92,7 +96,7 @@ func FormatBeatHeader(loc i18n.Bundle, beat *WorkBeatSummary) (main, meta string
 }
 
 // LatestThoughtLine extracts the newest crisp non-empty sentence/line from live
-// streaming reasoning for the Living Workbench's single-line rolling subtitle.
+// streaming reasoning. Kept exported for downstream pkg/tui/agentkit callers.
 func LatestThoughtLine(raw string) string {
 	norm := raw
 	if strings.IndexByte(norm, '\r') >= 0 {
@@ -104,13 +108,11 @@ func LatestThoughtLine(raw string) string {
 		if s == "" {
 			continue
 		}
-		// Strip lightweight markdown list/quote prefixes so subtitle stays clean.
 		s = strings.TrimLeft(s, "#>-*• ")
 		s = strings.TrimSpace(s)
 		if s == "" {
 			continue
 		}
-		// If a long paragraph has multiple sentences, prefer the latest formed sentence.
 		for _, sep := range []string{"。", ". ", "; "} {
 			if idx := strings.LastIndex(s, sep); idx >= 0 {
 				tail := strings.TrimSpace(s[idx+len(sep):])
@@ -124,14 +126,14 @@ func LatestThoughtLine(raw string) string {
 	return ""
 }
 
-func (tr *transcriptRenderer) beatExpanded(b Block) bool {
-	if b.Beat == nil {
+func (tr *transcriptRenderer) beatHasRunning(beat *WorkBeatSummary) bool {
+	if beat == nil {
 		return false
 	}
-	if tr.tv.showReasoning || tr.tv.expanded[b.ID] || b.Beat.HasUnresolvedError {
+	if beat.ActiveCall != nil {
 		return true
 	}
-	for _, st := range b.Beat.Steps {
+	for _, st := range beat.Steps {
 		for _, c := range st.Calls {
 			if c.State == "running" || c.State == "pending" {
 				return true
@@ -141,12 +143,23 @@ func (tr *transcriptRenderer) beatExpanded(b Block) bool {
 	return false
 }
 
+// beatExpanded reports whether a WorkBeat renders its full ├─/└─ step tree.
+// Notably, live read-only exploration beats stay 1 calm line (● Exploring · <active>)
+// unless manually clicked or in Ctrl+R X-Ray mode, avoiding vertical height chatter
+// during fast multi-read sequences.
+func (tr *transcriptRenderer) beatExpanded(b Block) bool {
+	if b.Beat == nil {
+		return false
+	}
+	return tr.tv.showReasoning || tr.tv.expanded[b.ID] || b.Beat.HasUnresolvedError
+}
+
 func (tr *transcriptRenderer) measureWorkBeat(b Block, g TapeGrid, ctx *ui.MeasureCtx) int {
 	if b.Beat == nil {
 		return 1
 	}
 	if !tr.beatExpanded(b) {
-		return 2 // 1 quiet chronicle beat row + 1 Canvas breathing row
+		return 2 // 1 calm chronicle beat row (live or settled) + 1 Canvas breathing row
 	}
 	reasonLimit := maxBeatReasoningLines
 	if tr.tv.showReasoning {
@@ -184,14 +197,23 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 	mode := buf.WidthMode()
 	beat := b.Beat
 	exp := tr.beatExpanded(b)
+	running := tr.beatHasRunning(beat)
 
-	// Cobo Chronicle Tape geometric spine: ◇ (settled chapter) / ◈ (opened X-Ray) / ✕ (error),
-	// pairing naturally with ◆ (Assistant Prose) instead of generic tree triangles.
+	// Chronicle Tape geometric spine:
+	//   ● (actively running in-place) / ◇ (settled chapter) / ◈ (expanded) / ✕ (error)
 	caret := "◇ "
 	caretCol := th.TextMuted
 	if exp {
 		caret = "◈ "
 		caretCol = th.Accent
+	}
+	if running {
+		caret = "● "
+		if ctx.ReducedMotion() {
+			caretCol = th.Accent
+		} else {
+			caretCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
+		}
 	}
 	if beat.HasUnresolvedError {
 		caret = "✕ "
@@ -200,7 +222,29 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 	buf.DrawText(r.X+g.PadX+g.SpineOff, r.Y, 2, caret, caretCol, color.None, 0)
 
 	textX := r.X + g.PadX + g.TextOff
-	mainSum, metaSum := FormatBeatHeader(ctx.Locale, beat)
+	var mainSum, metaSum string
+	if running && !exp && beat.ActiveCall != nil {
+		// Calm 1-line live exploration header: "Exploring · Read term.go · read 2 · search 1"
+		activeDesc := tr.describeCallCompact(*beat.ActiveCall, beat.ActiveCall.ToCallInfo(), ctx.Locale)
+		mainSum = ctx.T(i18n.KeyWorkbenchExploring)
+		if activeDesc != "" {
+			mainSum += " · " + activeDesc
+		}
+		// Count completed sibling calls so progress is felt without height chatter.
+		doneReads, doneSearches, doneLists := beat.Reads, beat.Searches, beat.Lists
+		switch tr.tv.tools.Lookup(beat.ActiveCall.Name).Category() {
+		case toolrender.CatRead:
+			doneReads = max(0, doneReads-1)
+		case toolrender.CatSearch:
+			doneSearches = max(0, doneSearches-1)
+		case toolrender.CatList:
+			doneLists = max(0, doneLists-1)
+		}
+		metaSum = FormatWorkMetrics(ctx.Locale, doneReads, doneSearches, doneLists, 0, 0, beat.RecoveredErrors)
+	} else {
+		mainSum, metaSum = FormatBeatHeader(ctx.Locale, beat)
+	}
+
 	failTag := ""
 	if beat.HasUnresolvedError {
 		failTag = ctx.T(i18n.KeyToolFailed)
@@ -213,7 +257,9 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 		suffixParts = append(suffixParts, metaSum)
 	}
 	headerCol := th.TextMuted
-	if exp {
+	if running {
+		headerCol = th.TextPrimary
+	} else if exp {
 		headerCol = th.TextSecondary
 	}
 	if len(suffixParts) == 0 {
@@ -224,11 +270,11 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 		if tw+10 < g.ProseW {
 			drawn := buf.DrawTextTrunc(textX, r.Y, g.ProseW-tw, mainSum, headerCol, color.None, 0)
 			mx := textX + drawn
-			mx += buf.DrawText(mx, r.Y, max(0, textX+g.ProseW-mx), " · ", th.Rail, color.None, 0)
+			mx += buf.DrawText(mx, r.Y, max(0, textX+g.ProseW-mx), " · ", th.TextMuted, color.None, 0)
 			if failTag != "" {
 				mx += buf.DrawText(mx, r.Y, max(0, textX+g.ProseW-mx), failTag, th.Danger, color.None, buffer.AttrBold)
 				if metaSum != "" {
-					mx += buf.DrawText(mx, r.Y, max(0, textX+g.ProseW-mx), " · ", th.Rail, color.None, 0)
+					mx += buf.DrawText(mx, r.Y, max(0, textX+g.ProseW-mx), " · ", th.TextMuted, color.None, 0)
 				}
 			}
 			if metaSum != "" {
@@ -250,7 +296,6 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 	reasonW := max(10, g.ProseW-4)
 	y := r.Y + 1
 
-	// Count total visible entries so the final entry uses └─ instead of ├─.
 	totalItems := 0
 	for _, st := range beat.Steps {
 		if strings.TrimSpace(st.Reasoning) != "" {

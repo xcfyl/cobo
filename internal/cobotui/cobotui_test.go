@@ -326,7 +326,7 @@ func TestHeadlessRootApprovalCardAndLeaderPrefs(t *testing.T) {
 	h.App.OnAction(root.HandleAction)
 
 	plain := h.PlainText()
-	if !strings.Contains(plain, "◇ 审批") || !strings.Contains(plain, "main.go") || !strings.Contains(plain, "01") {
+	if !strings.Contains(plain, "◇ Approval") || !strings.Contains(plain, "main.go") || !strings.Contains(plain, "01") {
 		t.Fatalf("expected morphed Chronicle Tape approval dock and turn anchor:\n%s", plain)
 	}
 
@@ -366,10 +366,10 @@ func TestHeadlessRootApprovalCardAndLeaderPrefs(t *testing.T) {
 	}
 	h.App.StepFrame(h.Now.Add(50*time.Millisecond), true)
 	doneText := h.PlainText()
-	if !strings.Contains(doneText, "Fixed and verified.") || !strings.Contains(doneText, "上下文已压缩") || !strings.Contains(doneText, "已回滚") {
+	if !strings.Contains(doneText, "Fixed and verified.") || !strings.Contains(doneText, "Context compacted") || !strings.Contains(doneText, "Rolled back") {
 		t.Fatalf("missing expected transcript markers:\n%s", doneText)
 	}
-	if strings.Contains(doneText, "无本会话编辑") || strings.Contains(doneText, "· idle") {
+	if strings.Contains(doneText, "No session edits") || strings.Contains(doneText, "· idle") {
 		t.Fatalf("Chronicle Tape must never display idle dashboard placeholders:\n%s", doneText)
 	}
 }
@@ -481,17 +481,18 @@ func TestS1LayeredCtrlCReasoningCopyFindImageDropHistoryAndOSC(t *testing.T) {
 		t.Fatal("expected transcript blocks reused on unchanged repaint")
 	}
 
-	// Home jumps to top where seq 2 Tier-1 reasoning stays hidden in clean Chronicle mode;
-	// Ctrl+R toggles X-Ray Audit mode and reveals full reasoning!
+	// Home jumps to top where seq 2 shows whisper-quiet ◇ Thought (never completely hidden,
+	// and never leaking raw CoT text); Ctrl+R unfolds full reasoning globally!
 	h.Press(input.KeyEvent{Code: input.KeyHome})
 	if root.Shell().Transcript().AtBottom() {
 		t.Fatal("expected Home on empty composer to scroll to top")
 	}
-	if strings.Contains(h.PlainText(), "◇  思考") || strings.Contains(h.PlainText(), "DEEP_TAIL_REASONING_MARKER") {
-		t.Fatalf("expected Tier-1 reasoning hidden in default Chronicle mode:\n%s", h.PlainText())
+	topPlain := h.PlainText()
+	if !strings.Contains(topPlain, "◇  Thought") || strings.Contains(topPlain, "DEEP_TAIL_REASONING_MARKER") {
+		t.Fatalf("expected quiet ◇ Thought anchor with raw CoT collapsed in default mode:\n%s", topPlain)
 	}
 	h.Press(input.KeyEvent{Code: input.KeyText, Text: "r", Mod: input.ModCtrl})
-	if !root.Shell().Transcript().ShowReasoning() || !strings.Contains(h.PlainText(), "◈  思考过程") || !strings.Contains(h.PlainText(), "DEEP_TAIL_REASONING_MARKER") {
+	if !root.Shell().Transcript().ShowReasoning() || !strings.Contains(h.PlainText(), "◈  Thought") || !strings.Contains(h.PlainText(), "DEEP_TAIL_REASONING_MARKER") {
 		t.Fatalf("expected Ctrl+R X-Ray mode to expand reasoning:\n%s", h.PlainText())
 	}
 
@@ -522,7 +523,7 @@ func TestS1LayeredCtrlCReasoningCopyFindImageDropHistoryAndOSC(t *testing.T) {
 	h.Type("/copy code 1")
 	h.Press(input.KeyEvent{Code: input.KeyEnter})
 	h.Advance(200 * time.Millisecond)
-	if !strings.Contains(h.PlainText(), "已复制代码块 #1") {
+	if !strings.Contains(h.PlainText(), "Copied code block #1") {
 		t.Fatalf("expected /copy code 1 toast:\n%s", h.PlainText())
 	}
 
@@ -553,5 +554,51 @@ func TestS1LayeredCtrlCReasoningCopyFindImageDropHistoryAndOSC(t *testing.T) {
 	h.Press(input.KeyEvent{Code: input.KeyText, Text: "c", Mod: input.ModCtrl})
 	if !h.App.Quitting() {
 		t.Fatal("second Ctrl+C within 1.2s must quit cleanly")
+	}
+}
+
+func TestLanguageDefaultEnglishAndLiveSwitchPersistence(t *testing.T) {
+	t.Setenv("COBO_LANG", "")
+	home := t.TempDir()
+	root := NewRoot(nil, Options{HomeDir: home})
+	defer root.Close()
+	root.SetSnapshot(app.Snapshot{
+		Session: app.Session{ID: "s_lang", Title: "cobo", Workspace: "/tmp/proj", Mode: "workspace-write"},
+	})
+	h := testkit.New(100, 24, root, theme.Default(false), BuildKeymap())
+
+	// Default locale must be English with clean international copy.
+	if plain := h.PlainText(); !strings.Contains(plain, "? help") || !strings.Contains(plain, "Ask anything") {
+		t.Fatalf("expected English default UI:\n%s", plain)
+	}
+
+	// `/lang zh` switches instantaneously to Simplified Chinese and persists ui.language.
+	h.Type("/lang zh")
+	h.Press(input.KeyEvent{Code: input.KeyEnter})
+	h.Advance(50 * time.Millisecond)
+	if plain := h.PlainText(); !strings.Contains(plain, "? 快捷键") || !strings.Contains(plain, "已切换为简体中文") {
+		t.Fatalf("expected instant Chinese switch after /lang zh:\n%s", plain)
+	}
+	if got := LoadPrefs(home).Language; got != "zh" {
+		t.Fatalf("expected persisted ui.language=zh, got %q", got)
+	}
+
+	// Reloading a new Root from the same home restores Chinese automatically.
+	root2 := NewRoot(nil, Options{HomeDir: home})
+	defer root2.Close()
+	root2.SetSnapshot(app.Snapshot{
+		Session: app.Session{ID: "s_lang2", Title: "cobo", Workspace: "/tmp/proj", Mode: "workspace-write"},
+	})
+	h2 := testkit.New(100, 24, root2, theme.Default(false), BuildKeymap())
+	if plain := h2.PlainText(); !strings.Contains(plain, "? 快捷键") {
+		t.Fatalf("expected persisted Chinese locale restored on restart:\n%s", plain)
+	}
+
+	// `/lang` with no args opens the interactive Language Picker modal; Enter switches back.
+	h2.Type("/lang en")
+	h2.Press(input.KeyEvent{Code: input.KeyEnter})
+	h2.Advance(50 * time.Millisecond)
+	if plain := h2.PlainText(); !strings.Contains(plain, "? help") || LoadPrefs(home).Language != "en" {
+		t.Fatalf("expected /lang en to restore English and persist:\n%s", plain)
 	}
 }

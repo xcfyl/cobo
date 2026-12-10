@@ -231,7 +231,7 @@ func TestS2SingleQuestionQuickDigitEscAndFallback(t *testing.T) {
 		}},
 	})
 	h.App.StepFrame(h.Now, true)
-	if !strings.Contains(h.PlainText(), "采用推荐方案继续") {
+	if !strings.Contains(h.PlainText(), "Proceed with recommended approach") {
 		t.Fatalf("expected graceful fallback option:\n%s", h.PlainText())
 	}
 	h.Press(input.KeyEvent{Code: input.KeyEscape})
@@ -290,17 +290,17 @@ func TestS2InlineTodoLiveStripQueuedInputsAndWithdraw(t *testing.T) {
 	root.activeRunStart = h.Now.Add(-12 * time.Second)
 	h.App.StepFrame(h.Now, true)
 	reqPlain := h.PlainText()
-	if !strings.Contains(reqPlain, "等待模型首字…") || !strings.Contains(reqPlain, "12s") {
-		t.Fatalf("expected requesting strip with elapsed clock 12s:\n%s", reqPlain)
+	if !strings.Contains(reqPlain, "Thinking…") || !strings.Contains(reqPlain, "12s") {
+		t.Fatalf("expected calm Thinking strip with elapsed clock 12s:\n%s", reqPlain)
 	}
-	if strings.Contains(reqPlain, "执行中") || strings.Contains(reqPlain, "思考中") || strings.Contains(reqPlain, "running") {
-		t.Fatalf("live strip must not emit duplicate running words:\n%s", reqPlain)
+	if strings.Contains(reqPlain, "first token") || strings.Contains(reqPlain, "首字") {
+		t.Fatalf("live strip must never expose API protocol jargon:\n%s", reqPlain)
 	}
 
 	// 3. Retrying phase shows attempt count.
 	root.state.ApplyPartial(app.Partial{RunID: "r1", Revision: 2, Phase: "retrying", Attempt: 2})
 	h.App.StepFrame(h.Now, true)
-	if !strings.Contains(h.PlainText(), "第 2 次重试中") {
+	if !strings.Contains(h.PlainText(), "Retrying (attempt 2)") {
 		t.Fatalf("expected retrying strip with attempt 2:\n%s", h.PlainText())
 	}
 
@@ -327,8 +327,8 @@ func TestS2InlineTodoLiveStripQueuedInputsAndWithdraw(t *testing.T) {
 	if strings.Contains(stripPlain, "补充回归测试") {
 		t.Fatalf("collapsed todo strip should not show pending row:\n%s", stripPlain)
 	}
-	if !strings.Contains(stripPlain, "转向") || !strings.Contains(stripPlain, "追问") || !strings.Contains(stripPlain, "[撤回]") {
-		t.Fatalf("expected steering & followup queued rows with [撤回]:\n%s", stripPlain)
+	if !strings.Contains(stripPlain, "Steer") || !strings.Contains(stripPlain, "Follow-up") || !strings.Contains(stripPlain, "[Withdraw]") {
+		t.Fatalf("expected steering & followup queued rows with [Withdraw]:\n%s", stripPlain)
 	}
 
 	// Ctrl+X u expands inline todos; clicking TodoStrip node collapses back.
@@ -435,7 +435,7 @@ func TestS2UntrustedWorkspaceBannerOpenAndDismiss(t *testing.T) {
 		Trusted:    false,
 	})
 	h := testkit.New(96, 22, root, theme.Default(false), BuildKeymap())
-	if !strings.Contains(h.PlainText(), "已跳过未信任的项目配置") {
+	if !strings.Contains(h.PlainText(), "Untrusted workspace config detected") {
 		t.Fatalf("expected untrusted workspace warning strip:\n%s", h.PlainText())
 	}
 
@@ -462,7 +462,7 @@ func TestS2UntrustedWorkspaceBannerOpenAndDismiss(t *testing.T) {
 		t.Fatal("expected TrustBanner dismiss × hit cell registered")
 	}
 	h.Click(dx, dy)
-	if root.showTrustStrip() || strings.Contains(h.PlainText(), "已跳过未信任的项目配置") {
+	if root.showTrustStrip() || strings.Contains(h.PlainText(), "Untrusted workspace config detected") {
 		t.Fatalf("expected clicking × to dismiss trust strip:\n%s", h.PlainText())
 	}
 
@@ -591,7 +591,7 @@ func TestS2NarrowAndWideLayoutRegression(t *testing.T) {
 			PendingInputs: []app.RunInput{{ID: 1, RunID: "r1", Kind: "followup", Text: "顺便检查 diff"}},
 		})
 		h.App.StepFrame(h.Now, true)
-		checkBuf(t, "strips", h, w, rows, "cobo", "0/1", "顺便检查", "[撤回]")
+		checkBuf(t, "strips", h, w, rows, "cobo", "0/1", "顺便检查", "[Withdraw]")
 
 		// 3. Tool approval diff dock.
 		root.SetSnapshot(app.Snapshot{
@@ -604,7 +604,7 @@ func TestS2NarrowAndWideLayoutRegression(t *testing.T) {
 			}},
 		})
 		h.App.StepFrame(h.Now, true)
-		checkBuf(t, "approval", h, w, rows, "审批", "main.go", "仅本次允许")
+		checkBuf(t, "approval", h, w, rows, "Approval", "main.go", "Allow once")
 
 		// 4. Multi-question ask_user dock.
 		root.SetSnapshot(app.Snapshot{

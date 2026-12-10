@@ -116,25 +116,25 @@ func (c *Client) endpoint() (endpointEntry, error) {
 	}
 	dir, err := HomeDir(c.homeDir)
 	if err != nil {
-		return endpointEntry{}, fmt.Errorf("无法解析 Cobo 数据目录：%w", err)
+		return endpointEntry{}, fmt.Errorf("cannot resolve Cobo home directory: %w", err)
 	}
 	raw, err := os.ReadFile(filepath.Join(dir, "endpoint.json"))
 	if err != nil {
-		msg := "无法连接 Cobo 后台，请先启动 cobod（或使用 --demo 离线体验）。"
+		msg := "Cannot reach Cobo daemon — start cobod first (or run with --demo)."
 		if detail := lastDaemonLogLine(filepath.Join(dir, "cobod.log")); detail != "" {
-			msg += " 最近日志：" + detail
+			msg += " Last log: " + detail
 		}
 		return endpointEntry{}, errors.New(msg)
 	}
 	var ep endpointEntry
 	if err := json.Unmarshal(raw, &ep); err != nil {
-		return endpointEntry{}, errors.New("Cobo 的本机连接信息无效。")
+		return endpointEntry{}, errors.New("invalid local cobod endpoint metadata")
 	}
 	u, err := url.Parse(ep.URL)
 	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" ||
 		u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" ||
 		!hexToken64Re.MatchString(ep.Token) {
-		return endpointEntry{}, errors.New("Cobo 的本机连接信息无效。")
+		return endpointEntry{}, errors.New("invalid local cobod endpoint metadata")
 	}
 	ep.URL = strings.TrimRight(ep.URL, "/")
 	return ep, nil
@@ -172,7 +172,7 @@ func (c *Client) doRequest(ctx context.Context, cli *http.Client, method, path s
 		routeMissing := resp.StatusCode == http.StatusNotFound &&
 			textBody == "404 page not found" &&
 			strings.HasPrefix(resp.Header.Get("Content-Type"), "text/plain")
-		msg := fmt.Sprintf("后台请求失败（HTTP %d）", resp.StatusCode)
+		msg := fmt.Sprintf("daemon request failed (HTTP %d)", resp.StatusCode)
 		var problem struct {
 			Error string `json:"error"`
 		}
@@ -665,7 +665,7 @@ func (c *Client) streamEvents(ctx context.Context, basePath string, after int64,
 		if len(line) > 0 {
 			blockBytes += len(line)
 			if blockBytes > maxSSEBlockBytes {
-				return errors.New("收到过大的后台事件。")
+				return errors.New("daemon event payload exceeded limit")
 			}
 			line = strings.TrimRight(line, "\r\n")
 			switch {

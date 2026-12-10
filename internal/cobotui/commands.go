@@ -10,6 +10,7 @@ import (
 
 	"cobo.local/agent/internal/app"
 	"github.com/xcfyl/cobo/pkg/tui/edit"
+	"github.com/xcfyl/cobo/pkg/tui/i18n"
 )
 
 const (
@@ -31,6 +32,11 @@ func MergedSlashCommandsWithSkills(extra []app.ExtensionCommand, skills []app.Sk
 // MergedSlashCommandsAll merges canonical commands, loaded extension commands,
 // user-invocable /skill:<name> entries, and /mcp:<server>:<prompt> entries.
 func MergedSlashCommandsAll(extra []app.ExtensionCommand, skills []app.SkillInfo, mcpPrompts []app.MCPPrompt) []edit.SlashCommand {
+	return MergedSlashCommandsLocalized(i18n.EnUS, extra, skills, mcpPrompts)
+}
+
+// MergedSlashCommandsLocalized merges slash commands localized to loc.
+func MergedSlashCommandsLocalized(loc i18n.Bundle, extra []app.ExtensionCommand, skills []app.SkillInfo, mcpPrompts []app.MCPPrompt) []edit.SlashCommand {
 	seen := make(map[string]bool, len(tuiCommands))
 	out := make([]edit.SlashCommand, 0, len(tuiCommands)+len(extra)+len(skills)+len(mcpPrompts))
 	for _, command := range tuiCommands {
@@ -42,9 +48,10 @@ func MergedSlashCommandsAll(extra []app.ExtensionCommand, skills []app.SkillInfo
 			seen[alias] = true
 		}
 		out = append(out, edit.SlashCommand{
-			Name: command.name, Description: command.description, Hint: command.shortcutHint(),
+			Name: command.name, Description: command.localizedDesc(loc), Hint: command.shortcutHint(),
 		})
 	}
+	extTag := trLoc(loc, "[ext] ", "[扩展] ")
 	for _, ec := range extra {
 		if ec.Name == "" || seen[ec.Name] {
 			continue
@@ -52,7 +59,7 @@ func MergedSlashCommandsAll(extra []app.ExtensionCommand, skills []app.SkillInfo
 		seen[ec.Name] = true
 		out = append(out, edit.SlashCommand{
 			Name:        ec.Name,
-			Description: "[扩展] " + CleanText(ec.Description),
+			Description: extTag + CleanText(ec.Description),
 			Hint:        "ext",
 		})
 	}
@@ -151,7 +158,7 @@ func CollectExtensionCommands(exts []app.ExtensionInfo) []app.ExtensionCommand {
 func LoadImageAttachment(workspace, rawPath string) (app.AttachmentInput, string, error) {
 	p := strings.TrimSpace(strings.Trim(rawPath, `"'`))
 	if p == "" {
-		return app.AttachmentInput{}, "", fmt.Errorf("请提供图片路径，例如：/attach ./screen.png")
+		return app.AttachmentInput{}, "", fmt.Errorf("provide an image path, e.g. /attach ./screen.png")
 	}
 	if strings.HasPrefix(p, "~/") {
 		if h, err := os.UserHomeDir(); err == nil {
@@ -162,21 +169,21 @@ func LoadImageAttachment(workspace, rawPath string) (app.AttachmentInput, string
 	}
 	mime := imageMimeByExt(p)
 	if mime == "" {
-		return app.AttachmentInput{}, "", fmt.Errorf("仅支持 PNG / JPEG / WebP / GIF 图片")
+		return app.AttachmentInput{}, "", fmt.Errorf("only PNG, JPEG, WebP, and GIF images are supported")
 	}
 	info, err := os.Stat(p)
 	if err != nil {
-		return app.AttachmentInput{}, "", fmt.Errorf("无法读取图片：%v", err)
+		return app.AttachmentInput{}, "", fmt.Errorf("cannot read image: %v", err)
 	}
 	if info.IsDir() {
-		return app.AttachmentInput{}, "", fmt.Errorf("路径是目录而非图片文件")
+		return app.AttachmentInput{}, "", fmt.Errorf("path is a directory, not an image file")
 	}
 	if info.Size() > maxAttachmentFileBytes {
-		return app.AttachmentInput{}, "", fmt.Errorf("图片超过 5 MiB 限制")
+		return app.AttachmentInput{}, "", fmt.Errorf("image exceeds the 5 MiB limit")
 	}
 	data, err := os.ReadFile(p)
 	if err != nil {
-		return app.AttachmentInput{}, "", fmt.Errorf("读取图片失败：%v", err)
+		return app.AttachmentInput{}, "", fmt.Errorf("failed to read image: %v", err)
 	}
 	label := filepath.Base(p)
 	return app.AttachmentInput{

@@ -80,3 +80,36 @@ func TestOutcomeEchoFromActualOutput(t *testing.T) {
 		t.Fatalf("expected failure error echo, got %q", echo)
 	}
 }
+
+func TestOutcomeEchoLinesMultiLineAndWriteCreate(t *testing.T) {
+	reg := NewDefaultRegistry()
+
+	// 1..3 short lines stay intact with 0 omitted.
+	lines, omitted := reg.OutcomeEchoLines(CallInfo{
+		Name:   "shell",
+		Args:   map[string]any{"command": "git status -s"},
+		Result: " M pkg/tui/widget/dialog.go\n M pkg/tui/buffer/draw.go\n",
+	}, 3)
+	if omitted != 0 || len(lines) != 2 || lines[0] != "M pkg/tui/widget/dialog.go" {
+		t.Fatalf("expected 2 intact lines, got lines=%v omitted=%d", lines, omitted)
+	}
+
+	// >3 lines keep the last 3 and report exact omitted count.
+	lines, omitted = reg.OutcomeEchoLines(CallInfo{
+		Name:   "shell",
+		Args:   map[string]any{"command": "ls"},
+		Result: "line1\nline2\nline3\nline4\nline5\n",
+	}, 3)
+	if omitted != 2 || len(lines) != 3 || lines[0] != "line3" || lines[2] != "line5" {
+		t.Fatalf("expected tail 3 lines + 2 omitted, got lines=%v omitted=%d", lines, omitted)
+	}
+
+	// write_file reports created line count cleanly.
+	created := reg.OutcomeEcho(CallInfo{
+		Name: "write_file",
+		Args: map[string]any{"path": "pkg/demo/hello.go", "content": "package demo\n\nfunc Hi() {}\n"},
+	})
+	if !strings.Contains(created, "hello.go") || !strings.Contains(created, "+3") {
+		t.Fatalf("expected created file echo, got %q", created)
+	}
+}

@@ -10,41 +10,59 @@ import (
 
 // RawStep is a domain-agnostic intermediate assistant step fed into DistillTurnSteps.
 // Applications map their own persisted messages/tools into RawStep slices so any
-// Go coding agent built on pkg/tui/agentkit inherits Chronicle Tape's cross-step
-// distillation and Evidence Pyramid automatically.
+// Go coding agent built on pkg/tui/agentkit inherits Chronicle Tape's single-stage
+// choreography automatically.
 type RawStep struct {
-	ID          string
-	Seq         int64
-	Reasoning   string
-	Calls       []ToolCall
-	Subagents   []SubagentInfo
-	InlineDiffs []diffview.Diff
-	DiffIDs     []string
-	Text        string
+	ID                  string
+	Seq                 int64
+	Reasoning           string
+	ReasoningDurationMs int64
+	Calls               []ToolCall
+	Subagents           []SubagentInfo
+	InlineDiffs         []diffview.Diff
+	DiffIDs             []string
+	Text                string
 }
 
 // DistillResult returns the distilled Chronicle blocks for one user turn along
-// with the live Workbench tally accumulated across the turn's in-flight sequence.
+// with cumulative turn telemetry for the active in-flight turn.
 type DistillResult struct {
-	Blocks    []Block
-	FirstByID map[int64]string // maps RawStep.Seq -> first emitted Block.ID (for /find jumps)
-	LiveBeat  WorkBeatSummary  // cumulative counters for the active in-flight turn
+	Blocks         []Block
+	FirstByID      map[int64]string // maps RawStep.Seq -> first emitted Block.ID (for /find jumps)
+	LiveBeat       WorkBeatSummary  // cumulative counters for the active in-flight turn
+	LiveToolIdx    int              // index in Blocks of the latest running/pending standalone tool, or -1
+	LiveToolCallID string           // Call.ID of the live tool at LiveToolIdx
+}
+
+const maxStandaloneCmdBurst = 3
+
+type cmdRunEntry struct {
+	stepID    string
+	seq       int64
+	call      ToolCall
+	reasoning string
 }
 
 // DistillTurnSteps converts a turn's raw chronological assistant steps into
-// Chronicle Tape's deterministic, zero-guesswork Evidence Pyramid:
-//   - Tier 4: Assistant prose (BlockAssistant, with optional attached Reasoning for X-Ray)
-//   - Tier 3: Hard milestones (file edits + inline diffs, subagent trees, unresolved errors,
-//     and single standalone shell commands with factual ⎿ outcome echo)
-//   - Tier 2: Honest cross-step WorkBeat folding consecutive intermediate reads, searches,
-//     lists, commands, and recovered detours (never guessing whether shell commands are read-only)
-//   - Tier 1: Raw CoT reasoning tucked inside beats/milestones/prose (revealed in Ctrl+R X-Ray)
-func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.Registry, turnRunning bool) DistillResult {
+// Chronicle Tape's single-stage choreography:
+//   - Running & pending tools stay in-place in chronological order (zero split-brain).
+//   - Typed read-only exploration (CatRead/CatSearch/CatList):
+//       1 call  -> concrete 1-line BlockToolGroup (◇ Read / List / Search ...)
+//       2+ calls -> clue-rich BlockWorkBeat (◇ Explored diff.go, term.go · read 2 · search 1)
+//   - Shell commands (CatCommand): standalone milestones with 1–3 line ⎿ outcome echo;
+//     bursts exceeding 3 consecutive non-failing commands fold earlier (N-2) commands into
+//     one expandable BlockWorkBeat ("N earlier commands") while keeping the latest 2 visible.
+//   - File edits/creations (CatEdit), subagents, and unresolved failures always surface
+//     chronologically with paired inline diffs.
+//   - Thinking blocks preserve a light, clickable 1-line anchor (◇ Thought) right before
+//     assistant prose without repeating thought→tool→thought→tool clutter across recon steps.
+func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.Registry, _ bool) DistillResult {
 	if reg == nil {
 		reg = toolrender.NewDefaultRegistry()
 	}
 	res := DistillResult{
-		FirstByID: make(map[int64]string, len(steps)),
+		FirstByID:   make(map[int64]string, len(steps)),
+		LiveToolIdx: -1,
 	}
 	if len(steps) == 0 {
 		return res
@@ -59,8 +77,9 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 	}
 
 	// Pre-scan to detect which failed tool calls are recovered by a later succeeding
-	// call before the next assistant prose (or end of turn). Unresolved failures stay
-	// prominently open at Tier 3; recovered detours fold quietly into the WorkBeat.
+	// call before the next assistant prose (or end of turn). Unresolved failures always
+	// stay prominently open with red ✕; recovered failures inside long command bursts
+	// fold cleanly with a "recovered" tally.
 	recoveredCall := make(map[string]bool)
 	for i := range steps {
 		if strings.TrimSpace(steps[i].Text) != "" {
@@ -70,7 +89,6 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 			if c.State != "failed" {
 				continue
 			}
-			// Search forward until prose for a succeeding call that indicates recovery.
 			for j := i + 1; j < len(steps); j++ {
 				if hasSucceededCall(steps[j].Calls) {
 					recoveredCall[c.ID] = true
@@ -84,24 +102,64 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 	}
 
 	var (
-		openBeat     *WorkBeatSummary
-		openBeatID   string
-		openBeatSeqs []int64
-		seenFiles    map[string]bool
+		openExplore     *WorkBeatSummary
+		openExploreID   string
+		openExploreSeqs []int64
+		seenReadFiles   map[string]bool
+		fallbackTargets []string
+		seenFallback    map[string]bool
+
+		cmdRun []cmdRunEntry
+
+		pendingReasoning    string
+		pendingReasonDurMs  int64
+		pendingReasonSeq    int64
+		pendingReasonStepID string
 	)
 
-	ensureBeat := func(step RawStep) *WorkBeatSummary {
-		if openBeat == nil {
-			openBeat = &WorkBeatSummary{Title: strings.TrimSpace(activeTodoTitle)}
-			openBeatID = fmt.Sprintf("beat:%s", step.ID)
-			openBeatSeqs = openBeatSeqs[:0]
-			seenFiles = make(map[string]bool, 4)
+	appendPendingReasoning := func(s string, durMs int64, seq int64, stepID string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
 		}
-		openBeatSeqs = append(openBeatSeqs, step.Seq)
-		return openBeat
+		if pendingReasoning == "" {
+			pendingReasoning = s
+			pendingReasonSeq = seq
+			pendingReasonStepID = stepID
+		} else {
+			pendingReasoning += "\n\n" + s
+		}
+		if durMs > 0 {
+			pendingReasonDurMs += durMs
+		}
+	}
+	takeReasoning := func(stepReason string, stepDurMs int64, seq int64, stepID string) (string, int64) {
+		appendPendingReasoning(stepReason, stepDurMs, seq, stepID)
+		out, dur := pendingReasoning, pendingReasonDurMs
+		pendingReasoning = ""
+		pendingReasonDurMs = 0
+		pendingReasonSeq = 0
+		pendingReasonStepID = ""
+		return out, dur
 	}
 
-	beatTotalCalls := func(b *WorkBeatSummary) int {
+	ensureExplore := func(step RawStep) *WorkBeatSummary {
+		if openExplore == nil {
+			openExplore = &WorkBeatSummary{
+				Kind:  "explore",
+				Title: strings.TrimSpace(activeTodoTitle),
+			}
+			openExploreID = fmt.Sprintf("beat:%s", step.ID)
+			openExploreSeqs = openExploreSeqs[:0]
+			seenReadFiles = make(map[string]bool, 4)
+			fallbackTargets = fallbackTargets[:0]
+			seenFallback = make(map[string]bool, 4)
+		}
+		openExploreSeqs = append(openExploreSeqs, step.Seq)
+		return openExplore
+	}
+
+	exploreTotalCalls := func(b *WorkBeatSummary) int {
 		if b == nil {
 			return 0
 		}
@@ -112,119 +170,45 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 		return n
 	}
 
-	beatHasCalls := func(b *WorkBeatSummary) bool {
-		return beatTotalCalls(b) > 0
-	}
-
-	flushBeat := func() {
-		if openBeat == nil {
-			return
-		}
-		totalCalls := beatTotalCalls(openBeat)
-		if totalCalls == 1 {
-			// Single standalone command promotion: when a stretch contains exactly 1
-			// shell command (e.g. a verification command after an edit, or a direct
-			// user-requested command), surface it cleanly as a 1-line milestone with ⎿ echo.
-			var only ToolCall
-			var reasons []string
-			for _, st := range openBeat.Steps {
-				if rs := strings.TrimSpace(st.Reasoning); rs != "" {
-					reasons = append(reasons, rs)
-				}
-				if len(st.Calls) == 1 {
-					only = st.Calls[0]
+	addExploreTarget := func(target *WorkBeatSummary, c ToolCall) {
+		switch reg.Lookup(c.Name).Category() {
+		case toolrender.CatRead:
+			if p, _ := c.Args["path"].(string); p != "" {
+				name := shortBeatFile(p)
+				if name != "" && !seenReadFiles[name] && len(target.SampleFiles) < 3 {
+					seenReadFiles[name] = true
+					target.SampleFiles = append(target.SampleFiles, name)
 				}
 			}
-			if reg.Lookup(only.Name).Category() == toolrender.CatCommand {
-				id := openBeatID
-				if only.ID != "" {
-					id = fmt.Sprintf("tool:%s", only.ID)
-				}
-				res.Blocks = append(res.Blocks, Block{
-					ID:        id,
-					Kind:      BlockToolGroup,
-					Calls:     []ToolCall{only},
-					Reasoning: strings.Join(reasons, "\n\n"),
-				})
-				for _, seq := range openBeatSeqs {
-					recordSeq(seq, id)
-				}
-				openBeat = nil
-				openBeatID = ""
-				openBeatSeqs = nil
-				return
+		case toolrender.CatSearch:
+			tok := shortSearchTarget(c.Args)
+			if tok != "" && !seenFallback[tok] && len(fallbackTargets) < 3 {
+				seenFallback[tok] = true
+				fallbackTargets = append(fallbackTargets, tok)
+			}
+		case toolrender.CatList:
+			tok := shortListTarget(c.Args)
+			if tok != "" && !seenFallback[tok] && len(fallbackTargets) < 3 {
+				seenFallback[tok] = true
+				fallbackTargets = append(fallbackTargets, tok)
 			}
 		}
-		if totalCalls > 0 {
-			b := openBeat
-			id := openBeatID
-			res.Blocks = append(res.Blocks, Block{
-				ID:   id,
-				Kind: BlockWorkBeat,
-				Beat: b,
-			})
-			for _, seq := range openBeatSeqs {
-				recordSeq(seq, id)
-			}
-		}
-		openBeat = nil
-		openBeatID = ""
-		openBeatSeqs = nil
 	}
 
-	var pendingReasoning string
-	appendPendingReasoning := func(s string) {
-		s = strings.TrimSpace(s)
-		if s == "" {
-			return
-		}
-		if pendingReasoning == "" {
-			pendingReasoning = s
-		} else {
-			pendingReasoning += "\n\n" + s
-		}
-	}
-	takeReasoning := func(stepReason string) string {
-		appendPendingReasoning(stepReason)
-		out := pendingReasoning
-		pendingReasoning = ""
-		return out
-	}
-
-	addSampleFile := func(target *WorkBeatSummary, path string) {
-		name := shortBeatFile(path)
-		if name == "" || seenFiles[name] || len(target.SampleFiles) >= 3 {
-			return
-		}
-		seenFiles[name] = true
-		target.SampleFiles = append(target.SampleFiles, name)
-	}
-
-	tallyCall := func(target *WorkBeatSummary, c ToolCall) {
+	tallyExploreCall := func(target *WorkBeatSummary, c ToolCall) {
 		target.TotalMs += c.DurationMs
 		switch reg.Lookup(c.Name).Category() {
 		case toolrender.CatRead:
 			target.Reads++
-			if p, _ := c.Args["path"].(string); p != "" {
-				addSampleFile(target, p)
-			}
 		case toolrender.CatSearch:
 			target.Searches++
 		case toolrender.CatList:
 			target.Lists++
-		case toolrender.CatEdit:
-			target.Edits++
-			if p, _ := c.Args["path"].(string); p != "" {
-				addSampleFile(target, p)
-			}
-		case toolrender.CatSubagent:
-			target.Subagents++
-		case toolrender.CatCommand:
-			target.Commands++
-		default:
-			if c.Name != "todo" && c.Name != "ask_user" {
-				target.Other++
-			}
+		}
+		addExploreTarget(target, c)
+		if c.State == "running" || c.State == "pending" {
+			cc := c
+			target.ActiveCall = &cc
 		}
 		if c.State == "failed" {
 			if recoveredCall[c.ID] {
@@ -235,91 +219,257 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 		}
 	}
 
+	emitToolBlock := func(id string, seq int64, call ToolCall, reason string) {
+		idx := len(res.Blocks)
+		res.Blocks = append(res.Blocks, Block{
+			ID:        id,
+			Kind:      BlockToolGroup,
+			Calls:     []ToolCall{call},
+			Reasoning: reason,
+		})
+		recordSeq(seq, id)
+		if call.State == "running" || call.State == "pending" {
+			res.LiveToolIdx = idx
+			res.LiveToolCallID = call.ID
+		}
+	}
+
+	flushExplore := func() {
+		if openExplore == nil {
+			return
+		}
+		// Fill any remaining SampleFiles slots from search/list targets when reads < 2.
+		for _, fb := range fallbackTargets {
+			if len(openExplore.SampleFiles) >= 3 {
+				break
+			}
+			if !seenReadFiles[fb] {
+				seenReadFiles[fb] = true
+				openExplore.SampleFiles = append(openExplore.SampleFiles, fb)
+			}
+		}
+
+		total := exploreTotalCalls(openExplore)
+		if total == 1 {
+			// Single read-only call: promote to concrete 1-line item (◇ Read diff.go)
+			// instead of anonymizing to "Explored · read 1".
+			var only ToolCall
+			var reasons []string
+			for _, st := range openExplore.Steps {
+				if rs := strings.TrimSpace(st.Reasoning); rs != "" {
+					reasons = append(reasons, rs)
+				}
+				if len(st.Calls) == 1 {
+					only = st.Calls[0]
+				}
+			}
+			id := openExploreID
+			if only.ID != "" {
+				id = fmt.Sprintf("tool:%s", only.ID)
+			}
+			seq := int64(0)
+			if len(openExploreSeqs) > 0 {
+				seq = openExploreSeqs[0]
+			}
+			emitToolBlock(id, seq, only, strings.Join(reasons, "\n\n"))
+			for _, s := range openExploreSeqs {
+				recordSeq(s, id)
+			}
+		} else if total >= 2 {
+			b := openExplore
+			id := openExploreID
+			res.Blocks = append(res.Blocks, Block{
+				ID:   id,
+				Kind: BlockWorkBeat,
+				Beat: b,
+			})
+			for _, s := range openExploreSeqs {
+				recordSeq(s, id)
+			}
+		}
+		openExplore = nil
+		openExploreID = ""
+		openExploreSeqs = nil
+		fallbackTargets = nil
+	}
+
+	flushCmdRun := func() {
+		if len(cmdRun) == 0 {
+			return
+		}
+		emitStandalone := func(e cmdRunEntry) {
+			id := fmt.Sprintf("tool:%s", e.call.ID)
+			if e.call.ID == "" {
+				id = fmt.Sprintf("seq:%d:cmd", e.seq)
+			}
+			emitToolBlock(id, e.seq, e.call, e.reasoning)
+		}
+		if len(cmdRun) <= maxStandaloneCmdBurst {
+			for _, e := range cmdRun {
+				emitStandalone(e)
+			}
+			cmdRun = cmdRun[:0]
+			return
+		}
+		// Anti-flood guard: fold older settled commands (0 .. len-3) into one expandable
+		// beat ("N earlier commands") while keeping the latest 2 standalone and visible.
+		split := len(cmdRun) - 2
+		// Never fold an actively running/pending command into an earlier-commands beat.
+		for split > 0 && (cmdRun[split-1].call.State == "running" || cmdRun[split-1].call.State == "pending") {
+			split--
+		}
+		if split <= 1 {
+			for _, e := range cmdRun {
+				emitStandalone(e)
+			}
+			cmdRun = cmdRun[:0]
+			return
+		}
+		earlier := cmdRun[:split]
+		recent := cmdRun[split:]
+
+		beat := &WorkBeatSummary{Kind: "commands"}
+		beatID := fmt.Sprintf("beat:cmds:%s", earlier[0].stepID)
+		for _, e := range earlier {
+			beat.Commands++
+			beat.TotalMs += e.call.DurationMs
+			if e.call.State == "failed" {
+				if recoveredCall[e.call.ID] {
+					beat.RecoveredErrors++
+				} else {
+					beat.HasUnresolvedError = true
+				}
+			}
+			beat.Steps = append(beat.Steps, BeatStep{
+				Reasoning:  e.reasoning,
+				Calls:      []ToolCall{e.call},
+				DurationMs: e.call.DurationMs,
+			})
+			recordSeq(e.seq, beatID)
+		}
+		res.Blocks = append(res.Blocks, Block{
+			ID:   beatID,
+			Kind: BlockWorkBeat,
+			Beat: beat,
+		})
+		for _, e := range recent {
+			emitStandalone(e)
+		}
+		cmdRun = cmdRun[:0]
+	}
+
+	flushAll := func() {
+		flushExplore()
+		flushCmdRun()
+	}
+
 	for _, step := range steps {
 		reason := strings.TrimSpace(step.Reasoning)
+		reasonDur := step.ReasoningDurationMs
 		prose := strings.TrimSpace(step.Text)
 
-		// Enrich Outcome Echo on every completed/failed call.
+		// Enrich Outcome Echo + concise 1–3 line OutcomeLines on every settled call.
 		enriched := make([]ToolCall, len(step.Calls))
 		for i, c := range step.Calls {
-			if c.Outcome == "" && (c.State == "completed" || c.State == "failed") {
-				c.Outcome = reg.OutcomeEcho(c.ToCallInfo())
-			}
-			enriched[i] = c
-			// Always accumulate turn-wide live counters for Workbench shared grammar.
 			if c.State == "completed" || c.State == "failed" {
+				info := c.ToCallInfo()
+				if c.Outcome == "" {
+					c.Outcome = reg.OutcomeEcho(info)
+				}
+				if len(c.OutcomeLines) == 0 {
+					c.OutcomeLines, c.OmittedLines = reg.OutcomeEchoLines(info, 3)
+				}
 				tallyLiveOnly(&res.LiveBeat, c, reg, recoveredCall[c.ID])
 			}
+			enriched[i] = c
 		}
 
 		// True causal order: when an assistant message contains BOTH prose and tool calls,
-		// the model spoke BEFORE invoking those calls. Emit prose first (attaching any
-		// pre-prose reasoning for X-Ray) so it never splits this step's calls from the next step.
+		// the model spoke BEFORE invoking those calls. Emit prose (preceded by a light,
+		// clickable 1-line ◇ Thought anchor whenever reasoning exists) before its tool calls.
 		if prose != "" {
-			flushBeat()
+			flushAll()
+			if rText, rDur := takeReasoning(reason, reasonDur, step.Seq, step.ID); rText != "" {
+				tid := fmt.Sprintf("seq:%d:thought", step.Seq)
+				res.Blocks = append(res.Blocks, Block{
+					ID:         tid,
+					Kind:       BlockReasoning,
+					Text:       rText,
+					DurationMs: rDur,
+				})
+				recordSeq(step.Seq, tid)
+			}
+			reason = ""
+			reasonDur = 0
 			id := fmt.Sprintf("seq:%d:text", step.Seq)
 			res.Blocks = append(res.Blocks, Block{
-				ID:        id,
-				Kind:      BlockAssistant,
-				Text:      prose,
-				Reasoning: takeReasoning(reason),
+				ID:   id,
+				Kind: BlockAssistant,
+				Text: prose,
 			})
 			recordSeq(step.Seq, id)
-			reason = ""
 		}
 
-		// Process calls in exact chronological order using deterministic structural rules
-		// (zero bash allowlist guessing):
-		//  - Hard Tier-3 anchors (CatEdit, unresolved failures, non-workbench running calls)
-		//    flush any preceding beat and render explicitly (with paired inline diffs).
-		//  - Intermediate calls (typed read/search/list, completed/recovered commands) fold
-		//    into the open WorkBeat; single standalone commands promote cleanly on flush.
 		emittedDiff := make([]bool, len(step.InlineDiffs))
-		var pendingBeatCalls []ToolCall
-		var pendingBeatDur int64
-		flushStepBeatCalls := func() {
-			if len(pendingBeatCalls) == 0 {
+		var stepExploreCalls []ToolCall
+		var stepExploreDur int64
+		flushStepExploreCalls := func() {
+			if len(stepExploreCalls) == 0 {
 				return
 			}
-			beat := ensureBeat(step)
-			for _, bc := range pendingBeatCalls {
-				tallyCall(beat, bc)
+			beat := ensureExplore(step)
+			for _, ec := range stepExploreCalls {
+				tallyExploreCall(beat, ec)
 			}
+			rText, _ := takeReasoning(reason, reasonDur, step.Seq, step.ID)
 			beat.Steps = append(beat.Steps, BeatStep{
-				Reasoning:  takeReasoning(reason),
-				Calls:      pendingBeatCalls,
-				DurationMs: pendingBeatDur,
+				Reasoning:  rText,
+				Calls:      stepExploreCalls,
+				DurationMs: stepExploreDur,
 			})
 			reason = ""
-			pendingBeatCalls = nil
-			pendingBeatDur = 0
+			reasonDur = 0
+			stepExploreCalls = nil
+			stepExploreDur = 0
 		}
 
 		for idx, c := range enriched {
-			// Skip pure UI-meta calls that already render via dedicated strips/docks.
+			// Pure UI-meta calls render via dedicated TodoStrip / QuestionWizard.
 			if c.Name == "todo" || c.Name == "ask_user" {
-				continue
-			}
-			// In-flight running/pending tools are displayed by the Living Workbench while
-			// the turn is actively running, avoiding duplicate stacked blocks & height jumps.
-			if turnRunning && (c.State == "running" || c.State == "pending") {
 				continue
 			}
 
 			cat := reg.Lookup(c.Name).Category()
 			isUnresolvedFail := c.State == "failed" && !recoveredCall[c.ID]
-			isActiveInTranscript := c.State == "running" || c.State == "pending"
-			isHardAnchor := cat == toolrender.CatEdit || isUnresolvedFail || isActiveInTranscript
+			isReadOnly := cat == toolrender.CatRead || cat == toolrender.CatSearch || cat == toolrender.CatList
 
-			if !isHardAnchor {
-				pendingBeatCalls = append(pendingBeatCalls, c)
-				pendingBeatDur += c.DurationMs
+			// 1. Typed read-only exploration (read / search / list) folds cleanly.
+			if isReadOnly && !isUnresolvedFail {
+				flushCmdRun()
+				stepExploreCalls = append(stepExploreCalls, c)
+				stepExploreDur += c.DurationMs
 				continue
 			}
 
-			// Flush any preceding beat calls before emitting this hard Tier-3 anchor.
-			flushStepBeatCalls()
-			flushBeat()
+			// 2. Shell commands stay standalone (with >3 consecutive anti-flood guard).
+			if cat == toolrender.CatCommand && !isUnresolvedFail {
+				flushStepExploreCalls()
+				flushExplore()
+				rText, _ := takeReasoning(reason, reasonDur, step.Seq, step.ID)
+				reason = ""
+				reasonDur = 0
+				cmdRun = append(cmdRun, cmdRunEntry{
+					stepID:    step.ID,
+					seq:       step.Seq,
+					call:      c,
+					reasoning: rText,
+				})
+				continue
+			}
+
+			// 3. Hard milestones: edits/creations, unresolved failures, and other/MCP tools.
+			flushStepExploreCalls()
+			flushAll()
 
 			id := fmt.Sprintf("seq:%d:tools", step.Seq)
 			if len(enriched) > 1 {
@@ -329,17 +479,12 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 					id = fmt.Sprintf("seq:%d:tool:%d", step.Seq, idx)
 				}
 			}
-			blk := Block{
-				ID:        id,
-				Kind:      BlockToolGroup,
-				Calls:     []ToolCall{c},
-				Reasoning: takeReasoning(reason),
-			}
+			rText, _ := takeReasoning(reason, reasonDur, step.Seq, step.ID)
 			reason = ""
-			res.Blocks = append(res.Blocks, blk)
-			recordSeq(step.Seq, id)
+			reasonDur = 0
+			emitToolBlock(id, step.Seq, c, rText)
 
-			// Pair each edit call immediately with its matching inline diff.
+			// Pair each edit/create call immediately with its matching inline diff.
 			if c.ID != "" {
 				for di := range step.InlineDiffs {
 					if !emittedDiff[di] && di < len(step.DiffIDs) && step.DiffIDs[di] == c.ID {
@@ -356,25 +501,27 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 				}
 			}
 		}
-		flushStepBeatCalls()
+		flushStepExploreCalls()
 
 		if len(step.Subagents) > 0 {
-			flushBeat()
+			flushAll()
 			id := fmt.Sprintf("seq:%d:subagents", step.Seq)
+			rText, _ := takeReasoning(reason, reasonDur, step.Seq, step.ID)
+			reason = ""
+			reasonDur = 0
 			res.Blocks = append(res.Blocks, Block{
 				ID:        id,
 				Kind:      BlockSubagentTree,
 				Subagents: step.Subagents,
-				Reasoning: takeReasoning(reason),
+				Reasoning: rText,
 			})
-			reason = ""
 			recordSeq(step.Seq, id)
 		}
 		for i := range step.InlineDiffs {
 			if emittedDiff[i] {
 				continue
 			}
-			flushBeat()
+			flushAll()
 			d := step.InlineDiffs[i]
 			diffID := fmt.Sprintf("%d", i)
 			if i < len(step.DiffIDs) && step.DiffIDs[i] != "" {
@@ -389,19 +536,28 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 			recordSeq(step.Seq, id)
 		}
 
-		// Carry forward any leftover reasoning (e.g. pure todo update or active running
-		// call hidden into the Living Workbench) without creating an empty WorkBeat.
 		if reason != "" {
-			if openBeat != nil && beatHasCalls(openBeat) {
-				openBeat.Steps = append(openBeat.Steps, BeatStep{Reasoning: takeReasoning(reason)})
-			} else {
-				appendPendingReasoning(reason)
-			}
+			appendPendingReasoning(reason, reasonDur, step.Seq, step.ID)
 		}
 	}
 
-	// Flush any trailing WorkBeat with real calls.
-	flushBeat()
+	flushAll()
+
+	// Preserve any trailing pure reasoning (e.g. a turn cancelled mid-thought) as a
+	// quiet clickable 1-line ◇ Thought anchor so thinking is never silently discarded.
+	if pendingReasoning != "" {
+		id := fmt.Sprintf("seq:%d:thought", pendingReasonSeq)
+		if pendingReasonSeq == 0 && pendingReasonStepID != "" {
+			id = fmt.Sprintf("thought:%s", pendingReasonStepID)
+		}
+		res.Blocks = append(res.Blocks, Block{
+			ID:         id,
+			Kind:       BlockReasoning,
+			Text:       pendingReasoning,
+			DurationMs: pendingReasonDurMs,
+		})
+		recordSeq(pendingReasonSeq, id)
+	}
 	return res
 }
 
@@ -438,4 +594,38 @@ func tallyLiveOnly(target *WorkBeatSummary, c ToolCall, reg *toolrender.Registry
 	if c.State == "failed" && recovered {
 		target.RecoveredErrors++
 	}
+}
+
+func shortSearchTarget(args map[string]any) string {
+	for _, k := range []string{"pattern", "query", "glob"} {
+		if s, _ := args[k].(string); strings.TrimSpace(s) != "" {
+			s = strings.TrimSpace(s)
+			rs := []rune(s)
+			if len(rs) > 18 {
+				s = string(rs[:17]) + "…"
+			}
+			return `"` + s + `"`
+		}
+	}
+	if p, _ := args["path"].(string); strings.TrimSpace(p) != "" {
+		return shortBeatFile(p)
+	}
+	return ""
+}
+
+func shortListTarget(args map[string]any) string {
+	for _, k := range []string{"path", "dir", "directory"} {
+		if p, _ := args[k].(string); strings.TrimSpace(p) != "" {
+			p = strings.TrimSpace(p)
+			if p == "." || p == "./" {
+				return "."
+			}
+			p = strings.TrimSuffix(p, "/")
+			if len([]rune(p)) <= 20 {
+				return p + "/"
+			}
+			return shortBeatFile(p) + "/"
+		}
+	}
+	return ""
 }

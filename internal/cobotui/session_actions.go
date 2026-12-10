@@ -18,10 +18,10 @@ func (r *Root) execFork(ctx *scene.Context, arg string) {
 	}
 	trimmed := strings.TrimSpace(arg)
 	if trimmed == "" {
-		d := newListDialog(r.alloc, "分叉会话 (/fork)", "选择纯对话分叉或同时隔离 Git Worktree · Enter 确认", 18)
+		d := newListDialog(r.alloc, r.locale, r.tr("Fork Session (/fork)", "分叉会话 (/fork)"), r.tr("Enter confirm · Esc close", "Enter 确认 · Esc 关闭"), 18)
 		d.list.SetItems([]widget.ListItem{
-			{ID: "conv", Label: "仅分叉对话", Description: "共享当前工作区目录，立即开启新对话分支", Tag: "/fork"},
-			{ID: "wt", Label: "分叉对话 + 独立 Git Worktree", Description: "同时创建隔离分支与工作树，文件改动互不污染", Tag: "--worktree"},
+			{ID: "conv", Label: r.tr("Fork conversation", "仅分叉对话"), Description: r.tr("Share current workspace directory and branch chat", "共享当前工作区目录，立即开启新对话分支"), Tag: "/fork"},
+			{ID: "wt", Label: r.tr("Fork + Git Worktree", "分叉对话 + 独立 Git Worktree"), Description: r.tr("Create an isolated branch & worktree for clean edits", "同时创建隔离分支与工作树，文件改动互不污染"), Tag: "--worktree"},
 		})
 		d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
 			c.PopOverlay(false)
@@ -41,7 +41,7 @@ func (r *Root) execFork(ctx *scene.Context, arg string) {
 			worktree = true
 		case f == "--branch" || f == "-b":
 			if i+1 >= len(fields) {
-				ctx.ShowToast("用法：/fork [消息序号] [--worktree] [--branch 名称]", scene.ToastWarn)
+				ctx.ShowToast(r.tr("Usage: /fork [seq] [--worktree] [--branch name]", "用法：/fork [消息序号] [--worktree] [--branch 名称]"), scene.ToastWarn)
 				return
 			}
 			i++
@@ -53,7 +53,7 @@ func (r *Root) execFork(ctx *scene.Context, arg string) {
 		default:
 			n, err := strconv.ParseInt(f, 10, 64)
 			if err != nil || n < 0 {
-				ctx.ShowToast("用法：/fork [消息序号] [--worktree] [--branch 名称]", scene.ToastWarn)
+				ctx.ShowToast(r.tr("Usage: /fork [seq] [--worktree] [--branch name]", "用法：/fork [消息序号] [--worktree] [--branch 名称]"), scene.ToastWarn)
 				return
 			}
 			seq = n
@@ -68,19 +68,19 @@ func (r *Root) runFork(ctx *scene.Context, seq int64, worktree bool, branch stri
 	}
 	sid := r.state.Snap.Session.ID
 	if worktree {
-		ctx.ShowToast("正在创建独立 Worktree 并分叉会话…", scene.ToastInfo)
+		ctx.ShowToast(r.tr("Creating isolated worktree and forking session…", "正在创建独立 Worktree 并分叉会话…"), scene.ToastInfo)
 	}
 	go func() {
 		forked, err := r.client.ForkSessionWithOptions(r.appCtx, sid, seq, "", worktree, branch)
 		ctx.Post(func(c *scene.Context) {
 			if err != nil {
-				c.ShowToast("分叉失败："+err.Error(), scene.ToastError)
+				c.ShowToast(r.tr("Fork failed: ", "分叉失败：")+err.Error(), scene.ToastError)
 				return
 			}
 			if forked.WorktreeBranch != "" {
-				c.ShowToast("已分叉到 Worktree："+CleanText(forked.WorktreeBranch), scene.ToastOK)
+				c.ShowToast(r.tr("Forked to worktree: ", "已分叉到 Worktree：")+CleanText(forked.WorktreeBranch), scene.ToastOK)
 			} else {
-				c.ShowToast("已分叉新会话："+CleanText(forked.Title), scene.ToastOK)
+				c.ShowToast(r.tr("Forked session: ", "已分叉新会话：")+CleanText(forked.Title), scene.ToastOK)
 			}
 			r.attachSession(c, forked.ID)
 		})
@@ -89,7 +89,7 @@ func (r *Root) runFork(ctx *scene.Context, seq int64, worktree bool, branch stri
 
 func (r *Root) execNewSession(ctx *scene.Context, title string) {
 	if r.client == nil {
-		ctx.ShowToast("离线预览模式 · 运行 ./build/cobo 连接真实后台", scene.ToastInfo)
+		ctx.ShowToast(r.tr("Offline preview mode · run `cobo` to connect to daemon", "离线预览模式 · 运行 cobo 连接真实后台"), scene.ToastInfo)
 		return
 	}
 	ws := strings.TrimSpace(r.opts.Workspace)
@@ -116,7 +116,7 @@ func (r *Root) execNewSession(ctx *scene.Context, title string) {
 		created, err := r.client.CreateSession(r.appCtx, ws, strings.TrimSpace(title), profileID, mode, false)
 		ctx.Post(func(c *scene.Context) {
 			if err != nil {
-				c.ShowToast("新建会话失败："+err.Error(), scene.ToastError)
+				c.ShowToast(r.tr("Failed to create session: ", "新建会话失败：")+err.Error(), scene.ToastError)
 				return
 			}
 			if prev != nil && prev.ID != "" && prev.ID != created.ID {
@@ -134,31 +134,31 @@ func (r *Root) execNewSession(ctx *scene.Context, title string) {
 			r.syncRecentSignal()
 			r.composer.SteerMode = false
 			r.attachSession(c, created.ID)
-			c.ShowToast("已切换至新会话："+CleanText(created.Title), scene.ToastOK)
+			c.ShowToast(r.tr("Switched to new session: ", "已切换至新会话：")+CleanText(created.Title), scene.ToastOK)
 		})
 	}()
 }
 
 func (r *Root) openSessions(ctx *scene.Context) {
 	archived := "false"
-	d := newListDialog(r.alloc, "会话列表", "Enter 切换 · n 新建 · w Worktree · a 归档视图 · x 归档/恢复", 64)
-	d.list.EmptyText = "加载中…"
+	d := newListDialog(r.alloc, r.locale, r.tr("Sessions", "会话列表"), r.tr("Enter switch · n new · w worktree · a archive view · x archive", "Enter 切换 · n 新建 · w Worktree · a 归档视图 · x 归档/恢复"), 64)
+	d.list.EmptyText = r.tr("Loading…", "加载中…")
 
 	reload := func() {
 		go func() {
 			items, err := r.client.Sessions(r.appCtx, "", archived)
 			ctx.Post(func(*scene.Context) {
 				if err != nil {
-					d.list.EmptyText = "加载失败：" + err.Error()
+					d.list.EmptyText = r.tr("Load failed: ", "加载失败：") + err.Error()
 					d.list.SetItems(nil)
 					return
 				}
 				if archived == "true" {
-					d.title = "会话列表（已归档）"
+					d.title = r.tr("Sessions (Archived)", "会话列表（已归档）")
 				} else {
-					d.title = "会话列表"
+					d.title = r.tr("Sessions", "会话列表")
 				}
-				d.list.EmptyText = "暂无会话（按 n 新建）"
+				d.list.EmptyText = r.tr("No sessions yet (press n to create)", "暂无会话（按 n 新建）")
 				curID := ""
 				if r.state != nil {
 					curID = r.state.Snap.Session.ID
@@ -171,12 +171,12 @@ func (r *Root) openSessions(ctx *scene.Context) {
 					}
 					tag := ModeShort(s.Mode)
 					if s.ID == curID {
-						tag = "● 当前"
+						tag = r.tr("● current", "● 当前")
 					}
 					title := CleanText(s.Title)
 					wsBase := filepath.Base(s.Workspace)
 					desc := wsBase
-					if ts := formatLocalTimestamp(s.Created); ts != "" {
+					if ts := formatLocalTimestampLoc(r.locale, s.Created); ts != "" {
 						if title == wsBase {
 							desc = ts
 						} else {
@@ -211,12 +211,12 @@ func (r *Root) openSessions(ctx *scene.Context) {
 			s, err := r.client.CreateSession(r.appCtx, ws, "", "", "workspace-write", worktree)
 			c.Post(func(uc *scene.Context) {
 				if err != nil {
-					uc.ShowToast("新建会话失败："+err.Error(), scene.ToastError)
+					uc.ShowToast(r.tr("Failed to create session: ", "新建会话失败：")+err.Error(), scene.ToastError)
 					return
 				}
 				uc.PopOverlay(false)
 				r.attachSession(uc, s.ID)
-				uc.ShowToast("已新建会话："+CleanText(s.Title), scene.ToastOK)
+				uc.ShowToast(r.tr("Created session: ", "已新建会话：")+CleanText(s.Title), scene.ToastOK)
 			})
 		}()
 	}
@@ -247,7 +247,7 @@ func (r *Root) openSessions(ctx *scene.Context) {
 					_, err := r.client.UpdateSession(r.appCtx, s.ID, nil, &nextArch)
 					c.Post(func(uc *scene.Context) {
 						if err != nil {
-							uc.ShowToast("操作失败："+err.Error(), scene.ToastError)
+							uc.ShowToast(r.tr("Action failed: ", "操作失败：")+err.Error(), scene.ToastError)
 							return
 						}
 						reload()

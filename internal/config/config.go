@@ -133,6 +133,7 @@ type MemoryConfig struct {
 
 type UIConfig struct {
 	ThemeID     string `json:"themeId,omitempty"`
+	Language    string `json:"language,omitempty"`
 	Transparent *bool  `json:"transparent,omitempty"`
 	SideOpen    *bool  `json:"sideOpen,omitempty"`
 	SplitDiff   *bool  `json:"splitDiff,omitempty"`
@@ -824,6 +825,10 @@ func mergeUIAndPricing(dst *Config, src Config, layer string, sources map[string
 			dst.UI.ThemeID = v
 			sources["ui.themeId"] = layer
 		}
+		if v := strings.TrimSpace(src.UI.Language); v != "" {
+			dst.UI.Language = v
+			sources["ui.language"] = layer
+		}
 		if src.UI.Transparent != nil {
 			v := *src.UI.Transparent
 			dst.UI.Transparent = &v
@@ -887,7 +892,16 @@ func fromEnv() (Config, error) {
 		c.Workers = &n
 	}
 	if v := strings.TrimSpace(os.Getenv("COBO_THEME")); v != "" {
-		c.UI = &UIConfig{ThemeID: v}
+		if c.UI == nil {
+			c.UI = &UIConfig{}
+		}
+		c.UI.ThemeID = v
+	}
+	if v := strings.TrimSpace(os.Getenv("COBO_LANG")); v != "" {
+		if c.UI == nil {
+			c.UI = &UIConfig{}
+		}
+		c.UI.Language = v
 	}
 	sp := strings.TrimSpace(os.Getenv("COBO_WEB_SEARCH_PROVIDER"))
 	se := strings.TrimSpace(os.Getenv("COBO_WEB_SEARCH_ENDPOINT"))

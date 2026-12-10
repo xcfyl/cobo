@@ -19,49 +19,47 @@ import (
 )
 
 func TestDistillTurnStepsCoalescesReconAndSurfacesVerifyEvidence(t *testing.T) {
-	reg := toolrender.NewLocalizedRegistry(i18n.ZhCN)
+	reg := toolrender.NewDefaultRegistry()
 	steps := []agentkit.RawStep{
+		// Consecutive typed read-only exploration (search + 2 reads) folds into ONE clue-rich beat.
 		{
 			ID:        "s1",
 			Seq:       2,
-			Reasoning: "The user wants me to inspect cobo.",
-			Calls: []agentkit.ToolCall{{
-				ID:         "c1",
-				Name:       "shell",
-				Args:       map[string]any{"command": `cd cobo && go version; ls build 2>&1 | head`, "description": "检查 Go 版本与构建产物"},
-				State:      "completed",
-				DurationMs: 25,
-			}},
+			Reasoning: "Let me search gallery flags and inspect term/diff.",
+			Calls: []agentkit.ToolCall{
+				{
+					ID:         "c1",
+					Name:       "search",
+					Args:       map[string]any{"pattern": "gallery", "path": "cmd/cobo-tui"},
+					State:      "completed",
+					DurationMs: 18,
+				},
+				{
+					ID:         "c2",
+					Name:       "read_file",
+					Args:       map[string]any{"path": "pkg/tui/render/diff.go"},
+					State:      "completed",
+					DurationMs: 12,
+				},
+			},
 		},
 		{
 			ID:        "s2",
 			Seq:       4,
-			Reasoning: "Let me grep gallery flags.",
+			Reasoning: "Also read term.go.",
 			Calls: []agentkit.ToolCall{{
-				ID:         "c2",
-				Name:       "search",
-				Args:       map[string]any{"pattern": "gallery", "path": "cmd/cobo-tui"},
+				ID:         "c3",
+				Name:       "read_file",
+				Args:       map[string]any{"path": "pkg/tui/term/term.go"},
 				State:      "completed",
-				DurationMs: 32,
+				DurationMs: 14,
 			}},
 		},
+		// Edit file + verification shell command stand alone chronologically.
 		{
 			ID:        "s3",
 			Seq:       6,
-			Reasoning: "Try /tmp/cobo-shots first.",
-			Calls: []agentkit.ToolCall{{
-				ID:         "c3",
-				Name:       "shell",
-				Args:       map[string]any{"command": `cd cobo && mkdir -p /tmp/cobo-shots`},
-				Result:     "mkdir: /tmp/cobo-shots: Operation not permitted",
-				State:      "failed",
-				DurationMs: 12,
-			}},
-		},
-		{
-			ID:        "s4",
-			Seq:       8,
-			Reasoning: "Fix file and run go test to verify.",
+			Reasoning: "Patch term.go and run TUI unit tests.",
 			Calls: []agentkit.ToolCall{
 				{
 					ID:         "c4",
@@ -73,45 +71,55 @@ func TestDistillTurnStepsCoalescesReconAndSurfacesVerifyEvidence(t *testing.T) {
 				{
 					ID:         "c5",
 					Name:       "shell",
-					Args:       map[string]any{"command": `cd cobo && go test ./pkg/tui/... 2>&1 | tail -40`, "description": "运行 TUI 单元测试"},
+					Args:       map[string]any{"command": `cd cobo && go test ./pkg/tui/... 2>&1 | tail -40`, "description": "Run TUI unit tests"},
 					Result:     "ok  \tgithub.com/xcfyl/cobo/pkg/tui/render\t0.14s\nok  \tgithub.com/xcfyl/cobo/pkg/tui/scene\t0.18s\n",
 					State:      "completed",
 					DurationMs: 320,
 				},
 			},
 		},
+		// Final prose preceded by light persistent ◇ Thought anchor.
 		{
-			ID:        "s5",
-			Seq:       10,
-			Reasoning: "All checks passed. Summarize in Chinese.",
-			Text:      "已经完成检查，所有测试通过。",
+			ID:                  "s4",
+			Seq:                 8,
+			Reasoning:           "All checks passed. Summarize clearly.",
+			ReasoningDurationMs: 2400,
+			Text:                "All checks passed and verified.",
 		},
 	}
 
-	res := agentkit.DistillTurnSteps(steps, "勘察 cobo 仓库基线", reg, false)
-	// Expected zero-guesswork Chronicle structure:
-	//   [0] BlockWorkBeat (coalesces s1 cmd + s2 search + s3 recovered detour)
-	//   [1] BlockToolGroup (Tier 3 Hard Anchor: edit_file with attached s4 reasoning)
-	//   [2] BlockToolGroup (Single standalone command promoted after edit: go test with Outcome Echo "2 个包通过")
-	//   [3] BlockAssistant (Tier 4 Prose with attached s5 reasoning for X-Ray)
-	if len(res.Blocks) != 4 {
-		t.Fatalf("expected 4 distilled blocks (beat + edit + single-cmd + prose), got %d: %+v", len(res.Blocks), res.Blocks)
+	res := agentkit.DistillTurnSteps(steps, "", reg, false)
+	// Expected single-stage Chronicle sequence:
+	//   [0] BlockWorkBeat (clue-rich Explored diff.go, term.go · read 2 · search 1)
+	//   [1] BlockToolGroup (edit_file)
+	//   [2] BlockToolGroup (standalone shell command with OutcomeEcho "2 packages passed")
+	//   [3] BlockReasoning (whisper-quiet clickable 1-line ◇ Thought · 2.4s)
+	//   [4] BlockAssistant ("All checks passed and verified.")
+	if len(res.Blocks) != 5 {
+		t.Fatalf("expected 5 distilled blocks (explore + edit + cmd + thought + prose), got %d: %+v", len(res.Blocks), res.Blocks)
 	}
 	if res.Blocks[0].Kind != agentkit.BlockWorkBeat || res.Blocks[0].Beat == nil {
 		t.Fatalf("block[0] want BlockWorkBeat, got %+v", res.Blocks[0])
 	}
 	beat := res.Blocks[0].Beat
-	if beat.Title != "勘察 cobo 仓库基线" || beat.Searches != 1 || beat.Commands != 2 || beat.RecoveredErrors != 1 || beat.HasUnresolvedError {
-		t.Fatalf("unexpected distilled beat summary: %+v", beat)
+	if beat.Reads != 2 || beat.Searches != 1 || len(beat.SampleFiles) < 2 || beat.SampleFiles[0] != "diff.go" || beat.SampleFiles[1] != "term.go" {
+		t.Fatalf("expected concrete read filenames in beat, got %+v", beat)
+	}
+	hdr, _ := agentkit.FormatBeatHeader(i18n.EnUS, beat)
+	if !strings.Contains(hdr, "Explored diff.go, term.go") {
+		t.Fatalf("expected clue-rich beat header, got %q", hdr)
 	}
 	if res.Blocks[1].Kind != agentkit.BlockToolGroup || res.Blocks[1].Calls[0].Name != "edit_file" {
-		t.Fatalf("block[1] want Tier-3 edit_file BlockToolGroup, got %+v", res.Blocks[1])
+		t.Fatalf("block[1] want edit_file BlockToolGroup, got %+v", res.Blocks[1])
 	}
-	if res.Blocks[2].Kind != agentkit.BlockToolGroup || len(res.Blocks[2].Calls) != 1 || !strings.Contains(res.Blocks[2].Calls[0].Outcome, "2 个包通过") {
-		t.Fatalf("block[2] want promoted standalone command with 2-pkg Outcome Echo, got %+v", res.Blocks[2])
+	if res.Blocks[2].Kind != agentkit.BlockToolGroup || len(res.Blocks[2].Calls) != 1 || !strings.Contains(res.Blocks[2].Calls[0].Outcome, "2 packages passed") {
+		t.Fatalf("block[2] want standalone shell with 2-pkg Outcome Echo, got %+v", res.Blocks[2])
 	}
-	if res.Blocks[3].Kind != agentkit.BlockAssistant || res.Blocks[3].Reasoning == "" {
-		t.Fatalf("block[3] want BlockAssistant with attached X-Ray reasoning, got %+v", res.Blocks[3])
+	if res.Blocks[3].Kind != agentkit.BlockReasoning || res.Blocks[3].DurationMs != 2400 {
+		t.Fatalf("block[3] want persistent clickable BlockReasoning (2400ms), got %+v", res.Blocks[3])
+	}
+	if res.Blocks[4].Kind != agentkit.BlockAssistant || res.Blocks[4].Text != "All checks passed and verified." {
+		t.Fatalf("block[4] want BlockAssistant, got %+v", res.Blocks[4])
 	}
 }
 
@@ -300,98 +308,166 @@ func TestAppleTerminalAutoQuietPulseZeroExtraTicks(t *testing.T) {
 }
 
 func TestDistillNeverEmitsEmptyGhostBeatsAndPreservesCausalOrder(t *testing.T) {
-	reg := toolrender.NewLocalizedRegistry(i18n.ZhCN)
+	reg := toolrender.NewDefaultRegistry()
 	steps := []agentkit.RawStep{
-		// Step 1: reasoning + pure todo meta call (no visible tool calls) -> must NOT spawn empty beat!
+		// Step 1: reasoning + pure todo meta call (no visible tool calls) -> carries forward, ZERO ghost beat!
 		{
 			ID:        "s0",
 			Seq:       1,
 			Reasoning: "First plan the steps with todo.",
 			Calls:     []agentkit.ToolCall{{ID: "t0", Name: "todo", State: "completed"}},
 		},
-		// Step 2: prose + command -> prose appears BEFORE calls, commands coalesce honestly without bash allowlist!
+		// Step 2: prose + 1 single read-only call -> emits ◇ Thought + prose BEFORE concrete 1-line ◇ Read!
 		{
-			ID:        "s1",
-			Seq:       2,
-			Reasoning: "Announce start and inspect repo.",
-			Text:      "开始检查代码结构。",
+			ID:                  "s1",
+			Seq:                 2,
+			Reasoning:           "Announce start and inspect calc.go.",
+			ReasoningDurationMs: 1500,
+			Text:                "Starting repository inspection.",
 			Calls: []agentkit.ToolCall{
-				{ID: "c1", Name: "shell", Args: map[string]any{"command": "./scripts/custom-check.sh", "description": "运行仓库自定义检查"}, State: "completed", DurationMs: 12},
+				{ID: "c1", Name: "read_file", Args: map[string]any{"path": "pkg/calc/calc.go"}, State: "completed", DurationMs: 8},
 			},
 		},
-		// Step 3: arbitrary second shell command -> merges into ONE honest "执行过程" WorkBeat (zero allowlist!).
+		// Steps 3..7: 5 consecutive shell commands -> anti-flood folds oldest 3 into "3 earlier commands", keeps latest 2 standalone!
 		{
-			ID:        "s2",
-			Seq:       3,
-			Reasoning: "Inspect with python script.",
-			Calls: []agentkit.ToolCall{
-				{ID: "c2", Name: "shell", Args: map[string]any{"command": "python3 -c 'print(42)'", "description": "统计模块数量"}, State: "completed", DurationMs: 18},
-			},
+			ID:    "s2",
+			Seq:   3,
+			Calls: []agentkit.ToolCall{{ID: "cmd1", Name: "shell", Args: map[string]any{"command": "go version"}, Result: "go1.24\n", State: "completed", DurationMs: 10}},
 		},
-		// Step 4: reasoning + edit_file (Hard Tier-3 Anchor!) -> flushes beat, attaches reasoning to BlockToolGroup (NO empty ghost beat!).
 		{
-			ID:        "s3",
-			Seq:       4,
-			Reasoning: "Patch calc.go bug.",
-			Calls: []agentkit.ToolCall{
-				{ID: "c3", Name: "edit_file", Args: map[string]any{"path": "pkg/calc/calc.go", "old": "a - b", "new": "a + b"}, State: "completed", DurationMs: 5},
-			},
+			ID:    "s3",
+			Seq:   4,
+			Calls: []agentkit.ToolCall{{ID: "cmd2", Name: "shell", Args: map[string]any{"command": "go env GOPATH"}, Result: "/go\n", State: "completed", DurationMs: 10}},
 		},
-		// Step 5: single standalone post-edit verification command -> promotes cleanly with reasoning attached!
 		{
-			ID:        "s4",
-			Seq:       5,
+			ID:    "s4",
+			Seq:   5,
+			Calls: []agentkit.ToolCall{{ID: "cmd3", Name: "shell", Args: map[string]any{"command": "git status -s"}, Result: "M calc.go\n", State: "completed", DurationMs: 12}},
+		},
+		{
+			ID:    "s5",
+			Seq:   6,
+			Calls: []agentkit.ToolCall{{ID: "cmd4", Name: "shell", Args: map[string]any{"command": "go vet ./...", "description": "Run go vet"}, State: "completed", DurationMs: 40}},
+		},
+		{
+			ID:        "s6",
+			Seq:       7,
 			Reasoning: "Run unit tests now.",
-			Calls: []agentkit.ToolCall{
-				{ID: "c4", Name: "shell", Args: map[string]any{"command": "go test ./...", "description": "运行全部单元测试"}, Result: "ok  a/b  0.1s\n", State: "completed", DurationMs: 110},
-			},
+			Calls: []agentkit.ToolCall{{
+				ID:         "cmd5",
+				Name:       "shell",
+				Args:       map[string]any{"command": "go test ./...", "description": "Run all unit tests"},
+				Result:     "ok  a/b  0.1s\n",
+				State:      "completed",
+				DurationMs: 110,
+			}},
 		},
 	}
 
 	res := agentkit.DistillTurnSteps(steps, "", reg, false)
 	// Expected EXACT sequence:
-	//   [0] BlockAssistant ("开始检查代码结构。", Reasoning contains s0+s1)
-	//   [1] BlockWorkBeat (honest "执行过程 · 跑 2" coalescing arbitrary commands s1+s2, NEVER falsely labeled "勘察")
-	//   [2] BlockToolGroup (edit_file, Reasoning: "Patch calc.go bug.")
-	//   [3] BlockToolGroup (promoted standalone go test with description + ⎿ echo, Reasoning: "Run unit tests now.")
-	if len(res.Blocks) != 4 {
-		t.Fatalf("expected 4 blocks with ZERO empty ghost beats, got %d: %+v", len(res.Blocks), res.Blocks)
+	//   [0] BlockReasoning ("Thought · 1.5s", collapsed 1 line, text carries s0+s1)
+	//   [1] BlockAssistant ("Starting repository inspection.")
+	//   [2] BlockToolGroup (single concrete read_file pkg/calc/calc.go, NEVER anonymized to "Explored · read 1")
+	//   [3] BlockWorkBeat (anti-flood "3 earlier commands" folding cmd1..cmd3)
+	//   [4] BlockToolGroup (standalone cmd4 "Run go vet")
+	//   [5] BlockToolGroup (standalone cmd5 "Run all unit tests" + ⎿ 1 packages passed)
+	if len(res.Blocks) != 6 {
+		t.Fatalf("expected 6 blocks with anti-flood + concrete single read + ◇ Thought, got %d: %+v", len(res.Blocks), res.Blocks)
 	}
-	if res.Blocks[0].Kind != agentkit.BlockAssistant || res.Blocks[0].Text != "开始检查代码结构。" {
-		t.Fatalf("block[0] must be BlockAssistant in causal order, got %+v", res.Blocks[0])
+	if res.Blocks[0].Kind != agentkit.BlockReasoning || !strings.Contains(res.Blocks[0].Text, "First plan the steps") {
+		t.Fatalf("block[0] must be persistent BlockReasoning carrying s0+s1, got %+v", res.Blocks[0])
 	}
-	if res.Blocks[1].Kind != agentkit.BlockWorkBeat || res.Blocks[1].Beat == nil || res.Blocks[1].Beat.Commands != 2 {
-		t.Fatalf("block[1] must coalesce s1+s2 commands into 1 honest beat (Commands=2), got %+v", res.Blocks[1])
+	if res.Blocks[1].Kind != agentkit.BlockAssistant || res.Blocks[1].Text != "Starting repository inspection." {
+		t.Fatalf("block[1] must be BlockAssistant in causal order, got %+v", res.Blocks[1])
 	}
-	hdr, _ := agentkit.FormatBeatHeader(i18n.ZhCN, res.Blocks[1].Beat)
-	if !strings.HasPrefix(hdr, "执行过程") {
-		t.Fatalf("beat containing shell commands must use honest '执行过程' label, not '勘察': got %q", hdr)
+	if res.Blocks[2].Kind != agentkit.BlockToolGroup || res.Blocks[2].Calls[0].Name != "read_file" {
+		t.Fatalf("block[2] must promote single read_file to concrete BlockToolGroup, got %+v", res.Blocks[2])
 	}
-	if res.Blocks[2].Kind != agentkit.BlockToolGroup || res.Blocks[2].Reasoning != "Patch calc.go bug." {
-		t.Fatalf("block[2] must be edit_file BlockToolGroup with attached reasoning, got %+v", res.Blocks[2])
+	if res.Blocks[3].Kind != agentkit.BlockWorkBeat || res.Blocks[3].Beat == nil || res.Blocks[3].Beat.Kind != "commands" || res.Blocks[3].Beat.Commands != 3 {
+		t.Fatalf("block[3] must fold oldest 3 commands into anti-flood beat, got %+v", res.Blocks[3])
 	}
-	if res.Blocks[3].Kind != agentkit.BlockToolGroup || res.Blocks[3].Reasoning != "Run unit tests now." {
-		t.Fatalf("block[3] must be promoted go test BlockToolGroup with attached reasoning, got %+v", res.Blocks[3])
+	if res.Blocks[4].Kind != agentkit.BlockToolGroup || res.Blocks[4].Calls[0].ID != "cmd4" {
+		t.Fatalf("block[4] must keep cmd4 standalone, got %+v", res.Blocks[4])
+	}
+	if res.Blocks[5].Kind != agentkit.BlockToolGroup || res.Blocks[5].Calls[0].ID != "cmd5" {
+		t.Fatalf("block[5] must keep cmd5 standalone, got %+v", res.Blocks[5])
 	}
 
-	// Verify Clean Chronicle hides BlockToolGroup.Reasoning, renders geometric spine (◇/▪/◆), and X-Ray reveals reasoning!
+	// Render default view: ◇ Thought · 1.5s visible (NO raw CoT leak!), concrete ◇ Read, ◇ 3 earlier commands, ▪ Run all unit tests.
 	tv := agentkit.NewTranscriptView(reg)
 	tv.SetBlocks(res.Blocks)
 	rt := ui.NewRuntime(tv.Node(), theme.Builtins[0])
-	rt.SetLocale(i18n.ZhCN)
+	rt.SetLocale(i18n.EnUS)
 	defer rt.Close()
 	h := testkit.New(110, 26, rt, theme.Builtins[0], nil)
 	clean := h.PlainText()
-	if strings.Contains(clean, "Patch calc.go bug.") || strings.Contains(clean, "Run unit tests now.") {
-		t.Fatalf("Clean Chronicle must hide tool-attached reasoning:\n%s", clean)
+	if !strings.Contains(clean, "◇  Thought · 1.5s") {
+		t.Fatalf("expected whisper-quiet ◇ Thought · 1.5s anchor:\n%s", clean)
 	}
-	if !strings.Contains(clean, "◇") || !strings.Contains(clean, "▪") || !strings.Contains(clean, "运行全部单元测试") {
-		t.Fatalf("expected Cobo geometric Chronicle spine (◇/▪) and shell description:\n%s", clean)
+	if strings.Contains(clean, "First plan the steps") || strings.Contains(clean, "Run unit tests now.") {
+		t.Fatalf("collapsed timeline must never leak raw CoT text:\n%s", clean)
 	}
+	if !strings.Contains(clean, "Read pkg/calc/calc.go") || !strings.Contains(clean, "3 earlier commands") || !strings.Contains(clean, "Run all unit tests") {
+		t.Fatalf("expected concrete read, anti-flood beat, and standalone command:\n%s", clean)
+	}
+
+	// Clicking ONLY the thought block expands ONLY that block in-place (not cmd5's reasoning).
+	tv.ToggleExpand(res.Blocks[0].ID)
+	h.Render()
+	singleExp := h.PlainText()
+	if !strings.Contains(singleExp, "First plan the steps") || strings.Contains(singleExp, "Run unit tests now.") {
+		t.Fatalf("in-place thought toggle must expand only that thought block:\n%s", singleExp)
+	}
+
+	// Ctrl+R global X-Ray unfolds all reasoning across every block.
 	tv.SetShowReasoning(true)
 	h.Render()
 	xray := h.PlainText()
-	if !strings.Contains(xray, "Patch calc.go bug.") || !strings.Contains(xray, "Run unit tests now.") {
+	if !strings.Contains(xray, "Run unit tests now.") {
 		t.Fatalf("X-Ray mode must unfold tool-attached reasoning:\n%s", xray)
+	}
+}
+
+func TestLiveExplorationBeatStaysSingleLineWithZeroHeightJump(t *testing.T) {
+	reg := toolrender.NewDefaultRegistry()
+	liveSteps := []agentkit.RawStep{
+		{
+			ID:  "s1",
+			Seq: 1,
+			Calls: []agentkit.ToolCall{
+				{ID: "c1", Name: "list_files", Args: map[string]any{"path": "pkg/tui"}, State: "completed", DurationMs: 8},
+				{ID: "c2", Name: "read_file", Args: map[string]any{"path": "pkg/tui/term/term.go"}, State: "running"},
+			},
+		},
+	}
+	liveRes := agentkit.DistillTurnSteps(liveSteps, "", reg, true)
+	if len(liveRes.Blocks) != 1 || liveRes.Blocks[0].Kind != agentkit.BlockWorkBeat || liveRes.Blocks[0].Beat.ActiveCall == nil {
+		t.Fatalf("expected single live exploration beat in-place, got %+v", liveRes.Blocks)
+	}
+
+	tv := agentkit.NewTranscriptView(reg)
+	tv.SetBlocks(liveRes.Blocks)
+	rt := ui.NewRuntime(tv.Node(), theme.Builtins[0])
+	defer rt.Close()
+	h := testkit.New(100, 12, rt, theme.Builtins[0], nil)
+	liveH := tv.List().ItemHeight(0)
+	liveText := h.PlainText()
+	if !strings.Contains(liveText, "●  Exploring · Read pkg/tui/term/term.go") {
+		t.Fatalf("expected calm 1-line in-place live exploration pulse:\n%s", liveText)
+	}
+
+	// Settling c2 must morph to ◇ Explored with IDENTICAL row height (zero vertical jump!).
+	liveSteps[0].Calls[1].State = "completed"
+	liveSteps[0].Calls[1].DurationMs = 11
+	settledRes := agentkit.DistillTurnSteps(liveSteps, "", reg, false)
+	tv.SetBlocks(settledRes.Blocks)
+	h.Render()
+	settledH := tv.List().ItemHeight(0)
+	if liveH != settledH {
+		t.Fatalf("expected zero height jump from live (%d) to settled (%d) exploration beat", liveH, settledH)
+	}
+	if !strings.Contains(h.PlainText(), "◇  Explored term.go") {
+		t.Fatalf("expected settled clue-rich exploration line:\n%s", h.PlainText())
 	}
 }

@@ -113,16 +113,64 @@ func (b *Buffer) TintBackground(r Rect, tint color.RGBA) {
 	b.damage.MarkRect(clipped)
 }
 
-// DrawDropShadow casts a subtle 2-col right and 1-row bottom translucent shadow
-// around a floating surface rect.
+// DrawDropShadow casts a feathered, sub-cell-aware translucent elevation shadow
+// around a floating surface rect: 2-stage right penumbra with a subtle lower-half
+// top-right onset (▄) and a delicate 0.5-row upper-half bottom shadow (▀) so the
+// elevation looks optically light on both dark and paper-light themes.
 func (b *Buffer) DrawDropShadow(r Rect, shadow color.RGBA) {
 	if r.Empty() || shadow.IsNone() {
 		return
 	}
-	right := Rect{X: r.Right(), Y: r.Y + 1, W: 2, H: r.H}
-	bottom := Rect{X: r.X + 2, Y: r.Bottom(), W: max(0, r.W-2), H: 1}
-	b.Scrim(right, shadow)
-	b.Scrim(bottom, shadow)
+	clip := b.Clip()
+	op := b.Opacity()
+	if op <= 0 {
+		return
+	}
+	core := shadow.ScaleAlpha(op)
+	penumbra := core.ScaleAlpha(0.42)
+	if core.IsNone() {
+		return
+	}
+
+	blendHalf := func(x, y int, ch rune, tint color.RGBA) {
+		if x < clip.X || x >= clip.Right() || y < clip.Y || y >= clip.Bottom() {
+			return
+		}
+		if x < 0 || x >= b.w || y < 0 || y >= b.h {
+			return
+		}
+		idx := y*b.w + x
+		if b.glyphs[idx] == text.SpaceGlyph && b.widths[idx] == 1 {
+			dstBG := b.bg[idx]
+			fg := tint.Over(dstBG)
+			if dstBG.IsNone() {
+				fg = color.RGB(tint.R, tint.G, tint.B)
+			}
+			b.SetCell(x, y, text.Glyph(ch), 1, false, fg, dstBG, 0, 0)
+			return
+		}
+		// Underlying cell holds visible backdrop text: soften with alpha scrim
+		// instead of overwriting the glyph.
+		b.Scrim(Rect{X: x, Y: y, W: 1, H: 1}, tint.ScaleAlpha(0.65))
+	}
+
+	// Right edge: 1-col core shadow + 1-col feathered outer penumbra,
+	// with a smooth lower-half (▄) onset at the top-right rounded corner.
+	rx := r.Right()
+	blendHalf(rx, r.Y, '▄', core)
+	if r.H > 1 {
+		b.Scrim(Rect{X: rx, Y: r.Y + 1, W: 1, H: r.H - 1}, core)
+		b.Scrim(Rect{X: rx + 1, Y: r.Y + 1, W: 1, H: r.H - 1}, penumbra)
+	}
+
+	// Bottom edge: razor-delicate half-row elevation shadow (▀) with soft
+	// feathered onset/tail at bottom-left and bottom-right corners.
+	by := r.Bottom()
+	blendHalf(r.X+1, by, '▀', penumbra)
+	for x := r.X + 2; x <= rx; x++ {
+		blendHalf(x, by, '▀', core)
+	}
+	blendHalf(rx+1, by, '▀', penumbra)
 }
 
 // DrawHLine draws a horizontal line of ch across [x, x+w).

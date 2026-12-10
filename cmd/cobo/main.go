@@ -289,6 +289,7 @@ func runTUI(args []string, stderr io.Writer) int {
 	daemonURL := fs.String("url", "", "Direct cobod base URL")
 	token := fs.String("token", "", "Direct cobod bearer token")
 	themeID := fs.String("theme", "", "Theme ID (phosphor-moss, paper-draft, graphite-amber, titanium-mono, vesper-ember, obsidian-lens)")
+	langID := fs.String("lang", "", "Interface language (en, zh)")
 	transparent := fs.Bool("transparent", false, "Enable transparent glass canvas")
 	noAutoStart := fs.Bool("no-autostart", false, "Do not automatically launch cobod if unreachable")
 	if err := fs.Parse(args); err != nil {
@@ -315,6 +316,7 @@ func runTUI(args []string, stderr io.Writer) int {
 		SessionID:   *sessionID,
 		Workspace:   *workspace,
 		ThemeID:     *themeID,
+		Language:    *langID,
 		Transparent: transOverride,
 	}); err != nil {
 		fmt.Fprintln(stderr, "error:", err)

@@ -41,7 +41,7 @@ func OpenModal(rt *ui.Runtime, title string, body, footer *ui.Node, width, heigh
 	panel := VStack(hdr, Divider(false)).
 		SetDebugName("Modal").
 		Size(layout.Px(width), layout.Px(height)).
-		Border(buffer.BorderLeftRail, rt.Theme().Accent).
+		Border(buffer.BorderRounded, rt.Theme().Rail).
 		BG(rt.Theme().Float).
 		Padding(layout.PadXY(1, 0)).
 		Gap(1)
@@ -159,9 +159,9 @@ func (r *fuzzyListRenderer[T]) Paint(row fuzzyListRow[T], _ int, rect buffer.Rec
 	}
 	mark := "  "
 	if st.Selected {
-		mark = "› "
+		mark = "▎ "
 	}
-	ctx.Buf.DrawText(rect.X, rect.Y, 2, mark, ctx.Theme.Accent, color.None, buffer.AttrBold)
+	ctx.Buf.DrawText(rect.X, rect.Y, 2, mark, ctx.Theme.Accent, color.None, 0)
 	paintFuzzyText(ctx.Buf, rect.X+2, rect.Y, max(0, rect.W-2), row.label, row.positions, fg, ctx.Theme.Accent)
 }
 

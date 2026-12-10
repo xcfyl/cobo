@@ -35,6 +35,7 @@ type Options struct {
 	SessionID   string
 	Workspace   string
 	ThemeID     string
+	Language    string
 	Transparent *bool
 }
 
@@ -56,6 +57,7 @@ type Root struct {
 	client   *Client
 	opts     Options
 	prefs    Prefs
+	locale   i18n.Bundle
 	alloc    *scene.HitAlloc // used by floating scene.Overlay dialogs in overlays.go
 	tools    *toolrender.Registry
 	rt       *ui.Runtime
@@ -72,13 +74,20 @@ type Root struct {
 	sigQuestion  *state.Signal[*agentkit.QuestionSet]
 	sigRecent    *state.Signal[[]agentkit.RecentSession]
 
-	lastProjKey      projectionKey
-	lastMetaVer      uint64
-	projValid        bool
-	blockBySeq       map[int64]string
-	streaming        streamingTranscript
-	liveBeat         agentkit.WorkBeatSummary
-	activeBeatID     string
+	lastProjKey        projectionKey
+	lastMetaVer        uint64
+	lastToolPreviewVer uint64
+	projValid          bool
+	blockBySeq         map[int64]string
+	streaming          streamingTranscript
+	liveBeat           agentkit.WorkBeatSummary
+	activeBeatID       string
+	liveToolIdx        int
+	liveToolCallID     string
+	thoughtStart       time.Time
+	thoughtRunID       string
+	thoughtFrozenMs    int64
+	thoughtDurBySeq    map[int64]int64
 	cachedTitle        string
 	cachedWorkspace    string
 	cachedBranch       string
@@ -142,12 +151,14 @@ func NewRoot(client *Client, opts Options) *Root {
 		sideOpen = *prefs.SideOpen
 	}
 	appCtx, appCancel := context.WithCancel(context.Background())
-	tools := toolrender.NewLocalizedRegistry(i18n.ZhCN)
+	loc := ResolveInitialLocale(opts)
+	tools := toolrender.NewLocalizedRegistry(loc)
 
 	r := &Root{
 		client:       client,
 		opts:         opts,
 		prefs:        prefs,
+		locale:       loc,
 		alloc:        scene.NewHitAlloc(),
 		tools:        tools,
 		sigStatus:    state.New(agentkit.RunStatus{}),
@@ -158,8 +169,10 @@ func NewRoot(client *Client, opts Options) *Root {
 		sigApproval:  state.New[*agentkit.ApprovalRequest](nil),
 		sigQuestion:  state.New[*agentkit.QuestionSet](nil),
 		sigRecent:    state.New([]agentkit.RecentSession(nil)),
-		blockBySeq:   make(map[int64]string),
-		connState:    "connecting",
+		blockBySeq:      make(map[int64]string),
+		thoughtDurBySeq: make(map[int64]int64),
+		liveToolIdx:     -1,
+		connState:       "connecting",
 		sideOpen:     sideOpen,
 		splitDiff:    splitDiff,
 		appCtx:       appCtx,
@@ -168,7 +181,7 @@ func NewRoot(client *Client, opts Options) *Root {
 
 	slash := &edit.SlashProvider{
 		Commands: func() []edit.SlashCommand {
-			return MergedSlashCommandsAll(r.extCmds, r.skills, r.mcpPrompts)
+			return MergedSlashCommandsLocalized(r.locale, r.extCmds, r.skills, r.mcpPrompts)
 		},
 	}
 	atFiles := &edit.AtFileProvider{
@@ -184,8 +197,8 @@ func NewRoot(client *Client, opts Options) *Root {
 
 	r.shell = agentkit.NewShell(agentkit.ShellConfig{
 		Brand:        "cobo",
-		Subtitle:     "输入指令开始对话 · / 命令 · @ 引用文件 · ! 执行 Shell · Ctrl+P 命令面板 · ? 快捷键",
-		Locale:       i18n.ZhCN,
+		Subtitle:     r.welcomeSubtitle(loc),
+		Locale:       loc,
 		Status:       r.sigStatus,
 		Workbench:    r.sigWorkbench,
 		Todos:        r.sigTodos,
@@ -305,7 +318,7 @@ func NewRoot(client *Client, opts Options) *Root {
 	r.composer = r.shell.Composer()
 	r.composer.Prompt = "❯ "
 	r.composer.MaxVisibleRows = 5
-	r.composer.Placeholder = "输入指令，/ 唤起命令，@ 引用文件，! 执行 Shell…"
+	r.composer.Placeholder = r.composerPlaceholder(loc)
 	r.composer.OnPaste = func(raw string) bool {
 		ws := r.opts.Workspace
 		if r.state != nil && strings.TrimSpace(r.state.Snap.Session.Workspace) != "" {
@@ -322,7 +335,7 @@ func NewRoot(client *Client, opts Options) *Root {
 	r.composer.OnToggleSteer = func() {
 		if r.state == nil || r.state.ActiveRun() == nil {
 			if r.lastCtx != nil {
-				r.lastCtx.ShowToast("运行中按 Tab 可切换立即转向（»）", scene.ToastInfo)
+				r.lastCtx.ShowToast(r.tr("Press Tab while running to steer (»)", "运行中按 Tab 可切换立即转向（»）"), scene.ToastInfo)
 			}
 			return
 		}
@@ -338,7 +351,7 @@ func NewRoot(client *Client, opts Options) *Root {
 	}
 
 	r.rt = ui.NewRuntime(r.shell.Node(), theme.Default(false))
-	r.rt.SetLocale(i18n.ZhCN)
+	r.rt.SetLocale(loc)
 	r.rt.DevTools().Enabled = true
 	return r
 }
@@ -396,7 +409,7 @@ func (r *Root) syncRecentSignal() {
 		items = append(items, agentkit.RecentSession{
 			ID:      s.ID,
 			Title:   title,
-			Updated: formatLocalTimestamp(s.Created),
+			Updated: formatLocalTimestampLoc(r.locale, s.Created),
 		})
 	}
 	r.sigRecent.Set(items)
@@ -459,7 +472,7 @@ func (r *Root) syncSignals(now time.Time) {
 			r.projValid = true
 			r.syncSessionDetails()
 		}
-		r.syncTranscript(rebuild)
+		r.syncTranscript(rebuild, now)
 		window := r.activeContextWindow()
 		var metaVer uint64
 		if r.state != nil {
@@ -556,28 +569,25 @@ func (r *Root) syncWorkbench(now time.Time) {
 
 	headline := r.cachedTodoHeadline
 
-	thoughtLine := ""
-	if strings.TrimSpace(partial.Text) == "" && strings.TrimSpace(partial.Reasoning) != "" {
-		thoughtLine = agentkit.LatestThoughtLine(partial.Reasoning)
-	}
-
+	// Merge requesting + thinking into one calm state; never leak raw CoT fragments into Workbench.
 	phase := partial.Phase
 	switch {
 	case partial.Phase == "compacting":
 		phase = "compacting"
+	case partial.Phase == "retrying":
+		phase = "retrying"
 	case activeTool != nil:
 		phase = r.cachedActivePhase
-	case thoughtLine != "":
+	default:
 		phase = "thinking"
 	}
 
 	wb := agentkit.WorkbenchState{
-		Active:          activeTool != nil || thoughtLine != "" || phase == "compacting",
+		Active:          activeTool != nil || phase == "compacting" || phase == "retrying" || strings.TrimSpace(partial.Reasoning) != "",
 		ActiveBeatID:    r.activeBeatID,
 		Phase:           phase,
 		Attempt:         partial.Attempt,
 		Headline:        headline,
-		ThoughtLine:     thoughtLine,
 		ActiveTool:      activeTool,
 		Reads:           r.liveBeat.Reads,
 		Searches:        r.liveBeat.Searches,
@@ -660,7 +670,7 @@ func (r *Root) syncSessionDetails() {
 
 	approval := r.state.PendingApproval()
 	if isQuestionApproval(approval) {
-		r.lastQuestion = parseQuestionSet(approval)
+		r.lastQuestion = parseQuestionSetLoc(r.locale, approval)
 		r.sigApproval.Set(nil)
 		r.sigQuestion.Set(r.lastQuestion)
 		return
@@ -673,7 +683,7 @@ func (r *Root) syncSessionDetails() {
 	}
 	r.lastQuestion = nil
 	r.sigQuestion.Set(nil)
-	r.sigApproval.Set(projectApproval(approval, pending))
+	r.sigApproval.Set(projectApprovalLoc(r.locale, r.tools, approval, pending))
 }
 
 func (r *Root) syncRunStatus(now time.Time) {
@@ -758,6 +768,7 @@ func ResolveInitialTheme(opts Options) theme.Theme {
 
 func (r *Root) savePrefs(th theme.Theme) {
 	r.prefs.ThemeID = th.ID
+	r.prefs.Language = i18n.CanonicalCode(r.locale)
 	r.prefs.Transparent = th.Transparent
 	r.prefs.SideOpen = boolPtr(r.sideOpen)
 	r.prefs.SplitDiff = boolPtr(r.splitDiff)
@@ -817,7 +828,7 @@ func (r *Root) bootstrap(ctx *scene.Context) {
 			if err != nil {
 				ctx.Post(func(*scene.Context) {
 					r.connState = "error"
-					r.connErr = "创建会话失败：" + err.Error()
+					r.connErr = r.tr("Failed to create session: ", "创建会话失败：") + err.Error()
 				})
 				return
 			}
@@ -898,21 +909,21 @@ func (r *Root) attachSession(ctx *scene.Context, sessionID string) {
 									var appr app.Approval
 									_ = json.Unmarshal(ev.Data, &appr)
 									if appr.Kind == "question" || appr.Tool == "ask_user" {
-										uiCtx.Notify("cobo · 等待回答", "Agent 提出了需要确认的问题")
+										uiCtx.Notify(r.tr("cobo · Question", "cobo · 等待回答"), r.tr("Agent needs your input", "Agent 提出了需要确认的问题"))
 									} else {
-										uiCtx.Notify("cobo · 等待审批", "工具 "+appr.Tool+" 需要你的确认")
+										uiCtx.Notify(r.tr("cobo · Approval needed", "cobo · 等待审批"), r.tr("Tool "+appr.Tool+" requires approval", "工具 "+appr.Tool+" 需要你的确认"))
 									}
 								}
 							case "run.completed":
 								r.composer.SteerMode = false
 								if !uiCtx.Focused && !r.activeRunStart.IsZero() && uiCtx.Now.Sub(r.activeRunStart) >= 5*time.Second {
-									uiCtx.Notify("cobo · 任务完成", filepath.Base(r.state.Snap.Session.Workspace))
+									uiCtx.Notify(r.tr("cobo · Completed", "cobo · 任务完成"), filepath.Base(r.state.Snap.Session.Workspace))
 								}
 								r.activeRunStart = time.Time{}
 							case "run.failed", "run.interrupted":
 								r.composer.SteerMode = false
 								if !uiCtx.Focused {
-									uiCtx.Notify("cobo · 任务中断/失败", filepath.Base(r.state.Snap.Session.Workspace))
+									uiCtx.Notify(r.tr("cobo · Interrupted / Failed", "cobo · 任务中断/失败"), filepath.Base(r.state.Snap.Session.Workspace))
 								}
 								r.activeRunStart = time.Time{}
 							case "run.cancelled":
@@ -1030,10 +1041,10 @@ func (r *Root) sendApprovalCancel(ctx *scene.Context, appr *app.Approval) {
 		ctx.Post(func(c *scene.Context) {
 			r.approvalSending = false
 			if err != nil {
-				c.ShowToast("提交失败："+err.Error(), scene.ToastError)
+				c.ShowToast(r.tr("Failed to submit: ", "提交失败：")+err.Error(), scene.ToastError)
 				return
 			}
-			c.ShowToast("已跳过提问", scene.ToastWarn)
+			c.ShowToast(r.tr("Question skipped", "已跳过提问"), scene.ToastWarn)
 		})
 	}()
 }
@@ -1051,10 +1062,10 @@ func (r *Root) submitQuestionAnswer(ctx *scene.Context, appr *app.Approval, note
 		ctx.Post(func(c *scene.Context) {
 			r.approvalSending = false
 			if err != nil {
-				c.ShowToast("提交回答失败："+err.Error(), scene.ToastError)
+				c.ShowToast(r.tr("Failed to submit answer: ", "提交回答失败：")+err.Error(), scene.ToastError)
 				return
 			}
-			c.ShowToast("已提交回答", scene.ToastOK)
+			c.ShowToast(r.tr("Answer submitted", "已提交回答"), scene.ToastOK)
 		})
 	}()
 }
@@ -1083,18 +1094,18 @@ func (r *Root) sendApprovalDecision(ctx *scene.Context, appr *app.Approval, d ag
 		ctx.Post(func(c *scene.Context) {
 			r.approvalSending = false
 			if err != nil {
-				c.ShowToast("提交审批失败："+err.Error(), scene.ToastError)
+				c.ShowToast(r.tr("Failed to submit approval: ", "提交审批失败：")+err.Error(), scene.ToastError)
 				return
 			}
 			if ad := r.shell.ApprovalDock(); ad != nil {
 				ad.ClearNote()
 			}
 			if ans.Approve {
-				c.ShowToast("已批准（"+formatApprovalScope(ans.Scope)+"）", scene.ToastOK)
+				c.ShowToast(r.tr("Approved (", "已批准（")+formatApprovalScopeLoc(r.locale, ans.Scope)+r.tr(")", "）"), scene.ToastOK)
 			} else if note != "" {
-				c.ShowToast("已拒绝并发送指导意见", scene.ToastWarn)
+				c.ShowToast(r.tr("Denied with guidance note", "已拒绝并发送指导意见"), scene.ToastWarn)
 			} else {
-				c.ShowToast("已拒绝该操作", scene.ToastWarn)
+				c.ShowToast(r.tr("Action denied", "已拒绝该操作"), scene.ToastWarn)
 			}
 		})
 	}()
@@ -1143,12 +1154,12 @@ func (r *Root) HandleInterrupt(ctx *scene.Context) bool {
 	r.lastCtx = ctx
 	if qw := r.shell.QuestionWizard(); qw != nil && qw.ClearCustom() {
 		r.lastCtrlCAt = time.Time{}
-		ctx.ShowToast("已清空回答输入（再按 Ctrl+C 退出）", scene.ToastInfo)
+		ctx.ShowToast(r.tr("Cleared answer input (press Ctrl+C again to quit)", "已清空回答输入（再按 Ctrl+C 退出）"), scene.ToastInfo)
 		return true
 	}
 	if ad := r.shell.ApprovalDock(); ad != nil && ad.ClearNote() {
 		r.lastCtrlCAt = time.Time{}
-		ctx.ShowToast("已清空输入（再按 Ctrl+C 退出）", scene.ToastInfo)
+		ctx.ShowToast(r.tr("Cleared input (press Ctrl+C again to quit)", "已清空输入（再按 Ctrl+C 退出）"), scene.ToastInfo)
 		return true
 	}
 	if r.composer.DismissCompletion() {
@@ -1159,7 +1170,7 @@ func (r *Root) HandleInterrupt(ctx *scene.Context) bool {
 		r.composer.Clear()
 		r.attachments = nil
 		r.lastCtrlCAt = time.Time{}
-		ctx.ShowToast("已清空草稿 · 再按一次 Ctrl+C 退出", scene.ToastInfo)
+		ctx.ShowToast(r.tr("Draft cleared · press Ctrl+C again to quit", "已清空草稿 · 再按一次 Ctrl+C 退出"), scene.ToastInfo)
 		return true
 	}
 	now := ctx.Now
@@ -1173,9 +1184,9 @@ func (r *Root) HandleInterrupt(ctx *scene.Context) bool {
 	}
 	r.lastCtrlCAt = now
 	if r.state != nil && r.state.ActiveRun() != nil {
-		ctx.ShowToast("再按一次 Ctrl+C 退出（后台继续运行）· Esc×2 取消任务", scene.ToastWarn)
+		ctx.ShowToast(r.tr("Press Ctrl+C again to quit (daemon keeps running) · Esc×2 to cancel", "再按一次 Ctrl+C 退出（后台继续运行）· Esc×2 取消任务"), scene.ToastWarn)
 	} else {
-		ctx.ShowToast("再按一次 Ctrl+C 退出 TUI", scene.ToastInfo)
+		ctx.ShowToast(r.tr("Press Ctrl+C again to quit", "再按一次 Ctrl+C 退出 TUI"), scene.ToastInfo)
 	}
 	return true
 }
@@ -1249,7 +1260,7 @@ func (r *Root) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
 					r.cancelActiveRun(ctx)
 				} else {
 					r.lastEscAt = now
-					ctx.ShowToast("再按一次 Esc 取消当前任务", scene.ToastWarn)
+					ctx.ShowToast(r.tr("Press Esc again to cancel active run", "再按一次 Esc 取消当前任务"), scene.ToastWarn)
 				}
 				return true
 			}
@@ -1318,7 +1329,7 @@ func (r *Root) Cursor(ctx *scene.Context) render.CursorSpec {
 
 // openInspector opens a crisp on-demand floating session overview (Ctrl+B / click ctx meter).
 func (r *Root) openInspector(ctx *scene.Context) {
-	d := newListDialog(r.alloc, "会话概览 · Inspector", "↑↓ 选择 · Enter 跳转", 32)
+	d := newListDialog(r.alloc, r.locale, r.tr("Session Overview · Inspector", "会话概览 · Inspector"), r.tr("↑↓ select · Enter open · Esc close", "↑↓ 选择 · Enter 跳转 · Esc 关闭"), 32)
 	d.onClose = func(c *scene.Context, _ bool) {
 		r.sideOpen = false
 		r.savePrefs(c.Theme)
@@ -1326,7 +1337,7 @@ func (r *Root) openInspector(ctx *scene.Context) {
 	var items []widget.ListItem
 
 	cu := r.state.ComputeContextUsage(r.activeContextWindow())
-	ctxDesc := "尚无 token 记录"
+	ctxDesc := r.tr("No token telemetry yet", "尚无 token 记录")
 	if cu.HasData {
 		ctxDesc = cu.Label
 		if cu.CachePct > 0 {
@@ -1339,7 +1350,7 @@ func (r *Root) openInspector(ctx *scene.Context) {
 			}
 		}
 	}
-	items = append(items, widget.ListItem{ID: "ctx", Label: "上下文窗口", Description: ctxDesc, Tag: cu.FooterText})
+	items = append(items, widget.ListItem{ID: "ctx", Label: r.tr("Context window", "上下文窗口"), Description: ctxDesc, Tag: cu.FooterText})
 
 	if r.state != nil && len(r.state.Snap.Todos) > 0 {
 		for _, td := range r.state.Snap.Todos {
@@ -1355,7 +1366,7 @@ func (r *Root) openInspector(ctx *scene.Context) {
 			items = append(items, widget.ListItem{
 				ID:          "todo:" + td.ID,
 				Label:       mark + " " + CleanText(td.Content),
-				Description: "任务清单 · " + td.Status,
+				Description: r.tr("Task · ", "任务清单 · ") + td.Status,
 				Tag:         td.Status,
 			})
 		}
@@ -1367,25 +1378,25 @@ func (r *Root) openInspector(ctx *scene.Context) {
 			if f.Added > 0 || f.Removed > 0 {
 				stat = fmt.Sprintf("+%d -%d", f.Added, f.Removed)
 			}
-			items = append(items, widget.ListItem{ID: "file:" + f.Path, Label: "改动 · " + filepath.Base(f.Path), Description: f.Path, Tag: stat, Data: f.Path})
+			items = append(items, widget.ListItem{ID: "file:" + f.Path, Label: r.tr("Modified · ", "改动 · ") + filepath.Base(f.Path), Description: f.Path, Tag: stat, Data: f.Path})
 		}
 	} else {
-		items = append(items, widget.ListItem{ID: "diff", Label: "工作区 Diff", Description: "查看未提交 Git 变更", Tag: "Ctrl+D"})
+		items = append(items, widget.ListItem{ID: "diff", Label: r.tr("Workspace diff", "工作区 Diff"), Description: r.tr("Inspect uncommitted Git changes", "查看未提交 Git 变更"), Tag: "Ctrl+D"})
 	}
 
 	if r.state != nil && len(r.state.Snap.Undo) > 0 {
 		items = append(items, widget.ListItem{
 			ID:          "undo",
-			Label:       "回滚检查点",
-			Description: fmt.Sprintf("共 %d 个可恢复检查点", len(r.state.Snap.Undo)),
+			Label:       r.tr("Checkpoints", "回滚检查点"),
+			Description: r.tr(fmt.Sprintf("%d restorable checkpoints", len(r.state.Snap.Undo)), fmt.Sprintf("共 %d 个可恢复检查点", len(r.state.Snap.Undo))),
 			Tag:         "/undo",
 		})
 	}
 	if r.state != nil && len(r.state.Snap.Subagents) > 0 {
 		items = append(items, widget.ListItem{
 			ID:          "agents",
-			Label:       "子 Agent",
-			Description: fmt.Sprintf("共 %d 个委派任务", len(r.state.Snap.Subagents)),
+			Label:       r.tr("Subagents", "子 Agent"),
+			Description: r.tr(fmt.Sprintf("%d delegated runs", len(r.state.Snap.Subagents)), fmt.Sprintf("共 %d 个委派任务", len(r.state.Snap.Subagents))),
 			Tag:         "/agents",
 		})
 	}
@@ -1402,11 +1413,11 @@ func (r *Root) openInspector(ctx *scene.Context) {
 	}
 	daemonDesc := "cobod (" + r.connState + ")"
 	if r.client == nil {
-		daemonDesc = "离线预览模式（demo）"
+		daemonDesc = r.tr("Offline preview (demo)", "离线预览模式（demo）")
 	}
 	items = append(items, widget.ListItem{
 		ID:          "daemon",
-		Label:       "后台守护进程",
+		Label:       r.tr("Daemon", "后台守护进程"),
 		Description: daemonDesc,
 		Tag:         ctx.Theme.Name,
 	})
@@ -1441,9 +1452,9 @@ func (r *Root) syncTerminalTitle(ctx *scene.Context, ws string, appr *app.Approv
 	}
 	switch {
 	case appr != nil && isQuestionApproval(appr):
-		ctx.SetTitle("🔔 等待回答 · " + label)
+		ctx.SetTitle(r.tr("🔔 Question · ", "🔔 等待回答 · ") + label)
 	case appr != nil:
-		ctx.SetTitle("🔔 等待审批 · " + label)
+		ctx.SetTitle(r.tr("🔔 Approval · ", "🔔 等待审批 · ") + label)
 	case r.state != nil && r.state.ActiveRun() != nil:
 		ctx.SetTitle("⏳ " + label)
 	case r.state != nil && len(r.state.Snap.Runs) > 0 && r.state.Snap.Runs[len(r.state.Snap.Runs)-1].State == "failed":
@@ -1466,7 +1477,7 @@ func Run(opts Options) error {
 	for {
 		tty, err := term.Open(os.Stdin, os.Stdout)
 		if err != nil {
-			return fmt.Errorf("cobo-tui 需要交互式终端：%w", err)
+			return fmt.Errorf("cobo-tui requires an interactive terminal: %w", err)
 		}
 		termOpts := term.DefaultOptions()
 		if v := strings.TrimSpace(os.Getenv("COBO_KITTY_KEYS")); v == "1" || strings.EqualFold(v, "true") {
@@ -1475,7 +1486,7 @@ func Run(opts Options) error {
 			termOpts.KittyKeyboard = false
 		}
 		if _, err := tty.Enter(termOpts); err != nil {
-			return fmt.Errorf("初始化终端失败：%w", err)
+			return fmt.Errorf("failed to initialize terminal: %w", err)
 		}
 		var runErr error
 		func() {

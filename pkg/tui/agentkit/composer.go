@@ -754,7 +754,7 @@ func (ac *AgentComposer) openOrUpdatePopover(ctx *ui.EventCtx) {
 	ac.compOpen = true
 	ac.compHandle = ctx.Runtime.Overlays().Open(pop, ui.OverlayOptions{
 		Layer:        ui.LayerPopover,
-		Shadow:       false,
+		Shadow:       true,
 		LightDismiss: true,
 		TrapFocus:    false,
 		Popover: &ui.PopoverSpec{
@@ -807,19 +807,29 @@ func (p *completionPopupEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	buf := ctx.Buf
 	mode := buf.WidthMode()
 
-	// Unified Chronicle Tape floating surface: Float fill + left Accent rail + quiet Rail edges.
-	widget.DrawRailSurface(buf, r, th.Float, th.Accent)
-	edge := th.Rail
-	if r.W > 2 {
-		buf.DrawHLine(r.X+1, r.Y, r.W-2, '─', edge, color.None)
-		buf.SetRune(r.Right()-1, r.Y, '┐', edge, color.None, 0)
-		if r.H > 1 {
-			buf.DrawHLine(r.X+1, r.Bottom()-1, r.W-2, '─', edge, color.None)
-			buf.SetRune(r.Right()-1, r.Bottom()-1, '┘', edge, color.None, 0)
-		}
+	// Seamless 45° specular rounded popover bezel matching floating dialogs.
+	buf.FillRect(r, th.Float)
+	var rimLit, cornerLit, rimDim color.RGBA
+	if th.Light {
+		rimLit = th.Rail.Lerp(th.TextSecondary, 0.14)
+		cornerLit = rimLit.Lerp(th.Accent, 0.42)
+		rimDim = th.Hairline
+	} else {
+		rimLit = th.Rail.Lerp(th.TextSecondary, 0.30)
+		cornerLit = rimLit.Lerp(th.Accent, 0.44)
+		rimDim = th.Hairline.Lerp(th.Rail, 0.48)
+	}
+	if r.W >= 2 && r.H >= 2 {
+		buf.SetRune(r.X, r.Y, '╭', cornerLit, color.None, 0)
+		buf.DrawHLine(r.X+1, r.Y, r.W-2, '─', rimLit, color.None)
+		buf.SetRune(r.Right()-1, r.Y, '╮', rimDim, color.None, 0)
 		if r.H > 2 {
-			buf.DrawVLine(r.Right()-1, r.Y+1, r.H-2, '│', edge, color.None)
+			buf.DrawVLine(r.X, r.Y+1, r.H-2, '│', rimLit, color.None)
+			buf.DrawVLine(r.Right()-1, r.Y+1, r.H-2, '│', rimDim, color.None)
 		}
+		buf.SetRune(r.X, r.Bottom()-1, '╰', rimLit, color.None, 0)
+		buf.DrawHLine(r.X+1, r.Bottom()-1, r.W-2, '─', rimDim, color.None)
+		buf.SetRune(r.Right()-1, r.Bottom()-1, '╯', rimDim, color.None, 0)
 	}
 
 	vis := max(1, r.H-2)
@@ -865,7 +875,7 @@ func (p *completionPopupEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 			buf.FillRect(buffer.Rect{X: r.X + 1, Y: y, W: max(0, r.W-2), H: 1}, th.Selected)
 			fg = th.AccentSoft
 			attr = buffer.AttrBold
-			buf.DrawText(r.X+2, y, 2, "› ", th.Accent, color.None, buffer.AttrBold)
+			buf.SetRune(r.X+1, y, '▎', th.Accent, color.None, 0)
 		}
 
 		// Right-aligned shortcut / folder hint reserved first (DESIGN.md §1.6).

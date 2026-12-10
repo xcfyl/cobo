@@ -12,7 +12,7 @@ import (
 )
 
 func (r *Root) openModes(ctx *scene.Context) {
-	d := newListDialog(r.alloc, "选择执行模式", "↑↓ 选择 · Enter 应用 · Esc 关闭", 8)
+	d := newListDialog(r.alloc, r.locale, r.tr("Execution Mode", "选择执行模式"), r.tr("↑↓ select · Enter apply · Esc close", "↑↓ 选择 · Enter 应用 · Esc 关闭"), 8)
 	d.list.LabelWidth = 18
 	cur := ""
 	if r.state != nil {
@@ -26,9 +26,9 @@ func (r *Root) openModes(ctx *scene.Context) {
 		}
 		tag := ""
 		if m.ID == cur {
-			tag = "当前"
+			tag = r.tr("● current", "● 当前")
 		}
-		items[i] = widget.ListItem{ID: m.ID, Label: m.Label, Description: m.Description, Tag: tag, Data: m.ID}
+		items[i] = widget.ListItem{ID: m.ID, Label: trLoc(r.locale, m.Label, m.LabelZH), Description: trLoc(r.locale, m.Description, m.DescriptionZH), Tag: tag, Data: m.ID}
 	}
 	d.list.SetItems(items)
 	d.list.Selected = sel
@@ -40,8 +40,8 @@ func (r *Root) openModes(ctx *scene.Context) {
 }
 
 func (r *Root) openModels(ctx *scene.Context) {
-	d := newListDialog(r.alloc, "模型与提供商", "Enter 选用 · d 设为默认 · n 新增 · e 编辑 · Esc 关闭", 32)
-	d.list.EmptyText = "暂无已配置模型（按 n 新增）"
+	d := newListDialog(r.alloc, r.locale, r.tr("Models & Providers", "模型与提供商"), r.tr("Enter use · d default · n new · e edit · Esc close", "Enter 选用 · d 设为默认 · n 新增 · e 编辑 · Esc 关闭"), 32)
+	d.list.EmptyText = r.tr("No models configured yet (press n to add)", "暂无已配置模型（按 n 新增）")
 	fill := func() {
 		curID := ""
 		if r.state != nil {
@@ -55,7 +55,7 @@ func (r *Root) openModels(ctx *scene.Context) {
 			}
 			tag := p.Protocol
 			if p.ID == r.defaultProfID {
-				tag = "★ 默认 · " + tag
+				tag = r.tr("★ default · ", "★ 默认 · ") + tag
 			}
 			items[i] = widget.ListItem{ID: p.ID, Label: CleanText(p.Name), Description: CleanText(p.Model), Tag: tag, Data: p}
 		}
@@ -74,13 +74,13 @@ func (r *Root) openModels(ctx *scene.Context) {
 			err := r.client.SelectModel(r.appCtx, sid, p.ID)
 			c.Post(func(uc *scene.Context) {
 				if err != nil {
-					uc.ShowToast("切换模型失败："+err.Error(), scene.ToastError)
+					uc.ShowToast(r.tr("Failed to switch model: ", "切换模型失败：")+err.Error(), scene.ToastError)
 					return
 				}
 				if r.state != nil && r.state.Snap.Session.ID == sid {
 					r.state.Snap.Session.ProfileID = p.ID
 				}
-				uc.ShowToast("已切换模型："+CleanText(p.Model), scene.ToastOK)
+				uc.ShowToast(r.tr("Switched model: ", "已切换模型：")+CleanText(p.Model), scene.ToastOK)
 			})
 		}()
 	}
@@ -107,12 +107,12 @@ func (r *Root) openModels(ctx *scene.Context) {
 					err := r.client.SetDefaultProfile(r.appCtx, p.ID)
 					c.Post(func(uc *scene.Context) {
 						if err != nil {
-							uc.ShowToast("设置默认失败："+err.Error(), scene.ToastError)
+							uc.ShowToast(r.tr("Failed to set default: ", "设置默认失败：")+err.Error(), scene.ToastError)
 							return
 						}
 						r.defaultProfID = p.ID
 						fill()
-						uc.ShowToast("已设为默认模型："+CleanText(p.Name), scene.ToastOK)
+						uc.ShowToast(r.tr("Set as default model: ", "已设为默认模型：")+CleanText(p.Name), scene.ToastOK)
 					})
 				}()
 			}
@@ -135,7 +135,9 @@ func (r *Root) openModels(ctx *scene.Context) {
 type providerPreset struct {
 	ID       string
 	Label    string
+	LabelZH  string
 	Desc     string
+	DescZH   string
 	Tag      string
 	Profile  app.Profile
 	EnvVar   string
@@ -144,54 +146,54 @@ type providerPreset struct {
 
 var builtinProviderPresets = []providerPreset{
 	{
-		ID: "deepseek", Label: "DeepSeek Chat (V3)", Desc: "deepseek-chat · 128K · 性价比首选", Tag: "openai",
+		ID: "deepseek", Label: "DeepSeek Chat (V3)", Desc: "deepseek-chat · 128K · great value", DescZH: "deepseek-chat · 128K · 性价比首选", Tag: "openai",
 		Profile:  app.Profile{Name: "deepseek", Protocol: "chat-completions", URL: "https://api.deepseek.com/v1", Model: "deepseek-chat", Context: 128000, Output: 8192},
 		EnvVar:   "DEEPSEEK_API_KEY",
 		FocusIdx: 6,
 	},
 	{
-		ID: "deepseek-reasoner", Label: "DeepSeek Reasoner (R1)", Desc: "deepseek-reasoner · 深度推理", Tag: "openai",
+		ID: "deepseek-reasoner", Label: "DeepSeek Reasoner (R1)", Desc: "deepseek-reasoner · deep reasoning", DescZH: "deepseek-reasoner · 深度推理", Tag: "openai",
 		Profile:  app.Profile{Name: "deepseek-reasoner", Protocol: "chat-completions", URL: "https://api.deepseek.com/v1", Model: "deepseek-reasoner", Context: 128000, Output: 8192},
 		EnvVar:   "DEEPSEEK_API_KEY",
 		FocusIdx: 6,
 	},
 	{
-		ID: "anthropic", Label: "Anthropic Claude", Desc: "claude-sonnet-4-5 · 原生缓存断点", Tag: "anthropic",
+		ID: "anthropic", Label: "Anthropic Claude", Desc: "claude-sonnet-4-5 · native prompt cache", DescZH: "claude-sonnet-4-5 · 原生缓存断点", Tag: "anthropic",
 		Profile:  app.Profile{Name: "claude", Protocol: "anthropic", URL: "https://api.anthropic.com", Model: "claude-sonnet-4-5", Context: 200000, Output: 8192},
 		EnvVar:   "ANTHROPIC_API_KEY",
 		FocusIdx: 6,
 	},
 	{
-		ID: "openai", Label: "OpenAI (Responses)", Desc: "gpt-5 · 原生 reasoning", Tag: "responses",
+		ID: "openai", Label: "OpenAI (Responses)", Desc: "gpt-5 · native reasoning", DescZH: "gpt-5 · 原生 reasoning", Tag: "responses",
 		Profile:  app.Profile{Name: "openai", Protocol: "responses", URL: "https://api.openai.com/v1", Model: "gpt-5", Context: 200000, Output: 16384},
 		EnvVar:   "OPENAI_API_KEY",
 		FocusIdx: 6,
 	},
 	{
-		ID: "gemini", Label: "Google Gemini", Desc: "gemini-2.5-pro · 1M 上下文", Tag: "openai",
+		ID: "gemini", Label: "Google Gemini", Desc: "gemini-2.5-pro · 1M context", DescZH: "gemini-2.5-pro · 1M 上下文", Tag: "openai",
 		Profile:  app.Profile{Name: "gemini", Protocol: "chat-completions", URL: "https://generativelanguage.googleapis.com/v1beta/openai", Model: "gemini-2.5-pro", Context: 1000000, Output: 8192},
 		EnvVar:   "GEMINI_API_KEY",
 		FocusIdx: 6,
 	},
 	{
-		ID: "openrouter", Label: "OpenRouter", Desc: "聚合网关 · 支持多家主流模型", Tag: "openai",
+		ID: "openrouter", Label: "OpenRouter", Desc: "Unified gateway · multi-provider", DescZH: "聚合网关 · 支持多家主流模型", Tag: "openai",
 		Profile:  app.Profile{Name: "openrouter", Protocol: "chat-completions", URL: "https://openrouter.ai/api/v1", Model: "anthropic/claude-sonnet-4", Context: 200000, Output: 8192},
 		EnvVar:   "OPENROUTER_API_KEY",
 		FocusIdx: 6,
 	},
 	{
-		ID: "minimax", Label: "MiniMax", Desc: "MiniMax-M2.5 · Anthropic 兼容端点", Tag: "anthropic",
+		ID: "minimax", Label: "MiniMax", Desc: "MiniMax-M2.5 · Anthropic-compatible", DescZH: "MiniMax-M2.5 · Anthropic 兼容端点", Tag: "anthropic",
 		Profile:  app.Profile{Name: "minimax", Protocol: "anthropic", URL: "https://api.minimaxi.com/anthropic", Model: "MiniMax-M2.5", Context: 200000, Output: 8192},
 		EnvVar:   "MINIMAX_API_KEY",
 		FocusIdx: 6,
 	},
 	{
-		ID: "ollama", Label: "Ollama（本机免 Key）", Desc: "本机端点 · 127.0.0.1:11434/v1", Tag: "local",
+		ID: "ollama", Label: "Ollama (Local, no key)", LabelZH: "Ollama（本机免 Key）", Desc: "Local endpoint · 127.0.0.1:11434/v1", DescZH: "本机端点 · 127.0.0.1:11434/v1", Tag: "local",
 		Profile:  app.Profile{Name: "ollama", Protocol: "chat-completions", URL: "http://127.0.0.1:11434/v1", Model: "qwen2.5-coder:14b", Context: 65536, Output: 8192},
 		FocusIdx: 3,
 	},
 	{
-		ID: "custom", Label: "自定义提供商…", Desc: "中转站 / 私有网关 / 任意兼容端点", Tag: "custom",
+		ID: "custom", Label: "Custom provider…", LabelZH: "自定义提供商…", Desc: "Proxy / private gateway / any compatible endpoint", DescZH: "中转站 / 私有网关 / 任意兼容端点", Tag: "custom",
 		Profile:  app.Profile{Protocol: "chat-completions", Context: 128000, Output: 8192},
 		FocusIdx: 0,
 	},
@@ -216,14 +218,22 @@ func (r *Root) openSetup(ctx *scene.Context, existing *app.Profile) {
 		r.openProviderForm(ctx, existing, nil)
 		return
 	}
-	d := newListDialog(r.alloc, "选择模型提供商 (/setup)", "选预设自动预填地址与模型，粘贴 API Key 回车即保存", 26)
+	d := newListDialog(r.alloc, r.locale, r.tr("Select Model Provider (/setup)", "选择模型提供商 (/setup)"), r.tr("Enter pick preset · Esc close", "Enter 选择预设 · Esc 关闭"), 26)
 	items := make([]widget.ListItem, 0, len(builtinProviderPresets))
 	for i := range builtinProviderPresets {
 		pr := builtinProviderPresets[i]
+		lbl := pr.Label
+		if pr.LabelZH != "" && isZH(r.locale) {
+			lbl = pr.LabelZH
+		}
+		desc := pr.Desc
+		if pr.DescZH != "" && isZH(r.locale) {
+			desc = pr.DescZH
+		}
 		items = append(items, widget.ListItem{
 			ID:          pr.ID,
-			Label:       pr.Label,
-			Description: pr.Desc,
+			Label:       lbl,
+			Description: desc,
 			Tag:         pr.Tag,
 			Data:        pr,
 		})
@@ -239,35 +249,40 @@ func (r *Root) openSetup(ctx *scene.Context, existing *app.Profile) {
 
 func (r *Root) openProviderForm(ctx *scene.Context, existing *app.Profile, preset *providerPreset) {
 	p := app.Profile{Protocol: "chat-completions", Context: 128000, Output: 8192}
-	title := "新增模型提供商"
-	subtitle := "留空 API Key 保留已存密钥 · 支持 Cmd+V 粘贴 · Ctrl+T 测试连通性"
+	title := r.tr("Add Model Provider", "新增模型提供商")
+	subtitle := r.tr("Leave API Key empty to keep saved key · Paste supported · Ctrl+T probe", "留空 API Key 保留已存密钥 · 支持 Cmd+V 粘贴 · Ctrl+T 测试连通性")
 	focusIdx := 0
 	if preset != nil {
 		p = preset.Profile
 		focusIdx = preset.FocusIdx
 		if preset.ID != "custom" {
-			title = "配置 " + preset.Label
+			lbl := preset.Label
+			if preset.LabelZH != "" && isZH(r.locale) {
+				lbl = preset.LabelZH
+			}
+			title = r.tr("Configure ", "配置 ") + lbl
 			if preset.EnvVar != "" {
-				subtitle = "已预填参数 · 直接粘贴 API Key 按 Enter 保存（或 Ctrl+T 测通）"
+				subtitle = r.tr("Preset filled · paste API Key and press Enter (or Ctrl+T to probe)", "已预填参数 · 直接粘贴 API Key 按 Enter 保存（或 Ctrl+T 测通）")
 			} else {
-				subtitle = "已预填本机地址 · 确认模型 ID 后按 Ctrl+S 保存"
+				subtitle = r.tr("Local URL filled · verify model ID then press Ctrl+S to save", "已预填本机地址 · 确认模型 ID 后按 Ctrl+S 保存")
 			}
 		}
 	}
 	if existing != nil {
 		p = *existing
-		title = "编辑提供商 · " + CleanText(p.Name)
+		title = r.tr("Edit Provider · ", "编辑提供商 · ") + CleanText(p.Name)
 		focusIdx = 0
 	}
 	fm := widget.NewForm(title, []*widget.FormField{
-		{Name: "name", Label: "名称", Kind: widget.FieldText, Value: p.Name},
-		{Name: "protocol", Label: "协议", Kind: widget.FieldEnum, Value: p.Protocol, Options: []string{"anthropic", "responses", "chat-completions"}},
+		{Name: "name", Label: r.tr("Name", "名称"), Kind: widget.FieldText, Value: p.Name},
+		{Name: "protocol", Label: r.tr("Protocol", "协议"), Kind: widget.FieldEnum, Value: p.Protocol, Options: []string{"anthropic", "responses", "chat-completions"}},
 		{Name: "url", Label: "Base URL", Kind: widget.FieldText, Value: p.URL},
-		{Name: "model", Label: "模型 ID", Kind: widget.FieldText, Value: p.Model},
-		{Name: "context", Label: "上下文窗口", Kind: widget.FieldText, Value: strconv.Itoa(p.Context)},
-		{Name: "output", Label: "最大输出", Kind: widget.FieldText, Value: strconv.Itoa(p.Output)},
-		{Name: "key", Label: "API Key", Kind: widget.FieldSecret, Value: "", Placeholder: "粘贴 API Key…"},
+		{Name: "model", Label: r.tr("Model ID", "模型 ID"), Kind: widget.FieldText, Value: p.Model},
+		{Name: "context", Label: r.tr("Context window", "上下文窗口"), Kind: widget.FieldText, Value: strconv.Itoa(p.Context)},
+		{Name: "output", Label: r.tr("Max output", "最大输出"), Kind: widget.FieldText, Value: strconv.Itoa(p.Output)},
+		{Name: "key", Label: "API Key", Kind: widget.FieldSecret, Value: "", Placeholder: r.tr("Paste API Key…", "粘贴 API Key…")},
 	})
+	fm.Locale = r.locale
 	fm.Selected = focusIdx
 	buildProfile := func(vals map[string]string) (app.Profile, string) {
 		out := p
@@ -311,9 +326,9 @@ func (r *Root) openProviderForm(ctx *scene.Context, existing *app.Profile, prese
 					r.state.Snap.Session.ProfileID = saved.ID
 					r.state.Version++
 				}
-				msg := "已保存提供商：" + CleanText(saved.Name)
+				msg := r.tr("Saved provider: ", "已保存提供商：") + CleanText(saved.Name)
 				if wasEmpty {
-					msg += "（已设为默认）"
+					msg += r.tr(" (set as default)", "（已设为默认）")
 				}
 				uc.ShowToast(msg, scene.ToastOK)
 				go func() {
@@ -329,14 +344,14 @@ func (r *Root) openProviderForm(ctx *scene.Context, existing *app.Profile, prese
 	}
 	fd := &formDialog{
 		form:   fm,
-		footer: "↑↓ 移动 · ←→ 切协议 · Ctrl+T 测通 · Ctrl+S 保存 · Esc 取消",
+		footer: r.tr("↑↓ move · ←→ protocol · ^T probe · ^S save · Esc cancel", "↑↓ 移动 · ←→ 切协议 · ^T 测通 · ^S 保存 · Esc 取消"),
 		hitID:  r.alloc.One(),
 		onKey: func(c *scene.Context, ev input.KeyEvent) bool {
 			if ev.String() == "ctrl+t" && !fm.Working {
 				prof, key := buildProfile(fm.Values())
 				fm.Working = true
 				fm.Error = ""
-				c.ShowToast("正在探测提供商连通性…", scene.ToastInfo)
+				c.ShowToast(r.tr("Probing provider connectivity…", "正在探测提供商连通性…"), scene.ToastInfo)
 				go func() {
 					probe, err := r.client.ProbeProfile(r.appCtx, prof, key, false)
 					c.Post(func(uc *scene.Context) {
@@ -345,7 +360,7 @@ func (r *Root) openProviderForm(ctx *scene.Context, existing *app.Profile, prese
 							fm.Error = err.Error()
 							return
 						}
-						uc.ShowToast(fmt.Sprintf("探测完成 · text:%v stream:%v tools:%v", probe.Text, probe.Streaming, probe.Tools), scene.ToastOK)
+						uc.ShowToast(fmt.Sprintf("%s · text:%v stream:%v tools:%v", r.tr("Probe OK", "探测完成"), probe.Text, probe.Streaming, probe.Tools), scene.ToastOK)
 					})
 				}()
 				return true

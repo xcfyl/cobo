@@ -221,6 +221,10 @@ type VirtualList[T any, K comparable] struct {
 	dragSubHit  uint32
 	dragStart   buffer.Point
 	dragEnd     buffer.Point
+
+	// Optional caller-provided live animation hook (e.g. in-place breathing LEDs).
+	liveNeedsTick func(time.Time) bool
+	liveTick      func(time.Time) bool
 }
 
 // NewVirtualList creates a VirtualList backed by renderer.
@@ -555,8 +559,18 @@ func (vl *VirtualList[T, K]) scrollbarAlpha(now time.Time) float32 {
 	return 1 - (1-resting)*t
 }
 
+// SetLiveTick installs optional animation hooks (e.g. breathing live-tool LEDs)
+// polled by VirtualList's ui.Tickable implementation without adding idle ticks.
+func (vl *VirtualList[T, K]) SetLiveTick(needs, tick func(time.Time) bool) {
+	vl.liveNeedsTick = needs
+	vl.liveTick = tick
+}
+
 // NeedsTick implements ui.Tickable, keeping idle CPU at 0% once the overlay scrollbar settles.
 func (vl *VirtualList[T, K]) NeedsTick(now time.Time) bool {
+	if vl.liveNeedsTick != nil && vl.liveNeedsTick(now) {
+		return true
+	}
 	if !vl.showBar || vl.maxScroll() <= 0 {
 		return false
 	}
@@ -569,14 +583,20 @@ func (vl *VirtualList[T, K]) NeedsTick(now time.Time) bool {
 	return now.Sub(vl.lastScrollAt) < scrollbarHoldDur+scrollbarFadeDur
 }
 
-// Tick implements ui.Tickable, repainting only while the overlay scrollbar opacity is changing.
+// Tick implements ui.Tickable, repainting only while the overlay scrollbar opacity
+// or an active live item animation changes.
 func (vl *VirtualList[T, K]) Tick(now time.Time) bool {
+	changed := false
+	if vl.liveTick != nil && vl.liveTick(now) {
+		vl.node.MarkDirty(ui.DirtyPaint)
+		changed = true
+	}
 	a := vl.scrollbarAlpha(now)
 	if a != vl.lastBarAlpha {
 		vl.node.MarkDirty(ui.DirtyPaint)
-		return true
+		changed = true
 	}
-	return false
+	return changed
 }
 
 // ScrollBy shifts the viewport vertically (delta < 0 scrolls toward older/top rows).

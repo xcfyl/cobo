@@ -17,47 +17,141 @@ import (
 	"github.com/xcfyl/cobo/pkg/tui/theme"
 )
 
-// PaintDialogFrame renders Cobo's signature floating surface: translucent drop shadow,
-// elevated Float plane, left accent agency bar (┃), and closed hairline top/right/bottom rules
-// so modal edges stay razor-sharp even on light themes and transparent glass terminals.
+// PaintDialogFrame renders Cobo's seamless floating optical bezel: feathered sub-cell
+// elevation shadow, elevated Float plane, and continuous rounded corners (╭ ╮ ╰ ╯)
+// with 45° directional specular rim lighting (subtle brighter top/left bevel, softer
+// right/bottom edge) — zero broken corner joints and zero double-scrim halos.
 func PaintDialogFrame(ctx *scene.Context, box buffer.Rect, modalHitID uint32, accent color.RGBA) {
 	t := ctx.Theme
 	b := ctx.Buf
+	if box.Empty() {
+		return
+	}
 	if accent.IsNone() {
 		accent = t.Accent
 	}
-	// On dark opaque themes, a subtle extra scrim halo keeps busy backdrop glyphs
-	// from crowding the frame; on light themes, skip double-scrimming to avoid a
-	// muddy dark ring around crisp paper dialogs (DESIGN.md §1.4).
-	if !t.Light && !t.Transparent {
-		b.Scrim(buffer.Rect{X: box.X - 2, Y: box.Y - 1, W: box.W + 4, H: box.H + 2}, t.Scrim)
-	}
 	shadowCol := t.Shadow
 	if t.Light && !shadowCol.IsNone() {
-		shadowCol = shadowCol.ScaleAlpha(0.35)
+		shadowCol = shadowCol.ScaleAlpha(0.50)
 	}
 	b.DrawDropShadow(box, shadowCol)
 	b.FillRect(box, t.Float)
-	b.DrawBorder(box, buffer.BorderLeftRail, accent, color.None)
-	// Closing rules use Rail rather than Hairline: Hairline is tuned for in-surface
-	// separators and nearly vanishes against Float on dark themes.
-	edge := t.Rail
-	if box.W > 2 {
-		b.DrawHLine(box.X+1, box.Y, box.W-2, '─', edge, color.None)
-		b.SetRune(box.Right()-1, box.Y, '┐', edge, color.None, 0)
-		if box.H > 1 {
-			b.DrawHLine(box.X+1, box.Bottom()-1, box.W-2, '─', edge, color.None)
-			b.SetRune(box.Right()-1, box.Bottom()-1, '┘', edge, color.None, 0)
-		}
+
+	// 45° top-left key light rim shading: top & left edges catch a whisper of
+	// specular lift while right & bottom edges settle softly into shade.
+	var rimLit, cornerLit, rimDim color.RGBA
+	if t.Light {
+		rimLit = t.Rail.Lerp(t.TextSecondary, 0.14)
+		cornerLit = rimLit.Lerp(accent, 0.42)
+		rimDim = t.Hairline
+	} else {
+		rimLit = t.Rail.Lerp(t.TextSecondary, 0.30)
+		cornerLit = rimLit.Lerp(accent, 0.44)
+		rimDim = t.Hairline.Lerp(t.Rail, 0.48)
+	}
+
+	if box.W >= 2 && box.H >= 2 {
+		b.SetRune(box.X, box.Y, '╭', cornerLit, color.None, 0)
+		b.DrawHLine(box.X+1, box.Y, box.W-2, '─', rimLit, color.None)
+		b.SetRune(box.Right()-1, box.Y, '╮', rimDim, color.None, 0)
+
 		if box.H > 2 {
-			b.DrawVLine(box.Right()-1, box.Y+1, box.H-2, '│', edge, color.None)
+			b.DrawVLine(box.X, box.Y+1, box.H-2, '│', rimLit, color.None)
+			b.DrawVLine(box.Right()-1, box.Y+1, box.H-2, '│', rimDim, color.None)
 		}
-	} else if box.W == 2 {
-		b.SetRune(box.X+1, box.Y, '─', edge, color.None, 0)
+
+		b.SetRune(box.X, box.Bottom()-1, '╰', rimLit, color.None, 0)
+		b.DrawHLine(box.X+1, box.Bottom()-1, box.W-2, '─', rimDim, color.None)
+		b.SetRune(box.Right()-1, box.Bottom()-1, '╯', rimDim, color.None, 0)
+	} else {
+		b.DrawBorder(box, buffer.BorderRounded, rimLit, color.None)
 	}
 	if modalHitID != 0 {
 		b.RegisterHit(box, modalHitID)
 	}
+}
+
+// dialogFooterBG computes a 1-step subtly recessed interior tray surface for modal footers.
+func dialogFooterBG(t theme.Theme) color.RGBA {
+	if t.Light {
+		return t.Recess
+	}
+	return t.Float.Lerp(t.Plane, 0.72)
+}
+
+// PaintDialogFooter renders an interior 1-row recessed keycap bar at box.Bottom()-2
+// above the intact ╰───╯ rounded bottom border, separating keys (crisp primary) from
+// action descriptions (calm muted) with airy · dots.
+func PaintDialogFooter(ctx *scene.Context, box buffer.Rect, hints []Hint) {
+	if box.W < 6 || box.H < 4 {
+		return
+	}
+	t := ctx.Theme
+	b := ctx.Buf
+	mode := b.WidthMode()
+	fy := box.Bottom() - 2
+	tray := buffer.Rect{X: box.X + 1, Y: fy, W: box.W - 2, H: 1}
+	b.FillRect(tray, dialogFooterBG(t))
+
+	x := box.X + 3
+	maxX := box.Right() - 3
+	for i, h := range hints {
+		if x >= maxX {
+			break
+		}
+		if i > 0 {
+			sep := " · "
+			sw := text.StringWidth(sep, mode)
+			if x+sw >= maxX {
+				break
+			}
+			b.DrawText(x, fy, maxX-x, sep, t.Rail, color.None, 0)
+			x += sw
+		}
+		if h.Key != "" {
+			kw := text.StringWidth(h.Key, mode)
+			if x+kw > maxX {
+				break
+			}
+			b.DrawText(x, fy, maxX-x, h.Key, t.TextPrimary, color.None, 0)
+			x += kw
+			if h.Desc != "" && x+1 < maxX {
+				x++ // 1-cell keycap breathing gap
+			}
+		}
+		if h.Desc != "" && x < maxX {
+			dw := text.StringWidth(h.Desc, mode)
+			if x+dw > maxX {
+				b.DrawTextTrunc(x, fy, maxX-x, h.Desc, t.TextMuted, color.None, 0)
+				break
+			}
+			b.DrawText(x, fy, maxX-x, h.Desc, t.TextMuted, color.None, 0)
+			x += dw
+		}
+	}
+}
+
+// PaintDialogFooterText parses a localized " · "-delimited hint string into two-tone
+// keycap hints and renders it inside the recessed interior footer bar at box.Bottom()-2.
+func PaintDialogFooterText(ctx *scene.Context, box buffer.Rect, line string) {
+	raw := strings.TrimSpace(line)
+	if raw == "" {
+		return
+	}
+	segs := strings.Split(raw, "·")
+	hints := make([]Hint, 0, len(segs))
+	for _, seg := range segs {
+		s := strings.TrimSpace(seg)
+		if s == "" {
+			continue
+		}
+		if k, d, ok := strings.Cut(s, " "); ok {
+			hints = append(hints, Hint{Key: strings.TrimSpace(k), Desc: strings.TrimSpace(d)})
+		} else {
+			hints = append(hints, Hint{Desc: s})
+		}
+	}
+	PaintDialogFooter(ctx, box, hints)
 }
 
 // PaletteAction defines one searchable action inside CommandPalette.
@@ -233,7 +327,8 @@ func (cp *CommandPalette) Paint(ctx *scene.Context, screen buffer.Rect) {
 	mode := b.WidthMode()
 	w := min(84, max(40, screen.W-6))
 	visItems := max(1, min(len(cp.list.Items), 10))
-	h := min(visItems+4, max(6, screen.H-4))
+	// Layout: top-bezel + recessed-search + hairline + list(visItems) + footer-tray + bottom-bezel.
+	h := min(visItems+5, max(7, screen.H-4))
 	box := layout.Center(screen, w, h)
 	PaintDialogFrame(ctx, box, cp.modalHit, t.Accent)
 
@@ -245,31 +340,34 @@ func (cp *CommandPalette) Paint(ctx *scene.Context, screen buffer.Rect) {
 	rtW := text.StringWidth(rightTag, mode)
 	qMax := max(4, box.W-rtW-10)
 
+	// Subtly recessed search well with precision left ▎ accent bar.
+	well := buffer.Rect{X: box.X + 2, Y: box.Y + 1, W: max(0, box.W-4), H: 1}
+	b.FillRect(well, t.Recess)
+	b.SetRune(well.X, well.Y, '▎', t.Accent, color.None, 0)
 	q := cp.query.Text()
-	b.DrawText(box.X+3, box.Y+1, 2, "› ", t.Accent, color.None, buffer.AttrBold)
 	if q == "" {
 		ph := cp.Placeholder
 		if ph == "" {
 			ph = cp.Locale.T(i18n.KeyPaletteSearch)
 		}
-		b.DrawTextTrunc(box.X+5, box.Y+1, qMax, ph, t.TextMuted, color.None, 0)
+		b.DrawTextTrunc(well.X+2, well.Y, qMax, ph, t.TextMuted, color.None, 0)
 	} else {
-		b.DrawTextTrunc(box.X+5, box.Y+1, qMax, q, t.TextPrimary, color.None, 0)
+		b.DrawTextTrunc(well.X+2, well.Y, qMax, q, t.TextPrimary, color.None, 0)
 	}
-	b.DrawText(box.Right()-rtW-3, box.Y+1, rtW, rightTag, t.TextMuted, color.None, 0)
+	b.DrawText(well.Right()-rtW-1, well.Y, rtW, rightTag, t.TextMuted, color.None, 0)
 	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
 
 	cp.list.Locale = cp.Locale
 	cp.list.EmptyText = cp.Locale.T(i18n.KeyPaletteEmpty)
 	cp.list.LabelWidth = min(28, max(16, (box.W-18)*40/100))
-	listR := buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: max(1, box.H-4)}
+	listR := buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: max(1, box.H-5)}
 	cp.list.Paint(ctx, listR)
-	b.DrawTextTrunc(box.X+3, box.Bottom()-1, max(0, box.W-6), cp.Locale.T(i18n.KeyPaletteHints), t.TextMuted, t.Float, 0)
+	PaintDialogFooterText(ctx, box, cp.Locale.T(i18n.KeyPaletteHints))
 
 	beforeW := text.StringWidth(cp.query.Slice(0, cp.query.Cursor()), mode)
 	cp.lastCursor = render.CursorSpec{
-		X:       box.X + 5 + min(qMax, beforeW),
-		Y:       box.Y + 1,
+		X:       well.X + 2 + min(qMax, beforeW),
+		Y:       well.Y,
 		Visible: true,
 		Style:   render.CursorBar,
 	}
@@ -309,13 +407,12 @@ func NewThemePicker(alloc *scene.HitAlloc, current theme.Theme, themes []theme.T
 		if th.ID == current.ID {
 			sel = i
 		}
-		// The chip is painted on the theme's own canvas so bg / text / accent read as
-		// a miniature of the theme — and dark swatches never melt into a dark dialog.
+		// Render airy 3-dot palette tokens (Canvas polarity, Hero Accent, Secondary Ink)
+		// so both dark and paper-light themes remain clearly legible on every Float surface.
 		items[i] = ListItem{
 			ID:       th.ID,
 			Label:    th.Name,
-			Swatches: []color.RGBA{th.TextPrimary, th.TextSecondary, th.Accent},
-			ChipBG:   th.Canvas,
+			Swatches: []color.RGBA{th.Canvas, th.Accent, th.TextSecondary},
 			Data:     th,
 		}
 	}
@@ -373,13 +470,12 @@ func (tp *ThemePicker) Paint(ctx *scene.Context, screen buffer.Rect) {
 	b := ctx.Buf
 	mode := b.WidthMode()
 	w := min(66, max(40, screen.W-8))
-	// Layout: border · title · rule · list(n) · rule · description(1-2 rows) · border+hints.
-	h := min(len(tp.Themes)+7, max(8, screen.H-4))
+	// Layout: top-bezel · title · rule · list(n) · rule · description(2) · footer-tray · bottom-bezel.
+	h := min(len(tp.Themes)+8, max(9, screen.H-4))
 	box := layout.Center(screen, w, h)
 	PaintDialogFrame(ctx, box, tp.modalHit, t.Accent)
 
-	// Title row: the backdrop mode is shown as a state ("Backdrop · Solid"), and the
-	// hint row below names the action ("g backdrop"), so the two never disagree.
+	// Title row: jewel anchor + bold title + right-aligned backdrop state.
 	gTag := tp.Locale.T(i18n.KeyThemeOpaque)
 	gCol := t.TextSecondary
 	if tp.transparent {
@@ -387,7 +483,8 @@ func (tp *ThemePicker) Paint(ctx *scene.Context, screen buffer.Rect) {
 		gCol = t.Accent
 	}
 	gw := text.StringWidth(gTag, mode)
-	b.DrawTextTrunc(box.X+3, box.Y+1, max(0, box.W-gw-7), tp.Locale.T(i18n.KeyThemeTitle), t.TextPrimary, color.None, buffer.AttrBold)
+	b.DrawText(box.X+3, box.Y+1, 2, "◆ ", t.Accent, color.None, 0)
+	b.DrawTextTrunc(box.X+5, box.Y+1, max(0, box.W-gw-9), tp.Locale.T(i18n.KeyThemeTitle), t.TextPrimary, color.None, buffer.AttrBold)
 	b.DrawText(box.Right()-gw-3, box.Y+1, gw, gTag, gCol, color.None, 0)
 	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
 
@@ -404,7 +501,7 @@ func (tp *ThemePicker) Paint(ctx *scene.Context, screen buffer.Rect) {
 		}
 	}
 	tp.list.Locale = tp.Locale
-	listH := max(1, box.H-7)
+	listH := max(1, box.H-8)
 	listR := buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: listH}
 	tp.list.Paint(ctx, listR)
 
@@ -423,7 +520,7 @@ func (tp *ThemePicker) Paint(ctx *scene.Context, screen buffer.Rect) {
 			if desc != "" {
 				descW := max(0, box.W-6)
 				lines := text.Wrap(desc, descW, mode)
-				for i := 0; i < len(lines) && i < 2; i++ {
+				for i := 0; i < len(lines) && i < 2 && ruleY+1+i < box.Bottom()-2; i++ {
 					line := lines[i].Text
 					if i == 1 && len(lines) > 2 {
 						line = text.Truncate(line, descW, "…", mode)
@@ -433,7 +530,7 @@ func (tp *ThemePicker) Paint(ctx *scene.Context, screen buffer.Rect) {
 			}
 		}
 	}
-	b.DrawTextTrunc(box.X+3, box.Bottom()-1, max(0, box.W-6), tp.Locale.T(i18n.KeyThemeHints), t.TextMuted, t.Float, 0)
+	PaintDialogFooterText(ctx, box, tp.Locale.T(i18n.KeyThemeHints))
 }
 
 // HelpModal shows a clean 2-column floating shortcut reference with live mouse toggle.
@@ -486,7 +583,7 @@ func (hm *HelpModal) Paint(ctx *scene.Context, screen buffer.Rect) {
 		rows = len(hm.Left) + len(hm.Right)
 	}
 	w := min(96, max(40, screen.W-6))
-	h := min(rows+6, max(8, screen.H-4))
+	h := min(rows+7, max(9, screen.H-4))
 	box := layout.Center(screen, w, h)
 	PaintDialogFrame(ctx, box, hm.modalHit, t.Accent)
 
@@ -496,7 +593,8 @@ func (hm *HelpModal) Paint(ctx *scene.Context, screen buffer.Rect) {
 	}
 	escLabel := hm.Locale.T(i18n.KeyEscClose)
 	escW := text.StringWidth(escLabel, mode)
-	b.DrawTextTrunc(box.X+3, box.Y+1, max(0, box.W-escW-7), title, t.TextPrimary, color.None, buffer.AttrBold)
+	b.DrawText(box.X+3, box.Y+1, 2, "◆ ", t.Accent, color.None, 0)
+	b.DrawTextTrunc(box.X+5, box.Y+1, max(0, box.W-escW-9), title, t.TextPrimary, color.None, buffer.AttrBold)
 	b.DrawText(box.Right()-escW-3, box.Y+1, escW, escLabel, t.TextMuted, color.None, 0)
 	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
 
@@ -515,7 +613,7 @@ func (hm *HelpModal) Paint(ctx *scene.Context, screen buffer.Rect) {
 		b.DrawTextTrunc(x+keyW, y, max(0, maxW-keyW), p.Desc, t.TextSecondary, color.None, 0)
 	}
 
-	bodyH := max(1, box.H-5)
+	bodyH := max(1, box.H-7)
 	if twoCol {
 		avail := box.W - 8
 		leftW := avail * 44 / 100
@@ -539,13 +637,16 @@ func (hm *HelpModal) Paint(ctx *scene.Context, screen buffer.Rect) {
 		}
 	}
 
+	// Dedicated recessed footer tray for mouse-capture toggle status.
+	fy := box.Bottom() - 2
+	b.FillRect(buffer.Rect{X: box.X + 1, Y: fy, W: max(0, box.W-2), H: 1}, dialogFooterBG(t))
 	mStatus := hm.Locale.T(i18n.KeyMouseOnStatus)
 	mCol := t.TextMuted
 	if !ctx.MouseOn {
 		mStatus = hm.Locale.T(i18n.KeyMouseOffStatus)
 		mCol = t.Success
 	}
-	b.DrawTextTrunc(box.X+3, box.Bottom()-2, max(0, box.W-6), mStatus, mCol, color.None, 0)
+	b.DrawTextTrunc(box.X+3, fy, max(0, box.W-6), mStatus, mCol, color.None, 0)
 }
 
 // FieldKind identifies the interaction style of a Form/SettingsList row.

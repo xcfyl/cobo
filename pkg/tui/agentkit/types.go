@@ -34,15 +34,17 @@ const (
 
 // ToolCall describes a single tool invocation rendered inside BlockToolGroup or BlockWorkBeat.
 type ToolCall struct {
-	ID         string
-	Name       string
-	Args       map[string]any
-	Result     string
-	Outcome    string   // optional concise single-line Outcome Echo (e.g. "14 packages passed" / error line)
-	Preview    []string // optional live stdout/stderr tail lines while running
-	State      string   // "pending" | "running" | "completed" | "failed"
-	DurationMs int64
-	SpillRef   string // optional external full-log identifier (e.g. "@spill/...")
+	ID           string
+	Name         string
+	Args         map[string]any
+	Result       string
+	Outcome      string   // optional concise single-line Outcome Echo (e.g. "14 packages passed" / error line)
+	OutcomeLines []string // optional 1–3 concise factual echo lines when settled
+	OmittedLines int      // number of additional output lines omitted beyond OutcomeLines
+	Preview      []string // optional live stdout/stderr tail lines while running
+	State        string   // "pending" | "running" | "completed" | "failed"
+	DurationMs   int64
+	SpillRef     string // optional external full-log identifier (e.g. "@spill/...")
 }
 
 // BeatStep represents one chronological reasoning+tool step folded inside a BlockWorkBeat.
@@ -53,9 +55,11 @@ type BeatStep struct {
 }
 
 // WorkBeatSummary captures honest, structured metrics and chronological steps for a
-// distilled multi-step exploration chapter (shared hot/cool visual grammar).
+// distilled multi-step exploration chapter or anti-flood command group.
 type WorkBeatSummary struct {
-	Title              string // Authentic chapter headline (e.g. active Todo content) or empty for honest auto-summary
+	Kind               string // "" / "explore" (read-only recon) | "commands" (anti-flood earlier commands)
+	Title              string // Authentic chapter headline or empty for honest auto-summary
+	ActiveCall         *ToolCall
 	Reads              int
 	Searches           int
 	Lists              int
@@ -122,7 +126,8 @@ type Block struct {
 	Badge      string // optional right-aligned badge (e.g. "⟲ cp1")
 	Title      string
 	Text       string
-	Reasoning  string // optional Tier-1 reasoning attached to BlockAssistant (revealed in X-Ray mode)
+	Reasoning  string // optional Tier-1 reasoning attached to milestones (revealed on expand or Ctrl+R)
+	DurationMs int64  // optional duration in milliseconds (e.g. "Thought · 2.4s")
 	Streaming  bool
 	Calls      []ToolCall
 	Beat       *WorkBeatSummary // populated when Kind == BlockWorkBeat

@@ -49,9 +49,14 @@ func TestStreamingTranscriptKeepsScrollPositionAndReplacesPartial(t *testing.T) 
 			t.Fatalf("undo notice moved or disappeared: %+v", blocks[len(blocks)-1])
 		}
 		var answer string
+		var sawPulse, sawThought bool
 		for _, block := range blocks[80:] {
-			if block.Streaming && block.Kind == agentkit.BlockReasoning {
-				t.Fatalf("live reasoning must route through Living Workbench rather than creating transcript jumps: %+v", block)
+			if block.Kind == agentkit.BlockReasoning {
+				if block.Streaming {
+					sawPulse = true
+				} else {
+					sawThought = true
+				}
 			}
 			if block.Streaming && block.Kind == agentkit.BlockAssistant {
 				answer = block.Text
@@ -60,9 +65,15 @@ func TestStreamingTranscriptKeepsScrollPositionAndReplacesPartial(t *testing.T) 
 		if answer != partial.Text {
 			t.Fatalf("live transcript answer = %q, want %q", answer, partial.Text)
 		}
-		wb := r.Shell().Todos().Workbench()
-		if partial.Text == "" && partial.Reasoning != "" && wb.ThoughtLine == "" {
-			t.Fatalf("expected live reasoning subtitle in Living Workbench, got %+v", wb)
+		if partial.Text == "" && partial.Reasoning != "" && !sawPulse {
+			t.Fatalf("expected calm 1-line in-flow live pulse block while thinking, got %+v", blocks[80:])
+		}
+		if partial.Text != "" && partial.Reasoning != "" && !sawThought {
+			t.Fatalf("expected quiet ◇ Thought anchor above streaming answer, got %+v", blocks[80:])
+		}
+		// Never leak raw CoT fragments into a bottom Workbench ThoughtLine!
+		if wb := r.Shell().Todos().Workbench(); wb.ThoughtLine != "" {
+			t.Fatalf("Workbench must never stream raw CoT fragments, got %q", wb.ThoughtLine)
 		}
 	}
 
@@ -127,6 +138,29 @@ func TestToolOutputStreamsThroughWorkbenchWithoutRebuildingTranscript(t *testing
 	}
 	if st.Full || !st.Sync2026 || st.CursorReset {
 		t.Fatalf("expected partial zero-flicker workbench update frame, got %+v", st)
+	}
+}
+
+func TestWriteFileAndEditCreateInlineDiffPreview(t *testing.T) {
+	r := NewRoot(nil, Options{HomeDir: t.TempDir()})
+	defer r.Close()
+	snap := app.Snapshot{
+		Session: app.Session{ID: "s_create", Workspace: "/tmp/proj", Mode: "workspace-write"},
+		Messages: []agent.Entry{
+			{Seq: 1, Message: agent.Message{Role: "user", Text: "Create hello.go"}},
+			{Seq: 2, Message: agent.Message{Role: "assistant", Calls: []agent.Call{
+				{ID: "w1", Name: "write_file", Args: json.RawMessage(`{"path":"hello.go","content":"package main\n\nfunc Hello() string { return \"hi\" }\n"}`)},
+			}}},
+			{Seq: 3, Message: agent.Message{Role: "tool", CallID: "w1", Text: "created hello.go"}},
+		},
+		Tools: []app.ToolRecord{{ID: "w1", Name: "write_file", State: "completed"}},
+		Runs:  []app.Run{{ID: "r1", State: "completed"}},
+	}
+	r.SetSnapshot(snap)
+	h := testkit.New(110, 20, r, theme.Default(false), BuildKeymap())
+	plain := h.PlainText()
+	if !strings.Contains(plain, "hello.go") || !strings.Contains(plain, "+3") || !strings.Contains(plain, "func Hello()") {
+		t.Fatalf("expected write_file inline creation preview with +3 and code lines:\n%s", plain)
 	}
 }
 

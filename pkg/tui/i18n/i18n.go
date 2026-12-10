@@ -95,6 +95,7 @@ const (
 	KeyDevToolsTitle       Key = "devtools.title"
 	KeyDevToolsDamage      Key = "devtools.damage"
 	KeyDevToolsBox         Key = "devtools.box"
+	KeyOutcomePkgPassed    Key = "outcome.pkg_passed"
 	KeyOutcomePkgsPassed   Key = "outcome.pkgs_passed"
 	KeyOutcomeTestsPassed  Key = "outcome.tests_passed"
 	KeyOutcomeBuildPassed  Key = "outcome.build_passed"
@@ -118,7 +119,36 @@ const (
 	KeyVerifyLint          Key = "verify.lint"
 	KeyXRayOnToast         Key = "xray.on_toast"
 	KeyXRayOffToast        Key = "xray.off_toast"
+	KeyThought             Key = "agent.thought"
+	KeyThoughtDur          Key = "agent.thought_dur"
+	KeyMoreLines           Key = "tool.more_lines"
+	KeyEarlierCmds         Key = "beat.earlier_cmds"
+	KeyCreatedLines        Key = "tool.created_lines"
+	KeyLangTitle           Key = "lang.title"
+	KeyLangHints           Key = "lang.hints"
+	KeyLangCurrent         Key = "lang.current"
 )
+
+// Lookup resolves a short or full locale identifier ("en", "en-US", "zh", "zh-CN")
+// to a built-in Bundle.
+func Lookup(code string) (Bundle, bool) {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "en", "en-us", "en_us", "english":
+		return EnUS, true
+	case "zh", "zh-cn", "zh_cn", "zh-hans", "chinese", "中文", "简体中文":
+		return ZhCN, true
+	default:
+		return EnUS, false
+	}
+}
+
+// CanonicalCode returns the short persisted language tag ("en" or "zh").
+func CanonicalCode(b Bundle) string {
+	if strings.HasPrefix(strings.ToLower(b.ID), "zh") {
+		return "zh"
+	}
+	return "en"
+}
 
 // Bundle holds localized templates mapped by Key with an optional Fallback chain.
 type Bundle struct {
@@ -231,7 +261,7 @@ var EnUS = Bundle{
 		KeyThemeTitle:        "Select Theme (Live Preview)",
 		KeyThemeOpaque:       "Backdrop · Solid",
 		KeyThemeGlass:        "Backdrop · Glass",
-		KeyThemeHints:        " ↑↓ preview · g backdrop · Enter apply · Esc revert ",
+		KeyThemeHints:        "↑↓ preview · g backdrop · Enter apply · Esc revert",
 		KeyThemeCurrent:      "● current",
 		KeyThemeDescPhosphor: "Default dark · deep phosphor green-black + emerald",
 		KeyThemeDescPaper:    "Default light · architectural warm draft paper + copper ink",
@@ -254,9 +284,9 @@ var EnUS = Bundle{
 		KeyApprovalTitle:       "Approval",
 		KeyApprovalHint:        "↑↓ / 1–4 choose · Enter confirm · type to deny · Esc reject",
 		KeyDenyPlaceholder:     "Type directly to deny with guidance note…",
-		KeyReasoningFold:       "reasoning",
-		KeyReasoningOpen:       "reasoning",
-		KeyRequestingToken:     "Waiting for first token…",
+		KeyReasoningFold:       "Thought",
+		KeyReasoningOpen:       "Thought",
+		KeyRequestingToken:     "Thinking…",
 		KeyRetryingAttempt:     "Retrying (attempt {attempt})…",
 		KeyRecentSessions:      "Recent sessions",
 		KeyQuestionHint:        "↑↓ move · Space toggle · 1–9 quick · Tab next · Enter confirm · Esc skip",
@@ -285,11 +315,12 @@ var EnUS = Bundle{
 		KeyWelcomeThemeDesc:    "themes",
 		KeyWelcomePaletteDesc:  "palette",
 		KeyWelcomeHelpDesc:     "shortcuts",
-		KeyPaletteHints:        " ↑↓ select · Enter run · Esc close ",
+		KeyPaletteHints:        "↑↓ select · Enter run · Esc close",
 		KeyToolFailed:          "failed",
 		KeyDevToolsTitle:       "DevTools",
 		KeyDevToolsDamage:      "d: damage",
 		KeyDevToolsBox:         "b: box",
+		KeyOutcomePkgPassed:    "1 package passed",
 		KeyOutcomePkgsPassed:   "{n} packages passed",
 		KeyOutcomeTestsPassed:  "tests passed",
 		KeyOutcomeBuildPassed:  "build passed",
@@ -302,7 +333,7 @@ var EnUS = Bundle{
 		KeyBeatCmdCount:        "cmd {n}",
 		KeyBeatEditCount:       "edit {n}",
 		KeyBeatRecovered:       "{n} recovered",
-		KeyBeatExpandMore:      "··· +{n} more lines (Ctrl+R for full X-Ray) ···",
+		KeyBeatExpandMore:      "··· +{n} more lines (Ctrl+R to expand all) ···",
 		KeyWorkbenchThinking:   "Thinking",
 		KeyWorkbenchExploring:  "Exploring",
 		KeyWorkbenchWorking:    "Working",
@@ -311,8 +342,16 @@ var EnUS = Bundle{
 		KeyVerifyTest:          "Test",
 		KeyVerifyBuild:         "Build",
 		KeyVerifyLint:          "Check",
-		KeyXRayOnToast:         "X-Ray Audit ON (full thinking & steps)",
-		KeyXRayOffToast:        "X-Ray Audit OFF (clean Chronicle mode)",
+		KeyXRayOnToast:         "Expanded thinking & steps (Ctrl+R to fold)",
+		KeyXRayOffToast:        "Collapsed to clean timeline",
+		KeyThought:             "Thought",
+		KeyThoughtDur:          "Thought · {dur}",
+		KeyMoreLines:           "… +{n} more lines",
+		KeyEarlierCmds:         "{n} earlier commands",
+		KeyCreatedLines:        "Created {path} · +{n} lines",
+		KeyLangTitle:           "Language",
+		KeyLangHints:           "↑↓ select · Enter apply · Esc close",
+		KeyLangCurrent:         "● current",
 	},
 }
 
@@ -345,7 +384,7 @@ var ZhCN = Bundle{
 		KeyThemeTitle:        "选择主题（实时预览）",
 		KeyThemeOpaque:       "背景 · 实色",
 		KeyThemeGlass:        "背景 · 透明",
-		KeyThemeHints:        " ↑↓ 预览 · g 切换背景 · Enter 应用 · Esc 还原 ",
+		KeyThemeHints:        "↑↓ 预览 · g 切换背景 · Enter 应用 · Esc 还原",
 		KeyThemeCurrent:      "● 当前",
 		KeyThemeDescPhosphor: "默认深色 · 深磷墨绿底配翡翠绿",
 		KeyThemeDescPaper:    "默认浅色 · 建筑暖调草图纸配赤铜墨",
@@ -370,8 +409,8 @@ var ZhCN = Bundle{
 		KeyDenyPlaceholder:     "直接打字可拒绝并附修改建议…",
 		KeyReasoningFold:       "思考",
 		KeyReasoningOpen:       "思考过程",
-		KeyRequestingToken:     "等待模型首字…",
-		KeyRetryingAttempt:     "第 {attempt} 次重试中…",
+		KeyRequestingToken:     "思考中…",
+		KeyRetryingAttempt:     "第 {attempt} 次重试…",
 		KeyRecentSessions:      "最近会话",
 		KeyQuestionHint:        "↑↓ 选择 · Space 多选 · 1–9 快选 · Tab 切换 · Enter 确认 · Esc 跳过",
 		KeyQuestionHintSingle:  "↑↓ 选择 · 1–9 快选 · Tab 切换 · Enter 下一步 · Esc 跳过",
@@ -399,11 +438,12 @@ var ZhCN = Bundle{
 		KeyWelcomeThemeDesc:    "6 套主题",
 		KeyWelcomePaletteDesc:  "命令面板",
 		KeyWelcomeHelpDesc:     "快捷键",
-		KeyPaletteHints:        " ↑↓ 选择 · Enter 执行 · Esc 关闭 ",
+		KeyPaletteHints:        "↑↓ 选择 · Enter 执行 · Esc 关闭",
 		KeyToolFailed:          "失败",
 		KeyDevToolsTitle:       "调试面板",
 		KeyDevToolsDamage:      "d: 脏区",
 		KeyDevToolsBox:         "b: 盒模型",
+		KeyOutcomePkgPassed:    "1 个包通过",
 		KeyOutcomePkgsPassed:   "{n} 个包通过",
 		KeyOutcomeTestsPassed:  "测试通过",
 		KeyOutcomeBuildPassed:  "构建通过",
@@ -416,16 +456,24 @@ var ZhCN = Bundle{
 		KeyBeatCmdCount:        "跑 {n}",
 		KeyBeatEditCount:       "改 {n}",
 		KeyBeatRecovered:       "{n} 处已绕过",
-		KeyBeatExpandMore:      "··· 其余 {n} 行已折叠（Ctrl+R 开启 X 光全景）···",
+		KeyBeatExpandMore:      "··· 其余 {n} 行已折叠（Ctrl+R 展开全部）···",
 		KeyWorkbenchThinking:   "思考中",
 		KeyWorkbenchExploring:  "勘察中",
-		KeyWorkbenchWorking:    "执行中",
+		KeyWorkbenchWorking:    "处理中",
 		KeyWorkbenchVerifying:  "验证中",
 		KeyWorkbenchCompacting: "正在压缩上下文…",
 		KeyVerifyTest:          "测试",
 		KeyVerifyBuild:         "构建",
 		KeyVerifyLint:          "检查",
-		KeyXRayOnToast:         "已开启 X 光透视（完整思考与步骤）",
-		KeyXRayOffToast:        "已恢复纯净编年史视图",
+		KeyXRayOnToast:         "已展开全部思考与步骤（Ctrl+R 收起）",
+		KeyXRayOffToast:        "已收拢为精简视图",
+		KeyThought:             "思考",
+		KeyThoughtDur:          "思考 · {dur}",
+		KeyMoreLines:           "… 其余 {n} 行",
+		KeyEarlierCmds:         "{n} 条前置命令",
+		KeyCreatedLines:        "新建 {path} · +{n} 行",
+		KeyLangTitle:           "选择语言",
+		KeyLangHints:           "↑↓ 选择 · Enter 应用 · Esc 关闭",
+		KeyLangCurrent:         "● 当前",
 	},
 }

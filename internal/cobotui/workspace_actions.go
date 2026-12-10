@@ -26,16 +26,16 @@ func (r *Root) execWorktree(ctx *scene.Context, arg string) {
 	sid := r.state.Snap.Session.ID
 	switch strings.ToLower(arg) {
 	case "merge":
-		ctx.ShowToast("正在合并 Worktree…", scene.ToastInfo)
+		ctx.ShowToast(r.tr("Merging worktree…", "正在合并 Worktree…"), scene.ToastInfo)
 		go func() {
 			summary, err := r.client.MergeWorktree(r.appCtx, sid)
 			ctx.Post(func(c *scene.Context) {
 				if err != nil {
-					c.ShowToast("合并失败："+err.Error(), scene.ToastError)
+					c.ShowToast(r.tr("Merge failed: ", "合并失败：")+err.Error(), scene.ToastError)
 					return
 				}
 				if summary == "" {
-					summary = "Worktree 合并完成"
+					summary = r.tr("Worktree merged", "Worktree 合并完成")
 				}
 				c.ShowToast(CleanText(summary), scene.ToastOK)
 			})
@@ -45,17 +45,17 @@ func (r *Root) execWorktree(ctx *scene.Context, arg string) {
 			sess, err := r.client.CleanupWorktree(r.appCtx, sid)
 			ctx.Post(func(c *scene.Context) {
 				if err != nil {
-					c.ShowToast("清理失败："+err.Error(), scene.ToastError)
+					c.ShowToast(r.tr("Cleanup failed: ", "清理失败：")+err.Error(), scene.ToastError)
 					return
 				}
 				if r.state != nil && r.state.Snap.Session.ID == sid {
 					r.state.Snap.Session = sess
 				}
-				c.ShowToast("Worktree 已清理", scene.ToastOK)
+				c.ShowToast(r.tr("Worktree cleaned up", "Worktree 已清理"), scene.ToastOK)
 			})
 		}()
 	default:
-		ctx.ShowToast("用法：/worktree merge | cleanup", scene.ToastInfo)
+		ctx.ShowToast(r.tr("Usage: /worktree merge | cleanup", "用法：/worktree merge | cleanup"), scene.ToastInfo)
 	}
 }
 
@@ -68,10 +68,10 @@ func (r *Root) execUndo(ctx *scene.Context, scope, runID string) {
 		res, err := r.client.Undo(r.appCtx, sid, scope, runID)
 		ctx.Post(func(c *scene.Context) {
 			if err != nil {
-				c.ShowToast("回滚失败："+err.Error(), scene.ToastError)
+				c.ShowToast(r.tr("Rollback failed: ", "回滚失败：")+err.Error(), scene.ToastError)
 				return
 			}
-			c.ShowToast(FormatUndoSummary(res), scene.ToastOK)
+			c.ShowToast(FormatUndoSummaryLoc(r.locale, res), scene.ToastOK)
 		})
 	}()
 }
@@ -81,7 +81,7 @@ func (r *Root) runQuickShell(ctx *scene.Context, command string) {
 	if r.state != nil {
 		ws = r.state.Snap.Session.Workspace
 	}
-	tv := newTextViewerOverlay(r.alloc, "! "+command, "running…", nil)
+	tv := newTextViewerOverlay(r.alloc, r.locale, "! "+command, "running…", nil)
 	tv.loading = true
 	ctx.PushOverlay(tv)
 
@@ -119,7 +119,7 @@ func (r *Root) openDiff(ctx *scene.Context, focusPath string) {
 	if r.state == nil || !r.state.Loaded {
 		return
 	}
-	ov := newDiffInspectorOverlay(r.alloc, nil, 0, r.splitDiff, func(sp bool) {
+	ov := newDiffInspectorOverlay(r.alloc, r.locale, nil, 0, r.splitDiff, func(sp bool) {
 		r.splitDiff = sp
 		r.shell.Transcript().SetSplitDiff(sp)
 		r.savePrefs(ctx.Theme)
@@ -173,8 +173,8 @@ func (r *Root) openLogs(ctx *scene.Context) {
 	if r.state == nil {
 		return
 	}
-	d := newListDialog(r.alloc, "工具调用日志", "↑↓ 选择 · Enter 查看完整输出", 64)
-	d.list.EmptyText = "当前会话暂无工具调用记录"
+	d := newListDialog(r.alloc, r.locale, r.tr("Tool Call Logs", "工具调用日志"), r.tr("↑↓ select · Enter inspect output · Esc close", "↑↓ 选择 · Enter 查看完整输出 · Esc 关闭"), 64)
+	d.list.EmptyText = r.tr("No tool calls in this session", "当前会话暂无工具调用记录")
 	callByID := make(map[string]agent.Call)
 	for _, m := range r.state.Snap.Messages {
 		for _, c := range m.Calls {
@@ -189,7 +189,7 @@ func (r *Root) openLogs(ctx *scene.Context) {
 		if cl, ok := callByID[rec.ID]; ok {
 			info.Args = decodeArgs(cl.Args)
 		}
-		tag := localizeToolState(rec.State)
+		tag := localizeToolStateLoc(r.locale, rec.State)
 		if rec.Execution != nil && rec.Execution.DurationMs > 0 {
 			tag += " · " + toolrender.FormatDuration(rec.Execution.DurationMs)
 		}
@@ -246,7 +246,7 @@ func (r *Root) openToolLog(ctx *scene.Context, callID string) {
 	if r.state == nil {
 		return
 	}
-	tv := newTextViewerOverlay(r.alloc, "工具输出 · "+r.toolDisplayTitle(callID), "", nil)
+	tv := newTextViewerOverlay(r.alloc, r.locale, r.tr("Tool Output · ", "工具输出 · ")+r.toolDisplayTitle(callID), "", nil)
 	tv.loading = true
 	ctx.PushOverlay(tv)
 	sid := r.state.Snap.Session.ID
@@ -258,11 +258,11 @@ func (r *Root) openToolLog(ctx *scene.Context, callID string) {
 				if r.state != nil {
 					if res, ok := r.state.ToolResultMap()[callID]; ok && strings.TrimSpace(res.Text) != "" {
 						tv.lines = strings.Split(CleanText(strings.TrimRight(res.Text, "\n")), "\n")
-						tv.meta = fmt.Sprintf("%d 行", len(tv.lines))
+						tv.meta = r.tr(fmt.Sprintf("%d lines", len(tv.lines)), fmt.Sprintf("%d 行", len(tv.lines)))
 						return
 					}
 				}
-				tv.lines = []string{"加载失败：" + err.Error()}
+				tv.lines = []string{r.tr("Load failed: ", "加载失败：") + err.Error()}
 				return
 			}
 			var sb strings.Builder
@@ -278,9 +278,9 @@ func (r *Root) openToolLog(ctx *scene.Context, callID string) {
 				}
 			}
 			if logRes.Truncated {
-				tv.meta = "已截断"
+				tv.meta = r.tr("truncated", "已截断")
 			} else {
-				tv.meta = fmt.Sprintf("%d 行", len(tv.lines))
+				tv.meta = r.tr(fmt.Sprintf("%d lines", len(tv.lines)), fmt.Sprintf("%d 行", len(tv.lines)))
 			}
 			// Detect @spill/<file>.log marker from tool result and load full local spill file when available.
 			if r.state != nil {
@@ -297,10 +297,10 @@ func (r *Root) openToolLog(ctx *scene.Context, callID string) {
 								if raw, rErr := os.ReadFile(p); rErr == nil && len(raw) > 0 {
 									if len(raw) > 2<<20 {
 										raw = raw[len(raw)-(2<<20):]
-										tv.meta = fmt.Sprintf("溢写尾部 2 MiB · @spill/%s", spillName)
+										tv.meta = r.tr(fmt.Sprintf("spill tail 2 MiB · @spill/%s", spillName), fmt.Sprintf("溢写尾部 2 MiB · @spill/%s", spillName))
 									} else {
 										tv.lines = strings.Split(CleanText(strings.TrimRight(string(raw), "\n")), "\n")
-										tv.meta = fmt.Sprintf("完整溢写 %d 行 · @spill/%s", len(tv.lines), spillName)
+										tv.meta = r.tr(fmt.Sprintf("full spill %d lines · @spill/%s", len(tv.lines), spillName), fmt.Sprintf("完整溢写 %d 行 · @spill/%s", len(tv.lines), spillName))
 										return
 									}
 									tv.lines = strings.Split(CleanText(strings.TrimRight(string(raw), "\n")), "\n")
@@ -323,8 +323,8 @@ func (r *Root) openUndo(ctx *scene.Context) {
 		return
 	}
 	sid := r.state.Snap.Session.ID
-	d := newListDialog(r.alloc, "回滚检查点 (/undo)", "↑↓ 选择 · Enter 回滚该次变更 · t 回滚最近一轮", 32)
-	d.list.EmptyText = "加载中…"
+	d := newListDialog(r.alloc, r.locale, r.tr("Rollback Checkpoints (/undo)", "回滚检查点 (/undo)"), r.tr("↑↓ select · Enter restore · t rollback turn · Esc close", "↑↓ 选择 · Enter 回滚 · t 回滚本轮 · Esc 关闭"), 32)
+	d.list.EmptyText = r.tr("Loading…", "加载中…")
 	hasCheckpoints := false
 	d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
 		cp := it.Data.(app.UndoCheckpoint)
@@ -347,15 +347,15 @@ func (r *Root) openUndo(ctx *scene.Context) {
 		status, err := r.client.UndoStatus(r.appCtx, sid)
 		ctx.Post(func(*scene.Context) {
 			if err != nil {
-				d.list.EmptyText = "读取失败：" + err.Error()
+				d.list.EmptyText = r.tr("Load failed: ", "读取失败：") + err.Error()
 				return
 			}
-			d.list.EmptyText = "当前会话无可回滚检查点"
+			d.list.EmptyText = r.tr("No restorable checkpoints in this session", "当前会话无可回滚检查点")
 			switch status.State {
 			case "unsupported":
-				d.list.EmptyText = "当前工作区不支持 Git 检查点"
+				d.list.EmptyText = r.tr("Workspace does not support Git checkpoints", "当前工作区不支持 Git 检查点")
 			case "disabled":
-				d.list.EmptyText = "项目已关闭 Git 快照"
+				d.list.EmptyText = r.tr("Git snapshots disabled for this project", "项目已关闭 Git 快照")
 			}
 			cps := status.Checkpoints
 			hasCheckpoints = len(cps) != 0
@@ -389,13 +389,13 @@ func (r *Root) openUndo(ctx *scene.Context) {
 					}
 				}
 				if desc == "" {
-					desc = "工作区文件快照"
+					desc = r.tr("Workspace snapshot", "工作区文件快照")
 				}
 				items[i] = widget.ListItem{
 					ID:          fmt.Sprintf("%d", cp.ID),
-					Label:       fmt.Sprintf("检查点 #%d · 第 %d 轮", cp.ID, max(1, turnLabel)),
+					Label:       r.tr(fmt.Sprintf("Checkpoint #%d · Turn %d", cp.ID, max(1, turnLabel)), fmt.Sprintf("检查点 #%d · 第 %d 轮", cp.ID, max(1, turnLabel))),
 					Description: desc,
-					Tag:         formatLocalTimestamp(cp.Created),
+					Tag:         formatLocalTimestampLoc(r.locale, cp.Created),
 					Data:        cp,
 				}
 			}

@@ -25,7 +25,14 @@ func mustRaw(v any) json.RawMessage {
 	return b
 }
 
-func buildDemoSnapshot(mode string) app.Snapshot {
+func buildDemoSnapshot(mode, lang string) app.Snapshot {
+	zh := strings.HasPrefix(strings.ToLower(strings.TrimSpace(lang)), "zh")
+	tr := func(enText, zhText string) string {
+		if zh {
+			return zhText
+		}
+		return enText
+	}
 	if mode == "welcome" {
 		return app.Snapshot{
 			Session: app.Session{
@@ -38,12 +45,49 @@ func buildDemoSnapshot(mode string) app.Snapshot {
 		}
 	}
 
+	if mode == "thinking" {
+		return app.Snapshot{
+			Session: app.Session{
+				ID:        "demo_think",
+				Title:     "cobo",
+				Workspace: "/Users/dql/cobo",
+				Mode:      "workspace-write",
+			},
+			Messages: []agent.Entry{
+				{Seq: 1, Message: agent.Message{Role: "user", Text: tr("Inspect this project and summarize the TUI architecture", "探查一下这个项目，梳理 TUI 渲染架构")}},
+				{Seq: 2, Message: agent.Message{
+					Role: "assistant",
+					Calls: []agent.Call{
+						{ID: "t1", Name: "list_files", Args: mustRaw(map[string]any{"path": "pkg/tui"})},
+						{ID: "t2", Name: "search", Args: mustRaw(map[string]any{"pattern": "SyncOutput2026", "path": "pkg/tui"})},
+						{ID: "t3", Name: "read_file", Args: mustRaw(map[string]any{"path": "pkg/tui/render/diff.go"})},
+					},
+				}},
+				{Seq: 3, Message: agent.Message{Role: "tool", CallID: "t1", Text: "agentkit/\nbuffer/\nrender/\nscene/\nterm/\nwidget/"}},
+				{Seq: 4, Message: agent.Message{Role: "tool", CallID: "t2", Text: "pkg/tui/render/diff.go:42: SyncOutput2026"}},
+				{Seq: 5, Message: agent.Message{Role: "tool", CallID: "t3", Text: "package render\n// Double-buffered diff engine"}},
+			},
+			Tools: []app.ToolRecord{
+				{ID: "t1", Name: "list_files", RunID: "r_think", State: "completed", Execution: &agent.Execution{DurationMs: 6}},
+				{ID: "t2", Name: "search", RunID: "r_think", State: "completed", Execution: &agent.Execution{DurationMs: 14}},
+				{ID: "t3", Name: "read_file", RunID: "r_think", State: "completed", Execution: &agent.Execution{DurationMs: 9}},
+			},
+			Runs: []app.Run{{ID: "r_think", State: "running", Model: "deepseek-flash"}},
+			Partial: app.Partial{
+				RunID:     "r_think",
+				Revision:  3,
+				Phase:     "thinking",
+				Reasoning: "Let me organize the architectural layers clearly before replying.",
+			},
+		}
+	}
+
 	oldDiff := "func Add(a, b int) int {\n\treturn a - b\n}\n"
 	newDiff := "func Add(a, b int) int {\n\treturn a + b\n}\n"
 	snap := app.Snapshot{
 		Session: app.Session{
 			ID:        "demo_1",
-			Title:     "dql",
+			Title:     "cobo",
 			Workspace: "/Users/dql/cobo",
 			Mode:      "workspace-write",
 		},
@@ -55,50 +99,59 @@ func buildDemoSnapshot(mode string) app.Snapshot {
 				Seq: 1,
 				Message: agent.Message{
 					Role: "user",
-					Text: "介绍一下你能帮我做什么，并修复 calc.go 的加法函数？",
+					Text: tr("Fix the addition bug in calc.go and verify with unit tests", "修复 calc.go 的加法函数错误并跑单测验证"),
 				},
 			},
 			{
 				Seq: 2,
 				Message: agent.Message{
 					Role:      "assistant",
-					Reasoning: "先读 calc.go 定位错误再做最小改动并验证。",
+					Reasoning: "Search for Add references and read calc.go + calc_test.go before patching.",
 					Calls: []agent.Call{
+						{ID: "c0", Name: "search", Args: mustRaw(map[string]any{"pattern": "func Add", "path": "pkg/calc"})},
 						{ID: "c1", Name: "read_file", Args: mustRaw(map[string]any{"path": "pkg/calc/calc.go"})},
+						{ID: "c1b", Name: "read_file", Args: mustRaw(map[string]any{"path": "pkg/calc/calc_test.go"})},
 						{ID: "c2", Name: "edit_file", Args: mustRaw(map[string]any{"path": "pkg/calc/calc.go", "old": oldDiff, "new": newDiff})},
-						{ID: "c3", Name: "shell", Args: mustRaw(map[string]any{"command": "go test ./pkg/calc"})},
+						{ID: "c3", Name: "shell", Args: mustRaw(map[string]any{"command": "go test ./pkg/calc", "description": tr("Run calc unit tests", "运行 calc 单元测试")})},
 					},
 				},
 			},
-			{Seq: 3, Message: agent.Message{Role: "tool", CallID: "c1", Text: oldDiff}},
-			{Seq: 4, Message: agent.Message{Role: "tool", CallID: "c2", Text: "Updated pkg/calc/calc.go"}},
-			{Seq: 5, Message: agent.Message{Role: "tool", CallID: "c3", Text: "ok  example.org/calc  0.01s\n"}},
+			{Seq: 3, Message: agent.Message{Role: "tool", CallID: "c0", Text: "pkg/calc/calc.go:1: func Add(a, b int) int {"}},
+			{Seq: 4, Message: agent.Message{Role: "tool", CallID: "c1", Text: oldDiff}},
+			{Seq: 5, Message: agent.Message{Role: "tool", CallID: "c1b", Text: "func TestAdd(t *testing.T) { ... }"}},
+			{Seq: 6, Message: agent.Message{Role: "tool", CallID: "c2", Text: "Updated pkg/calc/calc.go"}},
+			{Seq: 7, Message: agent.Message{Role: "tool", CallID: "c3", Text: "ok  \texample.org/calc\t0.01s\n"}},
 			{
-				Seq: 6,
+				Seq: 8,
 				Message: agent.Message{
-					Role: "assistant",
-					Text: strings.TrimSpace(`
-**查看与查找** — 列目录、找文件、全文正则搜索、读代码/日志/配置并解释
+					Role:      "assistant",
+					Reasoning: "The subtraction typo in Add() is fixed and pkg/calc passes cleanly. Give a crisp summary.",
+					Text: tr(strings.TrimSpace(`
+Fixed the operator bug in `+"`pkg/calc/calc.go`"+` (`+"`a - b`"+` → `+"`a + b`"+`) and verified with `+"`go test ./pkg/calc`"+`.
 
-**运行与验证** — 跑测试、构建、装依赖、git 操作；启动开发服务器并观察输出。改完会真的去验证，失败会照实说
+`+"```go"+`
+func Add(a, b int) int { return a + b } // verified passing
+`+"```"+`
 
-- “帮我查一下 xx 报错是什么原因”
-- “写个脚本把某目录下的文件批量重命名”
-- “解释一下这段 Go 差分渲染器在干嘛”
+Ready for the next task whenever you are.
+`), strings.TrimSpace(`
+已修复 `+"`pkg/calc/calc.go`"+` 中的运算符错误（`+"`a - b`"+` → `+"`a + b`"+`），并通过 `+"`go test ./pkg/calc`"+` 验证。
 
-` + "```go" + `
+`+"```go"+`
 func Add(a, b int) int { return a + b } // 已修复并验证通过
-` + "```" + `
+`+"```"+`
 
-想从哪件事开始？给我路径或一句话就行。
-`),
+接下来需要处理哪部分？直接给我路径或目标就行。
+`)),
 				},
 			},
 		},
 		Tools: []app.ToolRecord{
-			{ID: "c1", Name: "read_file", RunID: "run_1", State: "completed", Execution: &agent.Execution{DurationMs: 14}},
-			{ID: "c2", Name: "edit_file", RunID: "run_1", State: "completed", Execution: &agent.Execution{DurationMs: 28}},
-			{ID: "c3", Name: "shell", RunID: "run_1", State: "completed", Execution: &agent.Execution{DurationMs: 560}},
+			{ID: "c0", Name: "search", RunID: "run_1", State: "completed", Execution: &agent.Execution{DurationMs: 11}},
+			{ID: "c1", Name: "read_file", RunID: "run_1", State: "completed", Execution: &agent.Execution{DurationMs: 8}},
+			{ID: "c1b", Name: "read_file", RunID: "run_1", State: "completed", Execution: &agent.Execution{DurationMs: 7}},
+			{ID: "c2", Name: "edit_file", RunID: "run_1", State: "completed", Execution: &agent.Execution{DurationMs: 22}},
+			{ID: "c3", Name: "shell", RunID: "run_1", State: "completed", Execution: &agent.Execution{DurationMs: 320}},
 		},
 		Runs: []app.Run{
 			{
@@ -114,17 +167,17 @@ func Add(a, b int) int { return a + b } // 已修复并验证通过
 				},
 			},
 		},
-		After: 10,
+		After: 12,
 	}
 
 	switch mode {
 	case "running":
 		snap.Messages = append(snap.Messages,
-			agent.Entry{Seq: 7, Message: agent.Message{Role: "user", Text: "查看一下当前目录？"}},
-			agent.Entry{Seq: 8, Message: agent.Message{
+			agent.Entry{Seq: 9, Message: agent.Message{Role: "user", Text: tr("Run the full TUI race suite", "跑一下全量 TUI 竞态测试")}},
+			agent.Entry{Seq: 10, Message: agent.Message{
 				Role: "assistant",
 				Calls: []agent.Call{
-					{ID: "c4", Name: "shell", Args: mustRaw(map[string]any{"command": "ls -la /Users/dql"})},
+					{ID: "c4", Name: "shell", Args: mustRaw(map[string]any{"command": "go test -race ./pkg/tui/...", "description": tr("Run TUI race test suite", "运行 TUI 竞态测试")})},
 				},
 			}},
 		)
@@ -134,7 +187,7 @@ func Add(a, b int) int { return a + b } // 已修复并验证通过
 			RunID: "run_2",
 			State: "running",
 			Preview: []agent.OutputChunk{
-				{Stream: agent.Stdout, Text: "drwxr-xr-x  14 dql  staff   448 Dec  7 00:30 cobo\n-rw-r--r--   1 dql  staff  1284 Dec  6 22:10 .zshrc\n"},
+				{Stream: agent.Stdout, Text: "ok  \tgithub.com/xcfyl/cobo/pkg/tui/render\t0.14s\nok  \tgithub.com/xcfyl/cobo/pkg/tui/scene\t0.18s\nok  \tgithub.com/xcfyl/cobo/pkg/tui/widget\t0.22s\n"},
 			},
 		})
 		snap.Runs = append(snap.Runs, app.Run{
@@ -146,7 +199,7 @@ func Add(a, b int) int { return a + b } // 已修复并验证通过
 
 	case "approval":
 		snap.Messages = append(snap.Messages,
-			agent.Entry{Seq: 7, Message: agent.Message{Role: "user", Text: "把 term.go 默认 KittyKeys 关掉以保护中文输入法"}},
+			agent.Entry{Seq: 9, Message: agent.Message{Role: "user", Text: tr("Disable KittyKeys by default in term.go to protect CJK IME input", "把 term.go 默认 KittyKeys 关掉以保护中文输入法")}},
 		)
 		oldOpt := "func DefaultOptions() Options {\n\treturn Options{AltScreen: true, KittyKeys: true}\n}\n"
 		newOpt := "func DefaultOptions() Options {\n\treturn Options{AltScreen: true, KittyKeys: false}\n}\n"
@@ -157,7 +210,7 @@ func Add(a, b int) int { return a + b } // 已修复并验证通过
 				CallID:        "c_appr",
 				Tool:          "edit_file",
 				Args:          mustRaw(map[string]any{"path": "pkg/tui/term/term.go", "old": oldOpt, "new": newOpt}),
-				Reason:        "策略要求确认 edit_file",
+				Reason:        "approval required by tool policy",
 				SuggestedRule: "edit_file",
 			},
 		}
@@ -196,12 +249,13 @@ func main() {
 	rawURL := flag.String("url", "", "override cobod base URL (e.g. http://127.0.0.1:8080)")
 	rawToken := flag.String("token", "", "override cobod bearer token")
 	themeID := flag.String("theme", "", "theme id (phosphor-moss, paper-draft, graphite-amber, titanium-mono, vesper-ember, obsidian-lens)")
+	langID := flag.String("lang", "", "interface language (en, zh)")
 	transparent := flag.Bool("transparent", false, "enable transparent glass canvas")
 	dump := flag.Bool("dump", false, "render one deterministic plain-text frame to stdout and exit")
 	svgOut := flag.String("svg", "", "write a vector SVG screenshot to this path (with --dump or --gallery)")
 	dumpCols := flag.Int("cols", 120, "columns for --dump")
 	dumpRows := flag.Int("rows", 30, "rows for --dump")
-	dumpOverlay := flag.String("overlay", "", "optional state/overlay for --dump (welcome|running|approval|palette|themes|help|inspector)")
+	dumpOverlay := flag.String("overlay", "", "optional state/overlay for --dump (welcome|thinking|running|approval|palette|themes|lang|help|inspector)")
 	flag.Parse()
 
 	if *showGallery {
@@ -254,6 +308,7 @@ func main() {
 			SessionID:   *sessionID,
 			Workspace:   *workspace,
 			ThemeID:     *themeID,
+			Language:    *langID,
 			Transparent: transOverride,
 		})
 		if err != nil {
@@ -264,9 +319,9 @@ func main() {
 	}
 
 	th := resolveDemoTheme(*themeID, *transparent)
-	root := cobotui.NewRoot(nil, cobotui.Options{HomeDir: *homeDir})
+	root := cobotui.NewRoot(nil, cobotui.Options{HomeDir: *homeDir, Language: *langID})
 	defer root.Close()
-	root.SetSnapshot(buildDemoSnapshot(*dumpOverlay))
+	root.SetSnapshot(buildDemoSnapshot(*dumpOverlay, *langID))
 	km := cobotui.BuildKeymap()
 
 	if *dump || *svgOut != "" {
@@ -285,6 +340,11 @@ func main() {
 			appInst.Dispatch(input.KeyEvent{Code: input.KeyText, Text: "p", Mod: input.ModCtrl}, now)
 		case "themes":
 			appInst.Dispatch(input.KeyEvent{Code: input.KeyText, Text: "t", Mod: input.ModCtrl}, now)
+		case "lang":
+			for _, ch := range "/lang" {
+				appInst.Dispatch(input.KeyEvent{Code: input.KeyText, Text: string(ch)}, now)
+			}
+			appInst.Dispatch(input.KeyEvent{Code: input.KeyEnter}, now)
 		case "help":
 			appInst.Dispatch(input.KeyEvent{Code: input.KeyText, Text: "?"}, now)
 		case "inspector":
@@ -318,23 +378,23 @@ func main() {
 
 	tty, err := term.NewUnix(os.Stdin, os.Stdout)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "cobo-tui 需要交互式终端（可使用 --dump 预览静态帧）。")
+		fmt.Fprintln(os.Stderr, "cobo-tui requires an interactive terminal (use --dump to preview a static frame).")
 		os.Exit(1)
 	}
 	if _, err := tty.Enter(term.DefaultOptions()); err != nil {
-		fmt.Fprintf(os.Stderr, "初始化终端失败：%v\n", err)
+		fmt.Fprintf(os.Stderr, "terminal init failed: %v\n", err)
 		os.Exit(1)
 	}
 	defer func() { _ = tty.Restore() }()
 
 	appInst, err := scene.NewApp(tty, root, th, km)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "创建场景失败：%v\n", err)
+		fmt.Fprintf(os.Stderr, "scene init failed: %v\n", err)
 		os.Exit(1)
 	}
 	appInst.OnAction(root.HandleAction)
 	if err := appInst.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "运行错误：%v\n", err)
+		fmt.Fprintf(os.Stderr, "runtime error: %v\n", err)
 		os.Exit(1)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"cobo.local/agent/internal/app"
 	"cobo.local/agent/internal/config"
 	"github.com/xcfyl/cobo/pkg/tui/diffview"
+	"github.com/xcfyl/cobo/pkg/tui/i18n"
 )
 
 const maxToolPreviewBytes = 4096
@@ -342,8 +343,8 @@ func (s *SessionState) ComputeContextUsage(fallbackWindow int) ContextUsage {
 		cu.CachePct = min(100, int(math.Round(float64(usage.CacheReadTokens)/float64(usage.InputTokens)*100)))
 	}
 	if compacted {
-		cu.Label = "已压缩"
-		cu.FooterText = "已压缩"
+		cu.Label = "compacted"
+		cu.FooterText = "compacted"
 		return cu
 	}
 	if cu.LastInput > 0 && cu.ContextWindow > 0 {
@@ -455,26 +456,32 @@ func IsSubagentRunning(a app.SubagentEvent) bool {
 
 // ModeOption defines a supported Cobo execution mode.
 type ModeOption struct {
-	ID          string
-	Short       string
-	Label       string
-	Description string
+	ID            string
+	Short         string
+	Label         string
+	LabelZH       string
+	Description   string
+	DescriptionZH string
 }
 
 // ExecutionModes mirrors internal/app/session modes.
 var ExecutionModes = []ModeOption{
-	{ID: "workspace-write", Short: "write", Label: "Write 沙箱", Description: "默认 · 工作区与 /tmp 免审批，越界由沙箱拦截"},
-	{ID: "read-only", Short: "plan", Label: "Plan 只读", Description: "只读分析与规划方案，禁止修改文件与沙箱外写入"},
-	{ID: "full-access", Short: "full", Label: "Full 完全访问", Description: "关闭系统沙箱，允许完整本机访问与网络"},
+	{ID: "workspace-write", Short: "write", Label: "Write (Sandbox)", LabelZH: "Write 沙箱", Description: "Default · workspace & /tmp auto-allowed, external writes blocked", DescriptionZH: "默认 · 工作区与 /tmp 免审批，越界由沙箱拦截"},
+	{ID: "read-only", Short: "plan", Label: "Plan (Read-only)", LabelZH: "Plan 只读", Description: "Read-only analysis and planning; blocks file edits and writes", DescriptionZH: "只读分析与规划方案，禁止修改文件与沙箱外写入"},
+	{ID: "full-access", Short: "full", Label: "Full Access", LabelZH: "Full 完全访问", Description: "Disable OS sandbox; full local filesystem and network access", DescriptionZH: "关闭系统沙箱，允许完整本机访问与网络"},
 }
 
 func ModeLabel(id string) string {
+	return ModeLabelLoc(i18n.EnUS, id)
+}
+
+func ModeLabelLoc(loc i18n.Bundle, id string) string {
 	for _, m := range ExecutionModes {
 		if m.ID == id {
-			return m.Label
+			return trLoc(loc, m.Label, m.LabelZH)
 		}
 	}
-	return "Write 沙箱"
+	return trLoc(loc, "Write (Sandbox)", "Write 沙箱")
 }
 
 func ModeShort(id string) string {
@@ -497,17 +504,21 @@ func NextMode(current string) string {
 	}
 }
 
-// FormatUndoSummary produces a concise Chinese summary for workspace.undone events.
+// FormatUndoSummary produces a concise summary for workspace.undone events.
 func FormatUndoSummary(res app.UndoResult) string {
+	return FormatUndoSummaryLoc(i18n.EnUS, res)
+}
+
+func FormatUndoSummaryLoc(loc i18n.Bundle, res app.UndoResult) string {
 	var parts []string
 	if len(res.Restored) > 0 {
-		parts = append(parts, fmt.Sprintf("恢复 %d 个文件", len(res.Restored)))
+		parts = append(parts, trLoc(loc, fmt.Sprintf("restored %d files", len(res.Restored)), fmt.Sprintf("恢复 %d 个文件", len(res.Restored))))
 	}
 	if len(res.Removed) > 0 {
-		parts = append(parts, fmt.Sprintf("移除 %d 个文件", len(res.Removed)))
+		parts = append(parts, trLoc(loc, fmt.Sprintf("removed %d files", len(res.Removed)), fmt.Sprintf("移除 %d 个文件", len(res.Removed))))
 	}
 	if len(parts) == 0 {
-		return "回滚未恢复或移除文件。"
+		return trLoc(loc, "Rollback made no file changes.", "回滚未恢复或移除文件。")
 	}
 	all := make([]string, 0, len(res.Restored)+len(res.Removed))
 	for _, f := range res.Restored {
@@ -521,7 +532,10 @@ func FormatUndoSummary(res app.UndoResult) string {
 		all = all[:4]
 		extra = "…"
 	}
-	return fmt.Sprintf("已回滚：%s（%s%s）", strings.Join(parts, "，"), strings.Join(all, ", "), extra)
+	if isZH(loc) {
+		return fmt.Sprintf("已回滚：%s（%s%s）", strings.Join(parts, "，"), strings.Join(all, ", "), extra)
+	}
+	return fmt.Sprintf("Rolled back: %s (%s%s)", strings.Join(parts, ", "), strings.Join(all, ", "), extra)
 }
 
 func formatCompactTokens(tokens int) string {
@@ -667,6 +681,7 @@ func decodeArgs(raw json.RawMessage) map[string]any {
 // Prefs mirrors the `ui` section of ~/.cobo/config.json (or $COBO_HOME/config.json).
 type Prefs struct {
 	ThemeID     string `json:"themeId,omitempty"`
+	Language    string `json:"language,omitempty"`
 	Transparent bool   `json:"transparent,omitempty"`
 	SideOpen    *bool  `json:"sideOpen,omitempty"`
 	SplitDiff   *bool  `json:"splitDiff,omitempty"`
@@ -680,6 +695,7 @@ func LoadPrefs(homeDir string) Prefs {
 	ui := res.Effective.UI
 	p := Prefs{
 		ThemeID:   ui.ThemeID,
+		Language:  ui.Language,
 		SideOpen:  ui.SideOpen,
 		SplitDiff: ui.SplitDiff,
 	}
@@ -699,6 +715,9 @@ func SavePrefs(homeDir string, p Prefs) error {
 	}
 	if strings.TrimSpace(p.ThemeID) != "" {
 		patch["ui.themeId"] = p.ThemeID
+	}
+	if strings.TrimSpace(p.Language) != "" {
+		patch["ui.language"] = p.Language
 	}
 	if p.SideOpen != nil {
 		patch["ui.sideOpen"] = *p.SideOpen

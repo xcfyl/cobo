@@ -36,9 +36,12 @@ type listDialog struct {
 	onClose  func(ctx *scene.Context, cancelled bool)
 }
 
-func newListDialog(alloc *scene.HitAlloc, title, footer string, capItems uint32) *listDialog {
+func newListDialog(alloc *scene.HitAlloc, loc i18n.Bundle, title, footer string, capItems uint32) *listDialog {
 	l := widget.NewSelectList(alloc, max(8, capItems))
-	l.Locale = i18n.ZhCN
+	if loc.ID == "" {
+		loc = i18n.EnUS
+	}
+	l.Locale = loc
 	l.LabelWidth = 22
 	l.ShowCount = false
 	return &listDialog{
@@ -75,20 +78,26 @@ func (d *listDialog) Paint(ctx *scene.Context, screen buffer.Rect) {
 	t := ctx.Theme
 	b := ctx.Buf
 	w := min(78, max(38, screen.W-6))
-	wantH := min(max(8, len(d.list.Items)+5), max(8, screen.H-4))
+	extra := 5
+	if d.footer != "" {
+		extra = 6
+	}
+	wantH := min(max(8, len(d.list.Items)+extra), max(8, screen.H-4))
 	if d.subtitle != "" {
 		wantH = min(wantH+1, max(8, screen.H-4))
 	}
 	box := layout.Center(screen, w, wantH)
 	widget.PaintDialogFrame(ctx, box, d.hitID, t.Accent)
 
-	rightHdr := "Esc 关闭"
-	if len(d.list.Items) > 0 && len(d.list.Items) > max(1, wantH-5) {
+	rightHdr := d.list.Locale.T(i18n.KeyEscClose)
+	visRows := max(1, wantH-extra)
+	if len(d.list.Items) > 0 && len(d.list.Items) > visRows {
 		sel := max(0, min(len(d.list.Items)-1, d.list.Selected))
-		rightHdr = fmt.Sprintf("%d/%d · Esc 关闭", sel+1, len(d.list.Items))
+		rightHdr = fmt.Sprintf("%d/%d · %s", sel+1, len(d.list.Items), rightHdr)
 	}
 	rw := text.StringWidth(rightHdr, b.WidthMode())
-	b.DrawTextTrunc(box.X+3, box.Y+1, max(0, box.W-rw-7), d.title, t.TextPrimary, color.None, buffer.AttrBold)
+	b.DrawText(box.X+3, box.Y+1, 2, "◆ ", t.Accent, color.None, 0)
+	b.DrawTextTrunc(box.X+5, box.Y+1, max(0, box.W-rw-9), d.title, t.TextPrimary, color.None, buffer.AttrBold)
 	b.DrawText(box.Right()-rw-3, box.Y+1, rw, rightHdr, t.TextMuted, color.None, 0)
 	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
 
@@ -97,10 +106,14 @@ func (d *listDialog) Paint(ctx *scene.Context, screen buffer.Rect) {
 		b.DrawTextTrunc(box.X+3, ly, max(0, box.W-6), d.subtitle, t.TextMuted, color.None, 0)
 		ly++
 	}
-	listR := buffer.Rect{X: box.X + 1, Y: ly, W: max(0, box.W-2), H: max(1, box.Bottom()-1-ly)}
+	bottomPad := 1
+	if d.footer != "" {
+		bottomPad = 2
+	}
+	listR := buffer.Rect{X: box.X + 1, Y: ly, W: max(0, box.W-2), H: max(1, box.Bottom()-bottomPad-ly)}
 	d.list.Paint(ctx, listR)
 	if d.footer != "" {
-		b.DrawTextTrunc(box.X+3, box.Bottom()-1, max(0, box.W-6), " "+d.footer+" ", t.TextMuted, t.Float, 0)
+		widget.PaintDialogFooterText(ctx, box, d.footer)
 	}
 }
 
@@ -114,7 +127,7 @@ type formDialog struct {
 
 func (fd *formDialog) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
 	if fd.form != nil && fd.form.Locale.ID == "" {
-		fd.form.Locale = i18n.ZhCN
+		fd.form.Locale = i18n.EnUS
 	}
 	if fd.onKey != nil && fd.onKey(ctx, ev) {
 		return true
@@ -129,21 +142,28 @@ func (fd *formDialog) OnClose(_ *scene.Context, _ bool) {}
 func (fd *formDialog) Cursor(ctx *scene.Context) render.CursorSpec                     { return fd.form.Cursor(ctx) }
 func (fd *formDialog) Paint(ctx *scene.Context, screen buffer.Rect) {
 	if fd.form != nil && fd.form.Locale.ID == "" {
-		fd.form.Locale = i18n.ZhCN
+		fd.form.Locale = i18n.EnUS
 	}
 	t := ctx.Theme
 	b := ctx.Buf
 	w := min(70, max(40, screen.W-6))
-	h := min(len(fd.form.Fields)+8, max(10, screen.H-4))
+	h := min(len(fd.form.Fields)+9, max(11, screen.H-4))
 	box := layout.Center(screen, w, h)
 	widget.PaintDialogFrame(ctx, box, fd.hitID, t.Accent)
-	b.DrawTextTrunc(box.X+3, box.Y+1, max(0, box.W-15), fd.form.Title, t.TextPrimary, color.None, buffer.AttrBold)
-	b.DrawText(box.Right()-11, box.Y+1, 8, "Esc 关闭", t.TextMuted, color.None, 0)
+	escLbl := fd.form.Locale.T(i18n.KeyEscClose)
+	escW := text.StringWidth(escLbl, b.WidthMode())
+	b.DrawText(box.X+3, box.Y+1, 2, "◆ ", t.Accent, color.None, 0)
+	b.DrawTextTrunc(box.X+5, box.Y+1, max(0, box.W-escW-9), fd.form.Title, t.TextPrimary, color.None, buffer.AttrBold)
+	b.DrawText(box.Right()-escW-3, box.Y+1, escW, escLbl, t.TextMuted, color.None, 0)
 	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
-	inner := buffer.Rect{X: box.X + 2, Y: box.Y + 3, W: max(0, box.W-4), H: max(1, box.H-4)}
+	bottomPad := 4
+	if fd.footer != "" {
+		bottomPad = 5
+	}
+	inner := buffer.Rect{X: box.X + 2, Y: box.Y + 3, W: max(0, box.W-4), H: max(1, box.H-bottomPad)}
 	fd.form.Paint(ctx, inner)
 	if fd.footer != "" {
-		b.DrawTextTrunc(box.X+3, box.Bottom()-1, max(0, box.W-6), " "+fd.footer+" ", t.TextMuted, t.Float, 0)
+		widget.PaintDialogFooterText(ctx, box, fd.footer)
 	}
 }
 
@@ -161,9 +181,12 @@ type diffInspectorOverlay struct {
 	onSplit func(split bool)
 }
 
-func newDiffInspectorOverlay(alloc *scene.HitAlloc, diffs []diffview.Diff, active int, split bool, onSplit func(bool)) *diffInspectorOverlay {
+func newDiffInspectorOverlay(alloc *scene.HitAlloc, loc i18n.Bundle, diffs []diffview.Diff, active int, split bool, onSplit func(bool)) *diffInspectorOverlay {
+	if loc.ID == "" {
+		loc = i18n.EnUS
+	}
 	sb := widget.NewScrollBox(alloc, false)
-	sb.Locale = i18n.ZhCN
+	sb.Locale = loc
 	do := &diffInspectorOverlay{
 		split:   split,
 		scroll:  sb,
@@ -254,35 +277,40 @@ func (do *diffInspectorOverlay) Paint(ctx *scene.Context, screen buffer.Rect) {
 	box := layout.Center(screen, w, h)
 	widget.PaintDialogFrame(ctx, box, do.hitID, t.Accent)
 
+	loc := do.scroll.Locale
 	if do.loading {
-		b.DrawText(box.X+3, box.Y+1, box.W-6, "Git Diff", t.TextPrimary, color.None, buffer.AttrBold)
-		b.DrawText(box.X+3, box.Y+3, box.W-6, widget.SpinnerFrame(ctx.Now)+" 正在读取工作区变更…", t.TextSecondary, color.None, 0)
+		b.DrawText(box.X+3, box.Y+1, 2, "◆ ", t.Accent, color.None, 0)
+		b.DrawText(box.X+5, box.Y+1, max(0, box.W-8), "Git Diff", t.TextPrimary, color.None, buffer.AttrBold)
+		b.DrawText(box.X+3, box.Y+3, max(0, box.W-6), widget.SpinnerFrame(ctx.Now)+" "+trLoc(loc, "Loading workspace changes…", "正在读取工作区变更…"), t.TextSecondary, color.None, 0)
 		return
 	}
 	if do.errMsg != "" {
-		b.DrawText(box.X+3, box.Y+1, box.W-6, "Git Diff", t.TextPrimary, color.None, buffer.AttrBold)
-		b.DrawTextTrunc(box.X+3, box.Y+3, box.W-6, "✕ "+do.errMsg, t.Danger, color.None, 0)
+		b.DrawText(box.X+3, box.Y+1, 2, "◆ ", t.Accent, color.None, 0)
+		b.DrawText(box.X+5, box.Y+1, max(0, box.W-8), "Git Diff", t.TextPrimary, color.None, buffer.AttrBold)
+		b.DrawTextTrunc(box.X+3, box.Y+3, max(0, box.W-6), "✕ "+do.errMsg, t.Danger, color.None, 0)
 		return
 	}
 	if len(do.diffs) == 0 {
-		b.DrawText(box.X+3, box.Y+1, box.W-6, "Git Diff", t.TextPrimary, color.None, buffer.AttrBold)
-		b.DrawText(box.X+3, box.Y+3, box.W-6, "当前工作区干净，无未提交改动。", t.TextMuted, color.None, 0)
-		b.DrawText(box.X+3, box.Bottom()-1, max(0, box.W-6), " Esc 关闭 ", t.TextMuted, t.Float, 0)
+		b.DrawText(box.X+3, box.Y+1, 2, "◆ ", t.Accent, color.None, 0)
+		b.DrawText(box.X+5, box.Y+1, max(0, box.W-8), "Git Diff", t.TextPrimary, color.None, buffer.AttrBold)
+		b.DrawText(box.X+3, box.Y+3, max(0, box.W-6), trLoc(loc, "Working tree is clean — no uncommitted changes.", "当前工作区干净，无未提交改动。"), t.TextMuted, color.None, 0)
+		widget.PaintDialogFooterText(ctx, box, loc.T(i18n.KeyEscClose))
 		return
 	}
 
 	cur := do.diffs[do.active]
-	modeTag := "s: 统一 ○"
+	modeTag := trLoc(loc, "s: unified ○", "s: 统一 ○")
 	if do.split && box.W >= 84 {
-		modeTag = "s: 双栏 ●"
+		modeTag = trLoc(loc, "s: split ●", "s: 双栏 ●")
 	}
 	hdr := fmt.Sprintf("Diff (%d/%d) · %s  +%d -%d", do.active+1, len(do.diffs), CleanText(cur.Path), cur.Added, cur.Removed)
-	b.DrawTextTrunc(box.X+3, box.Y+1, max(0, box.W-18), hdr, t.TextPrimary, color.None, buffer.AttrBold)
 	mw := text.StringWidth(modeTag, b.WidthMode())
-	b.DrawText(box.Right()-mw-2, box.Y+1, mw, modeTag, t.Accent, color.None, 0)
+	b.DrawText(box.X+3, box.Y+1, 2, "◆ ", t.Accent, color.None, 0)
+	b.DrawTextTrunc(box.X+5, box.Y+1, max(0, box.W-mw-9), hdr, t.TextPrimary, color.None, buffer.AttrBold)
+	b.DrawText(box.Right()-mw-3, box.Y+1, mw, modeTag, t.Accent, color.None, 0)
 
 	do.tabs.Paint(ctx, buffer.Rect{X: box.X + 2, Y: box.Y + 2, W: max(0, box.W-4), H: 2})
-	body := buffer.Rect{X: box.X + 2, Y: box.Y + 4, W: max(0, box.W-4), H: max(1, box.H-5)}
+	body := buffer.Rect{X: box.X + 2, Y: box.Y + 4, W: max(0, box.W-4), H: max(1, box.H-6)}
 
 	var rows []widget.ScrollRow
 	if do.split && body.W >= 78 {
@@ -306,9 +334,9 @@ func (do *diffInspectorOverlay) Paint(ctx *scene.Context, screen buffer.Rect) {
 		}
 	}
 	// Keep scrollbar tucked on outer dialog edge so code truncation ellipsis stays clean.
-	do.scroll.BarX = box.Right() - 1
+	do.scroll.BarX = box.Right() - 2
 	do.scroll.PaintRows(ctx, body, rows)
-	b.DrawTextTrunc(box.X+3, box.Bottom()-1, max(0, box.W-6), " Tab 切换文件 · s 双栏/统一 · ↑↓/PgUp/PgDn 滚动 · Esc 关闭 ", t.TextMuted, t.Float, 0)
+	widget.PaintDialogFooterText(ctx, box, trLoc(loc, "Tab files · s split/unified · ↑↓ scroll · Esc close", "Tab 切换文件 · s 双栏/统一 · ↑↓ 滚动 · Esc 关闭"))
 }
 
 // textViewerOverlay displays scrollable ANSI-cleaned text (tool logs, !shell output).
@@ -321,9 +349,12 @@ type textViewerOverlay struct {
 	hitID   uint32
 }
 
-func newTextViewerOverlay(alloc *scene.HitAlloc, title, meta string, lines []string) *textViewerOverlay {
+func newTextViewerOverlay(alloc *scene.HitAlloc, loc i18n.Bundle, title, meta string, lines []string) *textViewerOverlay {
+	if loc.ID == "" {
+		loc = i18n.EnUS
+	}
 	sb := widget.NewScrollBox(alloc, false)
-	sb.Locale = i18n.ZhCN
+	sb.Locale = loc
 	return &textViewerOverlay{
 		title:  title,
 		meta:   meta,
@@ -348,7 +379,7 @@ func (tv *textViewerOverlay) HandleKey(ctx *scene.Context, ev input.KeyEvent) bo
 	case input.KeyText:
 		if ev.Mod == 0 && ev.Text == "c" && len(tv.lines) > 0 {
 			method := ctx.Copy(strings.Join(tv.lines, "\n"))
-			ctx.ShowToast("已复制输出 · "+method, scene.ToastOK)
+			ctx.ShowToast(trLoc(tv.scroll.Locale, "Copied output · ", "已复制输出 · ")+method, scene.ToastOK)
 		}
 	}
 	return true
@@ -365,23 +396,25 @@ func (tv *textViewerOverlay) Paint(ctx *scene.Context, screen buffer.Rect) {
 	h := min(28, max(10, screen.H-4))
 	box := layout.Center(screen, w, h)
 	widget.PaintDialogFrame(ctx, box, tv.hitID, t.Accent)
-	b.DrawTextTrunc(box.X+3, box.Y+1, max(0, box.W-18), tv.title, t.TextPrimary, color.None, buffer.AttrBold)
+	b.DrawText(box.X+3, box.Y+1, 2, "◆ ", t.Accent, color.None, 0)
+	b.DrawTextTrunc(box.X+5, box.Y+1, max(0, box.W-20), tv.title, t.TextPrimary, color.None, buffer.AttrBold)
 	if tv.meta != "" {
 		mw := text.StringWidth(tv.meta, b.WidthMode())
-		b.DrawTextTrunc(box.Right()-mw-2, box.Y+1, mw, tv.meta, t.TextMuted, color.None, 0)
+		b.DrawTextTrunc(box.Right()-mw-3, box.Y+1, mw, tv.meta, t.TextMuted, color.None, 0)
 	}
-	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-3), '─', t.Hairline, color.None)
-	body := buffer.Rect{X: box.X + 3, Y: box.Y + 3, W: max(0, box.W-5), H: max(1, box.H-4)}
+	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
+	body := buffer.Rect{X: box.X + 3, Y: box.Y + 3, W: max(0, box.W-6), H: max(1, box.H-5)}
+	loc := tv.scroll.Locale
 	paintFooter := func() {
-		b.DrawTextTrunc(box.X+3, box.Bottom()-1, max(0, box.W-6), " ↑↓/PgUp/PgDn 滚动 · c 复制全部 · 拖选复制 · Esc 关闭 ", t.TextMuted, t.Float, 0)
+		widget.PaintDialogFooterText(ctx, box, trLoc(loc, "↑↓ scroll · c copy all · Esc close", "↑↓ 滚动 · c 复制全部 · Esc 关闭"))
 	}
 	if tv.loading {
-		b.DrawText(body.X, body.Y, body.W, widget.SpinnerFrame(ctx.Now)+" 加载输出中…", t.TextSecondary, color.None, 0)
+		b.DrawText(body.X, body.Y, body.W, widget.SpinnerFrame(ctx.Now)+" "+trLoc(loc, "Loading output…", "加载输出中…"), t.TextSecondary, color.None, 0)
 		paintFooter()
 		return
 	}
 	if len(tv.lines) == 0 {
-		b.DrawText(body.X, body.Y, body.W, "（无输出）", t.TextMuted, color.None, 0)
+		b.DrawText(body.X, body.Y, body.W, trLoc(loc, "(no output)", "（无输出）"), t.TextMuted, color.None, 0)
 		paintFooter()
 		return
 	}
@@ -394,7 +427,7 @@ func (tv *textViewerOverlay) Paint(ctx *scene.Context, screen buffer.Rect) {
 			},
 		}
 	}
-	tv.scroll.BarX = box.Right() - 1
+	tv.scroll.BarX = box.Right() - 2
 	tv.scroll.PaintRows(ctx, body, rows)
 	paintFooter()
 }
@@ -413,21 +446,25 @@ type findDialog struct {
 
 func newFindDialog(
 	alloc *scene.HitAlloc,
+	loc i18n.Bundle,
 	initial string,
 	onRefresh func(q string) []widget.ListItem,
 	onPick func(ctx *scene.Context, it widget.ListItem),
 ) *findDialog {
+	if loc.ID == "" {
+		loc = i18n.EnUS
+	}
 	l := widget.NewSelectList(alloc, 64)
-	l.Locale = i18n.ZhCN
+	l.Locale = loc
 	l.LabelWidth = 12
 	l.ShowCount = false
-	l.EmptyText = "未找到匹配消息"
+	l.EmptyText = trLoc(loc, "No matching messages", "未找到匹配消息")
 	buf := edit.NewBuffer()
 	if strings.TrimSpace(initial) != "" {
 		buf.SetText(strings.TrimSpace(initial))
 	}
 	fd := &findDialog{
-		title:     "会话内搜索 · /find",
+		title:     trLoc(loc, "Search Session · /find", "会话内搜索 · /find"),
 		query:     buf,
 		list:      l,
 		hitID:     alloc.One(),
@@ -516,27 +553,30 @@ func (fd *findDialog) Paint(ctx *scene.Context, screen buffer.Rect) {
 	box := layout.Center(screen, w, h)
 	widget.PaintDialogFrame(ctx, box, fd.hitID, t.Accent)
 
-	rightTag := fmt.Sprintf("匹配 %d 条 · Esc", len(fd.list.Items))
+	loc := fd.list.Locale
+	rightTag := trLoc(loc, fmt.Sprintf("%d matches · Esc", len(fd.list.Items)), fmt.Sprintf("匹配 %d 条 · Esc", len(fd.list.Items)))
 	rw := text.StringWidth(rightTag, mode)
 	qMax := max(4, box.W-rw-10)
-	b.DrawText(box.X+3, box.Y+1, 2, "› ", t.Accent, color.None, buffer.AttrBold)
+	well := buffer.Rect{X: box.X + 2, Y: box.Y + 1, W: max(0, box.W-4), H: 1}
+	b.FillRect(well, t.Recess)
+	b.SetRune(well.X, well.Y, '▎', t.Accent, color.None, 0)
 	q := fd.query.Text()
 	if q == "" {
-		b.DrawTextTrunc(box.X+5, box.Y+1, qMax, "输入关键词搜索对话与工具输出…", t.TextMuted, color.None, 0)
+		b.DrawTextTrunc(well.X+2, well.Y, qMax, trLoc(loc, "Search messages and tool outputs…", "输入关键词搜索对话与工具输出…"), t.TextMuted, color.None, 0)
 	} else {
-		b.DrawTextTrunc(box.X+5, box.Y+1, qMax, q, t.TextPrimary, color.None, 0)
+		b.DrawTextTrunc(well.X+2, well.Y, qMax, q, t.TextPrimary, color.None, 0)
 	}
-	b.DrawText(box.Right()-rw-3, box.Y+1, rw, rightTag, t.TextMuted, color.None, 0)
+	b.DrawText(well.Right()-rw-1, well.Y, rw, rightTag, t.TextMuted, color.None, 0)
 	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
 
-	listR := buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: max(1, box.H-4)}
+	listR := buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: max(1, box.H-5)}
 	fd.list.Paint(ctx, listR)
-	b.DrawTextTrunc(box.X+3, box.Bottom()-1, max(0, box.W-6), " ↑↓ 选择 · Enter 跳转 · Ctrl+U 清空 · Esc 关闭 ", t.TextMuted, t.Float, 0)
+	widget.PaintDialogFooterText(ctx, box, trLoc(loc, "↑↓ select · Enter jump · ^U clear · Esc close", "↑↓ 选择 · Enter 跳转 · ^U 清空 · Esc 关闭"))
 
 	beforeW := text.StringWidth(fd.query.Slice(0, fd.query.Cursor()), mode)
 	fd.lastCursor = render.CursorSpec{
-		X:       box.X + 5 + min(qMax, beforeW),
-		Y:       box.Y + 1,
+		X:       well.X + 2 + min(qMax, beforeW),
+		Y:       well.Y,
 		Visible: true,
 		Style:   render.CursorBar,
 	}
@@ -570,17 +610,21 @@ func newSubagentsOverlay(root *Root, initialID string) *subagentsOverlay {
 		backHitID: root.alloc.One(),
 		mdCache:   markdown.NewBlockCache(128),
 	}
-	so.list.Locale = i18n.ZhCN
-	so.scroll.Locale = i18n.ZhCN
-	so.input.Locale = i18n.ZhCN
+	loc := root.locale
+	if loc.ID == "" {
+		loc = i18n.EnUS
+	}
+	so.list.Locale = loc
+	so.scroll.Locale = loc
+	so.input.Locale = loc
 	so.list.LabelWidth = 20
-	so.list.EmptyText = "当前会话暂无子 Agent 记录"
+	so.list.EmptyText = trLoc(loc, "No subagents in this session", "当前会话暂无子 Agent 记录")
 	so.list.OnConfirm = func(ctx *scene.Context, _ int, it widget.ListItem) {
 		sa := it.Data.(app.SubagentEvent)
 		so.openDetail(ctx, sa.ID)
 	}
 	so.input.MaxVisibleRows = 2
-	so.input.Placeholder = "向运行中的子 Agent 发送消息（Tab 切换转向 »）…"
+	so.input.Placeholder = trLoc(loc, "Send message to running subagent (Tab to steer »)…", "向运行中的子 Agent 发送消息（Tab 切换转向 »）…")
 	so.input.OnToggleSteer = func(*scene.Context) { so.input.Steer = !so.input.Steer }
 	so.input.OnSubmit = func(ctx *scene.Context, value string) {
 		trimmed := strings.TrimSpace(value)
@@ -801,13 +845,17 @@ func (so *subagentsOverlay) Paint(ctx *scene.Context, screen buffer.Rect) {
 	box := layout.Center(screen, w, h)
 	widget.PaintDialogFrame(ctx, box, so.hitID, t.Accent)
 
+	loc := so.list.Locale
 	if so.detailID == "" {
 		so.syncList()
-		b.DrawTextTrunc(box.X+3, box.Y+1, max(0, box.W-14), "子 Agent 列表", t.TextPrimary, color.None, buffer.AttrBold)
-		b.DrawText(box.Right()-10, box.Y+1, 8, "Esc 关闭", t.TextMuted, color.None, 0)
-		b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-3), '─', t.Hairline, color.None)
-		so.list.Paint(ctx, buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-1), H: max(1, box.H-4)})
-		b.DrawTextTrunc(box.X+3, box.Bottom()-1, max(0, box.W-6), " ↑↓ 选择 · Enter 钻取会话 · Esc 关闭 ", t.TextMuted, t.Float, 0)
+		escLbl := loc.T(i18n.KeyEscClose)
+		escW := text.StringWidth(escLbl, b.WidthMode())
+		b.DrawText(box.X+3, box.Y+1, 2, "◆ ", t.Accent, color.None, 0)
+		b.DrawTextTrunc(box.X+5, box.Y+1, max(0, box.W-escW-9), trLoc(loc, "Subagents", "子 Agent 列表"), t.TextPrimary, color.None, buffer.AttrBold)
+		b.DrawText(box.Right()-escW-3, box.Y+1, escW, escLbl, t.TextMuted, color.None, 0)
+		b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
+		so.list.Paint(ctx, buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: max(1, box.H-5)})
+		widget.PaintDialogFooterText(ctx, box, trLoc(loc, "↑↓ select · Enter inspect · Esc close", "↑↓ 选择 · Enter 钻取会话 · Esc 关闭"))
 		return
 	}
 
@@ -820,25 +868,29 @@ func (so *subagentsOverlay) Paint(ctx *scene.Context, screen buffer.Rect) {
 	right := ""
 	canSend := false
 	if so.detailSnap != nil {
-		title = fmt.Sprintf("[%s] %s", CleanText(so.detailSnap.Agent.Role), subagentPhaseZH(so.detailSnap.Agent.Phase))
+		title = fmt.Sprintf("[%s] %s", CleanText(so.detailSnap.Agent.Role), subagentPhaseLoc(loc, so.detailSnap.Agent.Phase))
 		right = CleanText(so.detailSnap.Agent.Model)
 		canSend = so.detailSnap.CanSend && IsSubagentRunning(so.detailSnap.Agent)
 	}
 	widget.Breadcrumb{
-		BackLabel: "返回列表",
+		BackLabel: trLoc(loc, "Back", "返回列表"),
 		Title:     title,
 		Right:     right,
 		BackHitID: so.backHitID,
 	}.Paint(ctx, buffer.Rect{X: box.X + 3, Y: box.Y + 1, W: max(0, box.W-5), H: 1})
-	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-3), '─', t.Hairline, color.None)
+	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
 
 	dockH := 0
 	if canSend {
 		dockH = 3
 	}
-	body := buffer.Rect{X: box.X + 3, Y: box.Y + 3, W: max(0, box.W-5), H: max(1, box.H-4-dockH)}
+	bottomPad := 5
+	if canSend {
+		bottomPad = 4
+	}
+	body := buffer.Rect{X: box.X + 3, Y: box.Y + 3, W: max(0, box.W-6), H: max(1, box.H-bottomPad-dockH)}
 	if so.loading {
-		b.DrawText(body.X, body.Y, body.W, widget.SpinnerFrame(ctx.Now)+" 加载子 Agent 会话…", t.TextSecondary, color.None, 0)
+		b.DrawText(body.X, body.Y, body.W, widget.SpinnerFrame(ctx.Now)+" "+trLoc(loc, "Loading subagent session…", "加载子 Agent 会话…"), t.TextSecondary, color.None, 0)
 		return
 	}
 	if so.detailErr != "" {
@@ -860,7 +912,7 @@ func (so *subagentsOverlay) Paint(ctx *scene.Context, screen buffer.Rect) {
 			for i, cl := range m.Calls {
 				names[i] = cl.Name
 			}
-			line := "▪ 调用：" + strings.Join(names, ", ")
+			line := trLoc(loc, "▪ Call: ", "▪ 调用：") + strings.Join(names, ", ")
 			rows = append(rows, widget.ScrollRow{Paint: func(c *scene.Context, x, y, rw int) {
 				c.Buf.DrawTextTrunc(x, y, rw, line, t.TextMuted, color.None, 0)
 			}})
@@ -892,16 +944,16 @@ func (so *subagentsOverlay) Paint(ctx *scene.Context, screen buffer.Rect) {
 			rows = append(rows, widget.ScrollRow{Paint: func(c *scene.Context, x, y, rw int) { markdown.PaintLine(c.Buf, x, y, rw, l) }})
 		}
 	}
-	so.scroll.BarX = box.Right() - 1
+	so.scroll.BarX = box.Right() - 2
 	so.scroll.PaintRows(ctx, body, rows)
 
 	if canSend {
-		ir := buffer.Rect{X: box.X + 2, Y: box.Bottom() - 1 - dockH, W: max(0, box.W-3), H: dockH}
-		so.input.MetaLeft = "Enter 发送给子 Agent · Tab 转向 · Esc 返回"
+		ir := buffer.Rect{X: box.X + 2, Y: box.Bottom() - 1 - dockH, W: max(0, box.W-4), H: dockH}
+		so.input.MetaLeft = trLoc(loc, "Enter send to subagent · Tab steer · Esc back", "Enter 发送给子 Agent · Tab 转向 · Esc 返回")
 		so.input.Paint(ctx, ir)
 		so.lastCursor = so.input.Cursor(ctx)
 	} else {
-		b.DrawTextTrunc(box.X+3, box.Bottom()-1, max(0, box.W-6), " ↑↓/PgUp/PgDn 滚动 · Esc 返回列表 ", t.TextMuted, t.Float, 0)
+		widget.PaintDialogFooterText(ctx, box, trLoc(loc, "↑↓ scroll · Esc back", "↑↓ 滚动 · Esc 返回列表"))
 	}
 }
 

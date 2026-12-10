@@ -255,29 +255,34 @@ func (l *SelectList) Paint(ctx *scene.Context, r buffer.Rect) {
 			b.FillRect(rowR, t.Hover)
 		}
 
-		cx := r.X + 1
+		// Precision 1/4-width vertical light bar (▎) on active row instead of coarse '>'.
+		cx := r.X
 		if active {
-			b.DrawText(cx, y, 2, "› ", t.Accent, color.None, buffer.AttrBold)
-		} else {
-			b.DrawText(cx, y, 2, "  ", t.TextMuted, color.None, 0)
+			b.SetRune(cx, y, '▎', t.Accent, color.None, 0)
 		}
 		cx += 2
 
 		if len(it.Swatches) > 0 {
-			chip := !it.ChipBG.IsNone()
-			if chip {
+			if !it.ChipBG.IsNone() {
 				b.SetRune(cx, y, ' ', color.None, it.ChipBG, 0)
 				cx++
-			}
-			for _, sw := range it.Swatches {
-				b.SetRune(cx, y, '■', sw, it.ChipBG, 0)
-				cx++
-			}
-			if chip {
+				for _, sw := range it.Swatches {
+					b.SetRune(cx, y, '■', sw, it.ChipBG, 0)
+					cx++
+				}
 				b.SetRune(cx, y, ' ', color.None, it.ChipBG, 0)
-				cx++
+				cx += 2
+			} else {
+				// Airy circular micro-jewels (● ● ●) with breathing space between rows.
+				for si, sw := range it.Swatches {
+					if si > 0 {
+						cx++
+					}
+					b.SetRune(cx, y, '●', sw, color.None, 0)
+					cx++
+				}
+				cx += 2
 			}
-			cx++
 		}
 
 		rightStr := it.Tag
