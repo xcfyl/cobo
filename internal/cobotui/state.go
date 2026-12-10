@@ -26,10 +26,11 @@ type UndoEvent struct {
 // SessionState holds the client-side projection of a cobod session snapshot plus
 // incremental SSE deltas matching protocol/fixtures/session_events.json.
 type SessionState struct {
-	Snap    app.Snapshot
-	Undone  []UndoEvent
-	Loaded  bool
-	Version uint64 // Changes to the persisted projection, independent of streaming partials.
+	Snap        app.Snapshot
+	Undone      []UndoEvent
+	Loaded      bool
+	Version     uint64 // Persisted transcript/layout mutations (messages, tools, todos, approvals, etc.).
+	MetaVersion uint64 // Telemetry-only mutations (e.g. run.usage) that never alter transcript blocks.
 }
 
 // NewSessionState initializes a SessionState from a hydrated GET /v1/sessions/{id} Snapshot.
@@ -98,15 +99,18 @@ func (s *SessionState) ApplyEvent(ev app.Event) bool {
 	case "tool.output":
 		var out app.ToolOutput
 		if json.Unmarshal(ev.Data, &out) == nil {
-			for i := range s.Snap.Tools {
+			for i := len(s.Snap.Tools) - 1; i >= 0; i-- {
 				if s.Snap.Tools[i].ID == out.CallID {
-					combined := append(append([]agent.OutputChunk(nil), s.Snap.Tools[i].Preview...), out.Chunks...)
-					s.Snap.Tools[i].Preview = trimPreview(combined, maxToolPreviewBytes)
+					s.Snap.Tools[i].Preview = appendPreview(s.Snap.Tools[i].Preview, out.Chunks, maxToolPreviewBytes)
 					s.Snap.Tools[i].OutputTruncated = out.Truncated
 					break
 				}
 			}
 		}
+		// Live tool stdout previews render inside the O(1) Living Workbench; bumping
+		// MetaVersion avoids rebuilding the entire transcript on every stdout chunk.
+		s.MetaVersion++
+		return true
 
 	case "approval.requested", "approval.resolved":
 		var appr app.Approval
@@ -147,7 +151,7 @@ func (s *SessionState) ApplyEvent(ev app.Event) bool {
 	case "run.usage":
 		var usage app.RunUsage
 		if json.Unmarshal(ev.Data, &usage) == nil {
-			for i := range s.Snap.Runs {
+			for i := len(s.Snap.Runs) - 1; i >= 0; i-- {
 				if s.Snap.Runs[i].ID == ev.RunID {
 					u := usage
 					s.Snap.Runs[i].Usage = &u
@@ -155,6 +159,8 @@ func (s *SessionState) ApplyEvent(ev app.Event) bool {
 				}
 			}
 		}
+		s.MetaVersion++
+		return true
 
 	case "workspace.undone":
 		var res app.UndoResult
@@ -248,7 +254,7 @@ func (s *SessionState) ToolByID(callID string) *app.ToolRecord {
 	if s == nil {
 		return nil
 	}
-	for i := range s.Snap.Tools {
+	for i := len(s.Snap.Tools) - 1; i >= 0; i-- {
 		if s.Snap.Tools[i].ID == callID {
 			return &s.Snap.Tools[i]
 		}
@@ -530,34 +536,85 @@ func formatCompactTokens(tokens int) string {
 	return fmt.Sprintf("%d", tokens)
 }
 
+// appendPreview appends new tool stdout chunks into prev and trims in-place to
+// maxBytes without allocating a fresh slice or copying chunk strings to []byte.
+func appendPreview(prev, added []agent.OutputChunk, maxBytes int) []agent.OutputChunk {
+	if len(added) == 0 {
+		return prev
+	}
+	prev = append(prev, added...)
+	rem := maxBytes
+	for i := len(prev) - 1; i >= 0; i-- {
+		s := prev[i].Text
+		if len(s) > rem {
+			cut := len(s) - rem
+			for cut < len(s) && (s[cut]&0xc0) == 0x80 {
+				cut++
+			}
+			dropIdx := i + 1
+			if cut < len(s) {
+				prev[i].Text = s[cut:]
+				dropIdx = i
+			}
+			if dropIdx > 0 {
+				kept := copy(prev, prev[dropIdx:])
+				clear(prev[kept:])
+				prev = prev[:kept]
+			}
+			return prev
+		}
+		rem -= len(s)
+		if rem == 0 {
+			if i > 0 {
+				kept := copy(prev, prev[i:])
+				clear(prev[kept:])
+				prev = prev[:kept]
+			}
+			return prev
+		}
+	}
+	return prev
+}
+
 // trimPreview keeps the trailing maxBytes of chunks without splitting a UTF-8 code point.
 func trimPreview(chunks []agent.OutputChunk, maxBytes int) []agent.OutputChunk {
 	rem := maxBytes
 	for i := len(chunks) - 1; i >= 0; i-- {
-		b := []byte(chunks[i].Text)
-		if len(b) > rem {
-			cut := len(b) - rem
-			for cut < len(b) && (b[cut]&0xc0) == 0x80 {
+		s := chunks[i].Text
+		if len(s) > rem {
+			cut := len(s) - rem
+			for cut < len(s) && (s[cut]&0xc0) == 0x80 {
 				cut++
 			}
-			tail := append([]agent.OutputChunk(nil), chunks[i+1:]...)
-			if cut < len(b) {
-				cp := chunks[i]
-				cp.Text = string(b[cut:])
-				tail = append([]agent.OutputChunk{cp}, tail...)
+			keepLead := cut < len(s)
+			n := len(chunks) - (i + 1)
+			if keepLead {
+				n++
 			}
+			tail := make([]agent.OutputChunk, 0, n)
+			if keepLead {
+				cp := chunks[i]
+				cp.Text = s[cut:]
+				tail = append(tail, cp)
+			}
+			tail = append(tail, chunks[i+1:]...)
 			return tail
 		}
-		rem -= len(b)
+		rem -= len(s)
 		if rem == 0 {
-			return append([]agent.OutputChunk(nil), chunks[i:]...)
+			if i == 0 {
+				return chunks
+			}
+			tail := make([]agent.OutputChunk, len(chunks)-i)
+			copy(tail, chunks[i:])
+			return tail
 		}
 	}
 	return chunks
 }
 
 func upsertTool(items []app.ToolRecord, item app.ToolRecord) []app.ToolRecord {
-	for i := range items {
+	for i := len(items) - 1; i >= 0; i-- {
 		if items[i].ID == item.ID {
 			items[i] = item
 			return items

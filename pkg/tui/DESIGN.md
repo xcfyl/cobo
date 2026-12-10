@@ -88,8 +88,60 @@ All built-in themes are enforced by `pkg/tui/theme/theme_test.go` for WCAG contr
 
 ---
 
-## 5. Visual Verification Workflow
+## 5. Provable Zero-Flicker & Extreme Performance Architecture
 
-Before shipping any TUI change, verify both automated invariants and rendered frames across the visual matrix:
-1. Run `go test ./...` (including `pkg/tui/theme` contrast contracts and `pkg/tui/agentkit` layout tests).
-2. Inspect rendered frames across **dark (`Phosphor Moss`) + light (`Paper Draft`)** and **wide (`156×34`) + standard (`116×30`) + narrow (`62×24`)** via `cobo-tui --dump --svg` and interactive PTY verification.
+A terminal interface must **never flicker under any condition** — not during high-speed token streaming, not during rapid trackpad scrolling, not during window drag-resizing, and not during overlay open/close. `pkg/tui` enforces **five binding physical invariants** plus observable DevTools probes:
+
+1. **Atomic Frame Boundaries (`?2026` Always-On for Modern Terminals)**
+   - Known modern terminals (`iTerm.app`, Ghostty, WezTerm, Kitty, Alacritty, Foot, VS Code, Warp, Windows Terminal) enable DEC Mode 2026 (`CSI ? 2026 h` ... `CSI ? 2026 l`) directly from environment capability detection so a single startup probe timeout can never silently degrade into unsynchronized raw writes. Only explicit dumb/legacy terminals (`TERM=dumb`, `linux`) omit `?2026`.
+   - Out-of-band terminal control sequences (such as `OSC 2` window title updates) are queued into the renderer and emitted **inside the exact same synchronized frame write**, achieving **zero out-of-band PTY writes** during rendering.
+
+2. **Idempotent Hardware Cursor (Zero Cursor Thrashing)**
+   - `DECSCUSR` (`CSI Ps SP q`) is emitted **strictly when the cursor style actually changes** (or on the first frame), never repeatedly on steady-state frames.
+   - When `SyncOutput2026` is active and the hardware cursor remains visible across consecutive frames, the renderer omits redundant `\x1b[?25l` / `\x1b[?25h` toggles so terminal GPU cursor layers and OS CJK IME candidate windows remain completely undisturbed.
+
+3. **Zero PTY Floods & Strict Input/Animation Coalescing**
+   - Full-screen alpha-fade scrim animations are forbidden (rewriting full-viewport truecolor RGB at 60 FPS floods the small macOS PTY buffer). Overlays open crisply in a single frame.
+   - Keyboard text input flushes with zero added latency; burst mouse wheel / drag / SSE background updates strictly coalesce inside `minFrameInterval` (`16ms` / 60 FPS ceiling) so rapid trackpad momentum scrolling collapses into a single net repaint.
+   - Idle and waiting-for-approval states perform **0 ticks and emit 0 bytes**. Active phosphor LED breathing (`widget.PulseColor`) is quantized into calm discrete steps (`~200ms`) so tickable widgets only invalidate when the rendered RGB actually advances, and **auto-quiets to static reduced-motion LEDs** on legacy/non-`?2026` terminals (`Apple_Terminal`, unconfirmed SSH/tmux) to avoid timer-driven `?25l` cursor dimming.
+   - `render.DiffRenderer` applies VT100 `EL` (`\x1b[K`, BCE-aware) trailing-blank compression and VT102 `DECSTBM` (`\x1b[t;br`) + `DL`/`IL` (`\x1b[nM`/`\x1b[nL`) hardware scroll-region shifting so scrolling and full-screen transitions shrink into a single PTY read chunk even on terminals without `?2026` and over high-latency SSH.
+
+4. **O(Changed) Double-Buffered Pipeline & Resize Mutual Exclusion**
+   - `scene.App` drives `ui.Runtime.PaintDamaged` + `render.DiffRenderer.RenderSwap` for steady-state partial frames (O(dirty region) clearing, layout culling, and pointer swap instead of full-buffer clear & copy), preserving full 2-frame double-buffer invariants (`curDamage ∪ prevDamage`).
+   - When DEC Mode `2048` (`InBandResize2048`) is active, duplicate asynchronous `SIGWINCH` resizes are suppressed so window drag-resizing never suffers double-resize jitter.
+   - Session state separates content revisions (`ContentVersion`) from telemetry/usage updates (`MetaVersion`), and high-frequency streaming/tool preview updates mutate the tail in `O(log N)` without rebuilding earlier transcript rows.
+
+5. **Observable Zero-Flicker Verification (`F12 DevTools`)**
+   - The integrated `F12` DevTools HUD reports `SYNC2026`, `CUR_RST` (steady-state cursor style/visibility resets — must stay `0`), `OOB_WR` (out-of-band writes — must stay `0`), `FULL` (non-resize full repaints — must stay `0`), `MAX_B`, and rolling frame latency (`µs`).
+
+---
+
+## 6. Living Workbench × Distilled Chronicle (Agent Interaction Model)
+
+> *While an agent is working, humans need a calm live instrument panel; once a step settles, humans need an editorial chronicle — never raw machine traces fossilized 1:1 in the conversation stream.*
+
+1. **Living Workbench (Hot State, Merged with Todo)**
+   - In-flight thinking, first-token waits, retries, active tool execution, and active `Todo` progress converge into **one steady focal stage** anchored directly above the Composer Cockpit — eliminating stacked multi-strip height thrashing.
+   - When an active `Todo` exists, its title serves directly as the authentic chapter headline (zero hallucinated copy) alongside a slender hairline gauge and shared-grammar micro-counters (`读 3 · 搜 2 · 跑 2 · 18s`).
+   - Below the header, at most 1–2 live rows stream either the latest rolling reasoning sentence or the active tool command and tail preview.
+
+2. **Four-Tier Evidence Pyramid (Cool State)**
+   - **Tier 4 · Primary Voice**: Assistant prose (`◆`) and User turns (`01`) own the visual hierarchy with generous breathing room.
+   - **Tier 3 · World Changes & Verification Evidence**: File edits (`edit_file`/`write_file`, paired with inline diff), builds/tests (`ShellVerify`), mutating commands (`ShellMutate`), delegated subagents, and **any unresolved error** remain explicitly visible with a crisp `⎿` outcome echo.
+   - **Tier 2 · Distilled Work Beats (`BlockWorkBeat`)**: Consecutive multi-step read-only reconnaissance (`read_file`, `search`, `glob`, `list_files`, and `ShellRecon` commands classified by `toolrender.ClassifyShell`) plus intermediate recovered retries collapse across assistant steps into a single honest chronicle beat (`▸ 勘察… · 读 3 · 搜 2 · 1.2s`).
+   - **Tier 1 · Raw Chain-of-Thought**: Hidden from the main settled spine by default and nested inside each Work Beat / X-Ray layer so English/raw CoT never produces monotonous alternating stripes.
+
+3. **Attention Respect, Safety & Direct Manipulation**
+   - **Attention Lock**: If the user manually opens a Workbench or Beat during execution, settling respects that focus instead of snapping it shut; **unresolved failures never auto-collapse**.
+   - **In-Place Expansion & X-Ray Audit (`Ctrl+O`)**: Clicking any Work Beat expands its chronological steps in place (long reasoning folds softly at 12 lines with expand-all protection); `Ctrl+O` toggles global X-Ray Audit Mode across the entire session.
+   - **Approval Anti-Misfire Guard**: Newly mounted `ApprovalDock` and `QuestionWizard` docks ignore premature buffered confirmation keys (`Enter` / `y` / `1..9`) during an initial `250ms` safety grace window.
+   - **In-TUI Drag Selection & Logical Copy**: Left-button dragging inside `TranscriptView` highlights cells directly and copies logical lines on release (joining `Buffer.RowWrapped` soft-wrapped rows cleanly via native clipboard + `OSC 52`) without fighting wheel scroll or click-to-expand.
+
+---
+
+## 7. Visual & Performance Verification Workflow
+
+Before shipping any TUI change, verify automated invariants, performance benchmarks, and rendered frames across the visual matrix:
+1. Run `go test ./...` (including zero-flicker renderer invariants, `PaintDamaged`/`RenderSwap` equivalence, shell semantic classification, beat distillation, approval grace guard, drag selection, and `pkg/tui/theme` contrast contracts).
+2. Run `go test -bench=. -benchmem ./pkg/tui/... ./internal/cobotui/...` to confirm 0-alloc steady-state diffing and sub-50µs incremental tail updates.
+3. Inspect rendered frames across **dark (`Phosphor Moss`) + light (`Paper Draft`)** and **wide (`156×34`) + standard (`116×30`) + narrow (`62×24`)** via `cobo-tui --dump --svg` and interactive PTY verification.

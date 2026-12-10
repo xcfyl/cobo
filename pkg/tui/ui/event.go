@@ -3,6 +3,7 @@ package ui
 import (
 	"time"
 
+	"github.com/xcfyl/cobo/pkg/tui/buffer"
 	"github.com/xcfyl/cobo/pkg/tui/input"
 	"github.com/xcfyl/cobo/pkg/tui/scene"
 	"github.com/xcfyl/cobo/pkg/tui/theme"
@@ -200,6 +201,18 @@ func (c *EventCtx) SetTheme(th theme.Theme) {
 func (c *EventCtx) Copy(s string) string {
 	if c.sceneCtx != nil {
 		return c.sceneCtx.Copy(s)
+	}
+	return ""
+}
+
+// ExtractSelection reads UTF-8 text between cell points a and b from the latest
+// rendered framebuffer, joining soft-wrapped rows cleanly.
+func (c *EventCtx) ExtractSelection(a, b buffer.Point) string {
+	if c.sceneCtx == nil {
+		return ""
+	}
+	if buf := c.sceneCtx.RenderedBuffer(); buf != nil {
+		return buf.ExtractSelection(a, b)
 	}
 	return ""
 }

@@ -731,7 +731,10 @@ func (c *Client) SetWorkspaceTrust(ctx context.Context, workspace string, truste
 
 // CleanText strips ANSI escape sequences and C0/C1 control characters from external model/tool text.
 func CleanText(s string) string {
-	stripped := strings.ReplaceAll(text.StripANSI(s), "\r\n", "\n")
+	stripped := text.StripANSI(s)
+	if strings.IndexByte(stripped, '\r') >= 0 {
+		stripped = strings.ReplaceAll(stripped, "\r\n", "\n")
+	}
 	if !strings.ContainsFunc(stripped, isUnsafeControl) {
 		return stripped
 	}

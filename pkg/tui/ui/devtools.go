@@ -27,6 +27,14 @@ type DevTools struct {
 	samples [48]time.Duration
 	sampleN int
 	head    int
+
+	// Zero-flicker probe counters accumulated across rendered frames.
+	sync2026     bool
+	cursorResets int
+	fullFrames   int
+	maxBytes     int
+	totalFrames  int
+	lastRecorded render.FrameStats
 }
 
 // Toggle flips HUD visibility when DevTools.Enabled is true.
@@ -47,6 +55,29 @@ func (dt *DevTools) Record(d time.Duration) {
 	dt.head = (dt.head + 1) % len(dt.samples)
 	if dt.sampleN < len(dt.samples) {
 		dt.sampleN++
+	}
+}
+
+// RecordStats ingests FrameStats for both latency sparklines and zero-flicker telemetry.
+func (dt *DevTools) RecordStats(st render.FrameStats) {
+	if st.Duration <= 0 && st.Bytes == 0 && !st.Full {
+		return
+	}
+	if st == dt.lastRecorded {
+		return
+	}
+	dt.lastRecorded = st
+	dt.Record(st.Duration)
+	dt.totalFrames++
+	dt.sync2026 = st.Sync2026
+	if st.CursorReset {
+		dt.cursorResets++
+	}
+	if st.Full {
+		dt.fullFrames++
+	}
+	if st.Bytes > dt.maxBytes {
+		dt.maxBytes = st.Bytes
 	}
 }
 
@@ -111,15 +142,16 @@ func (dt *DevTools) paint(buf *buffer.Buffer, th theme.Theme, loc i18n.Bundle, s
 		}
 	}
 
-	// 3. Compact translucent floating telemetry HUD anchored top-right.
-	w := min(48, screen.W-2)
-	h := 6
-	box := buffer.Rect{X: screen.Right() - w - 1, Y: 1, W: w, H: h}
-	if box.Bottom() > screen.H {
-		box.Y = max(0, screen.H-h)
+	// 3. Compact floating telemetry HUD anchored below TopBar & top-right Toasts.
+	w := min(54, screen.W-2)
+	h := 7
+	topY := 5
+	if topY+h > screen.H {
+		topY = max(1, screen.H-h)
 	}
+	box := buffer.Rect{X: screen.Right() - w - 1, Y: topY, W: w, H: h}
 	buf.DrawDropShadow(box, th.Shadow)
-	buf.FillRect(box, th.Float.WithAlpha(235))
+	buf.FillRect(box, th.Float)
 	buf.DrawBorder(box, buffer.BorderLeftRail, th.Accent, color.None)
 
 	title := loc.T(i18n.KeyDevToolsTitle)
@@ -133,6 +165,20 @@ func (dt *DevTools) paint(buf *buffer.Buffer, th theme.Theme, loc i18n.Bundle, s
 	}
 	line1 := fmt.Sprintf("%.1fµs (~%d fps) · %d cells · %dB", us, fps, stats.ChangedCells, stats.Bytes)
 	buf.DrawTextTrunc(box.X+2, box.Y+1, w-3, line1, th.TextPrimary, color.None, 0)
+
+	// Zero-flicker physical invariant telemetry probe.
+	syncLbl := "OFF"
+	syncCol := th.Warning
+	if dt.sync2026 || stats.Sync2026 {
+		syncLbl = "ON"
+		syncCol = th.Success
+	}
+	if dt.cursorResets > 0 {
+		syncCol = th.Danger
+	}
+	probeLine := fmt.Sprintf("SYNC2026=%s · curRst=%d · full=%d · maxB=%d",
+		syncLbl, dt.cursorResets, dt.fullFrames, dt.maxBytes)
+	buf.DrawTextTrunc(box.X+2, box.Y+2, w-3, probeLine, syncCol, color.None, 0)
 
 	// Rolling frame-time sparkline.
 	sparkW := min(w-3, dt.sampleN)
@@ -148,12 +194,12 @@ func (dt *DevTools) paint(buf *buffer.Buffer, th theme.Theme, loc i18n.Bundle, s
 			d := dt.samples[(start+i)%len(dt.samples)]
 			idx := int((float64(d) / float64(maxD)) * 7.0)
 			idx = max(0, min(7, idx))
-			buf.SetRune(box.X+2+i, box.Y+2, sparkGlyphs[idx], th.AccentSoft, color.None, 0)
+			buf.SetRune(box.X+2+i, box.Y+3, sparkGlyphs[idx], th.AccentSoft, color.None, 0)
 		}
 	}
 
-	line3 := fmt.Sprintf("nodes=%d overlays=%d", len(rt.byID), rt.overlays.Len())
-	buf.DrawTextTrunc(box.X+2, box.Y+3, w-3, line3, th.TextSecondary, color.None, 0)
+	line4 := fmt.Sprintf("nodes=%d overlays=%d frames=%d", len(rt.byID), rt.overlays.Len(), dt.totalFrames)
+	buf.DrawTextTrunc(box.X+2, box.Y+4, w-3, line4, th.TextSecondary, color.None, 0)
 
 	focusStr := "focus: (none)"
 	if fp := rt.focus.FocusPath(); len(fp) > 0 {
@@ -163,12 +209,12 @@ func (dt *DevTools) paint(buf *buffer.Buffer, th theme.Theme, loc i18n.Bundle, s
 		}
 		focusStr = "focus: " + strings.Join(names, " › ")
 	}
-	buf.DrawTextTrunc(box.X+2, box.Y+4, w-3, focusStr, th.TextMuted, color.None, 0)
+	buf.DrawTextTrunc(box.X+2, box.Y+5, w-3, focusStr, th.TextMuted, color.None, 0)
 
 	hoverStr := "hover: (none)"
 	if hn := rt.hoverNode; hn != nil {
 		hoverStr = fmt.Sprintf("hover: %s#%d (%d,%d %dx%d)",
 			hn.DebugName(), hn.id, hn.bounds.X, hn.bounds.Y, hn.bounds.W, hn.bounds.H)
 	}
-	buf.DrawTextTrunc(box.X+2, box.Y+5, w-3, hoverStr, th.TextMuted, color.None, 0)
+	buf.DrawTextTrunc(box.X+2, box.Y+6, w-3, hoverStr, th.TextMuted, color.None, 0)
 }

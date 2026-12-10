@@ -1,6 +1,7 @@
 package widget
 
 import (
+	"strings"
 	"time"
 
 	"github.com/xcfyl/cobo/pkg/tui/buffer"
@@ -212,6 +213,14 @@ type VirtualList[T any, K comparable] struct {
 	lastScrollAt    time.Time
 	edgeHover       bool
 	lastBarAlpha    float32
+
+	// Optional in-TUI mouse drag-to-select + auto-copy state (soft-wrap aware).
+	dragCopy    bool
+	dragActive  bool
+	dragMoved   bool
+	dragSubHit  uint32
+	dragStart   buffer.Point
+	dragEnd     buffer.Point
 }
 
 // NewVirtualList creates a VirtualList backed by renderer.
@@ -246,6 +255,16 @@ func (vl *VirtualList[T, K]) HitSpan() uint32 { return vlistHitSpan }
 func (vl *VirtualList[T, K]) SetShowScrollbar(on bool) {
 	vl.showBar = on
 	vl.node.MarkDirty(ui.DirtyPaint)
+}
+
+// SetDragCopy enables direct left-button mouse drag selection and auto-copy on
+// release (joining soft-wrapped lines cleanly while preserving single-click & wheel).
+func (vl *VirtualList[T, K]) SetDragCopy(on bool) {
+	vl.dragCopy = on
+	if !on {
+		vl.dragActive = false
+		vl.dragMoved = false
+	}
 }
 
 // SetShowJumpPill toggles the in-viewport floating jump-to-bottom pill. Hosts that
@@ -466,6 +485,9 @@ func (vl *VirtualList[T, K]) Item(idx int) (T, bool) {
 
 // TotalRows returns the total measured height across all items in O(1).
 func (vl *VirtualList[T, K]) TotalRows() int { return vl.heights.total() }
+
+// ItemHeight returns the measured row height of item idx in O(1).
+func (vl *VirtualList[T, K]) ItemHeight(idx int) int { return vl.heights.at(idx) }
 
 // ScrollOffset returns the current 0-based top row offset.
 func (vl *VirtualList[T, K]) ScrollOffset() int { return vl.scrollY }
@@ -831,6 +853,27 @@ func (vl *VirtualList[T, K]) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	}
 	b.PopScissor()
 
+	// Live drag-selection highlight tint clipped to the list viewport.
+	if vl.dragCopy && vl.dragActive && vl.dragMoved {
+		p0, p1 := vl.dragStart, vl.dragEnd
+		if p0.Y > p1.Y || (p0.Y == p1.Y && p0.X > p1.X) {
+			p0, p1 = p1, p0
+		}
+		for y := max(r.Y, p0.Y); y <= min(r.Bottom()-1, p1.Y); y++ {
+			x0 := r.X
+			if y == p0.Y {
+				x0 = max(r.X, p0.X)
+			}
+			x1 := r.Right() - 1
+			if y == p1.Y {
+				x1 = min(r.Right()-1, p1.X)
+			}
+			if x1 >= x0 {
+				b.TintBackground(buffer.Rect{X: x0, Y: y, W: x1 - x0 + 1, H: 1}, ctx.Theme.Selection)
+			}
+		}
+	}
+
 	// Auto-fade slender overlay scrollbar thumb ('▕') when overflowing:
 	// invisible at bottom rest (zero noise), fades cleanly on scroll or right-edge hover.
 	if vl.barPulsePending && !ctx.Now.IsZero() {
@@ -989,6 +1032,16 @@ func (vl *VirtualList[T, K]) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 				ctx.StopPropagation()
 				return
 			}
+			if vl.dragCopy && vl.lastRect.Contains(e.X, e.Y) {
+				vl.dragActive = true
+				vl.dragMoved = false
+				vl.dragSubHit = ctx.SubHit
+				vl.dragStart = buffer.Point{X: e.X, Y: e.Y}
+				vl.dragEnd = vl.dragStart
+				ctx.CapturePointer(vl.node)
+				ctx.MarkHandled()
+				return
+			}
 			if idx, ok := vl.indexForHit(ctx.SubHit, e.Y); ok {
 				if vl.selected >= 0 || vl.onSelect != nil {
 					vl.Select(idx)
@@ -997,6 +1050,54 @@ func (vl *VirtualList[T, K]) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 					vl.renderer.OnClick(vl.items[idx], idx, ctx.SubHit, ctx)
 				}
 				ctx.MarkHandled()
+			}
+		case input.MouseDrag:
+			if vl.dragCopy && vl.dragActive {
+				pt := buffer.Point{
+					X: max(vl.lastRect.X, min(vl.lastRect.Right()-1, e.X)),
+					Y: max(vl.lastRect.Y, min(vl.lastRect.Bottom()-1, e.Y)),
+				}
+				if pt != vl.dragStart {
+					vl.dragMoved = true
+				}
+				if pt != vl.dragEnd {
+					vl.dragEnd = pt
+					vl.node.MarkDirty(ui.DirtyPaint)
+				}
+				ctx.MarkHandled()
+			}
+		case input.MouseRelease:
+			if vl.dragCopy && vl.dragActive {
+				wasDrag := vl.dragMoved
+				start, end, subHit := vl.dragStart, vl.dragEnd, vl.dragSubHit
+				vl.dragActive = false
+				vl.dragMoved = false
+				ctx.ReleasePointer()
+				if wasDrag {
+					vl.node.MarkDirty(ui.DirtyPaint)
+					copied := ctx.ExtractSelection(start, end)
+					if trimmed := trimSelection(copied); trimmed != "" {
+						method := ctx.Copy(trimmed)
+						if method == "" {
+							method = "buffer"
+						}
+						if ctx.Runtime != nil {
+							n := len(text.Graphemes(trimmed))
+							ctx.ShowToast(ctx.Runtime.Locale().T(i18n.KeyCopiedToast, "count", n, "method", method), 1) // scene.ToastOK
+						}
+					}
+					ctx.MarkHandled()
+					return
+				}
+				if idx, ok := vl.indexForHit(subHit, start.Y); ok {
+					if vl.selected >= 0 || vl.onSelect != nil {
+						vl.Select(idx)
+					}
+					if vl.renderer != nil {
+						vl.renderer.OnClick(vl.items[idx], idx, subHit, ctx)
+					}
+					ctx.MarkHandled()
+				}
 			}
 		}
 	case ui.KeyEvent:
@@ -1054,4 +1155,8 @@ func (vl *VirtualList[T, K]) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 			ctx.StopPropagation()
 		}
 	}
+}
+
+func trimSelection(s string) string {
+	return strings.Trim(s, "\r\n ")
 }

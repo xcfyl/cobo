@@ -824,11 +824,12 @@ func PulseLED(active state.Readonly[bool], label ...string) *ui.Node {
 	if len(label) > 0 {
 		lbl = label[0]
 	}
-	el := &pulseLEDElement{active: active, label: lbl}
+	el := &pulseLEDElement{active: active, label: lbl, lastStep: -1}
 	n := ui.NewNode(el).
 		SetDebugName("PulseLED").
 		Height(layout.Px(1)).
 		NoShrink()
+	el.node = n
 	if active != nil {
 		n.Effect(func(nd *ui.Node) func() {
 			_ = active.Get()
@@ -840,28 +841,35 @@ func PulseLED(active state.Readonly[bool], label ...string) *ui.Node {
 }
 
 type pulseLEDElement struct {
+	node     *ui.Node
 	active   state.Readonly[bool]
 	label    string
-	lastTick time.Time
+	lastStep int64
 }
 
 func (p *pulseLEDElement) isActive() bool {
 	return p.active != nil && p.active.Peek()
 }
 
+func (p *pulseLEDElement) isQuiet() bool {
+	return p.node != nil && p.node.Runtime() != nil && p.node.Runtime().ReducedMotion()
+}
+
 func (p *pulseLEDElement) NeedsTick(_ time.Time) bool {
-	return p.isActive()
+	return p.isActive() && !p.isQuiet()
 }
 
 func (p *pulseLEDElement) Tick(now time.Time) bool {
-	if !p.isActive() {
+	if !p.isActive() || p.isQuiet() {
+		p.lastStep = -1
 		return false
 	}
-	if p.lastTick.IsZero() || now.Sub(p.lastTick) >= 50*time.Millisecond {
-		p.lastTick = now
-		return true
+	step := PulseStep(now)
+	if step == p.lastStep {
+		return false
 	}
-	return false
+	p.lastStep = step
+	return true
 }
 
 func (p *pulseLEDElement) Measure(ctx *ui.MeasureCtx, _, _ int) (int, int) {
@@ -881,7 +889,11 @@ func (p *pulseLEDElement) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	fg := th.TextMuted
 	if p.isActive() {
 		ch = '●'
-		fg = PulseColor(ctx.Now, th.Accent, th.TextMuted)
+		if ctx.ReducedMotion() {
+			fg = th.Accent
+		} else {
+			fg = PulseColor(ctx.Now, th.Accent, th.TextMuted)
+		}
 	}
 	ctx.Buf.SetRune(r.X, r.Y, ch, fg, color.None, 0)
 	if p.label != "" && r.W > 2 {

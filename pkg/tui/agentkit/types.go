@@ -25,22 +25,70 @@ const (
 	BlockAssistant
 	BlockReasoning
 	BlockToolGroup
+	BlockWorkBeat
 	BlockDiff
 	BlockSubagentTree
 	BlockNotice
 	BlockCustom
 )
 
-// ToolCall describes a single tool invocation rendered inside BlockToolGroup.
+// ToolCall describes a single tool invocation rendered inside BlockToolGroup or BlockWorkBeat.
 type ToolCall struct {
 	ID         string
 	Name       string
 	Args       map[string]any
 	Result     string
+	Outcome    string   // optional concise single-line Outcome Echo (e.g. "14 packages passed" / error line)
 	Preview    []string // optional live stdout/stderr tail lines while running
 	State      string   // "pending" | "running" | "completed" | "failed"
 	DurationMs int64
 	SpillRef   string // optional external full-log identifier (e.g. "@spill/...")
+}
+
+// BeatStep represents one chronological reasoning+tool step folded inside a BlockWorkBeat.
+type BeatStep struct {
+	Reasoning  string
+	Calls      []ToolCall
+	DurationMs int64
+}
+
+// WorkBeatSummary captures honest, structured metrics and chronological steps for a
+// distilled multi-step exploration chapter (shared hot/cool visual grammar).
+type WorkBeatSummary struct {
+	Title              string // Authentic chapter headline (e.g. active Todo content) or empty for honest auto-summary
+	Reads              int
+	Searches           int
+	Lists              int
+	Commands           int
+	Edits              int
+	Subagents          int
+	Other              int
+	RecoveredErrors    int
+	HasUnresolvedError bool
+	TotalMs            int64
+	SampleFiles        []string
+	Steps              []BeatStep
+}
+
+// WorkbenchState drives the unified Living Workbench stage anchored above the
+// Composer Cockpit during active runs, merging Todo progress, cognitive phase,
+// shared-grammar micro-counters, and a 1–2 line rolling subtitle/preview window.
+type WorkbenchState struct {
+	Active          bool
+	ActiveBeatID    string
+	Phase           string // "requesting" | "thinking" | "working" | "verifying" | "retrying" | "compacting"
+	Attempt         int
+	Headline        string // Authentic active Todo headline, if any
+	ThoughtLine     string // Latest rolling single-line reasoning subtitle
+	ActiveTool      *ToolCall
+	Reads           int
+	Searches        int
+	Lists           int
+	Commands        int
+	Edits           int
+	RecoveredErrors int
+	StepCount       int
+	Elapsed         time.Duration
 }
 
 // ToCallInfo converts tc into a toolrender.CallInfo descriptor.
@@ -74,8 +122,10 @@ type Block struct {
 	Badge      string // optional right-aligned badge (e.g. "⟲ cp1")
 	Title      string
 	Text       string
+	Reasoning  string // optional Tier-1 reasoning attached to BlockAssistant (revealed in X-Ray mode)
 	Streaming  bool
 	Calls      []ToolCall
+	Beat       *WorkBeatSummary // populated when Kind == BlockWorkBeat
 	Diff       *diffview.Diff
 	Subagents  []SubagentInfo
 	Tone       widget.Tone
@@ -297,7 +347,11 @@ func isRecommendedOption(opt string) bool {
 }
 
 func cleanInline(s string) string {
-	s = strings.ReplaceAll(s, "\r\n", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
+	if strings.IndexByte(s, '\r') >= 0 {
+		s = strings.ReplaceAll(s, "\r\n", " ")
+	}
+	if strings.IndexByte(s, '\n') >= 0 {
+		s = strings.ReplaceAll(s, "\n", " ")
+	}
 	return strings.TrimSpace(s)
 }

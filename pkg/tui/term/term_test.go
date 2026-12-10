@@ -101,3 +101,26 @@ func TestNativeClipboardToolSelection(t *testing.T) {
 		t.Fatalf("expected clip.exe on Windows, got %+v", win)
 	}
 }
+
+func TestDetectEnvCapabilitiesSync2026ModernTerminals(t *testing.T) {
+	env := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+	for _, prog := range []string{"iTerm.app", "ghostty", "WezTerm", "vscode", "WarpTerminal"} {
+		caps := DetectEnvCapabilities(env(map[string]string{"TERM_PROGRAM": prog, "TERM": "xterm-256color"}))
+		if !caps.SyncOutput2026 {
+			t.Fatalf("expected SyncOutput2026=true for %s, got %+v", prog, caps)
+		}
+	}
+	dumb := DetectEnvCapabilities(env(map[string]string{"TERM_PROGRAM": "iTerm.app", "TERM": "dumb"}))
+	if dumb.SyncOutput2026 || dumb.EraseLine || dumb.ScrollRegion {
+		t.Fatalf("TERM=dumb must disable SyncOutput2026/EraseLine/ScrollRegion: %+v", dumb)
+	}
+	apple := DetectEnvCapabilities(env(map[string]string{"TERM_PROGRAM": "Apple_Terminal", "TERM": "xterm-256color"}))
+	if apple.SyncOutput2026 {
+		t.Fatalf("Apple_Terminal must stay SyncOutput2026=false without DECRQM confirmation: %+v", apple)
+	}
+	if !apple.EraseLine || !apple.ScrollRegion {
+		t.Fatalf("Apple_Terminal must enable VT102 EraseLine and ScrollRegion: %+v", apple)
+	}
+}

@@ -330,6 +330,60 @@ func (b *Buffer) RowWrapped(y int) bool {
 	return y >= 0 && y < b.h && b.wrapped[y]
 }
 
+// ExtractSelection returns the UTF-8 text between cell points a and b (inclusive,
+// normalized top-to-bottom / left-to-right), joining consecutive soft-wrapped rows
+// (`RowWrapped(y) == true`) into unbroken logical lines and trimming trailing padding
+// spaces on hard-terminated rows.
+func (b *Buffer) ExtractSelection(a, c Point) string {
+	if b.w <= 0 || b.h <= 0 {
+		return ""
+	}
+	clamp := func(p Point) Point {
+		return Point{
+			X: max(0, min(b.w-1, p.X)),
+			Y: max(0, min(b.h-1, p.Y)),
+		}
+	}
+	p0, p1 := clamp(a), clamp(c)
+	if p0.Y > p1.Y || (p0.Y == p1.Y && p0.X > p1.X) {
+		p0, p1 = p1, p0
+	}
+	var out strings.Builder
+	for y := p0.Y; y <= p1.Y; y++ {
+		x0 := 0
+		if y == p0.Y {
+			x0 = p0.X
+		}
+		x1 := b.w - 1
+		if y == p1.Y {
+			x1 = p1.X
+		}
+		off := y * b.w
+		// Expand across leading continuation cell of a wide character.
+		if x0 > 0 && b.widths[off+x0] == 0 {
+			x0--
+		}
+		var line strings.Builder
+		for x := x0; x <= x1; x++ {
+			idx := off + x
+			if b.widths[idx] == 0 {
+				continue
+			}
+			line.WriteString(b.pool.String(b.glyphs[idx]))
+		}
+		rowStr := line.String()
+		if y < p1.Y && b.wrapped[y] {
+			out.WriteString(rowStr)
+		} else {
+			out.WriteString(strings.TrimRight(rowStr, " "))
+			if y < p1.Y {
+				out.WriteByte('\n')
+			}
+		}
+	}
+	return out.String()
+}
+
 // Resize reallocates slices when needed, releases pooled glyphs, and clears the buffer.
 func (b *Buffer) Resize(w, h int) {
 	if w < 0 {
@@ -399,14 +453,19 @@ func (b *Buffer) Clear(bg color.RGBA) {
 	b.scissors = b.scissors[:0]
 	b.opacities = b.opacities[:0]
 	n := b.w * b.h
-	for i := range n {
-		b.glyphs[i] = text.SpaceGlyph
-		b.widths[i] = 1
-		b.uncertain[i] = false
-		b.fg[i] = color.None
-		b.bg[i] = bg
-		b.attrs[i] = 0
-		b.links[i] = 0
+	if n > 0 {
+		glyphs := b.glyphs[:n]
+		widths := b.widths[:n]
+		fg := b.fg[:n]
+		bgSlice := b.bg[:n]
+		for i := range n {
+			glyphs[i] = text.SpaceGlyph
+			widths[i] = 1
+			fg[i] = color.None
+			bgSlice[i] = bg
+		}
+		clear(b.uncertain[:n])
+		clear(b.attrs[:n])
 	}
 	if b.hasULColor {
 		clear(b.ulColor)
@@ -430,24 +489,97 @@ func (b *Buffer) ClearRect(r Rect, bg color.RGBA) {
 		b.Clear(bg)
 		return
 	}
-	for y := cl.Y; y < cl.Bottom(); y++ {
-		off := y * b.w
-		for x := cl.X; x < cl.Right(); x++ {
-			b.clearOrphan(x, y)
-			idx := off + x
-			b.replaceGlyph(idx, text.SpaceGlyph)
-			b.widths[idx] = 1
-			b.uncertain[idx] = false
-			b.fg[idx] = color.None
-			b.bg[idx] = bg
-			b.attrs[idx] = 0
-			b.replaceLink(idx, 0)
-			if b.hasULColor {
-				b.ulColor[idx] = color.None
+	// Fast path for full-width dirty bands (the 99% case in retained PaintDamaged):
+	// no wide-glyph orphans can straddle buffer edges, so contiguous slice loops
+	// and built-in clear() avoid per-cell method calls and branch checks.
+	if cl.X == 0 && cl.W == b.w {
+		start := cl.Y * b.w
+		end := cl.Bottom() * b.w
+		glyphs := b.glyphs[start:end]
+		widths := b.widths[start:end]
+		fg := b.fg[start:end]
+		bgSlice := b.bg[start:end]
+		if b.pool != nil {
+			for i, g := range glyphs {
+				if g.IsPooled() {
+					b.pool.Release(g)
+				}
+				glyphs[i] = text.SpaceGlyph
+			}
+		} else {
+			for i := range glyphs {
+				glyphs[i] = text.SpaceGlyph
 			}
 		}
-		if cl.X == 0 && cl.W == b.w {
-			b.wrapped[y] = false
+		for i := range widths {
+			widths[i] = 1
+			fg[i] = color.None
+			bgSlice[i] = bg
+		}
+		clear(b.uncertain[start:end])
+		clear(b.attrs[start:end])
+		if b.hasLinks {
+			links := b.links[start:end]
+			for i, id := range links {
+				if id != 0 {
+					b.linkPool.Release(id)
+					links[i] = 0
+				}
+			}
+		}
+		if b.hasULColor {
+			clear(b.ulColor[start:end])
+		}
+		clear(b.wrapped[cl.Y:cl.Bottom()])
+		b.damage.MarkRect(cl)
+		if b.hit != nil {
+			b.hit.ClearRect(cl.X, cl.Y, cl.W, cl.H)
+		}
+		return
+	}
+	for y := cl.Y; y < cl.Bottom(); y++ {
+		// Wide characters can only straddle the left or right boundary of cl.
+		b.clearOrphan(cl.X, y)
+		if cl.W > 1 {
+			b.clearOrphan(cl.Right()-1, y)
+		}
+		off := y * b.w
+		rowStart := off + cl.X
+		rowEnd := off + cl.Right()
+		glyphs := b.glyphs[rowStart:rowEnd]
+		widths := b.widths[rowStart:rowEnd]
+		fg := b.fg[rowStart:rowEnd]
+		bgSlice := b.bg[rowStart:rowEnd]
+		if b.pool != nil {
+			for i, g := range glyphs {
+				if g.IsPooled() {
+					b.pool.Release(g)
+				}
+				glyphs[i] = text.SpaceGlyph
+			}
+		} else {
+			for i := range glyphs {
+				glyphs[i] = text.SpaceGlyph
+			}
+		}
+		for i := range widths {
+			widths[i] = 1
+			fg[i] = color.None
+			bgSlice[i] = bg
+		}
+		clear(b.uncertain[rowStart:rowEnd])
+		clear(b.attrs[rowStart:rowEnd])
+		if b.hasLinks {
+			links := b.links[rowStart:rowEnd]
+			for i, id := range links {
+				if id != 0 {
+					b.linkPool.Release(id)
+					links[i] = 0
+				}
+			}
+		}
+		if b.hasULColor {
+			clear(b.ulColor[rowStart:rowEnd])
 		}
 	}
 	b.damage.MarkRect(cl)
@@ -555,6 +687,108 @@ func (b *Buffer) CopyFrom(src *Buffer) {
 	b.SyncUnderlineColors(src)
 	copy(b.wrapped, src.wrapped)
 	b.damage.MarkAll()
+}
+
+// ShiftRows shifts the inclusive row band [top, bot] vertically by delta rows
+// (delta > 0 scrolls content UP and exposes blank rows at the bottom; delta < 0
+// scrolls content DOWN and exposes blank rows at the top). Newly exposed rows
+// are filled with plain SpaceGlyph on color.None background, matching the exact
+// terminal state after `\x1b[0m` + VT102 DECSTBM + DL/IL. Pooled glyphs and
+// hyperlinks on discarded rows are properly released with zero heap allocations.
+func (b *Buffer) ShiftRows(top, bot, delta int) {
+	if delta == 0 || top < 0 || bot >= b.h || top > bot {
+		return
+	}
+	regionH := bot - top + 1
+	bw := b.w
+	releaseSpan := func(lo, hi int) {
+		if b.pool != nil {
+			for i := lo; i < hi; i++ {
+				if b.glyphs[i].IsPooled() {
+					b.pool.Release(b.glyphs[i])
+					b.glyphs[i] = text.SpaceGlyph
+				}
+			}
+		}
+		if b.hasLinks && b.linkPool != nil {
+			for i := lo; i < hi; i++ {
+				if id := b.links[i]; id != 0 {
+					b.linkPool.Release(id)
+					b.links[i] = 0
+				}
+			}
+		}
+	}
+	blankSpan := func(lo, hi, rowStart, rowEnd int) {
+		glyphs := b.glyphs[lo:hi]
+		widths := b.widths[lo:hi]
+		fg := b.fg[lo:hi]
+		bg := b.bg[lo:hi]
+		for i := range glyphs {
+			glyphs[i] = text.SpaceGlyph
+			widths[i] = 1
+			fg[i] = color.None
+			bg[i] = color.None
+		}
+		clear(b.uncertain[lo:hi])
+		clear(b.attrs[lo:hi])
+		if b.hasLinks {
+			clear(b.links[lo:hi])
+		}
+		if b.hasULColor {
+			clear(b.ulColor[lo:hi])
+		}
+		clear(b.wrapped[rowStart:rowEnd])
+	}
+
+	if delta >= regionH || -delta >= regionH {
+		lo, hi := top*bw, (bot+1)*bw
+		releaseSpan(lo, hi)
+		blankSpan(lo, hi, top, bot+1)
+		return
+	}
+
+	if delta > 0 {
+		// Scroll UP: discard [top .. top+delta-1], shift [top+delta .. bot] -> [top .. bot-delta].
+		releaseSpan(top*bw, (top+delta)*bw)
+		srcLo, srcHi := (top+delta)*bw, (bot+1)*bw
+		dstLo, dstHi := top*bw, (bot-delta+1)*bw
+		copy(b.glyphs[dstLo:dstHi], b.glyphs[srcLo:srcHi])
+		copy(b.widths[dstLo:dstHi], b.widths[srcLo:srcHi])
+		copy(b.uncertain[dstLo:dstHi], b.uncertain[srcLo:srcHi])
+		copy(b.fg[dstLo:dstHi], b.fg[srcLo:srcHi])
+		copy(b.bg[dstLo:dstHi], b.bg[srcLo:srcHi])
+		copy(b.attrs[dstLo:dstHi], b.attrs[srcLo:srcHi])
+		if b.hasLinks {
+			copy(b.links[dstLo:dstHi], b.links[srcLo:srcHi])
+		}
+		if b.hasULColor {
+			copy(b.ulColor[dstLo:dstHi], b.ulColor[srcLo:srcHi])
+		}
+		copy(b.wrapped[top:bot-delta+1], b.wrapped[top+delta:bot+1])
+		blankSpan(dstHi, srcHi, bot-delta+1, bot+1)
+		return
+	}
+
+	// Scroll DOWN by k: discard [bot-k+1 .. bot], shift [top .. bot-k] -> [top+k .. bot].
+	k := -delta
+	releaseSpan((bot-k+1)*bw, (bot+1)*bw)
+	srcLo, srcHi := top*bw, (bot-k+1)*bw
+	dstLo, dstHi := (top+k)*bw, (bot+1)*bw
+	copy(b.glyphs[dstLo:dstHi], b.glyphs[srcLo:srcHi])
+	copy(b.widths[dstLo:dstHi], b.widths[srcLo:srcHi])
+	copy(b.uncertain[dstLo:dstHi], b.uncertain[srcLo:srcHi])
+	copy(b.fg[dstLo:dstHi], b.fg[srcLo:srcHi])
+	copy(b.bg[dstLo:dstHi], b.bg[srcLo:srcHi])
+	copy(b.attrs[dstLo:dstHi], b.attrs[srcLo:srcHi])
+	if b.hasLinks {
+		copy(b.links[dstLo:dstHi], b.links[srcLo:srcHi])
+	}
+	if b.hasULColor {
+		copy(b.ulColor[dstLo:dstHi], b.ulColor[srcLo:srcHi])
+	}
+	copy(b.wrapped[top+k:bot+1], b.wrapped[top:bot-k+1])
+	blankSpan(srcLo, dstLo, top, top+k)
 }
 
 // PushScissor intersects r with the active clipping rectangle and pushes it.

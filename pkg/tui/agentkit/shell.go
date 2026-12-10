@@ -24,6 +24,7 @@ type ShellConfig struct {
 	Subtitle     string
 	Locale       i18n.Bundle
 	Status       state.Readonly[RunStatus]
+	Workbench    state.Readonly[WorkbenchState]
 	Blocks       state.Readonly[[]Block]
 	Todos        state.Readonly[[]TodoItem]
 	Queue        state.Readonly[[]QueuedInput]
@@ -102,6 +103,10 @@ func NewShell(cfg ShellConfig) *Shell {
 	}
 	sh.transcript.OnLoadToolLog = cfg.OnLoadToolLog
 	sh.transcript.OnInspectSubagent = cfg.OnInspectSubagent
+	sh.todos.SetTools(cfg.Tools)
+	sh.todos.SetOnPinBeat(func(beatID string) {
+		sh.transcript.SetExpanded(beatID, true)
+	})
 	sh.composer.OnSubmit = cfg.OnSubmit
 	sh.composer.OnOpenEditor = cfg.OnOpenEditor
 	sh.composer.UseStageGrid = true
@@ -170,6 +175,12 @@ func NewShell(cfg ShellConfig) *Shell {
 	if cfg.Todos != nil {
 		sh.todos.Node().Effect(func(_ *ui.Node) func() {
 			sh.todos.SetItems(cfg.Todos.Get())
+			return nil
+		})
+	}
+	if cfg.Workbench != nil {
+		sh.todos.Node().Effect(func(_ *ui.Node) func() {
+			sh.todos.SetWorkbench(cfg.Workbench.Get())
 			return nil
 		})
 	}
@@ -489,15 +500,17 @@ func (t *shellTopBarEl) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 }
 
 type shellRuleEl struct {
-	sh      *Shell
-	modelX0 int
-	modelX1 int
-	modeX0  int
-	modeX1  int
-	ctxX0   int
-	ctxX1   int
-	jumpX0  int
-	jumpX1  int
+	sh             *Shell
+	modelX0        int
+	modelX1        int
+	modeX0         int
+	modeX1         int
+	ctxX0          int
+	ctxX1          int
+	jumpX0         int
+	jumpX1         int
+	lastPulseStep  int64
+	lastElapsedSec int
 }
 
 func (sr *shellRuleEl) Measure(_ *ui.MeasureCtx, availW, _ int) (int, int) { return availW, 1 }
@@ -506,7 +519,29 @@ func (sr *shellRuleEl) NeedsTick(_ time.Time) bool {
 	return sr.sh.cfg.Status != nil && sr.sh.cfg.Status.Peek().Running
 }
 
-func (sr *shellRuleEl) Tick(_ time.Time) bool { return sr.NeedsTick(time.Time{}) }
+func (sr *shellRuleEl) Tick(now time.Time) bool {
+	if !sr.NeedsTick(now) {
+		sr.lastPulseStep = -1
+		sr.lastElapsedSec = -1
+		return false
+	}
+	quiet := sr.sh != nil && sr.sh.Node() != nil && sr.sh.Node().Runtime() != nil && sr.sh.Node().Runtime().ReducedMotion()
+	elSec := int(sr.sh.cfg.Status.Peek().Elapsed.Seconds())
+	if quiet {
+		if elSec == sr.lastElapsedSec {
+			return false
+		}
+		sr.lastElapsedSec = elSec
+		return true
+	}
+	step := widget.PulseStep(now)
+	if step == sr.lastPulseStep && elSec == sr.lastElapsedSec {
+		return false
+	}
+	sr.lastPulseStep = step
+	sr.lastElapsedSec = elSec
+	return true
+}
 
 func (sr *shellRuleEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	sr.modelX0, sr.modelX1 = 0, 0
@@ -537,7 +572,11 @@ func (sr *shellRuleEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	} else {
 		dotCol := th.Success
 		if st.Running {
-			dotCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
+			if ctx.ReducedMotion() {
+				dotCol = th.Accent
+			} else {
+				dotCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
+			}
 		} else if st.ConnState == "error" {
 			dotCol = th.Danger
 		} else if st.ConnState == "reconnecting" {

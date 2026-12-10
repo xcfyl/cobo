@@ -58,6 +58,8 @@ type Runtime struct {
 	paintDamage     buffer.Damage
 	pathScratch     []*Node
 	dirty           bool
+	reducedMotion   bool
+	manualMotion    bool
 
 	onInterrupt   func(ctx *scene.Context) bool
 	onThemeChange func(ctx *scene.Context, light bool)
@@ -199,6 +201,12 @@ func (rt *Runtime) markDamageRect(r buffer.Rect) {
 	if !r.Empty() {
 		rt.curDamage.MarkRect(r)
 	}
+}
+
+// MarkAllDamage implements scene.DamagedPainter, forcing the next frame to
+// repaint the full viewport and catch up both double buffers cleanly.
+func (rt *Runtime) MarkAllDamage() {
+	rt.curDamage.MarkAll()
 }
 
 func (rt *Runtime) markAllDamage() {
@@ -444,11 +452,12 @@ func (rt *Runtime) Paint(ctx *scene.Context, screen buffer.Rect) {
 	if screen.Empty() {
 		return
 	}
+	rt.syncReducedMotion(ctx)
 	if rt.title != "" {
 		ctx.SetTitle(rt.title)
 	}
 	rt.Layout(screen.W, screen.H, ctx.Theme, ctx.Buf.WidthMode())
-	rt.devtools.Record(ctx.Stats.Duration)
+	rt.devtools.RecordStats(ctx.Stats)
 
 	pctx := &PaintCtx{
 		Buf:      ctx.Buf,
@@ -466,8 +475,23 @@ func (rt *Runtime) Paint(ctx *scene.Context, screen buffer.Rect) {
 
 	rt.paintDamage.CopyFrom(&rt.curDamage)
 	rt.devtools.paint(ctx.Buf, ctx.Theme, rt.locale, ctx.Stats, rt, &rt.paintDamage)
+	rt.prevFrameDamage.Clear()
 	rt.curDamage.Clear()
 	rt.dirty = false
+}
+
+// PaintDamagedFrame satisfies scene.DamagedPainter, performing O(changed)
+// 2-frame double-buffered partial repainting driven by scene.App + RenderSwap.
+func (rt *Runtime) PaintDamagedFrame(ctx *scene.Context, prevDamage *buffer.Damage) render.CursorSpec {
+	if ctx == nil || ctx.Buf == nil || ctx.Buf.Bounds().Empty() {
+		return render.CursorSpec{}
+	}
+	rt.syncReducedMotion(ctx)
+	if rt.title != "" {
+		ctx.SetTitle(rt.title)
+	}
+	rt.devtools.RecordStats(ctx.Stats)
+	return rt.paintDamagedInternal(ctx.Buf, ctx.Theme, ctx.Timeline, ctx.Now, ctx.Stats, prevDamage)
 }
 
 // LastFrameDamage returns the logical damage produced by the previous frame
@@ -479,6 +503,10 @@ func (rt *Runtime) LastFrameDamage() *buffer.Damage { return &rt.prevFrameDamage
 // subtrees in O(1). Passing nil for prevDamage automatically uses Runtime's internal
 // rolling single-frame damage history so initial full frames never latch forever.
 func (rt *Runtime) PaintDamaged(buf *buffer.Buffer, th theme.Theme, tl *anim.Timeline, now time.Time, prevDamage *buffer.Damage) render.CursorSpec {
+	return rt.paintDamagedInternal(buf, th, tl, now, render.FrameStats{}, prevDamage)
+}
+
+func (rt *Runtime) paintDamagedInternal(buf *buffer.Buffer, th theme.Theme, tl *anim.Timeline, now time.Time, stats render.FrameStats, prevDamage *buffer.Damage) render.CursorSpec {
 	if buf == nil || buf.Bounds().Empty() {
 		return render.CursorSpec{}
 	}
@@ -523,7 +551,7 @@ func (rt *Runtime) PaintDamaged(buf *buffer.Buffer, th theme.Theme, tl *anim.Tim
 	}
 	rt.paintOverlays(pctx, screen)
 	rt.lastCursor = rt.focus.ResolveCursor(pctx)
-	rt.devtools.paint(buf, th, rt.locale, render.FrameStats{}, rt, &rt.paintDamage)
+	rt.devtools.paint(buf, th, rt.locale, stats, rt, &rt.paintDamage)
 	// Record ONLY this frame's own curDamage (not curDamage ∪ prevDamage) as the
 	// predecessor damage for the swapped buffer on the next frame.
 	rt.prevFrameDamage.CopyFrom(&rt.curDamage)
@@ -799,8 +827,28 @@ func (rt *Runtime) NeedsTick(now time.Time) bool {
 	return false
 }
 
+// SetReducedMotion explicitly enables or disables static reduced-motion rendering.
+func (rt *Runtime) SetReducedMotion(on bool) {
+	rt.reducedMotion = on
+	rt.manualMotion = true
+}
+
+// ReducedMotion reports whether pulsing/breathing animations are suppressed.
+func (rt *Runtime) ReducedMotion() bool {
+	return rt != nil && rt.reducedMotion
+}
+
+func (rt *Runtime) syncReducedMotion(ctx *scene.Context) {
+	if rt.manualMotion || ctx == nil {
+		return
+	}
+	rt.reducedMotion = (ctx.Timeline != nil && ctx.Timeline.ReducedMotion()) ||
+		(!ctx.Caps.SyncOutput2026 && (ctx.Caps.TermProgram != "" || ctx.Caps.InSSH || ctx.Caps.InTmux))
+}
+
 // Tick satisfies scene.Root and surfaces programmatic Signal/Focus/Overlay invalidations.
 func (rt *Runtime) Tick(ctx *scene.Context) bool {
+	rt.syncReducedMotion(ctx)
 	changed := rt.dirty
 	for _, n := range rt.tickList {
 		if n.style.Hidden {

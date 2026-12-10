@@ -26,10 +26,29 @@ func SpinnerFrame(now time.Time) string {
 	return brailleSpinner[idx]
 }
 
-// PulseColor smoothly breathes between accent and dim over a calm 1.4s sine cycle
-// (used for Chronicle Tape's single phosphor LED indicator instead of frantic spinners).
+const pulseStepMs = 200
+const pulseSteps = 8
+
+// PulseStep returns the discrete 8-step breathing phase index (advancing every 200ms).
+// Tickable widgets should compare PulseStep(now) against their last painted step so
+// steady ticks emit 0 redundant redraws between visual phase transitions.
+func PulseStep(now time.Time) int64 {
+	if now.IsZero() {
+		return 0
+	}
+	step := (now.UnixMilli() / pulseStepMs) % pulseSteps
+	if step < 0 {
+		step += pulseSteps
+	}
+	return step
+}
+
+// PulseColor smoothly breathes between accent and dim over a calm 1.6s quantized
+// 8-step cosine cycle (used for Chronicle Tape's single phosphor LED indicator
+// instead of frantic spinners or high-frequency continuous RGB churn).
 func PulseColor(now time.Time, accent, dim color.RGBA) color.RGBA {
-	phase := float64(now.UnixMilli()%1400) / 1400.0 * 2.0 * math.Pi
+	step := PulseStep(now)
+	phase := float64(step) / float64(pulseSteps) * 2.0 * math.Pi
 	t := float32(0.5 + 0.5*math.Cos(phase)) // 1.0 -> 0.0 -> 1.0
 	return dim.Lerp(accent, 0.30+0.70*t)
 }

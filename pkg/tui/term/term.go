@@ -52,6 +52,8 @@ type Capabilities struct {
 	ITermImages      bool // iTerm2 OSC 1337 inline images supported
 	Sixel            bool // DEC SIXEL graphics supported
 	RepeatChar       bool // ECMA-48 REP (CSI Pn b) repeat-character compression safe
+	EraseLine        bool // VT100 EL (CSI K) with Background Color Erase (BCE) safe
+	ScrollRegion     bool // VT102 DECSTBM (CSI t;b r) + DL/IL hardware scroll safe
 	TrueColor        bool // 24-bit RGB SGR support
 	InTmux           bool // Running inside tmux multiplexer
 	InSSH            bool // Running over remote SSH session
@@ -104,17 +106,30 @@ func DetectEnvCapabilities(lookup func(string) string) Capabilities {
 	wt := lookup("WT_SESSION") != ""
 	alacritty := strings.EqualFold(termProg, "alacritty") || strings.HasPrefix(termName, "alacritty")
 	vscode := termProg == "vscode"
+	warp := termProg == "WarpTerminal"
+	rio := strings.EqualFold(termProg, "rio") || strings.HasPrefix(termName, "rio")
+	contour := strings.EqualFold(termProg, "contour") || strings.HasPrefix(termName, "contour")
+	inTmux := lookup("TMUX") != ""
+	dumbTerm := termName == "dumb" || termName == "linux" || termName == "vt100"
+
+	// Known modern terminals implement DEC Mode 2026 synchronized output natively.
+	// Enabling it directly from environment capabilities ensures a startup probe
+	// timeout can never silently degrade frame writes into unsynchronized tearing.
+	sync2026 := !dumbTerm && (ghostty || kittyWin || wezWin || iterm || foot || wt || alacritty || vscode || warp || rio || contour)
 
 	return Capabilities{
-		KittyGraphics: ghostty || kittyWin || wezWin,
-		ITermImages:   iterm || wezWin,
-		Sixel:         foot || wezWin || wt,
-		RepeatChar:    ghostty || kittyWin || wezWin || iterm || foot || wt || alacritty || vscode,
-		TrueColor:     trueColor,
-		InTmux:        lookup("TMUX") != "",
-		InSSH:         lookup("SSH_CONNECTION") != "" || lookup("SSH_TTY") != "" || lookup("SSH_CLIENT") != "",
-		LightTheme:    DetectLightTheme(lookup),
-		TermProgram:   termProg,
+		SyncOutput2026: sync2026,
+		KittyGraphics:  ghostty || kittyWin || wezWin,
+		ITermImages:    iterm || wezWin,
+		Sixel:          foot || wezWin || wt,
+		RepeatChar:     !dumbTerm && (ghostty || kittyWin || wezWin || iterm || foot || wt || alacritty || vscode || warp || rio || contour),
+		EraseLine:      !dumbTerm && termName != "vt100",
+		ScrollRegion:   !dumbTerm,
+		TrueColor:      trueColor,
+		InTmux:         inTmux,
+		InSSH:          lookup("SSH_CONNECTION") != "" || lookup("SSH_TTY") != "" || lookup("SSH_CLIENT") != "",
+		LightTheme:     DetectLightTheme(lookup),
+		TermProgram:    termProg,
 	}
 }
 

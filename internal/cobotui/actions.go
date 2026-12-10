@@ -582,9 +582,9 @@ func (r *Root) toggleReasoning(ctx *scene.Context) {
 	next := !r.shell.Transcript().ShowReasoning()
 	r.shell.Transcript().SetShowReasoning(next)
 	if next {
-		ctx.ShowToast("已展开思考过程（Ctrl+R 折叠）", scene.ToastInfo)
+		ctx.ShowToast("已开启 X 光透视：展开思考与步骤（Ctrl+R 恢复）", scene.ToastInfo)
 	} else {
-		ctx.ShowToast("已折叠思考过程", scene.ToastInfo)
+		ctx.ShowToast("已恢复纯净编年史视图", scene.ToastInfo)
 	}
 }
 
@@ -592,20 +592,20 @@ func (r *Root) toggleAllTools(ctx *scene.Context) {
 	tv := r.shell.Transcript()
 	groupCount := 0
 	for _, b := range tv.Blocks() {
-		if b.Kind == agentkit.BlockToolGroup {
+		if b.Kind == agentkit.BlockToolGroup || b.Kind == agentkit.BlockWorkBeat {
 			groupCount++
 		}
 	}
 	if groupCount == 0 {
-		ctx.ShowToast("当前会话暂无工具调用记录", scene.ToastInfo)
+		ctx.ShowToast("当前会话暂无工具或勘察记录", scene.ToastInfo)
 		return
 	}
 	expand := !tv.HasAnyExpandedTools()
 	tv.SetAllToolsExpanded(expand)
 	if expand {
-		ctx.ShowToast(fmt.Sprintf("已展开全部 %d 组工具调用", groupCount), scene.ToastInfo)
+		ctx.ShowToast(fmt.Sprintf("已展开全部 %d 组工作记录", groupCount), scene.ToastInfo)
 	} else {
-		ctx.ShowToast(fmt.Sprintf("已折叠全部 %d 组工具调用", groupCount), scene.ToastInfo)
+		ctx.ShowToast(fmt.Sprintf("已折叠全部 %d 组工作记录", groupCount), scene.ToastInfo)
 	}
 }
 

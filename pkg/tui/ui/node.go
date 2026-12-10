@@ -83,6 +83,13 @@ func (p *PaintCtx) T(key i18n.Key, kv ...any) string {
 	return p.Locale.T(key, kv...)
 }
 
+// ReducedMotion reports whether animations and breathing pulses should render
+// statically (explicitly requested or auto-enabled on terminals without DEC ?2026).
+func (p *PaintCtx) ReducedMotion() bool {
+	return (p.Timeline != nil && p.Timeline.ReducedMotion()) ||
+		(p.Runtime != nil && p.Runtime.ReducedMotion())
+}
+
 // MountCtx is delivered to Lifecycle.OnMount when a Node enters a live Runtime.
 type MountCtx struct {
 	Runtime *Runtime

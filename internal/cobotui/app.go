@@ -64,6 +64,7 @@ type Root struct {
 
 	// Reactive Signals feeding agentkit.Shell.
 	sigStatus    *state.Signal[agentkit.RunStatus]
+	sigWorkbench *state.Signal[agentkit.WorkbenchState]
 	sigTodos     *state.Signal[[]agentkit.TodoItem]
 	sigQueue     *state.Signal[[]agentkit.QueuedInput]
 	sigUntrusted *state.Signal[bool]
@@ -72,9 +73,20 @@ type Root struct {
 	sigRecent    *state.Signal[[]agentkit.RecentSession]
 
 	lastProjKey      projectionKey
+	lastMetaVer      uint64
 	projValid        bool
 	blockBySeq       map[int64]string
 	streaming        streamingTranscript
+	liveBeat         agentkit.WorkBeatSummary
+	activeBeatID     string
+	cachedTitle        string
+	cachedWorkspace    string
+	cachedBranch       string
+	cachedMode         string
+	cachedTodoHeadline string
+	cachedActiveID     string
+	cachedActiveArgs   map[string]any
+	cachedActivePhase  string
 	contextUsage     ContextUsage
 	contextWindow    int
 	changedFiles     int
@@ -139,6 +151,7 @@ func NewRoot(client *Client, opts Options) *Root {
 		alloc:        scene.NewHitAlloc(),
 		tools:        tools,
 		sigStatus:    state.New(agentkit.RunStatus{}),
+		sigWorkbench: state.New(agentkit.WorkbenchState{}),
 		sigTodos:     state.New([]agentkit.TodoItem(nil)),
 		sigQueue:     state.New([]agentkit.QueuedInput(nil)),
 		sigUntrusted: state.New(false),
@@ -174,6 +187,7 @@ func NewRoot(client *Client, opts Options) *Root {
 		Subtitle:     "输入指令开始对话 · / 命令 · @ 引用文件 · ! 执行 Shell · Ctrl+P 命令面板 · ? 快捷键",
 		Locale:       i18n.ZhCN,
 		Status:       r.sigStatus,
+		Workbench:    r.sigWorkbench,
 		Todos:        r.sigTodos,
 		Queue:        r.sigQueue,
 		Untrusted:    r.sigUntrusted,
@@ -392,8 +406,9 @@ func (r *Root) hasActiveTool() bool {
 	if r.state == nil {
 		return false
 	}
-	for _, tr := range r.state.Snap.Tools {
-		if tr.State == "running" || tr.State == "pending" {
+	for i := len(r.state.Snap.Tools) - 1; i >= 0; i-- {
+		st := r.state.Snap.Tools[i].State
+		if st == "running" || st == "pending" {
 			return true
 		}
 	}
@@ -446,12 +461,162 @@ func (r *Root) syncSignals(now time.Time) {
 		}
 		r.syncTranscript(rebuild)
 		window := r.activeContextWindow()
-		if rebuild || window != r.contextWindow {
+		var metaVer uint64
+		if r.state != nil {
+			metaVer = r.state.MetaVersion
+		}
+		if rebuild || metaVer != r.lastMetaVer || window != r.contextWindow {
+			r.lastMetaVer = metaVer
 			r.contextUsage = r.state.ComputeContextUsage(window)
 			r.contextWindow = window
 		}
 		r.syncRunStatus(now)
+		r.syncWorkbench(now)
 	})
+}
+
+func (r *Root) syncWorkbench(now time.Time) {
+	if r.state == nil || !r.state.Loaded {
+		if prev := r.sigWorkbench.Peek(); prev.Active {
+			r.sigWorkbench.Set(agentkit.WorkbenchState{})
+		}
+		return
+	}
+	ar := r.state.ActiveRun()
+	if ar == nil || ar.State == "waiting" {
+		if prev := r.sigWorkbench.Peek(); prev.Active {
+			r.sigWorkbench.Set(agentkit.WorkbenchState{})
+		}
+		return
+	}
+
+	partial := r.state.Snap.Partial
+	var activeTool *agentkit.ToolCall
+	// Locate the latest running or pending tool call and hydrate args from the matching assistant message.
+	var activeRec *app.ToolRecord
+	for i := len(r.state.Snap.Tools) - 1; i >= 0; i-- {
+		rec := &r.state.Snap.Tools[i]
+		if rec.State == "running" || rec.State == "pending" {
+			if rec.Name == "todo" || rec.Name == "ask_user" || rec.Name == "run_subagent" {
+				continue
+			}
+			activeRec = rec
+			break
+		}
+	}
+	if activeRec != nil {
+		var args map[string]any
+		var activePhase string
+		if activeRec.ID == r.cachedActiveID && r.cachedActiveArgs != nil {
+			args = r.cachedActiveArgs
+			activePhase = r.cachedActivePhase
+		} else {
+			rawArgs := activeRec.EffectiveArgs
+			if len(rawArgs) == 0 {
+				for i := len(r.state.Snap.Messages) - 1; i >= 0; i-- {
+					m := r.state.Snap.Messages[i]
+					if m.Role != "assistant" {
+						continue
+					}
+					for _, c := range m.Calls {
+						if c.ID == activeRec.ID {
+							rawArgs = c.Args
+							break
+						}
+					}
+					if len(rawArgs) > 0 {
+						break
+					}
+				}
+			}
+			args = decodeArgs(rawArgs)
+			info := toolrender.CallInfo{Name: activeRec.Name, Args: args}
+			if sh, ok := r.tools.ClassifyCall(info); ok && sh.Kind == toolrender.ShellVerify {
+				activePhase = "verifying"
+			} else if r.tools.IsReconCall(info) {
+				activePhase = "exploring"
+			} else {
+				activePhase = "working"
+			}
+			r.cachedActiveID = activeRec.ID
+			r.cachedActiveArgs = args
+			r.cachedActivePhase = activePhase
+		}
+		tc := agentkit.ToolCall{
+			ID:      activeRec.ID,
+			Name:    activeRec.Name,
+			Args:    args,
+			Preview: previewTailLines(activeRec.Preview, 2),
+			State:   activeRec.State,
+		}
+		activeTool = &tc
+	} else {
+		r.cachedActiveID = ""
+		r.cachedActiveArgs = nil
+		r.cachedActivePhase = ""
+	}
+
+	headline := r.cachedTodoHeadline
+
+	thoughtLine := ""
+	if strings.TrimSpace(partial.Text) == "" && strings.TrimSpace(partial.Reasoning) != "" {
+		thoughtLine = agentkit.LatestThoughtLine(partial.Reasoning)
+	}
+
+	phase := partial.Phase
+	switch {
+	case partial.Phase == "compacting":
+		phase = "compacting"
+	case activeTool != nil:
+		phase = r.cachedActivePhase
+	case thoughtLine != "":
+		phase = "thinking"
+	}
+
+	wb := agentkit.WorkbenchState{
+		Active:          activeTool != nil || thoughtLine != "" || phase == "compacting",
+		ActiveBeatID:    r.activeBeatID,
+		Phase:           phase,
+		Attempt:         partial.Attempt,
+		Headline:        headline,
+		ThoughtLine:     thoughtLine,
+		ActiveTool:      activeTool,
+		Reads:           r.liveBeat.Reads,
+		Searches:        r.liveBeat.Searches,
+		Lists:           r.liveBeat.Lists,
+		Commands:        r.liveBeat.Commands,
+		Edits:           r.liveBeat.Edits,
+		RecoveredErrors: r.liveBeat.RecoveredErrors,
+		Elapsed:         r.runElapsed(now).Truncate(time.Second),
+	}
+	if !workbenchEqual(r.sigWorkbench.Peek(), wb) {
+		r.sigWorkbench.Set(wb)
+	}
+}
+
+func workbenchEqual(a, b agentkit.WorkbenchState) bool {
+	if a.Active != b.Active || a.ActiveBeatID != b.ActiveBeatID || a.Phase != b.Phase ||
+		a.Attempt != b.Attempt || a.Headline != b.Headline || a.ThoughtLine != b.ThoughtLine ||
+		a.Reads != b.Reads || a.Searches != b.Searches || a.Lists != b.Lists ||
+		a.Commands != b.Commands || a.Edits != b.Edits || a.RecoveredErrors != b.RecoveredErrors ||
+		a.Elapsed != b.Elapsed {
+		return false
+	}
+	if (a.ActiveTool == nil) != (b.ActiveTool == nil) {
+		return false
+	}
+	if a.ActiveTool != nil {
+		if a.ActiveTool.ID != b.ActiveTool.ID || a.ActiveTool.State != b.ActiveTool.State ||
+			len(a.ActiveTool.Preview) != len(b.ActiveTool.Preview) {
+			return false
+		}
+		for i := range a.ActiveTool.Preview {
+			if a.ActiveTool.Preview[i] != b.ActiveTool.Preview[i] {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (r *Root) syncSessionDetails() {
@@ -459,6 +624,7 @@ func (r *Root) syncSessionDetails() {
 	r.activeTool = r.hasActiveTool()
 	r.runningSubagents = 0
 	if r.state == nil {
+		r.cachedTitle, r.cachedWorkspace, r.cachedBranch, r.cachedMode, r.cachedTodoHeadline = "", "", "", "", ""
 		r.lastQuestion = nil
 		r.sigTodos.Set(nil)
 		r.sigQueue.Set(nil)
@@ -466,14 +632,22 @@ func (r *Root) syncSessionDetails() {
 		r.sigQuestion.Set(nil)
 		return
 	}
+	r.cachedTitle = CleanText(r.state.Snap.Session.Title)
+	r.cachedWorkspace = shortHomePath(r.state.Snap.Session.Workspace)
+	r.cachedBranch = CleanText(r.state.Snap.Session.WorktreeBranch)
+	r.cachedMode = ModeShort(r.state.Snap.Session.Mode)
 	for _, subagent := range r.state.Snap.Subagents {
 		if IsSubagentRunning(subagent) {
 			r.runningSubagents++
 		}
 	}
 
+	r.cachedTodoHeadline = ""
 	todos := make([]agentkit.TodoItem, len(r.state.Snap.Todos))
 	for i, todo := range r.state.Snap.Todos {
+		if r.cachedTodoHeadline == "" && todo.Status == "in_progress" && strings.TrimSpace(todo.Content) != "" {
+			r.cachedTodoHeadline = CleanText(todo.Content)
+		}
 		todos[i] = agentkit.TodoItem{ID: todo.ID, Content: todo.Content, Status: todo.Status}
 	}
 	r.sigTodos.Set(todos)
@@ -510,10 +684,10 @@ func (r *Root) syncRunStatus(now time.Time) {
 	}
 	st := agentkit.RunStatus{ConnState: r.connState, Model: r.activeModelName()}
 	if r.state != nil {
-		st.SessionTitle = CleanText(r.state.Snap.Session.Title)
-		st.Workspace = shortHomePath(r.state.Snap.Session.Workspace)
-		st.Branch = CleanText(r.state.Snap.Session.WorktreeBranch)
-		st.Mode = ModeShort(r.state.Snap.Session.Mode)
+		st.SessionTitle = r.cachedTitle
+		st.Workspace = r.cachedWorkspace
+		st.Branch = r.cachedBranch
+		st.Mode = r.cachedMode
 		st.DiffFiles = r.changedFiles
 		st.SubagentsRunning = r.runningSubagents
 		ar := r.state.ActiveRun()
@@ -521,7 +695,9 @@ func (r *Root) syncRunStatus(now time.Time) {
 		st.HasActiveTool = r.activeTool
 		st.Phase = r.state.Snap.Partial.Phase
 		st.Attempt = r.state.Snap.Partial.Attempt
-		st.Elapsed = r.runElapsed(now)
+		// Quantize elapsed display clock to whole seconds so sub-second ticks
+		// never spuriously fire RunStatus signals or dirty TopBar/Rule/Workbench.
+		st.Elapsed = r.runElapsed(now).Truncate(time.Second)
 		if usage := r.contextUsage; usage.HasData {
 			st.ContextUsed = usage.LastInput
 			st.ContextWindow = usage.ContextWindow
@@ -927,21 +1103,25 @@ func (r *Root) sendApprovalDecision(ctx *scene.Context, appr *app.Approval, d ag
 }
 
 // NeedsTick satisfies scene.Root / scene.Ticker.
+// Waiting-for-approval runs are completely idle (0% CPU, 0 ticks).
 func (r *Root) NeedsTick(now time.Time) bool {
 	if r.connState == "connecting" || r.connState == "reconnecting" {
 		return true
 	}
-	if r.state != nil && r.state.ActiveRun() != nil {
-		return true
+	if r.state != nil {
+		if ar := r.state.ActiveRun(); ar != nil && ar.State != "waiting" {
+			return true
+		}
 	}
 	return r.rt.NeedsTick(now)
 }
 
-// Tick advances animations and reactive dirty state.
+// Tick advances animations and reactive dirty state, returning true only when
+// visible UI state or a quantized animation phase actually changed.
 func (r *Root) Tick(ctx *scene.Context) bool {
 	r.lastCtx = ctx
 	r.syncSignals(ctx.Now)
-	return r.rt.Tick(ctx) || r.NeedsTick(ctx.Now)
+	return r.rt.Tick(ctx)
 }
 
 // HandleAction handles global direct & Ctrl+X leader chord shortcuts.
@@ -1043,11 +1223,19 @@ func (r *Root) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
 				return true
 			}
 		case input.KeyUp:
+			if ev.Mod&input.ModCtrl != 0 {
+				r.shell.Transcript().JumpPrevTurn()
+				return true
+			}
 			if ev.Mod&input.ModAlt != 0 {
 				r.shell.Transcript().ScrollBy(-3)
 				return true
 			}
 		case input.KeyDown:
+			if ev.Mod&input.ModCtrl != 0 {
+				r.shell.Transcript().JumpNextTurn()
+				return true
+			}
 			if ev.Mod&input.ModAlt != 0 {
 				r.shell.Transcript().ScrollBy(3)
 				return true
@@ -1089,9 +1277,7 @@ func (r *Root) HandleMouse(ctx *scene.Context, ev input.MouseEvent, hitID uint32
 	return r.rt.HandleMouse(ctx, ev, hitID)
 }
 
-// Paint bootstraps the daemon connection if needed, syncs reactive signals, updates
-// the OSC 2 window title, and delegates rendering to ui.Runtime + agentkit.Shell.
-func (r *Root) Paint(ctx *scene.Context, screen buffer.Rect) {
+func (r *Root) prepareFrame(ctx *scene.Context) {
 	r.lastCtx = ctx
 	if r.client != nil && !r.started && (r.state == nil || !r.state.Loaded) {
 		r.bootstrap(ctx)
@@ -1106,7 +1292,25 @@ func (r *Root) Paint(ctx *scene.Context, screen buffer.Rect) {
 		appr = r.state.PendingApproval()
 	}
 	r.syncTerminalTitle(ctx, ws, appr)
+}
+
+// Paint bootstraps the daemon connection if needed, syncs reactive signals, updates
+// the OSC 2 window title, and delegates rendering to ui.Runtime + agentkit.Shell.
+func (r *Root) Paint(ctx *scene.Context, screen buffer.Rect) {
+	r.prepareFrame(ctx)
 	r.rt.Paint(ctx, screen)
+}
+
+// PaintDamagedFrame satisfies scene.DamagedPainter for O(changed) double-buffered
+// partial repainting with DiffRenderer.RenderSwap.
+func (r *Root) PaintDamagedFrame(ctx *scene.Context, prevDamage *buffer.Damage) render.CursorSpec {
+	r.prepareFrame(ctx)
+	return r.rt.PaintDamagedFrame(ctx, prevDamage)
+}
+
+// MarkAllDamage satisfies scene.DamagedPainter.
+func (r *Root) MarkAllDamage() {
+	r.rt.MarkAllDamage()
 }
 
 // Cursor returns the clipped hardware IME cursor from ui.Runtime's FocusManager.

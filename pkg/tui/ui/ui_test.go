@@ -378,4 +378,39 @@ func TestSubHitOwnerVirtualRowsAndDevTools(t *testing.T) {
 	if !strings.Contains(h.PlainText(), "调试面板") {
 		t.Fatalf("expected ZhCN DevTools HUD after SetLocale, got:\n%s", h.PlainText())
 	}
+	if !strings.Contains(h.PlainText(), "SYNC2026=ON") || !strings.Contains(h.PlainText(), "curRst=0") {
+		t.Fatalf("expected zero-flicker DevTools probe telemetry, got:\n%s", h.PlainText())
+	}
+}
+
+func TestSceneAppZeroFlickerDamagedSwapAndAtomicTitle(t *testing.T) {
+	headerEl := &testLabel{text: "HEADER"}
+	footerEl := &testLabel{text: "tick 0"}
+	header := ui.NewNode(headerEl).Height(layout.Px(1))
+	footer := ui.NewNode(footerEl).Height(layout.Px(1))
+	rt := ui.NewRuntime(ui.VStack(header, ui.Spacer(), footer), theme.Builtins[0])
+	defer rt.Close()
+
+	h := testkit.New(50, 8, rt, theme.Builtins[0], nil)
+	// Seed second double buffer on frame 2.
+	footerEl.text = "tick 1"
+	footer.MarkDirty(ui.DirtyPaint)
+	h.Render()
+
+	headerBefore := headerEl.paints
+	h.Term.ResetWritten()
+	footerEl.text = "tick 2"
+	footer.MarkDirty(ui.DirtyPaint)
+	st := h.Render()
+
+	if headerEl.paints != headerBefore {
+		t.Fatalf("scene.App should cull untouched header via PaintDamagedFrame+RenderSwap: before=%d after=%d", headerBefore, headerEl.paints)
+	}
+	if st.Full || !st.Sync2026 || st.CursorReset {
+		t.Fatalf("expected partial zero-flicker frame stats, got %+v", st)
+	}
+	written := string(h.Term.Written())
+	if !strings.HasPrefix(written, "\x1b[?2026h") || !strings.HasSuffix(written, "\x1b[?2026l") {
+		t.Fatalf("expected synchronized frame envelope, got %q", written)
+	}
 }

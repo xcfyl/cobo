@@ -32,7 +32,7 @@ var tuiCommands = []tuiCommand{
 	{name: "/mode", title: "切换执行模式 (/mode)", description: "选择只读、工作区写入或完全访问", shortcut: "Ctrl+X m", run: (*Root).commandMode},
 	{name: "/find", title: "会话内搜索 (/find)", description: "检索消息与工具输出并跳转", action: "find", key: "ctrl+f", chord: "f", run: (*Root).openFind},
 	{name: "/copy", title: "复制最新回复 (/copy)", description: "复制最新回复或指定代码块", action: "copy_last", chord: "y", run: (*Root).execCopy},
-	{title: "展开/折叠思考过程", description: "切换全部思考块显示状态", action: "toggle_reasoning", key: "ctrl+r", chord: "r", run: withoutArguments((*Root).toggleReasoning)},
+	{title: "X 光透视（思考与步骤）", description: "一键展开/折叠全部思考过程与勘察章节", action: "toggle_reasoning", key: "ctrl+r", chord: "r", run: withoutArguments((*Root).toggleReasoning)},
 	{title: "展开/折叠全部工具组", description: "切换会话内工具调用的展开状态", action: "toggle_tools", chord: "o", run: withoutArguments((*Root).toggleAllTools)},
 	{title: "展开/折叠任务清单", description: "切换输入框上方的 Todo 清单", action: "toggle_todos", chord: "u", run: withoutArguments((*Root).toggleTodosInline)},
 	{title: "撤回排队消息", description: "撤回最近一条未消费消息并放回草稿", action: "withdraw_input", chord: "w", run: withoutArguments((*Root).withdrawLatestQueuedInput)},

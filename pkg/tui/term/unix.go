@@ -83,7 +83,9 @@ func (t *UnixTerminal) Enter(opts Options) (Capabilities, error) {
 
 	caps := DetectEnvCapabilities(os.Getenv)
 	if opts.Probe {
-		t.probeLocked(&caps, 60*time.Millisecond)
+		// Generous 150ms ceiling for SSH/tmux/loaded host startup; DA1 barrier
+		// completes in ~1–2ms on healthy local terminals.
+		t.probeLocked(&caps, 150*time.Millisecond)
 	}
 	t.caps = caps
 

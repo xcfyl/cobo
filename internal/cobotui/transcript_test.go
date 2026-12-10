@@ -34,8 +34,8 @@ func TestStreamingTranscriptKeepsScrollPositionAndReplacesPartial(t *testing.T) 
 	}
 
 	for _, partial := range []app.Partial{
-		{RunID: "live", Revision: 1, Reasoning: "Thinking"},
-		{RunID: "live", Revision: 2, Reasoning: "Thinking", Text: "First answer"},
+		{RunID: "live", Revision: 1, Reasoning: "Thinking through edge cases"},
+		{RunID: "live", Revision: 2, Reasoning: "Thinking through edge cases", Text: "First answer"},
 		{RunID: "live", Revision: 3, Reasoning: "Thinking more", Text: "Updated answer"},
 		{RunID: "live", Revision: 4, Text: "Answer only"},
 	} {
@@ -48,17 +48,21 @@ func TestStreamingTranscriptKeepsScrollPositionAndReplacesPartial(t *testing.T) 
 		if blocks[len(blocks)-1].ID != "undo:1:0" {
 			t.Fatalf("undo notice moved or disappeared: %+v", blocks[len(blocks)-1])
 		}
-		var reasoning, answer string
+		var answer string
 		for _, block := range blocks[80:] {
 			if block.Streaming && block.Kind == agentkit.BlockReasoning {
-				reasoning = block.Text
+				t.Fatalf("live reasoning must route through Living Workbench rather than creating transcript jumps: %+v", block)
 			}
 			if block.Streaming && block.Kind == agentkit.BlockAssistant {
 				answer = block.Text
 			}
 		}
-		if reasoning != partial.Reasoning || answer != partial.Text {
-			t.Fatalf("live blocks show reasoning %q and answer %q, wanted %+v", reasoning, answer, partial)
+		if answer != partial.Text {
+			t.Fatalf("live transcript answer = %q, want %q", answer, partial.Text)
+		}
+		wb := r.Shell().Todos().Workbench()
+		if partial.Text == "" && partial.Reasoning != "" && wb.ThoughtLine == "" {
+			t.Fatalf("expected live reasoning subtitle in Living Workbench, got %+v", wb)
 		}
 	}
 
@@ -70,6 +74,59 @@ func TestStreamingTranscriptKeepsScrollPositionAndReplacesPartial(t *testing.T) 
 	}
 	if !view.ScrollToBlock("seq:81:text") {
 		t.Fatal("persisted answer is missing from the transcript index")
+	}
+}
+
+func TestToolOutputStreamsThroughWorkbenchWithoutRebuildingTranscript(t *testing.T) {
+	r := NewRoot(nil, Options{HomeDir: t.TempDir()})
+	defer r.Close()
+	snap := app.Snapshot{
+		Session: app.Session{ID: "s1", Workspace: "/Users/dql/cobo", Mode: "workspace-write"},
+		Messages: []agent.Entry{
+			{Seq: 1, Message: agent.Message{Role: "user", Text: "跑一下全部测试"}},
+			{Seq: 2, Message: agent.Message{Role: "assistant", Calls: []agent.Call{
+				{ID: "c_run", Name: "shell", Args: json.RawMessage(`{"command":"cd /Users/dql/cobo && go test ./pkg/tui/... 2>&1 | tail -40"}`)},
+			}}},
+		},
+		Tools: []app.ToolRecord{
+			{ID: "c_run", Name: "shell", RunID: "r1", State: "running"},
+		},
+		Runs: []app.Run{{ID: "r1", State: "running"}},
+		Todos: []app.TodoItem{
+			{ID: "t1", Content: "验证零闪渲染与全部单测", Status: "in_progress"},
+		},
+	}
+	r.SetSnapshot(snap)
+	h := testkit.New(116, 26, r, theme.Default(false), BuildKeymap())
+
+	// Capture initial transcript slice pointer and Version.
+	verBefore := r.state.Version
+	blksBefore := r.Shell().Transcript().Blocks()
+	if len(blksBefore) == 0 {
+		t.Fatal("expected user turn block")
+	}
+	firstPtr := &blksBefore[0]
+
+	// Stream live tool stdout chunks via SSE event -> must update Workbench WITHOUT rebuilding transcript!
+	r.state.ApplyEvent(app.Event{
+		ID:    10,
+		RunID: "r1",
+		Type:  "tool.output",
+		Data:  json.RawMessage(`{"callId":"c_run","chunks":[{"stream":"stdout","text":"ok  pkg/tui/render  0.14s\nok  pkg/tui/scene  0.18s\n"}]}`),
+	})
+	st := h.Render()
+	if r.state.Version != verBefore {
+		t.Fatalf("tool.output must bump MetaVersion only, not rebuild transcript Version (%d -> %d)", verBefore, r.state.Version)
+	}
+	if &r.Shell().Transcript().Blocks()[0] != firstPtr {
+		t.Fatal("tool.output unexpectedly rebuilt transcript slice")
+	}
+	plain := h.PlainText()
+	if !strings.Contains(plain, "验证零闪渲染与全部单测") || !strings.Contains(plain, "go test ./pkg/tui/...") || !strings.Contains(plain, "ok  pkg/tui/render") {
+		t.Fatalf("expected Living Workbench to show Todo headline + stripped verify cmd + live preview:\n%s", plain)
+	}
+	if st.Full || !st.Sync2026 || st.CursorReset {
+		t.Fatalf("expected partial zero-flicker workbench update frame, got %+v", st)
 	}
 }
 
@@ -105,4 +162,77 @@ func BenchmarkLiveTranscriptFrame(b *testing.B) {
 			}
 		})
 	}
+}
+
+func BenchmarkLiveDamagedPartialAndWorkbench2000Turns(b *testing.B) {
+	buildRoot := func() (*Root, *testkit.Harness) {
+		r := NewRoot(nil, Options{})
+		snapshot := app.Snapshot{
+			Session: app.Session{ID: "bench", Workspace: "/Users/dql/cobo", Mode: "workspace-write"},
+			Runs:    []app.Run{{ID: "live", State: "running"}},
+		}
+		args := json.RawMessage(`{"path":"sample.go"}`)
+		for i := range 2000 {
+			id := fmt.Sprintf("call-%d", i)
+			snapshot.Messages = append(snapshot.Messages,
+				agent.Entry{Seq: int64(3*i + 1), Message: agent.Message{Role: "user", Text: "Check the implementation."}},
+				agent.Entry{Seq: int64(3*i + 2), Message: agent.Message{Role: "assistant", Text: "Inspecting the file.", Calls: []agent.Call{{ID: id, Name: "read_file", Args: args}}}},
+				agent.Entry{Seq: int64(3*i + 3), Message: agent.Message{Role: "tool", CallID: id, Text: "package sample"}},
+			)
+			snapshot.Tools = append(snapshot.Tools, app.ToolRecord{ID: id, Name: "read_file", State: "completed"})
+		}
+		snapshot.Messages = append(snapshot.Messages, agent.Entry{
+			Seq: 7000,
+			Message: agent.Message{Role: "assistant", Calls: []agent.Call{
+				{ID: "live-shell", Name: "shell", Args: json.RawMessage(`{"command":"cd /Users/dql/cobo && go test ./pkg/tui/..."}`)},
+			}},
+		})
+		snapshot.Tools = append(snapshot.Tools, app.ToolRecord{ID: "live-shell", Name: "shell", RunID: "live", State: "running"})
+		r.SetSnapshot(snapshot)
+		h := testkit.New(120, 40, r, theme.Default(false), nil)
+		// Seed second double buffer.
+		h.Advance(16 * time.Millisecond)
+		return r, h
+	}
+
+	b.Run("StreamingProseDamagedSwap", func(b *testing.B) {
+		r, h := buildRoot()
+		defer r.Close()
+		var samples [64]string
+		for i := range samples {
+			samples[i] = strings.Repeat("token ", i+1)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; b.Loop(); i++ {
+			r.state.ApplyPartial(app.Partial{Revision: uint64(i + 1), RunID: "live", Phase: "streaming", Text: samples[i%len(samples)]})
+			if _, err := h.App.StepFrame(h.Now.Add(time.Duration(i+1)*16*time.Millisecond), false); err != nil {
+				b.Fatal(err)
+			}
+			h.Term.ResetWritten()
+		}
+	})
+
+	b.Run("ToolOutputWorkbenchO1", func(b *testing.B) {
+		r, h := buildRoot()
+		defer r.Close()
+		payloads := []json.RawMessage{
+			json.RawMessage(`{"callId":"live-shell","chunks":[{"stream":"stdout","text":"ok  pkg/tui/render  0.14s\n"}]}`),
+			json.RawMessage(`{"callId":"live-shell","chunks":[{"stream":"stdout","text":"ok  pkg/tui/scene  0.18s\n"}]}`),
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; b.Loop(); i++ {
+			r.state.ApplyEvent(app.Event{
+				ID:    int64(i + 10),
+				RunID: "live",
+				Type:  "tool.output",
+				Data:  payloads[i&1],
+			})
+			if _, err := h.App.StepFrame(h.Now.Add(time.Duration(i+1)*16*time.Millisecond), false); err != nil {
+				b.Fatal(err)
+			}
+			h.Term.ResetWritten()
+		}
+	})
 }

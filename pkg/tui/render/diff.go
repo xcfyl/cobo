@@ -9,6 +9,7 @@ import (
 	"github.com/xcfyl/cobo/pkg/tui/buffer"
 	"github.com/xcfyl/cobo/pkg/tui/color"
 	"github.com/xcfyl/cobo/pkg/tui/term"
+	"github.com/xcfyl/cobo/pkg/tui/text"
 )
 
 // CursorStyle maps directly to DECSCUSR (CSI Ps SP q) terminal cursor shapes.
@@ -33,27 +34,37 @@ type CursorSpec struct {
 	Style   CursorStyle
 }
 
-// FrameStats records real-time profiling metrics for each rendered frame.
+// FrameStats records real-time profiling and zero-flicker metrics for each rendered frame.
 type FrameStats struct {
 	ChangedCells int
 	Bytes        int
 	Duration     time.Duration
 	Full         bool
+	Sync2026     bool // true when frame was wrapped in CSI ?2026h ... CSI ?2026l
+	CursorReset  bool // true when DECSCUSR or redundant ?25l/?25h was emitted while cursor stayed visible
+	ControlsSent int  // queued control sequences (e.g. OSC 2) merged atomically into this frame
+	Scrolled     bool // true when VT102 DECSTBM + DL/IL hardware scroll accelerated this frame
 }
 
 // DiffRenderer diffs a SoA back buffer against the previous front buffer and
 // emits minimal ANSI/SGR/OSC 8 bytes wrapped in CSI 2026 synchronized output.
 // It consumes back.Damage() row bitsets to touch only dirty rows/spans, optimizes
-// SGR transitions, cursor motion, and REP runs, and reuses a scratch []byte
-// buffer to achieve 0 heap allocations in steady state.
+// SGR transitions, cursor motion, EL trailing blanks, VT102 hardware scroll regions,
+// and REP runs, and reuses scratch buffers to achieve 0 heap allocations in steady state.
 type DiffRenderer struct {
-	front      *buffer.Buffer
-	prevDamage buffer.Damage
-	caps       term.Capabilities
-	scratch    []byte
-	forceFull  bool
-	lastCursor CursorSpec
-	hasCursor  bool
+	front         *buffer.Buffer
+	prevDamage    buffer.Damage
+	caps          term.Capabilities
+	scratch       []byte
+	pendingCtrl   []byte
+	pendingCount  int
+	frontHash     []uint64
+	backHash      []uint64
+	backNonBlank  []bool
+	rowStationary []bool
+	forceFull     bool
+	lastCursor    CursorSpec
+	hasCursor     bool
 }
 
 // New creates a DiffRenderer configured with detected host capabilities.
@@ -89,6 +100,27 @@ func (r *DiffRenderer) Release() {
 // PrevDamage returns the damage tracker from the most recently swapped frame.
 func (r *DiffRenderer) PrevDamage() *buffer.Damage {
 	return &r.prevDamage
+}
+
+// Front returns the most recently rendered front buffer (may be nil before the first Render).
+func (r *DiffRenderer) Front() *buffer.Buffer {
+	return r.front
+}
+
+// QueueControl schedules a terminal control sequence (such as an OSC 2 title update)
+// to be flushed atomically inside the next synchronized frame write so zero
+// out-of-band writes split frame delivery.
+func (r *DiffRenderer) QueueControl(seq []byte) {
+	if len(seq) == 0 {
+		return
+	}
+	r.pendingCtrl = append(r.pendingCtrl, seq...)
+	r.pendingCount++
+}
+
+// HasPendingControl reports whether queued out-of-band control bytes await flush.
+func (r *DiffRenderer) HasPendingControl() bool {
+	return len(r.pendingCtrl) > 0
 }
 
 // Render computes the minimal delta from the previous frame to back, writes it to w,
@@ -136,17 +168,35 @@ func (r *DiffRenderer) renderInternal(w io.Writer, backPtr **buffer.Buffer, curs
 
 	dmg := back.Damage()
 	if !full && dmg.Empty() {
-		if r.hasCursor && r.lastCursor == cursor {
-			return FrameStats{Duration: time.Since(start)}, nil
+		if r.hasCursor && r.lastCursor == cursor && len(r.pendingCtrl) == 0 {
+			return FrameStats{Duration: time.Since(start), Sync2026: r.caps.SyncOutput2026}, nil
 		}
-		out := appendCursor(r.scratch[:0], cursor, bw, bh, r.lastCursor, r.hasCursor)
-		r.lastCursor = cursor
-		r.hasCursor = true
+		out := r.scratch[:0]
+		ctrlCount := r.pendingCount
+		if len(r.pendingCtrl) > 0 {
+			out = append(out, r.pendingCtrl...)
+			r.pendingCtrl = r.pendingCtrl[:0]
+			r.pendingCount = 0
+		}
+		curReset := false
+		if !r.hasCursor || r.lastCursor != cursor {
+			out, curReset = appendCursor(out, cursor, bw, bh, r.lastCursor, r.hasCursor, false)
+			r.lastCursor = cursor
+			r.hasCursor = true
+		}
 		r.scratch = out
-		if _, err := w.Write(out); err != nil {
-			return FrameStats{}, err
+		if len(out) > 0 {
+			if _, err := w.Write(out); err != nil {
+				return FrameStats{}, err
+			}
 		}
-		return FrameStats{Bytes: len(out), Duration: time.Since(start)}, nil
+		return FrameStats{
+			Bytes:        len(out),
+			Duration:     time.Since(start),
+			Sync2026:     r.caps.SyncOutput2026,
+			CursorReset:  curReset,
+			ControlsSent: ctrlCount,
+		}, nil
 	}
 
 	out := r.scratch[:0]
@@ -222,17 +272,34 @@ func (r *DiffRenderer) renderInternal(w io.Writer, backPtr **buffer.Buffer, curs
 			if swap {
 				r.prevDamage.Clear()
 			}
-			if r.hasCursor && r.lastCursor == cursor {
-				return FrameStats{Duration: time.Since(start)}, nil
+			if r.hasCursor && r.lastCursor == cursor && len(r.pendingCtrl) == 0 {
+				return FrameStats{Duration: time.Since(start), Sync2026: r.caps.SyncOutput2026}, nil
 			}
-			out = appendCursor(out, cursor, bw, bh, r.lastCursor, r.hasCursor)
-			r.lastCursor = cursor
-			r.hasCursor = true
+			ctrlCount := r.pendingCount
+			if len(r.pendingCtrl) > 0 {
+				out = append(out, r.pendingCtrl...)
+				r.pendingCtrl = r.pendingCtrl[:0]
+				r.pendingCount = 0
+			}
+			curReset := false
+			if !r.hasCursor || r.lastCursor != cursor {
+				out, curReset = appendCursor(out, cursor, bw, bh, r.lastCursor, r.hasCursor, false)
+				r.lastCursor = cursor
+				r.hasCursor = true
+			}
 			r.scratch = out
-			if _, err := w.Write(out); err != nil {
-				return FrameStats{}, err
+			if len(out) > 0 {
+				if _, err := w.Write(out); err != nil {
+					return FrameStats{}, err
+				}
 			}
-			return FrameStats{Bytes: len(out), Duration: time.Since(start)}, nil
+			return FrameStats{
+				Bytes:        len(out),
+				Duration:     time.Since(start),
+				Sync2026:     r.caps.SyncOutput2026,
+				CursorReset:  curReset,
+				ControlsSent: ctrlCount,
+			}, nil
 		}
 	}
 
@@ -240,8 +307,29 @@ func (r *DiffRenderer) renderInternal(w io.Writer, backPtr **buffer.Buffer, curs
 	if r.caps.SyncOutput2026 {
 		out = append(out, "\x1b[?2026h"...)
 	}
-	// Hide hardware cursor while painting so it never flashes across cells mid-frame.
-	out = append(out, "\x1b[?25l"...)
+	ctrlCount := r.pendingCount
+	if len(r.pendingCtrl) > 0 {
+		out = append(out, r.pendingCtrl...)
+		r.pendingCtrl = r.pendingCtrl[:0]
+		r.pendingCount = 0
+	}
+	// Hide hardware cursor during mid-frame painting ONLY when synchronized output
+	// (?2026) is unavailable or the cursor is transitioning from visible to hidden.
+	// With ?2026 active, steady visible (true->true) AND steady hidden (false->false)
+	// frames emit zero ?25l/?25h/DECSCUSR sequences so GPU terminal cursor layers
+	// (e.g. iTerm2 Metal) never reset cursor blink or shape.
+	hidCursor := false
+	if r.caps.SyncOutput2026 {
+		if !r.hasCursor || (r.lastCursor.Visible && !cursor.Visible) {
+			out = append(out, "\x1b[?25l"...)
+			hidCursor = true
+		}
+	} else {
+		if !r.hasCursor || r.lastCursor.Visible {
+			out = append(out, "\x1b[?25l"...)
+			hidCursor = true
+		}
+	}
 	if full {
 		out = append(out, "\x1b[0m\x1b[H"...)
 	}
@@ -253,6 +341,37 @@ func (r *DiffRenderer) renderInternal(w io.Writer, backPtr **buffer.Buffer, curs
 	var curLink uint32
 	if full {
 		curX, curY = 0, 0
+	}
+
+	// VT102 hardware scroll-region optimization (DECSTBM + DL/IL): when a vertical
+	// transcript scroll shifts a contiguous multi-row band, ask the terminal to move
+	// unchanged rows in hardware (~22 bytes) and mirror the shift in r.front so only
+	// newly revealed rows (and any 1-col scrollbar thumb) are transmitted.
+	scrolled := false
+	if !full && r.caps.ScrollRegion && bh >= 6 {
+		if top, bot, delta, ok := r.detectScroll(back, dmg, checkUL); ok {
+			out = append(out, "\x1b[0m\x1b["...)
+			out = strconv.AppendInt(out, int64(top+1), 10)
+			out = append(out, ';')
+			out = strconv.AppendInt(out, int64(bot+1), 10)
+			out = append(out, "r\x1b["...)
+			out = strconv.AppendInt(out, int64(top+1), 10)
+			out = append(out, ";1H\x1b["...)
+			if delta > 0 {
+				out = strconv.AppendInt(out, int64(delta), 10)
+				out = append(out, 'M') // DL: pull content UP inside [top..bot]
+			} else {
+				out = strconv.AppendInt(out, int64(-delta), 10)
+				out = append(out, 'L') // IL: push content DOWN inside [top..bot]
+			}
+			out = append(out, "\x1b[r"...)
+			curX, curY = -1, -1
+			styleValid = false
+			curFG, curBG, curUL, curAttr = color.None, color.None, color.None, 0
+			r.front.ShiftRows(top, bot, delta)
+			dmg.MarkRect(buffer.Rect{X: 0, Y: top, W: bw, H: bot - top + 1})
+			scrolled = true
+		}
 	}
 
 	cellSame := func(x, idx int, wCell uint8, ul color.RGBA) bool {
@@ -294,15 +413,60 @@ func (r *DiffRenderer) renderInternal(w io.Writer, backPtr **buffer.Buffer, curs
 				continue
 			}
 
-			if curY != y || curX != x {
-				out = appendMoveCursor(out, curX, curY, x, y)
-				curX, curY = x, y
-			}
-
 			fg := bFG[idx]
 			bg := bBG[idx]
 			attr := bAttrs[idx]
 			link := bLinks[idx]
+			g := bGlyphs[idx]
+
+			// VT100 EL (CSI K) trailing-blank compression with BCE: whenever the entire
+			// remaining row suffix [x..bw) is uniform plain spaces on bg (no attr/link/ul),
+			// replace 4+ dirty space cells with a single 3-byte `\x1b[K`. Cuts theme switches,
+			// X-Ray expands, and Apple Terminal.app full-row frames by 50-70%.
+			if r.caps.EraseLine && g == text.SpaceGlyph && wCell == 1 && !bUncert[idx] &&
+				attr == 0 && link == 0 && (!checkUL || ul.IsNone()) && bw-x >= 4 {
+				allBlank := true
+				needUpdate := 1
+				for k := x + 1; k < bw; k++ {
+					ni := off + k
+					if bGlyphs[ni] != text.SpaceGlyph || bWidths[ni] != 1 || bUncert[ni] ||
+						bBG[ni] != bg || bAttrs[ni] != 0 || bLinks[ni] != 0 ||
+						(checkUL && !colorAt(bUL, ni).IsNone()) {
+						allBlank = false
+						break
+					}
+					if full || !cellSame(k, ni, 1, color.None) {
+						needUpdate++
+					}
+				}
+				if allBlank && needUpdate >= 4 {
+					if curY != y || curX != x {
+						out = appendMoveCursor(out, curX, curY, x, y)
+						curX, curY = x, y
+					}
+					eraseFG := fg
+					if styleValid {
+						eraseFG = curFG
+					}
+					if !styleValid || curAttr != 0 || curBG != bg || !curUL.IsNone() {
+						out = appendSGRDelta(out, styleValid, curAttr, curFG, curBG, curUL, 0, eraseFG, bg, color.None, r.caps.TrueColor)
+						curAttr, curFG, curBG, curUL = 0, eraseFG, bg, color.None
+						styleValid = true
+					}
+					if curLink != 0 {
+						out = appendOSC8(out, "")
+						curLink = 0
+					}
+					out = append(out, "\x1b[K"...)
+					changed += needUpdate
+					return
+				}
+			}
+
+			if curY != y || curX != x {
+				out = appendMoveCursor(out, curX, curY, x, y)
+				curX, curY = x, y
+			}
 
 			if !styleValid || attr != curAttr || fg != curFG || bg != curBG || ul != curUL {
 				out = appendSGRDelta(out, styleValid, curAttr, curFG, curBG, curUL, attr, fg, bg, ul, r.caps.TrueColor)
@@ -313,8 +477,6 @@ func (r *DiffRenderer) renderInternal(w io.Writer, backPtr **buffer.Buffer, curs
 				out = appendOSC8(out, links.URL(link))
 				curLink = link
 			}
-
-			g := bGlyphs[idx]
 			// Optional ECMA-48 REP (CSI Pn b) compression for long homogeneous runs.
 			if r.caps.RepeatChar && wCell == 1 && !bUncert[idx] && !g.IsPooled() && g.Rune() >= 0x20 {
 				runLen := 1
@@ -373,7 +535,8 @@ func (r *DiffRenderer) renderInternal(w io.Writer, backPtr **buffer.Buffer, curs
 		out = append(out, "\x1b]8;;\x07"...)
 	}
 	out = append(out, "\x1b[0m"...)
-	out = appendCursor(out, cursor, bw, bh, r.lastCursor, false)
+	var curReset bool
+	out, curReset = appendCursor(out, cursor, bw, bh, r.lastCursor, r.hasCursor, hidCursor)
 
 	if r.caps.SyncOutput2026 {
 		out = append(out, "\x1b[?2026l"...)
@@ -393,7 +556,6 @@ func (r *DiffRenderer) renderInternal(w io.Writer, backPtr **buffer.Buffer, curs
 		}
 		hg := back.HitGrid()
 		wm := back.WidthMode()
-		back.AttachHitGrid(nil)
 		back.ClearDamage()
 		*backPtr, r.front = r.front, back
 		(*backPtr).AttachHitGrid(hg)
@@ -412,7 +574,207 @@ func (r *DiffRenderer) renderInternal(w io.Writer, backPtr **buffer.Buffer, curs
 		Bytes:        len(out),
 		Duration:     time.Since(start),
 		Full:         full,
+		Sync2026:     r.caps.SyncOutput2026,
+		CursorReset:  curReset,
+		ControlsSent: ctrlCount,
+		Scrolled:     scrolled,
 	}, nil
+}
+
+// detectScroll identifies a dominant vertical row shift within the dirty band so
+// VT102 DECSTBM + DL/IL can move unchanged rows in hardware. Returns (top, bot, delta, true)
+// where [top, bot] is inclusive and delta > 0 means content moved UP (new rows at bottom).
+func (r *DiffRenderer) detectScroll(back *buffer.Buffer, dmg *buffer.Damage, checkUL bool) (top, bot, delta int, ok bool) {
+	bw, bh := back.Width(), back.Height()
+	dirtyCount := 0
+	yLo, yHi := bh, -1
+	for y := dmg.NextDirtyRow(0); y >= 0; y = dmg.NextDirtyRow(y + 1) {
+		dirtyCount++
+		if y < yLo {
+			yLo = y
+		}
+		if y+1 > yHi {
+			yHi = y + 1
+		}
+	}
+	if dirtyCount < 4 || yHi-yLo < 6 {
+		return 0, 0, 0, false
+	}
+
+	// Exclude the rightmost column on wide viewports so a moving 1-cell overlay
+	// scrollbar thumb never defeats scroll detection (the cell diff patches it after).
+	compareW := bw
+	if bw >= 12 {
+		compareW = bw - 1
+	}
+
+	if cap(r.frontHash) < bh {
+		r.frontHash = make([]uint64, bh)
+		r.backHash = make([]uint64, bh)
+		r.backNonBlank = make([]bool, bh)
+		r.rowStationary = make([]bool, bh)
+	} else {
+		r.frontHash = r.frontHash[:bh]
+		r.backHash = r.backHash[:bh]
+		r.backNonBlank = r.backNonBlank[:bh]
+		r.rowStationary = r.rowStationary[:bh]
+	}
+
+	bG, bW, bFG, bBG, bA, bL, bUL := back.Glyphs(), back.Widths(), back.FGs(), back.BGs(), back.Attrs(), back.LinkIDs(), back.UnderlineColors()
+	fG, fW, fFG, fBG, fA, fL, fUL := r.front.Glyphs(), r.front.Widths(), r.front.FGs(), r.front.BGs(), r.front.Attrs(), r.front.LinkIDs(), r.front.UnderlineColors()
+
+	hashRow := func(y int, g []text.Glyph, w []uint8, fg, bg []color.RGBA, a []buffer.Attr, l []uint32, ul []color.RGBA) (uint64, bool) {
+		const (
+			offset64 = 14695981039346656037
+			prime64  = 1099511628211
+		)
+		var h uint64 = offset64
+		nonBlank := false
+		off := y * bw
+		for x := 0; x < compareW; x++ {
+			i := off + x
+			gi := g[i]
+			if gi != text.SpaceGlyph {
+				nonBlank = true
+			}
+			v := uint64(gi) ^ (uint64(w[i]) << 32) ^ (uint64(a[i]) << 40) ^ (uint64(l[i]) << 48)
+			h ^= v
+			h *= prime64
+			c := uint64(fg[i].R) | uint64(fg[i].G)<<8 | uint64(fg[i].B)<<16 | uint64(fg[i].A)<<24 |
+				uint64(bg[i].R)<<32 | uint64(bg[i].G)<<40 | uint64(bg[i].B)<<48 | uint64(bg[i].A)<<56
+			h ^= c
+			h *= prime64
+			if checkUL && ul != nil {
+				u := ul[i]
+				h ^= uint64(u.R) | uint64(u.G)<<8 | uint64(u.B)<<16 | uint64(u.A)<<24
+				h *= prime64
+			}
+		}
+		return h, nonBlank
+	}
+
+	rowsEqual := func(by, fy int) bool {
+		boff := by * bw
+		foff := fy * bw
+		for x := 0; x < compareW; x++ {
+			bi, fi := boff+x, foff+x
+			if bG[bi] != fG[fi] || bW[bi] != fW[fi] || bFG[bi] != fFG[fi] ||
+				bBG[bi] != fBG[fi] || bA[bi] != fA[fi] || bL[bi] != fL[fi] {
+				return false
+			}
+			if checkUL && colorAt(bUL, bi) != colorAt(fUL, fi) {
+				return false
+			}
+		}
+		return true
+	}
+
+	for y := yLo; y < yHi; y++ {
+		r.frontHash[y], _ = hashRow(y, fG, fW, fFG, fBG, fA, fL, fUL)
+		bhv, nb := hashRow(y, bG, bW, bFG, bBG, bA, bL, bUL)
+		r.backHash[y] = bhv
+		r.backNonBlank[y] = nb
+		r.rowStationary[y] = nb && bhv == r.frontHash[y] && rowsEqual(y, y)
+	}
+
+	maxShift := min(20, (yHi-yLo)/2)
+	bestScore := 0
+	var bestTop, bestBot, bestDelta int
+
+	evalShift := func(d int) {
+		absD := d
+		if absD < 0 {
+			absD = -absD
+		}
+		runStart := -1
+		for y := yLo; y <= yHi; y++ {
+			matched := false
+			if y < yHi && !r.rowStationary[y] {
+				fy := y + d
+				if fy >= yLo && fy < yHi && r.backHash[y] == r.frontHash[fy] && rowsEqual(y, fy) {
+					matched = true
+				}
+			}
+			if matched {
+				if runStart < 0 {
+					runStart = y
+				}
+				continue
+			}
+			if runStart >= 0 {
+				rs, re := runStart, y-1
+				runStart = -1
+				// Compute implied [rTop, rBot] and trim so we never clobber stationary chrome.
+				var rTop, rBot int
+				if d > 0 {
+					rTop = rs
+					for re >= rs {
+						rBot = re + d
+						if rBot < yHi {
+							clobbers := false
+							for k := re + 1; k <= rBot; k++ {
+								if r.rowStationary[k] {
+									clobbers = true
+									break
+								}
+							}
+							if !clobbers {
+								break
+							}
+						}
+						re--
+					}
+					rBot = re + d
+				} else {
+					rBot = re
+					for rs <= re {
+						rTop = rs - absD
+						if rTop >= yLo {
+							clobbers := false
+							for k := rTop; k < rs; k++ {
+								if r.rowStationary[k] {
+									clobbers = true
+									break
+								}
+							}
+							if !clobbers {
+								break
+							}
+						}
+						rs++
+					}
+					rTop = rs - absD
+				}
+				matchedRows := re - rs + 1
+				if matchedRows < 4 || matchedRows < absD {
+					continue
+				}
+				nonBlankMatches := 0
+				for k := rs; k <= re; k++ {
+					if r.backNonBlank[k] {
+						nonBlankMatches++
+					}
+				}
+				if nonBlankMatches < 2 {
+					continue
+				}
+				score := nonBlankMatches*8 + matchedRows*2 - absD*3
+				if score > bestScore {
+					bestScore = score
+					bestTop, bestBot, bestDelta = rTop, rBot, d
+				}
+			}
+		}
+	}
+
+	for d := 1; d <= maxShift; d++ {
+		evalShift(d)
+		evalShift(-d)
+	}
+	if bestScore <= 0 {
+		return 0, 0, 0, false
+	}
+	return bestTop, bestBot, bestDelta, true
 }
 
 func (r *DiffRenderer) syncFront(back *buffer.Buffer, full bool) {
@@ -598,22 +960,32 @@ func appendOSC8(dst []byte, url string) []byte {
 	return append(dst, '\x07')
 }
 
-func appendCursor(dst []byte, c CursorSpec, w, h int, prev CursorSpec, prevValid bool) []byte {
+func appendCursor(dst []byte, c CursorSpec, w, h int, prev CursorSpec, prevValid bool, hidThisFrame bool) ([]byte, bool) {
 	if !c.Visible {
-		if !prevValid || prev.Visible {
+		if !hidThisFrame && (!prevValid || prev.Visible) {
 			dst = append(dst, "\x1b[?25l"...)
 		}
-		return dst
+		return dst, false
 	}
 	x := max(0, min(w-1, c.X))
 	y := max(0, min(h-1, c.Y))
 	dst = appendCUP(dst, y+1, x+1)
+	reset := false
 	if !prevValid || prev.Style != c.Style {
 		dst = append(dst, "\x1b["...)
 		dst = strconv.AppendInt(dst, int64(c.Style), 10)
 		dst = append(dst, " q"...)
+		if prevValid && prev.Visible {
+			reset = true
+		}
 	}
-	return append(dst, "\x1b[?25h"...)
+	if hidThisFrame || !prevValid || !prev.Visible {
+		dst = append(dst, "\x1b[?25h"...)
+		if prevValid && prev.Visible && hidThisFrame {
+			reset = true
+		}
+	}
+	return dst, reset
 }
 
 func appendSGRDelta(

@@ -12,6 +12,7 @@ import (
 	"github.com/xcfyl/cobo/pkg/tui/layout"
 	"github.com/xcfyl/cobo/pkg/tui/state"
 	"github.com/xcfyl/cobo/pkg/tui/text"
+	"github.com/xcfyl/cobo/pkg/tui/toolrender"
 	"github.com/xcfyl/cobo/pkg/tui/ui"
 	"github.com/xcfyl/cobo/pkg/tui/widget"
 )
@@ -21,24 +22,58 @@ const (
 	maxQueueVisible = 3
 )
 
-// TodoStrip displays a compact 1-line inline checklist strip above the composer
-// that expands up to 6 rows on click or Toggle(). When idle with all tasks
-// completed it occupies 0 rows (zero idle chrome). When a run is active without
-// incomplete tasks or active tool calls, it renders one quiet telemetry row
-// (first-token wait or retry attempt + compact elapsed clock).
+// TodoStrip serves as Chronicle Tape's unified Living Workbench & inline Todo strip
+// above the Composer Cockpit (DESIGN.md §6). When idle with all tasks completed it
+// occupies 0 rows (zero idle chrome). During active runs it merges Todo progress,
+// cognitive phase, shared-grammar micro-counters, and a 1–2 line rolling subtitle
+// or active tool preview into one steady focal surface — eliminating stacked strips.
 type TodoStrip struct {
-	items    []TodoItem
-	status   RunStatus
-	expanded bool
-	node     *ui.Node
+	items         []TodoItem
+	status        RunStatus
+	wb            WorkbenchState
+	tools         *toolrender.Registry
+	expanded      bool
+	lastPulseStep int64
+	onPinBeat     func(beatID string)
+	node          *ui.Node
 }
 
-// NewTodoStrip constructs a collapsible TodoStrip.
+// NewTodoStrip constructs a unified collapsible TodoStrip / Living Workbench.
 func NewTodoStrip() *TodoStrip {
-	ts := &TodoStrip{}
+	ts := &TodoStrip{
+		tools:         toolrender.NewDefaultRegistry(),
+		lastPulseStep: -1,
+	}
 	ts.node = ui.NewNode(ts).SetDebugName("TodoStrip")
 	return ts
 }
+
+// SetTools binds the localized toolrender.Registry used to format active Workbench tools.
+func (ts *TodoStrip) SetTools(reg *toolrender.Registry) {
+	if reg != nil {
+		ts.tools = reg
+	}
+}
+
+// SetOnPinBeat installs a callback invoked when the user clicks the Living Workbench
+// during execution so the settled WorkBeat stays expanded (Attention Lock).
+func (ts *TodoStrip) SetOnPinBeat(fn func(beatID string)) {
+	ts.onPinBeat = fn
+}
+
+// SetWorkbench updates the live in-flight Workbench telemetry.
+func (ts *TodoStrip) SetWorkbench(wb WorkbenchState) {
+	prevRows := ts.Rows()
+	ts.wb = wb
+	if ts.Rows() != prevRows {
+		ts.node.MarkDirty(ui.DirtyLayout | ui.DirtyPaint)
+	} else if prevRows > 0 {
+		ts.node.MarkDirty(ui.DirtyPaint)
+	}
+}
+
+// Workbench returns the current Living Workbench snapshot.
+func (ts *TodoStrip) Workbench() WorkbenchState { return ts.wb }
 
 func (ts *TodoStrip) Node() *ui.Node { return ts.node }
 
@@ -73,18 +108,33 @@ func (ts *TodoStrip) Toggle() bool {
 	return ts.expanded
 }
 
+func (ts *TodoStrip) isQuiet() bool {
+	return ts.node != nil && ts.node.Runtime() != nil && ts.node.Runtime().ReducedMotion()
+}
+
 func (ts *TodoStrip) NeedsTick(_ time.Time) bool {
-	if !ts.status.Running || ts.Rows() == 0 {
+	if ts.isQuiet() || (!ts.status.Running && !ts.wb.Active) || ts.Rows() == 0 {
 		return false
 	}
-	if !ts.status.HasActiveTool {
+	if ts.wb.ActiveTool != nil || ts.wb.ThoughtLine != "" || !ts.status.HasActiveTool {
 		return true
 	}
 	_, active, _, _ := ts.summarize()
 	return active > 0
 }
 
-func (ts *TodoStrip) Tick(_ time.Time) bool { return ts.NeedsTick(time.Time{}) }
+func (ts *TodoStrip) Tick(now time.Time) bool {
+	if !ts.NeedsTick(now) {
+		ts.lastPulseStep = -1
+		return false
+	}
+	step := widget.PulseStep(now)
+	if step == ts.lastPulseStep {
+		return false
+	}
+	ts.lastPulseStep = step
+	return true
+}
 
 func (ts *TodoStrip) summarize() (done, active, pending int, focus string) {
 	for _, it := range ts.items {
@@ -111,17 +161,42 @@ func (ts *TodoStrip) summarize() (done, active, pending int, focus string) {
 	return done, active, pending, focus
 }
 
+func (ts *TodoStrip) hasLiveWorkbench() bool {
+	if !ts.wb.Active {
+		return false
+	}
+	return ts.wb.ActiveTool != nil || strings.TrimSpace(ts.wb.ThoughtLine) != "" || ts.wb.Phase == "compacting"
+}
+
 // Rows returns the exact row height currently required by the strip (0 when quiet/idle).
 func (ts *TodoStrip) Rows() int {
+	hasTodos := false
 	if len(ts.items) > 0 {
 		done, active, pending, _ := ts.summarize()
 		if ts.expanded {
-			// header + inset hairline + items + 1 Canvas breathing row below
-			return 2 + min(len(ts.items), maxInlineTodos) + 1
+			extra := 0
+			if ts.wb.Active && ts.wb.ActiveTool != nil {
+				extra = 1
+			}
+			// header + inset hairline + items (+ optional live tool line) + 1 Canvas breathing row
+			return 2 + min(len(ts.items), maxInlineTodos) + extra + 1
 		}
 		if active > 0 || pending > 0 || (ts.status.Running && done < len(ts.items)) {
-			return 2 // 1 recessed instrument strip + 1 Canvas breathing row below
+			hasTodos = true
 		}
+	}
+	if ts.hasLiveWorkbench() {
+		body := 0
+		if ts.wb.ActiveTool != nil {
+			body = 1 + min(len(ts.wb.ActiveTool.Preview), 2)
+		} else if strings.TrimSpace(ts.wb.ThoughtLine) != "" {
+			body = 1
+		}
+		// Recessed Workbench card: header + live ticker rows + 1 Canvas breathing row below
+		return 1 + body + 1
+	}
+	if hasTodos {
+		return 2 // 1 recessed instrument strip + 1 Canvas breathing row below
 	}
 	if ts.status.Running && !ts.status.HasActiveTool && (ts.status.Phase == "requesting" || ts.status.Phase == "retrying") {
 		return 2
@@ -153,7 +228,7 @@ func (ts *TodoStrip) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 
 	done, active, pending, focus := ts.summarize()
 	showTodos := len(ts.items) > 0 && (ts.expanded || active > 0 || pending > 0 || (ts.status.Running && done < len(ts.items)))
-	if !showTodos {
+	if !showTodos && !ts.hasLiveWorkbench() {
 		if !ts.status.Running || ts.status.HasActiveTool {
 			return
 		}
@@ -167,7 +242,10 @@ func (ts *TodoStrip) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 		default:
 			return
 		}
-		dotCol := widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
+		dotCol := th.Accent
+		if !ctx.ReducedMotion() {
+			dotCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
+		}
 		buf.DrawText(spineX, stage.Y, 2, "● ", dotCol, color.None, 0)
 		right := formatCompactDuration(ts.status.Elapsed)
 		textW := max(0, insetRight-textX)
@@ -189,7 +267,7 @@ func (ts *TodoStrip) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	}
 	card := buffer.Rect{X: stage.X, Y: stage.Y, W: stage.W, H: cardH}
 	railCol := th.Rail
-	if active > 0 || ts.status.Running {
+	if ts.wb.Active || active > 0 || ts.status.Running {
 		railCol = th.Accent.WithAlpha(185)
 	} else if done == len(ts.items) && len(ts.items) > 0 {
 		railCol = th.Success.WithAlpha(185)
@@ -200,55 +278,84 @@ func (ts *TodoStrip) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	}
 	widget.DrawRailSurface(buf, card, bg, railCol)
 
-	// Right optical telemetry cluster: miniature hairline gauge + tabular done/total + ^X u hint.
-	total := len(ts.items)
-	ratio := float32(done) / float32(max(1, total))
-	meterCol := th.Accent
-	if done == total && total > 0 {
-		meterCol = th.Success
-	}
-	fracStr := fmt.Sprintf("%d/%d", done, total)
-	fracW := len(fracStr)
-	hintStr := "^X u"
-	hintW := len(hintStr)
 	rx := insetRight
-
-	showHint := stage.W >= 72
-	if showHint && rx-hintW > textX+14 {
-		rx -= hintW
-		buf.DrawText(rx, card.Y, hintW, hintStr, th.TextMuted, color.None, 0)
-		rx -= 3
-		buf.DrawText(rx, card.Y, 3, " · ", th.Rail, color.None, 0)
-	}
-	if rx-fracW > textX+10 {
-		rx -= fracW
-		fracCol := th.TextSecondary
+	total := len(ts.items)
+	if showTodos {
+		// Right optical telemetry cluster: miniature hairline gauge + tabular done/total + ^X u hint.
+		ratio := float32(done) / float32(max(1, total))
+		meterCol := th.Accent
 		if done == total && total > 0 {
-			fracCol = th.Success
+			meterCol = th.Success
 		}
-		buf.DrawText(rx, card.Y, fracW, fracStr, fracCol, color.None, 0)
-	}
-	const barW = 6
-	if stage.W >= 54 && rx-barW-2 > textX+10 {
-		rx -= barW + 1
-		widget.DrawFineMeter(buf, rx, card.Y, barW, ratio, meterCol, th.Hairline)
+		fracStr := fmt.Sprintf("%d/%d", done, total)
+		fracW := len(fracStr)
+		hintStr := "^X u"
+		hintW := len(hintStr)
+
+		showHint := stage.W >= 72
+		if showHint && rx-hintW > textX+14 {
+			rx -= hintW
+			buf.DrawText(rx, card.Y, hintW, hintStr, th.TextMuted, color.None, 0)
+			rx -= 3
+			buf.DrawText(rx, card.Y, 3, " · ", th.Rail, color.None, 0)
+		}
+		if rx-fracW > textX+10 {
+			rx -= fracW
+			fracCol := th.TextSecondary
+			if done == total && total > 0 {
+				fracCol = th.Success
+			}
+			buf.DrawText(rx, card.Y, fracW, fracStr, fracCol, color.None, 0)
+		}
+		const barW = 6
+		if stage.W >= 54 && rx-barW-2 > textX+10 {
+			rx -= barW + 1
+			widget.DrawFineMeter(buf, rx, card.Y, barW, ratio, meterCol, th.Hairline)
+		}
+	} else if ts.wb.Active {
+		// Right elapsed clock when operating as pure Living Workbench (no active Todo list).
+		el := ts.wb.Elapsed
+		if el == 0 {
+			el = ts.status.Elapsed
+		}
+		if right := formatCompactDuration(el); right != "" {
+			rw := text.StringWidth(right, mode)
+			if rx-rw > textX+10 {
+				rx -= rw
+				buf.DrawText(rx, card.Y, rw, right, th.AccentSoft, color.None, 0)
+			}
+		}
 	}
 
-	// Left header cluster on Chronicle axes: caret at spineX, live status glyph + title at textX.
-	caret := "▸"
-	if ts.expanded {
-		caret = "▾"
+	// Left header cluster on Chronicle axes.
+	if showTodos {
+		caret := "▸"
+		if ts.expanded {
+			caret = "▾"
+		}
+		caretCol := th.TextMuted
+		if ctx.Hovered || ts.expanded {
+			caretCol = th.Accent
+		}
+		buf.DrawText(spineX, card.Y, 2, caret, caretCol, color.None, 0)
+	} else {
+		dotCol := th.Accent
+		if !ctx.ReducedMotion() {
+			dotCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
+		}
+		buf.DrawText(spineX, card.Y, 2, "● ", dotCol, color.None, 0)
 	}
-	caretCol := th.TextMuted
-	if ctx.Hovered || ts.expanded {
-		caretCol = th.Accent
-	}
-	buf.DrawText(spineX, card.Y, 2, caret, caretCol, color.None, 0)
 
 	leftMax := max(4, rx-textX-2)
-	if ts.expanded {
-		buf.DrawTextTrunc(textX, card.Y, leftMax, ctx.T(i18n.KeyTodoTitle), th.TextPrimary, color.None, buffer.AttrBold)
-	} else {
+	metrics := FormatWorkMetrics(ctx.Locale, ts.wb.Reads, ts.wb.Searches, ts.wb.Lists, ts.wb.Commands, ts.wb.Edits, ts.wb.RecoveredErrors)
+
+	if ts.expanded && showTodos {
+		title := ctx.T(i18n.KeyTodoTitle)
+		if metrics != "" {
+			title += " · " + metrics
+		}
+		buf.DrawTextTrunc(textX, card.Y, leftMax, title, th.TextPrimary, color.None, buffer.AttrBold)
+	} else if showTodos {
 		cx := textX
 		rem := leftMax
 		var glyph string
@@ -256,9 +363,9 @@ func (ts *TodoStrip) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 		titleCol := th.TextSecondary
 		var titleAttr buffer.Attr
 		switch {
-		case active > 0:
+		case active > 0 || ts.wb.Active:
 			glyph = "● "
-			if ts.status.Running {
+			if (ts.status.Running || ts.wb.Active) && !ctx.ReducedMotion() {
 				glyphCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
 			} else {
 				glyphCol = th.Accent
@@ -280,46 +387,153 @@ func (ts *TodoStrip) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 		if label == "" {
 			label = ctx.T(i18n.KeyTodoTitle)
 		}
-		buf.DrawTextTrunc(cx, card.Y, rem, label, titleCol, color.None, titleAttr)
+		if metrics != "" && rem > 16 {
+			tail := " · " + metrics
+			tw := text.StringWidth(tail, mode)
+			if tw+10 < rem {
+				drawn := buf.DrawTextTrunc(cx, card.Y, rem-tw, label, titleCol, color.None, titleAttr)
+				buf.DrawTextTrunc(cx+drawn, card.Y, rem-drawn, tail, th.TextMuted, color.None, 0)
+			} else {
+				buf.DrawTextTrunc(cx, card.Y, rem, label, titleCol, color.None, titleAttr)
+			}
+		} else {
+			buf.DrawTextTrunc(cx, card.Y, rem, label, titleCol, color.None, titleAttr)
+		}
+	} else {
+		// Pure Living Workbench header (no active Todo): phase label + shared-grammar micro-counters.
+		head := workbenchPhaseLabel(ts.wb, ctx.Locale)
+		if metrics != "" {
+			tail := " · " + metrics
+			tw := text.StringWidth(tail, mode)
+			if tw+6 < leftMax {
+				drawn := buf.DrawTextTrunc(textX, card.Y, leftMax-tw, head, th.TextPrimary, color.None, buffer.AttrBold)
+				buf.DrawTextTrunc(textX+drawn, card.Y, leftMax-drawn, tail, th.TextMuted, color.None, 0)
+			} else {
+				buf.DrawTextTrunc(textX, card.Y, leftMax, head+tail, th.TextPrimary, color.None, buffer.AttrBold)
+			}
+		} else {
+			buf.DrawTextTrunc(textX, card.Y, leftMax, head, th.TextPrimary, color.None, buffer.AttrBold)
+		}
 	}
 
-	if !ts.expanded || cardH <= 1 {
+	// Render expanded Todo checklist when toggled open.
+	if ts.expanded && showTodos && cardH > 1 {
+		rowY := card.Y + 1
+		if rowY+1 < card.Bottom() {
+			buf.DrawHLine(spineX, rowY, max(0, insetRight-spineX), '─', th.Hairline, color.None)
+			rowY++
+		}
+		availItems := card.Bottom() - rowY
+		if ts.wb.Active && ts.wb.ActiveTool != nil && availItems > 1 {
+			availItems--
+		}
+		shown := min(len(ts.items), min(maxInlineTodos, availItems))
+		for i := range shown {
+			it := ts.items[i]
+			mark, markCol := "○ ", th.TextMuted
+			itemCol := th.TextSecondary
+			var itemAttr buffer.Attr
+			switch it.Status {
+			case "completed":
+				mark, markCol = "✓ ", th.Success
+				itemCol = th.TextMuted
+			case "in_progress":
+				mark = "● "
+				if ts.status.Running && !ctx.ReducedMotion() {
+					markCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
+				} else {
+					markCol = th.Accent
+				}
+				itemCol = th.TextPrimary
+				itemAttr = buffer.AttrBold
+			}
+			buf.DrawText(textX, rowY+i, 2, mark, markCol, color.None, 0)
+			buf.DrawTextTrunc(textX+2, rowY+i, max(0, insetRight-(textX+2)), cleanInline(it.Content), itemCol, color.None, itemAttr)
+		}
+		liveY := rowY + shown
+		if ts.wb.Active && ts.wb.ActiveTool != nil && liveY < card.Bottom() {
+			ts.paintLiveToolRow(buf, spineX, textX, insetRight, liveY, *ts.wb.ActiveTool, ctx)
+		}
 		return
 	}
-	rowY := card.Y + 1
-	if rowY+1 < card.Bottom() {
-		buf.DrawHLine(spineX, rowY, max(0, insetRight-spineX), '─', th.Hairline, color.None)
-		rowY++
-	}
-	shown := min(len(ts.items), min(maxInlineTodos, card.Bottom()-rowY))
-	for i := range shown {
-		it := ts.items[i]
-		mark, markCol := "○ ", th.TextMuted
-		itemCol := th.TextSecondary
-		var itemAttr buffer.Attr
-		switch it.Status {
-		case "completed":
-			mark, markCol = "✓ ", th.Success
-			itemCol = th.TextMuted
-		case "in_progress":
-			mark = "● "
-			if ts.status.Running {
-				markCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
-			} else {
-				markCol = th.Accent
+
+	// Render compact Living Workbench live ticker rows (1–2 rows max) below header.
+	if ts.hasLiveWorkbench() && cardH > 1 {
+		y := card.Y + 1
+		if ts.wb.ActiveTool != nil && y < card.Bottom() {
+			ts.paintLiveToolRow(buf, spineX, textX, insetRight, y, *ts.wb.ActiveTool, ctx)
+			y++
+			shownPrev := min(len(ts.wb.ActiveTool.Preview), min(2, card.Bottom()-y))
+			for pi := range shownPrev {
+				line := ts.wb.ActiveTool.Preview[pi]
+				buf.SetRune(textX, y, '│', th.Rail, color.None, 0)
+				buf.DrawTextTrunc(textX+2, y, max(0, insetRight-(textX+2)), cleanInline(line), previewLineColor(line, th), color.None, 0)
+				y++
 			}
-			itemCol = th.TextPrimary
-			itemAttr = buffer.AttrBold
+		} else if thought := strings.TrimSpace(ts.wb.ThoughtLine); thought != "" && y < card.Bottom() {
+			buf.SetRune(spineX, y, '│', th.Rail, color.None, 0)
+			buf.DrawTextTrunc(textX, y, max(0, insetRight-textX), cleanInline(thought), th.TextMuted, color.None, buffer.AttrItalic)
 		}
-		buf.DrawText(textX, rowY+i, 2, mark, markCol, color.None, 0)
-		buf.DrawTextTrunc(textX+2, rowY+i, max(0, insetRight-(textX+2)), cleanInline(it.Content), itemCol, color.None, itemAttr)
+	}
+}
+
+func (ts *TodoStrip) paintLiveToolRow(buf *buffer.Buffer, spineX, textX, insetRight, y int, c ToolCall, ctx *ui.PaintCtx) {
+	th := ctx.Theme
+	buf.DrawText(spineX, y, 3, "└─ ", th.Rail, color.None, 0)
+	info := c.ToCallInfo()
+	if ts.tools.Locale().ID != ctx.Locale.ID && ctx.Locale.ID != "" {
+		ts.tools.SetLocale(ctx.Locale)
+	}
+	var desc string
+	if sh, ok := ts.tools.ClassifyCall(info); ok && sh.CoreCmd != "" {
+		if sh.Kind == toolrender.ShellVerify {
+			desc = verifyVerbLabel(sh.Verb, ctx.Locale) + " · " + sh.CoreCmd
+		} else {
+			desc = "$ " + sh.CoreCmd
+		}
+	} else {
+		desc = ts.tools.Describe(info)
+		if ts.tools.Lookup(c.Name).Category() == toolrender.CatCommand && desc != "" && !strings.HasPrefix(desc, "$ ") {
+			desc = "$ " + desc
+		}
+	}
+	buf.DrawTextTrunc(textX, y, max(0, insetRight-textX), desc, th.TextPrimary, color.None, 0)
+}
+
+func workbenchPhaseLabel(wb WorkbenchState, loc i18n.Bundle) string {
+	if strings.TrimSpace(wb.Headline) != "" {
+		return cleanInline(wb.Headline)
+	}
+	switch wb.Phase {
+	case "compacting":
+		return loc.T(i18n.KeyWorkbenchCompacting)
+	case "verifying":
+		return loc.T(i18n.KeyWorkbenchVerifying)
+	case "exploring":
+		return loc.T(i18n.KeyWorkbenchExploring)
+	case "working":
+		return loc.T(i18n.KeyWorkbenchWorking)
+	case "thinking":
+		return loc.T(i18n.KeyWorkbenchThinking)
+	default:
+		return loc.T(i18n.KeyWorkbenchWorking)
 	}
 }
 
 func (ts *TodoStrip) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
-	if me, ok := ev.(ui.MouseEvent); ok && me.Kind == input.MousePress && me.Button == input.ButtonLeft && len(ts.items) > 0 {
-		ts.Toggle()
-		ctx.StopPropagation()
+	if me, ok := ev.(ui.MouseEvent); ok && me.Kind == input.MousePress && me.Button == input.ButtonLeft {
+		if len(ts.items) > 0 {
+			ts.Toggle()
+			if ts.wb.Active && ts.wb.ActiveBeatID != "" && ts.onPinBeat != nil {
+				ts.onPinBeat(ts.wb.ActiveBeatID)
+			}
+			ctx.StopPropagation()
+			return
+		}
+		if ts.wb.Active && ts.wb.ActiveBeatID != "" && ts.onPinBeat != nil {
+			ts.onPinBeat(ts.wb.ActiveBeatID)
+			ctx.StopPropagation()
+		}
 	}
 }
 

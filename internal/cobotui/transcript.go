@@ -21,7 +21,7 @@ import (
 type streamingTranscript struct {
 	start   int
 	count   int
-	blocks  [2]agentkit.Block
+	blocks  [1]agentkit.Block
 	partial app.Partial
 	undo    []agentkit.Block
 }
@@ -32,14 +32,17 @@ func (r *Root) syncTranscript(rebuild bool) {
 		partial = r.state.Snap.Partial
 	}
 	stream := &r.streaming
-	if !rebuild && stream.partial == partial {
+	if !rebuild && stream.partial.RunID == partial.RunID && stream.partial.Text == partial.Text {
+		stream.partial = partial
 		return
 	}
-	var blocks [2]agentkit.Block
+	var blocks [1]agentkit.Block
 	live := appendStreamingBlocks(blocks[:0], r.state)
 	switch {
 	case rebuild:
-		history := projectBlocks(r.state, r.connState, r.connErr, r.blockBySeq)
+		history, liveBeat, activeBeatID := projectBlocksWithBeat(r.state, r.connState, r.connErr, r.blockBySeq, r.tools)
+		r.liveBeat = liveBeat
+		r.activeBeatID = activeBeatID
 		stream.start = len(history)
 		stream.undo = projectUndoNotices(r.state)
 		history = append(history, live...)
@@ -60,12 +63,20 @@ func (r *Root) syncTranscript(rebuild bool) {
 	stream.count, stream.blocks, stream.partial = len(live), blocks, partial
 }
 
-// projectBlocks maps Cobo's hydrated SessionState into immutable keyed agentkit.Block
-// entries rendered lazily by agentkit.TranscriptView's Fenwick-tree VirtualList.
+// projectBlocks maps Cobo's hydrated SessionState into distilled Chronicle Tape
+// agentkit.Block entries rendered lazily by TranscriptView's Fenwick-tree VirtualList.
 // When blockBySeq is non-nil, it records each message Seq's first block ID for /find jumps.
 func projectBlocks(s *SessionState, connState, connErr string, blockBySeq map[int64]string) []agentkit.Block {
+	blocks, _, _ := projectBlocksWithBeat(s, connState, connErr, blockBySeq, toolrender.NewLocalizedRegistry(i18n.ZhCN))
+	return blocks
+}
+
+func projectBlocksWithBeat(s *SessionState, connState, connErr string, blockBySeq map[int64]string, reg *toolrender.Registry) ([]agentkit.Block, agentkit.WorkBeatSummary, string) {
 	if blockBySeq != nil {
 		clear(blockBySeq)
+	}
+	if reg == nil {
+		reg = toolrender.NewLocalizedRegistry(i18n.ZhCN)
 	}
 	if s == nil || !s.Loaded {
 		if connState == "error" && connErr != "" {
@@ -74,9 +85,9 @@ func projectBlocks(s *SessionState, connState, connErr string, blockBySeq map[in
 				Kind: agentkit.BlockNotice,
 				Text: "无法连接 cobod：" + CleanText(connErr),
 				Tone: widget.ToneDanger,
-			}}
+			}}, agentkit.WorkBeatSummary{}, ""
 		}
-		return nil
+		return nil, agentkit.WorkBeatSummary{}, ""
 	}
 
 	var blocks []agentkit.Block
@@ -119,6 +130,25 @@ func projectBlocks(s *SessionState, connState, connErr string, blockBySeq map[in
 		}
 	}
 
+	activeTodoTitle := ""
+	for _, td := range s.Snap.Todos {
+		if td.Status == "in_progress" && strings.TrimSpace(td.Content) != "" {
+			activeTodoTitle = CleanText(td.Content)
+			break
+		}
+	}
+	ar := s.ActiveRun()
+	runActive := ar != nil && ar.State != "waiting"
+
+	// Find index of the final user turn so active Todo title & running-tool suppression
+	// apply only to the live tail turn without mutating historical turns.
+	lastUserIdx := -1
+	for i, m := range s.Snap.Messages {
+		if m.Role == "user" {
+			lastUserIdx = i
+		}
+	}
+
 	recordSeq := func(seq int64, id string) {
 		if blockBySeq != nil && seq > 0 {
 			if _, exists := blockBySeq[seq]; !exists {
@@ -137,14 +167,53 @@ func projectBlocks(s *SessionState, connState, connErr string, blockBySeq map[in
 		}
 	}
 
+	var (
+		pendingSteps []agentkit.RawStep
+		pendingIsTail bool
+		liveBeat     agentkit.WorkBeatSummary
+		activeBeatID string
+	)
+
+	flushTurnSteps := func() {
+		if len(pendingSteps) == 0 {
+			return
+		}
+		todoTitle := ""
+		if pendingIsTail {
+			todoTitle = activeTodoTitle
+		}
+		res := agentkit.DistillTurnSteps(pendingSteps, todoTitle, reg, pendingIsTail && runActive)
+		blocks = append(blocks, res.Blocks...)
+		for seq, id := range res.FirstByID {
+			recordSeq(seq, id)
+		}
+		if pendingIsTail {
+			liveBeat = res.LiveBeat
+			for i := len(res.Blocks) - 1; i >= 0; i-- {
+				if res.Blocks[i].Kind == agentkit.BlockWorkBeat {
+					activeBeatID = res.Blocks[i].ID
+					break
+				}
+			}
+			if activeBeatID == "" && len(pendingSteps) > 0 {
+				activeBeatID = fmt.Sprintf("beat:%s", pendingSteps[0].ID)
+			}
+		}
+		pendingSteps = pendingSteps[:0]
+	}
+
 	turnNum := 0
-	for _, m := range s.Snap.Messages {
+	for idx, m := range s.Snap.Messages {
 		switch m.Role {
 		case "tool":
-			appendCompaction(m.Seq)
+			if _, ok := compactAfter[m.Seq]; ok {
+				flushTurnSteps()
+				appendCompaction(m.Seq)
+			}
 			continue
 
 		case "user":
+			flushTurnSteps()
 			turnNum++
 			id := fmt.Sprintf("seq:%d:user", m.Seq)
 			badge := ""
@@ -162,114 +231,67 @@ func projectBlocks(s *SessionState, connState, connErr string, blockBySeq map[in
 			appendCompaction(m.Seq)
 
 		case "assistant":
-			if reason := strings.TrimSpace(m.Reasoning); reason != "" {
-				id := fmt.Sprintf("seq:%d:reason", m.Seq)
-				blocks = append(blocks, agentkit.Block{
-					ID:   id,
-					Kind: agentkit.BlockReasoning,
-					Text: reason,
+			pendingIsTail = idx > lastUserIdx
+			step := agentkit.RawStep{
+				ID:        fmt.Sprintf("seq:%d", m.Seq),
+				Seq:       m.Seq,
+				Reasoning: strings.TrimSpace(m.Reasoning),
+				Text:      strings.TrimSpace(m.Text),
+			}
+			for _, c := range m.Calls {
+				rec := tools[c.ID]
+				rawArgs := c.Args
+				if rec != nil && len(rec.EffectiveArgs) != 0 {
+					rawArgs = rec.EffectiveArgs
+				}
+				args := decodeArgs(rawArgs)
+				res := toolResults[c.ID]
+				if c.Name == "run_subagent" {
+					if sa, ok := subByCall[c.ID]; ok {
+						step.Subagents = append(step.Subagents, projectSubagent(sa))
+						continue
+					}
+				}
+				st := "completed"
+				var durMs int64
+				var preview []string
+				if rec != nil {
+					if rec.State != "" {
+						st = rec.State
+					}
+					if rec.Execution != nil {
+						durMs = rec.Execution.DurationMs
+					}
+					if len(rec.Preview) > 0 {
+						preview = previewTailLines(rec.Preview, 3)
+					}
+				}
+				step.Calls = append(step.Calls, agentkit.ToolCall{
+					ID:         c.ID,
+					Name:       c.Name,
+					Args:       args,
+					Result:     res.Text,
+					Preview:    preview,
+					State:      st,
+					DurationMs: durMs,
+					SpillRef:   extractSpillName(res.Text),
 				})
-				recordSeq(m.Seq, id)
-			}
-
-			if len(m.Calls) > 0 {
-				var regular []agentkit.ToolCall
-				var subs []agentkit.SubagentInfo
-				var inlineDiffs []diffview.Diff
-				var diffIDs []string
-
-				for _, c := range m.Calls {
-					rec := tools[c.ID]
-					rawArgs := c.Args
-					if rec != nil && len(rec.EffectiveArgs) != 0 {
-						rawArgs = rec.EffectiveArgs
+				if st == "completed" {
+					if d := buildEditDiff(c.Name, args); d != nil {
+						step.InlineDiffs = append(step.InlineDiffs, *d)
+						step.DiffIDs = append(step.DiffIDs, c.ID)
 					}
-					args := decodeArgs(rawArgs)
-					res := toolResults[c.ID]
-					if c.Name == "run_subagent" {
-						if sa, ok := subByCall[c.ID]; ok {
-							subs = append(subs, projectSubagent(sa))
-							continue
-						}
-					}
-					state := "completed"
-					var durMs int64
-					var preview []string
-					if rec != nil {
-						if rec.State != "" {
-							state = rec.State
-						}
-						if rec.Execution != nil {
-							durMs = rec.Execution.DurationMs
-						}
-						if len(rec.Preview) > 0 {
-							preview = previewTailLines(rec.Preview, 3)
-						}
-					}
-					regular = append(regular, agentkit.ToolCall{
-						ID:         c.ID,
-						Name:       c.Name,
-						Args:       args,
-						Result:     res.Text,
-						Preview:    preview,
-						State:      state,
-						DurationMs: durMs,
-						SpillRef:   extractSpillName(res.Text),
-					})
-					// Only project inline diffs for completed edits so pending approval edits
-					// aren't duplicated above ApprovalDock before the user approves them.
-					if state == "completed" {
-						if d := buildEditDiff(c.Name, args); d != nil {
-							inlineDiffs = append(inlineDiffs, *d)
-							diffIDs = append(diffIDs, c.ID)
-						}
-					}
-				}
-
-				if len(regular) > 0 {
-					id := fmt.Sprintf("seq:%d:tools", m.Seq)
-					blocks = append(blocks, agentkit.Block{
-						ID:    id,
-						Kind:  agentkit.BlockToolGroup,
-						Calls: regular,
-					})
-					recordSeq(m.Seq, id)
-				}
-				if len(subs) > 0 {
-					id := fmt.Sprintf("seq:%d:subagents", m.Seq)
-					blocks = append(blocks, agentkit.Block{
-						ID:        id,
-						Kind:      agentkit.BlockSubagentTree,
-						Subagents: subs,
-					})
-					recordSeq(m.Seq, id)
-				}
-				for i := range inlineDiffs {
-					d := inlineDiffs[i]
-					id := fmt.Sprintf("seq:%d:diff:%s", m.Seq, diffIDs[i])
-					blocks = append(blocks, agentkit.Block{
-						ID:   id,
-						Kind: agentkit.BlockDiff,
-						Diff: &d,
-					})
-					recordSeq(m.Seq, id)
 				}
 			}
-
-			if txt := strings.TrimSpace(m.Text); txt != "" {
-				id := fmt.Sprintf("seq:%d:text", m.Seq)
-				blocks = append(blocks, agentkit.Block{
-					ID:   id,
-					Kind: agentkit.BlockAssistant,
-					Text: txt,
-				})
-				recordSeq(m.Seq, id)
+			pendingSteps = append(pendingSteps, step)
+			if _, ok := compactAfter[m.Seq]; ok {
+				flushTurnSteps()
+				appendCompaction(m.Seq)
 			}
-			appendCompaction(m.Seq)
 		}
 	}
-
-	return blocks
+	flushTurnSteps()
+	return blocks, liveBeat, activeBeatID
 }
 
 func appendStreamingBlocks(blocks []agentkit.Block, s *SessionState) []agentkit.Block {
@@ -277,12 +299,8 @@ func appendStreamingBlocks(blocks []agentkit.Block, s *SessionState) []agentkit.
 		return blocks
 	}
 	partial := s.Snap.Partial
-	if reasoning := strings.TrimSpace(partial.Reasoning); reasoning != "" {
-		blocks = append(blocks, agentkit.Block{
-			ID: "partial:reason:" + partial.RunID, Kind: agentkit.BlockReasoning,
-			Text: reasoning, Streaming: true,
-		})
-	}
+	// Live reasoning routes to the unified Living Workbench (zero transcript jump);
+	// live assistant prose streams smoothly at the transcript tail.
 	if text := strings.TrimSpace(partial.Text); text != "" {
 		blocks = append(blocks, agentkit.Block{
 			ID: "partial:text:" + partial.RunID, Kind: agentkit.BlockAssistant,
@@ -487,26 +505,108 @@ func shortHomePath(p string) string {
 }
 
 func previewTailLines(chunks []agent.OutputChunk, limit int) []string {
-	var sb strings.Builder
-	for _, c := range chunks {
-		sb.WriteString(c.Text)
-	}
-	raw := strings.ReplaceAll(strings.TrimRight(sb.String(), "\r\n"), "\r\n", "\n")
-	if raw == "" {
+	if limit <= 0 || len(chunks) == 0 {
 		return nil
 	}
-	lines := strings.Split(raw, "\n")
-	if len(lines) > limit {
-		lines = lines[len(lines)-limit:]
+	// Step 1: Trim trailing \r and \n across chunk boundaries without copying all chunks.
+	endCi := len(chunks) - 1
+	endBi := 0
+	for endCi >= 0 {
+		t := chunks[endCi].Text
+		j := len(t)
+		for j > 0 && (t[j-1] == '\n' || t[j-1] == '\r') {
+			j--
+		}
+		if j > 0 {
+			endBi = j
+			break
+		}
+		endCi--
 	}
-	for i := range lines {
-		lines[i] = CleanText(lines[i])
+	if endCi < 0 {
+		return nil
 	}
-	return lines
+
+	// Step 2: Walk backwards to locate the start of the last `limit` lines.
+	startCi, startBi := 0, 0
+	newlines := 0
+	found := false
+	for ci := endCi; ci >= 0 && !found; ci-- {
+		t := chunks[ci].Text
+		hi := len(t)
+		if ci == endCi {
+			hi = endBi
+		}
+		for bi := hi - 1; bi >= 0; bi-- {
+			if t[bi] == '\n' {
+				newlines++
+				if newlines == limit {
+					startCi = ci
+					startBi = bi + 1
+					found = true
+					break
+				}
+			}
+		}
+	}
+
+	// Step 3: Slice or assemble only the tiny tail span.
+	var raw string
+	if startCi == endCi {
+		raw = chunks[startCi].Text[startBi:endBi]
+	} else {
+		total := 0
+		for ci := startCi; ci <= endCi; ci++ {
+			lo, hi := 0, len(chunks[ci].Text)
+			if ci == startCi {
+				lo = startBi
+			}
+			if ci == endCi {
+				hi = endBi
+			}
+			total += hi - lo
+		}
+		var sb strings.Builder
+		sb.Grow(total)
+		for ci := startCi; ci <= endCi; ci++ {
+			lo, hi := 0, len(chunks[ci].Text)
+			if ci == startCi {
+				lo = startBi
+			}
+			if ci == endCi {
+				hi = endBi
+			}
+			if lo < hi {
+				sb.WriteString(chunks[ci].Text[lo:hi])
+			}
+		}
+		raw = sb.String()
+	}
+	if strings.IndexByte(raw, '\r') >= 0 {
+		raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	}
+
+	out := make([]string, 0, limit)
+	for {
+		nl := strings.IndexByte(raw, '\n')
+		if nl < 0 {
+			out = append(out, CleanText(raw))
+			break
+		}
+		out = append(out, CleanText(raw[:nl]))
+		raw = raw[nl+1:]
+	}
+	return out
 }
 
 func singleLineSnippet(s string, maxChars int) string {
-	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", " "), "\n", " "))
+	if strings.IndexByte(s, '\r') >= 0 {
+		s = strings.ReplaceAll(s, "\r\n", " ")
+	}
+	if strings.IndexByte(s, '\n') >= 0 {
+		s = strings.ReplaceAll(s, "\n", " ")
+	}
+	s = strings.TrimSpace(s)
 	rs := []rune(s)
 	if maxChars > 1 && len(rs) > maxChars {
 		return string(rs[:maxChars-1]) + "…"

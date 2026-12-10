@@ -75,15 +75,6 @@ func toastFade(ts toastEntry, now time.Time) float32 {
 	if !now.Before(ts.expires) {
 		return 0
 	}
-	if age := now.Sub(ts.born); age < 150*time.Millisecond {
-		if age <= 0 {
-			return 0
-		}
-		return anim.OutCubic(float32(age) / float32(150*time.Millisecond))
-	}
-	if rem := ts.expires.Sub(now); rem < 260*time.Millisecond {
-		return anim.OutQuad(float32(rem) / float32(260*time.Millisecond))
-	}
 	return 1
 }
 
@@ -129,6 +120,13 @@ type Root interface {
 	NeedsTick(now time.Time) bool
 }
 
+// DamagedPainter is optionally implemented by retained roots (such as ui.Runtime)
+// to perform O(changed) 2-frame double-buffered partial repainting with RenderSwap.
+type DamagedPainter interface {
+	PaintDamagedFrame(ctx *Context, prevDamage *buffer.Damage) render.CursorSpec
+	MarkAllDamage()
+}
+
 // Overlay floats above Root inside App's OverlayStack, exclusively owning focus,
 // keyboard/wheel routing, and hardware cursor until dismissed.
 type Overlay interface {
@@ -166,6 +164,9 @@ func (c *Context) Invalidate() {
 func (c *Context) ForceFull() {
 	if c.app != nil {
 		c.app.renderer.ForceFull()
+		if dp, ok := c.app.root.(DamagedPainter); ok {
+			dp.MarkAllDamage()
+		}
 		c.app.dirty = true
 	}
 }
@@ -175,6 +176,9 @@ func (c *Context) SetTheme(t theme.Theme) {
 	c.Theme = t
 	if c.app != nil {
 		c.app.curTheme = t
+		if dp, ok := c.app.root.(DamagedPainter); ok {
+			dp.MarkAllDamage()
+		}
 		c.app.dirty = true
 	}
 }
@@ -198,14 +202,26 @@ func (c *Context) Copy(s string) string {
 	return method
 }
 
+// RenderedBuffer returns the latest on-screen framebuffer (safe under RenderSwap)
+// for accurate in-TUI drag-selection text extraction.
+func (c *Context) RenderedBuffer() *buffer.Buffer {
+	if c.app != nil {
+		return c.app.Buffer()
+	}
+	return c.Buf
+}
+
 // SetTitle updates the terminal window/tab title via OSC 2 when the title changes.
+// The OSC 2 sequence is queued into DiffRenderer and emitted atomically inside the
+// next synchronized (?2026) frame write so zero out-of-band PTY writes occur.
 func (c *Context) SetTitle(title string) {
 	if c.app == nil || title == c.app.lastTitle {
 		return
 	}
 	c.app.lastTitle = title
 	c.app.titleSet = true
-	term.WriteTitle(c.app.backend, title, c.Caps)
+	c.app.renderer.QueueControl(term.FormatOSC2Title(title, c.app.caps.InTmux))
+	c.app.dirty = true
 }
 
 // Notify emits a native terminal notification (OSC 9 / OSC 777 / BEL).
@@ -238,17 +254,13 @@ func (c *Context) ShowToast(msg string, tone ToastTone) {
 	c.app.dirty = true
 }
 
-// PushOverlay pushes ov onto the focus/z-index stack with a smooth fade-in tween.
+// PushOverlay pushes ov onto the focus/z-index stack instantaneously in one crisp
+// frame (avoiding 60fps full-screen alpha-scrim PTY floods).
 func (c *Context) PushOverlay(ov Overlay) {
 	if c.app == nil || ov == nil {
 		return
 	}
-	now := c.Now
-	if now.IsZero() {
-		now = time.Now()
-	}
 	c.app.overlays = append(c.app.overlays, ov)
-	c.app.tl.Start("overlay:alpha", 0, 1, 170*time.Millisecond, anim.OutCubic, now)
 	c.app.dirty = true
 }
 
@@ -309,15 +321,17 @@ type App struct {
 	onAction         func(ctx *Context, action string)
 	onThemeChange    func(ctx *Context, light bool)
 
-	cols, rows int
-	mouseOn    bool
-	focused    bool
-	dirty      bool
-	quit       bool
-	lastTitle  string
-	titleSet   bool
-	lastStats  render.FrameStats
-	lastCursor render.CursorSpec
+	cols, rows         int
+	mouseOn            bool
+	focused            bool
+	dirty              bool
+	quit               bool
+	lastTitle          string
+	titleSet           bool
+	hadChromeLastFrame bool
+	seenInBandResize   bool
+	lastStats          render.FrameStats
+	lastCursor         render.CursorSpec
 }
 
 // NewApp constructs an App bound to backend and root view.
@@ -339,16 +353,23 @@ func NewApp(backend term.Backend, root Root, initialTheme theme.Theme, km *input
 	if km == nil {
 		km = input.NewKeymap("", 0)
 	}
+	tl := anim.NewTimeline()
+	// Terminals without DEC ?2026 synchronized output (e.g. Apple Terminal.app,
+	// legacy SSH/tmux) auto-enable reduced motion so timer-driven pulses and
+	// springs never cause mid-frame cursor dimming or tearing.
+	if !caps.SyncOutput2026 && (caps.TermProgram != "" || caps.InSSH || caps.InTmux) {
+		tl.SetReducedMotion(true)
+	}
 	return &App{
-		backend:  backend,
-		caps:     caps,
-		pool:     pool,
-		buf:      buf,
-		hits:     hits,
-		renderer: render.New(caps),
-		parser:   input.NewParser(),
-		keymap:   km,
-		tl:       anim.NewTimeline(),
+		backend:          backend,
+		caps:             caps,
+		pool:             pool,
+		buf:              buf,
+		hits:             hits,
+		renderer:         render.New(caps),
+		parser:           input.NewParser(),
+		keymap:           km,
+		tl:               tl,
 		curTheme:         initialTheme,
 		root:             root,
 		postWake:         make(chan struct{}, 1),
@@ -382,8 +403,14 @@ func (a *App) SetMinFrameInterval(d time.Duration) {
 	a.minFrameInterval = d
 }
 
-// Buffer returns the active SoA back buffer (for tests and snapshot dumps).
-func (a *App) Buffer() *buffer.Buffer { return a.buf }
+// Buffer returns the latest rendered framebuffer (front buffer after RenderSwap,
+// or back buffer before the initial frame) for tests, drag selection, and SVG dumps.
+func (a *App) Buffer() *buffer.Buffer {
+	if front := a.renderer.Front(); front != nil && front.Width() == a.cols && front.Height() == a.rows {
+		return front
+	}
+	return a.buf
+}
 
 // LastStats returns profiling stats from the most recent non-empty frame.
 func (a *App) LastStats() render.FrameStats { return a.lastStats }
@@ -543,6 +570,9 @@ func (a *App) Dispatch(ev input.Event, now time.Time) {
 			a.cols, a.rows = e.Cols, e.Rows
 			a.buf.Resize(a.cols, a.rows)
 			a.renderer.ForceFull()
+			if dp, ok := a.root.(DamagedPainter); ok {
+				dp.MarkAllDamage()
+			}
 			a.dirty = true
 		}
 
@@ -644,44 +674,58 @@ func (a *App) StepFrame(now time.Time, force bool) (render.FrameStats, error) {
 	if a.toastNeedsRepaint(now) {
 		a.dirty = true
 	}
-	if !a.dirty && !force {
+	if !a.dirty && !force && !a.renderer.HasPendingControl() {
 		return render.FrameStats{}, nil
 	}
 
 	screen := a.buf.Bounds()
-	a.buf.Clear(a.curTheme.Canvas)
-	a.root.Paint(ctx, screen)
+	dp, hasDP := a.root.(DamagedPainter)
+	hasChrome := len(a.overlays) > 0 || len(a.toasts) > 0
 
-	var cursor render.CursorSpec
-	if len(a.overlays) == 0 {
-		if co, ok := a.root.(CursorOwner); ok {
-			cursor = co.Cursor(ctx)
-		}
+	var (
+		cursor render.CursorSpec
+		stats  render.FrameStats
+		err    error
+	)
+
+	if hasDP && !hasChrome && !a.hadChromeLastFrame && !force {
+		// Steady-state O(changed) double-buffered partial repaint + O(1) buffer pointer swap.
+		cursor = dp.PaintDamagedFrame(ctx, nil)
+		_, stats, err = a.renderer.RenderSwap(a.backend, &a.buf, cursor)
 	} else {
-		alpha := a.tl.Value("overlay:alpha", 1)
-		for i, ov := range a.overlays {
-			isTop := i == len(a.overlays)-1
-			if isTop {
-				a.buf.PushOpacity(alpha)
+		if hasDP {
+			dp.MarkAllDamage()
+		}
+		a.buf.Clear(a.curTheme.Canvas)
+		a.root.Paint(ctx, screen)
+
+		if len(a.overlays) == 0 {
+			if co, ok := a.root.(CursorOwner); ok {
+				cursor = co.Cursor(ctx)
 			}
-			a.buf.Scrim(screen, a.curTheme.Scrim)
-			a.buf.RegisterHit(screen, HitScrim)
-			ov.Paint(ctx, screen)
-			if isTop {
-				if co, ok := ov.(CursorOwner); ok {
-					cursor = co.Cursor(ctx)
+		} else {
+			for i, ov := range a.overlays {
+				isTop := i == len(a.overlays)-1
+				a.buf.Scrim(screen, a.curTheme.Scrim)
+				a.buf.RegisterHit(screen, HitScrim)
+				ov.Paint(ctx, screen)
+				if isTop {
+					if co, ok := ov.(CursorOwner); ok {
+						cursor = co.Cursor(ctx)
+					}
 				}
-				a.buf.PopOpacity()
 			}
 		}
+
+		a.paintToasts(screen, now)
+		// Render (sync-copy) keeps front and back identical so returning to RenderSwap
+		// on the next frame starts with both buffers cleanly converged.
+		stats, err = a.renderer.Render(a.backend, a.buf, cursor)
 	}
-
-	a.paintToasts(screen, now)
-
-	stats, err := a.renderer.Render(a.backend, a.buf, cursor)
 	if err != nil {
 		return render.FrameStats{}, err
 	}
+	a.hadChromeLastFrame = hasChrome
 	if stats.Bytes > 0 || stats.Full {
 		a.lastStats = stats
 	}
@@ -743,9 +787,6 @@ func (a *App) paintToasts(screen buffer.Rect, now time.Time) {
 func (a *App) toastAnimating(now time.Time) bool {
 	for _, ts := range a.toasts {
 		if !now.Before(ts.expires) {
-			return true
-		}
-		if now.Sub(ts.born) < 150*time.Millisecond || ts.expires.Sub(now) < 260*time.Millisecond {
 			return true
 		}
 	}
@@ -901,14 +942,34 @@ func (a *App) Run() error {
 				}
 			}
 		applyResize:
-			a.Dispatch(input.ResizeEvent{Cols: sz.Cols, Rows: sz.Rows}, time.Now())
-			urgent = true
+			// Once DEC 2048 in-band resize is confirmed active, suppress redundant
+			// asynchronous SIGWINCH events to eliminate drag-resize double-frame jitter.
+			if !a.seenInBandResize {
+				a.Dispatch(input.ResizeEvent{Cols: sz.Cols, Rows: sz.Rows}, time.Now())
+				urgent = true
+			}
 		case chunk := <-inCh:
 			tNow := time.Now()
+			needUrgent := false
 			for _, ev := range a.parser.Feed(chunk, tNow) {
+				if re, ok := ev.(input.ResizeEvent); ok && (re.WidthPx > 0 || re.HeightPx > 0) {
+					a.seenInBandResize = true
+				}
 				a.Dispatch(ev, tNow)
+				switch e := ev.(type) {
+				case input.MouseEvent:
+					// Coalesce burst trackpad wheel/drag events inside minFrameInterval
+					// (16ms / 60fps ceiling) while keeping clicks instantaneous.
+					if e.Kind == input.MousePress || e.Kind == input.MouseRelease {
+						needUrgent = true
+					}
+				default:
+					needUrgent = true
+				}
 			}
-			urgent = true
+			if needUrgent {
+				urgent = true
+			}
 		case tNow := <-escCh:
 			escTimer = nil
 			escCh = nil

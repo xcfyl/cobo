@@ -146,6 +146,44 @@ func TestTrimPreviewUTF8Safe(t *testing.T) {
 	}
 }
 
+func TestAppendPreviewAndPreviewTailLinesEdgeCases(t *testing.T) {
+	// Ring-buffer in-place append stays UTF-8 valid and capped at maxBytes.
+	var ring []agent.OutputChunk
+	for i := 0; i < 40; i++ {
+		ring = appendPreview(ring, []agent.OutputChunk{{
+			Stream: agent.Stdout,
+			Text:   fmt.Sprintf("行-%02d: %s\n", i, strings.Repeat("测", 40)),
+		}}, 512)
+	}
+	total := 0
+	for _, c := range ring {
+		if !utf8.ValidString(c.Text) {
+			t.Fatal("appendPreview split a UTF-8 character")
+		}
+		total += len(c.Text)
+	}
+	if total > 512 || total < 480 {
+		t.Fatalf("expected ring bytes within [480,512], got %d", total)
+	}
+
+	// previewTailLines handles chunk boundaries, split \r\n, ANSI stripping, and trailing blank lines.
+	chunks := []agent.OutputChunk{
+		{Text: "line1\nline2\r"},
+		{Text: "\nline3-part"},
+		{Text: "A\r\n\x1b[32mline4\x1b[0m\r\n\n"},
+	}
+	lines := previewTailLines(chunks, 2)
+	if len(lines) != 2 || lines[0] != "line3-partA" || lines[1] != "line4" {
+		t.Fatalf("unexpected tail lines: %#v", lines)
+	}
+	if got := previewTailLines([]agent.OutputChunk{{Text: "\r\n\n"}}, 2); len(got) != 0 {
+		t.Fatalf("expected empty tail for whitespace-only newlines, got %#v", got)
+	}
+	if got := previewTailLines([]agent.OutputChunk{{Text: "single-line"}}, 3); len(got) != 1 || got[0] != "single-line" {
+		t.Fatalf("unexpected single-line result: %#v", got)
+	}
+}
+
 func TestCommandsExtensionsAttachmentsAndPrefs(t *testing.T) {
 	canonical := []string{
 		"/model", "/setup", "/mode", "/policy", "/undo", "/attach", "/fork", "/steer",
@@ -443,17 +481,18 @@ func TestS1LayeredCtrlCReasoningCopyFindImageDropHistoryAndOSC(t *testing.T) {
 		t.Fatal("expected transcript blocks reused on unchanged repaint")
 	}
 
-	// Home jumps to top where seq 2 reasoning is folded; Ctrl+R expands full reasoning!
+	// Home jumps to top where seq 2 Tier-1 reasoning stays hidden in clean Chronicle mode;
+	// Ctrl+R toggles X-Ray Audit mode and reveals full reasoning!
 	h.Press(input.KeyEvent{Code: input.KeyHome})
 	if root.Shell().Transcript().AtBottom() {
 		t.Fatal("expected Home on empty composer to scroll to top")
 	}
-	if !strings.Contains(h.PlainText(), "▸  思考") || strings.Contains(h.PlainText(), "DEEP_TAIL_REASONING_MARKER") {
-		t.Fatalf("expected reasoning folded initially:\n%s", h.PlainText())
+	if strings.Contains(h.PlainText(), "▸  思考") || strings.Contains(h.PlainText(), "DEEP_TAIL_REASONING_MARKER") {
+		t.Fatalf("expected Tier-1 reasoning hidden in default Chronicle mode:\n%s", h.PlainText())
 	}
 	h.Press(input.KeyEvent{Code: input.KeyText, Text: "r", Mod: input.ModCtrl})
 	if !root.Shell().Transcript().ShowReasoning() || !strings.Contains(h.PlainText(), "▾  思考过程") || !strings.Contains(h.PlainText(), "DEEP_TAIL_REASONING_MARKER") {
-		t.Fatalf("expected Ctrl+R to expand reasoning:\n%s", h.PlainText())
+		t.Fatalf("expected Ctrl+R X-Ray mode to expand reasoning:\n%s", h.PlainText())
 	}
 
 	// End jumps back to bottom.

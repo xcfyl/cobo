@@ -55,6 +55,7 @@ func NewTranscriptView(tools *toolrender.Registry) *TranscriptView {
 	}
 	tv.list = widget.NewVirtualList[Block, string](&transcriptRenderer{tv: tv})
 	tv.list.SetTailSticky(true)
+	tv.list.SetDragCopy(true)
 	tv.list.Node().SetDebugName("TranscriptView")
 	return tv
 }
@@ -89,24 +90,38 @@ func (tv *TranscriptView) SetShowReasoning(on bool) {
 // ShowReasoning reports whether BlockReasoning defaults to expanded.
 func (tv *TranscriptView) ShowReasoning() bool { return tv.showReasoning }
 
-// SetAllToolsExpanded expands or collapses every BlockToolGroup block.
+// SetAllToolsExpanded expands or collapses every BlockToolGroup and BlockWorkBeat block.
 func (tv *TranscriptView) SetAllToolsExpanded(expand bool) {
 	for i, b := range tv.blocks {
-		if b.Kind == BlockToolGroup {
+		if b.Kind == BlockToolGroup || b.Kind == BlockWorkBeat {
 			tv.expanded[b.ID] = expand
 			tv.list.UpdateItem(i, b)
 		}
 	}
 }
 
-// HasAnyExpandedTools reports whether any BlockToolGroup block is currently expanded.
+// HasAnyExpandedTools reports whether any BlockToolGroup or BlockWorkBeat block is currently expanded.
 func (tv *TranscriptView) HasAnyExpandedTools() bool {
 	for _, b := range tv.blocks {
-		if b.Kind == BlockToolGroup && tv.expanded[b.ID] {
+		if (b.Kind == BlockToolGroup || b.Kind == BlockWorkBeat) && tv.expanded[b.ID] {
 			return true
 		}
 	}
 	return false
+}
+
+// SetExpanded explicitly sets expand/collapse state for blockID (used for Attention Lock).
+func (tv *TranscriptView) SetExpanded(blockID string, on bool) {
+	if blockID == "" || tv.expanded[blockID] == on {
+		return
+	}
+	tv.expanded[blockID] = on
+	for i, b := range tv.blocks {
+		if b.ID == blockID {
+			tv.list.UpdateItem(i, b)
+			break
+		}
+	}
 }
 
 // SetSplitDiff toggles side-by-side vs unified inline diff blocks.
@@ -220,6 +235,38 @@ func (tv *TranscriptView) ScrollToBlock(id string) bool {
 	return tv.list.ScrollToKey(id, widget.AlignTop)
 }
 
+// JumpPrevTurn scrolls to the previous BlockUserTurn above the current top row.
+func (tv *TranscriptView) JumpPrevTurn() bool {
+	curTop := tv.list.ScrollOffset()
+	row := 0
+	prevIdx := -1
+	for i, b := range tv.blocks {
+		if b.Kind == BlockUserTurn && row < curTop {
+			prevIdx = i
+		}
+		row += tv.list.ItemHeight(i)
+	}
+	if prevIdx < 0 {
+		return false
+	}
+	tv.list.ScrollToIndex(prevIdx, widget.AlignTop)
+	return true
+}
+
+// JumpNextTurn scrolls to the next BlockUserTurn below the current top row.
+func (tv *TranscriptView) JumpNextTurn() bool {
+	curTop := tv.list.ScrollOffset()
+	row := 0
+	for i, b := range tv.blocks {
+		if b.Kind == BlockUserTurn && row > curTop {
+			tv.list.ScrollToIndex(i, widget.AlignTop)
+			return true
+		}
+		row += tv.list.ItemHeight(i)
+	}
+	return false
+}
+
 type transcriptRenderer struct {
 	tv *TranscriptView
 }
@@ -238,21 +285,26 @@ func (tr *transcriptRenderer) Measure(b Block, width int, ctx *ui.MeasureCtx) in
 		}
 		return bandH + 1 // +1 trailing Canvas breathing line
 	case BlockAssistant:
+		extra := 0
+		if tr.tv.showReasoning && strings.TrimSpace(b.Reasoning) != "" {
+			lines := wrapSimple(b.Reasoning, max(10, g.ProseW-2), ctx.WidthMode)
+			extra = 1 + min(len(lines), maxXRayReasoningLines) + 1
+		}
 		if strings.TrimSpace(b.Text) == "" {
-			return 1
+			return max(1, extra)
 		}
 		md := tr.tv.mdCache.RenderCached(b.ID, b.Text, g.ProseW, ctx.Theme, ctx.WidthMode, b.Streaming)
-		return max(1, len(md)) + 1
+		return extra + max(1, len(md)) + 1
 	case BlockReasoning:
 		exp := tr.tv.showReasoning || tr.tv.expanded[b.ID]
 		if !exp {
-			if b.Streaming {
-				return 2 // breathing row below live streaming tail reasoning
-			}
+			// Consistent 1-row collapsed height prevents streaming->settled vertical jump.
 			return 1
 		}
 		lines := wrapSimple(b.Text, max(10, g.ProseW-2), ctx.WidthMode)
 		return 1 + min(len(lines), 64) + 1
+	case BlockWorkBeat:
+		return tr.measureWorkBeat(b, g, ctx)
 	case BlockToolGroup:
 		hasActive := false
 		extra := 0
@@ -263,7 +315,15 @@ func (tr *transcriptRenderer) Measure(b Block, width int, ctx *ui.MeasureCtx) in
 			}
 		}
 		if hasActive || tr.tv.expanded[b.ID] {
+			for _, c := range b.Calls {
+				if c.State != "running" && c.State != "pending" && strings.TrimSpace(c.Outcome) != "" && tr.showOutcomeLine(b, c) {
+					extra++
+				}
+			}
 			return 1 + len(b.Calls) + extra + 1
+		}
+		if tr.hasCollapsedOutcome(b) {
+			return 3 // headline + ⎿ outcome echo + breathing line
 		}
 		return 2
 	case BlockDiff:
@@ -351,17 +411,29 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 		}
 
 	case BlockAssistant:
+		yOff := 0
+		if tr.tv.showReasoning && strings.TrimSpace(b.Reasoning) != "" && r.H > 0 {
+			buf.DrawText(r.X+g.PadX+g.SpineOff, r.Y, 2, "▾ ", th.TextMuted, color.None, 0)
+			buf.DrawTextTrunc(r.X+g.PadX+g.TextOff, r.Y, g.ProseW, ctx.T(i18n.KeyReasoningOpen), th.TextMuted, color.None, 0)
+			lines := wrapSimple(b.Reasoning, max(10, g.ProseW-2), mode)
+			shown := min(len(lines), maxXRayReasoningLines)
+			for i := 0; i < shown && 1+i < r.H; i++ {
+				buf.SetRune(r.X+g.PadX+g.TextOff, r.Y+1+i, '│', th.Rail, color.None, 0)
+				buf.DrawTextTrunc(r.X+g.PadX+g.TextOff+2, r.Y+1+i, max(0, g.ProseW-2), lines[i], th.TextSecondary, color.None, 0)
+			}
+			yOff = 1 + shown + 1
+		}
 		md := tr.tv.mdCache.RenderCached(b.ID, b.Text, g.ProseW, th, mode, b.Streaming)
 		anchorCol := th.BrandMid
 		if anchorCol.IsNone() {
 			anchorCol = th.Accent
 		}
-		if len(md) > 0 && r.H > 0 {
-			buf.SetRune(r.X+g.PadX+g.SpineOff, r.Y, '◆', anchorCol, color.None, 0)
+		if len(md) > 0 && yOff < r.H {
+			buf.SetRune(r.X+g.PadX+g.SpineOff, r.Y+yOff, '◆', anchorCol, color.None, 0)
 		}
-		for i := 0; i < len(md) && i < r.H; i++ {
-			markdown.PaintLine(buf, r.X+g.PadX+g.TextOff, r.Y+i, g.ProseW, md[i])
-			buf.SetRowWrapped(r.Y+i, md[i].Wrapped)
+		for i := 0; i < len(md) && yOff+i < r.H; i++ {
+			markdown.PaintLine(buf, r.X+g.PadX+g.TextOff, r.Y+yOff+i, g.ProseW, md[i])
+			buf.SetRowWrapped(r.Y+yOff+i, md[i].Wrapped)
 		}
 
 	case BlockReasoning:
@@ -379,7 +451,11 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 		}
 		if !exp && b.Streaming {
 			caret = "● "
-			caretCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
+			if ctx.ReducedMotion() {
+				caretCol = th.Accent
+			} else {
+				caretCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
+			}
 		}
 		preview := ""
 		if !exp {
@@ -396,8 +472,17 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 			}
 		}
 
+	case BlockWorkBeat:
+		tr.paintWorkBeat(b, r, g, ctx)
+
 	case BlockToolGroup:
-		infos := make([]toolrender.CallInfo, len(b.Calls))
+		var infoStack [8]toolrender.CallInfo
+		var infos []toolrender.CallInfo
+		if len(b.Calls) <= len(infoStack) {
+			infos = infoStack[:len(b.Calls)]
+		} else {
+			infos = make([]toolrender.CallInfo, len(b.Calls))
+		}
 		hasActive := false
 		anyFail := false
 		for i, c := range b.Calls {
@@ -414,8 +499,6 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 		if exp {
 			caret = "▾ "
 		}
-		// The caret is structure, not status: running state is already signalled by the
-		// pulsing ● on the active child row, so only failures tint the caret.
 		dotCol := th.TextMuted
 		if anyFail {
 			dotCol = th.Danger
@@ -426,9 +509,7 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 			sum := tr.tv.tools.OverviewSummary(infos)
 			buf.DrawTextTrunc(textX, r.Y, g.ProseW, sum, th.TextSecondary, color.None, 0)
 		} else {
-			// Reserve right-side budget for failure badge & timing so long commands never
-			// slice off execution duration or failure state (DESIGN.md §1.6).
-			mainSum, metaSum := tr.tv.tools.SplitNarrativeSummary(infos, false)
+			mainSum, metaSum := tr.collapsedToolSummary(b, infos, ctx.Locale)
 			failTag := ""
 			if anyFail {
 				failTag = "✕ " + ctx.T(i18n.KeyToolFailed)
@@ -440,14 +521,18 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 			if metaSum != "" {
 				suffixParts = append(suffixParts, metaSum)
 			}
+			mainCol := th.TextSecondary
+			if tr.hasCollapsedOutcome(b) {
+				mainCol = th.TextPrimary
+			}
 			if len(suffixParts) == 0 {
-				buf.DrawTextTrunc(textX, r.Y, g.ProseW, mainSum, th.TextSecondary, color.None, 0)
+				buf.DrawTextTrunc(textX, r.Y, g.ProseW, mainSum, mainCol, color.None, 0)
 			} else {
 				tail := " · " + strings.Join(suffixParts, " · ")
 				tw := text.StringWidth(tail, mode)
 				if tw+12 < g.ProseW {
 					mainW := g.ProseW - tw
-					drawn := buf.DrawTextTrunc(textX, r.Y, mainW, mainSum, th.TextSecondary, color.None, 0)
+					drawn := buf.DrawTextTrunc(textX, r.Y, mainW, mainSum, mainCol, color.None, 0)
 					mx := textX + drawn
 					mx += buf.DrawText(mx, r.Y, g.ProseW-drawn, " · ", th.TextMuted, color.None, 0)
 					if failTag != "" {
@@ -460,8 +545,22 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 						buf.DrawTextTrunc(mx, r.Y, max(0, textX+g.ProseW-mx), metaSum, th.TextMuted, color.None, 0)
 					}
 				} else {
-					buf.DrawTextTrunc(textX, r.Y, g.ProseW, mainSum+tail, th.TextSecondary, color.None, 0)
+					buf.DrawTextTrunc(textX, r.Y, g.ProseW, mainSum+tail, mainCol, color.None, 0)
 				}
+			}
+			if tr.hasCollapsedOutcome(b) && r.H >= 2 {
+				c := b.Calls[0]
+				echoCol := th.TextMuted
+				glyphCol := th.Rail
+				if c.State == "failed" {
+					echoCol = th.Danger
+					glyphCol = th.Danger
+				} else if sh, ok := tr.tv.tools.ClassifyCall(infos[0]); ok && sh.Kind == toolrender.ShellVerify {
+					echoCol = th.Success
+					glyphCol = th.Success
+				}
+				buf.DrawText(textX, r.Y+1, 3, "⎿  ", glyphCol, color.None, 0)
+				buf.DrawTextTrunc(textX+3, r.Y+1, max(0, g.ProseW-3), cleanInline(c.Outcome), echoCol, color.None, 0)
 			}
 		}
 		if exp {
@@ -480,7 +579,12 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 				case "failed":
 					stGlyph, stCol = "✕", th.Danger
 				case "running", "pending":
-					stGlyph, stCol = "●", widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
+					stGlyph = "●"
+					if ctx.ReducedMotion() {
+						stCol = th.Accent
+					} else {
+						stCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
+					}
 				}
 				buf.DrawText(textX, y, 2, stGlyph+" ", stCol, color.None, 0)
 				desc := tr.tv.tools.Describe(infos[i])
@@ -526,6 +630,14 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 							y++
 						}
 					}
+				} else if strings.TrimSpace(c.Outcome) != "" && tr.showOutcomeLine(b, c) && y < r.Bottom() {
+					echoCol := th.TextMuted
+					if c.State == "failed" {
+						echoCol = th.Danger
+					}
+					buf.DrawText(textX+2, y, 3, "⎿  ", echoCol, color.None, 0)
+					buf.DrawTextTrunc(textX+5, y, max(0, g.ProseW-5), cleanInline(c.Outcome), echoCol, color.None, 0)
+					y++
 				}
 			}
 		}
@@ -624,7 +736,7 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 
 func (tr *transcriptRenderer) OnClick(b Block, idx int, _ uint32, ctx *ui.EventCtx) {
 	switch b.Kind {
-	case BlockReasoning, BlockToolGroup:
+	case BlockReasoning, BlockToolGroup, BlockWorkBeat:
 		tr.tv.ToggleExpand(b.ID)
 		ctx.MarkHandled()
 	case BlockSubagentTree:
@@ -634,6 +746,51 @@ func (tr *transcriptRenderer) OnClick(b Block, idx int, _ uint32, ctx *ui.EventC
 		}
 	}
 	_ = idx
+}
+
+func (tr *transcriptRenderer) hasCollapsedOutcome(b Block) bool {
+	if len(b.Calls) != 1 {
+		return false
+	}
+	c := b.Calls[0]
+	if strings.TrimSpace(c.Outcome) == "" {
+		return false
+	}
+	if c.State == "failed" {
+		return true
+	}
+	if sh, ok := tr.tv.tools.ClassifyCall(c.ToCallInfo()); ok && sh.Kind == toolrender.ShellVerify {
+		return true
+	}
+	return false
+}
+
+func (tr *transcriptRenderer) showOutcomeLine(_ Block, c ToolCall) bool {
+	if c.State == "failed" {
+		return true
+	}
+	if sh, ok := tr.tv.tools.ClassifyCall(c.ToCallInfo()); ok && (sh.Kind == toolrender.ShellVerify || sh.Kind == toolrender.ShellMutate) {
+		return true
+	}
+	return false
+}
+
+func (tr *transcriptRenderer) collapsedToolSummary(b Block, infos []toolrender.CallInfo, loc i18n.Bundle) (main, meta string) {
+	if len(b.Calls) == 1 {
+		c := b.Calls[0]
+		if sh, ok := tr.tv.tools.ClassifyCall(infos[0]); ok && sh.CoreCmd != "" {
+			if sh.Kind == toolrender.ShellVerify {
+				main = verifyVerbLabel(sh.Verb, loc) + " · " + sh.CoreCmd
+			} else {
+				main = "$ " + sh.CoreCmd
+			}
+			if c.DurationMs > 0 {
+				meta = toolrender.FormatDuration(c.DurationMs)
+			}
+			return main, meta
+		}
+	}
+	return tr.tv.tools.SplitNarrativeSummary(infos, false)
 }
 
 func noticeColor(tone widget.Tone, th theme.Theme) color.RGBA {
@@ -701,7 +858,10 @@ func wrapSimple(s string, maxW int, mode text.WidthMode) []string {
 		return []string{""}
 	}
 	var out []string
-	for _, para := range strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n") {
+	if strings.IndexByte(s, '\r') >= 0 {
+		s = strings.ReplaceAll(s, "\r\n", "\n")
+	}
+	for _, para := range strings.Split(s, "\n") {
 		if para == "" {
 			out = append(out, "")
 			continue

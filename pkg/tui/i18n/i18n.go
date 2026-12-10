@@ -93,8 +93,31 @@ const (
 	KeyPaletteHints        Key = "palette.hints"
 	KeyToolFailed          Key = "tool.failed"
 	KeyDevToolsTitle       Key = "devtools.title"
-	KeyDevToolsDamage    Key = "devtools.damage"
-	KeyDevToolsBox       Key = "devtools.box"
+	KeyDevToolsDamage      Key = "devtools.damage"
+	KeyDevToolsBox         Key = "devtools.box"
+	KeyOutcomePkgsPassed   Key = "outcome.pkgs_passed"
+	KeyOutcomeTestsPassed  Key = "outcome.tests_passed"
+	KeyOutcomeBuildPassed  Key = "outcome.build_passed"
+	KeyOutcomeCheckPassed  Key = "outcome.check_passed"
+	KeyBeatExplore         Key = "beat.explore"
+	KeyBeatWorking         Key = "beat.working"
+	KeyBeatReadCount       Key = "beat.read_count"
+	KeyBeatSearchCount     Key = "beat.search_count"
+	KeyBeatListCount       Key = "beat.list_count"
+	KeyBeatCmdCount        Key = "beat.cmd_count"
+	KeyBeatEditCount       Key = "beat.edit_count"
+	KeyBeatRecovered       Key = "beat.recovered"
+	KeyBeatExpandMore      Key = "beat.expand_more"
+	KeyWorkbenchThinking   Key = "workbench.thinking"
+	KeyWorkbenchExploring  Key = "workbench.exploring"
+	KeyWorkbenchWorking    Key = "workbench.working"
+	KeyWorkbenchVerifying  Key = "workbench.verifying"
+	KeyWorkbenchCompacting Key = "workbench.compacting"
+	KeyVerifyTest          Key = "verify.test"
+	KeyVerifyBuild         Key = "verify.build"
+	KeyVerifyLint          Key = "verify.lint"
+	KeyXRayOnToast         Key = "xray.on_toast"
+	KeyXRayOffToast        Key = "xray.off_toast"
 )
 
 // Bundle holds localized templates mapped by Key with an optional Fallback chain.
@@ -265,8 +288,31 @@ var EnUS = Bundle{
 		KeyPaletteHints:        " ↑↓ select · Enter run · Esc close ",
 		KeyToolFailed:          "failed",
 		KeyDevToolsTitle:       "DevTools",
-		KeyDevToolsDamage:    "d: damage",
-		KeyDevToolsBox:       "b: box",
+		KeyDevToolsDamage:      "d: damage",
+		KeyDevToolsBox:         "b: box",
+		KeyOutcomePkgsPassed:   "{n} packages passed",
+		KeyOutcomeTestsPassed:  "tests passed",
+		KeyOutcomeBuildPassed:  "build passed",
+		KeyOutcomeCheckPassed:  "checks passed",
+		KeyBeatExplore:         "Explored",
+		KeyBeatWorking:         "Worked",
+		KeyBeatReadCount:       "read {n}",
+		KeyBeatSearchCount:     "search {n}",
+		KeyBeatListCount:       "list {n}",
+		KeyBeatCmdCount:        "cmd {n}",
+		KeyBeatEditCount:       "edit {n}",
+		KeyBeatRecovered:       "{n} recovered",
+		KeyBeatExpandMore:      "··· +{n} more lines (Ctrl+R for full X-Ray) ···",
+		KeyWorkbenchThinking:   "Thinking",
+		KeyWorkbenchExploring:  "Exploring",
+		KeyWorkbenchWorking:    "Working",
+		KeyWorkbenchVerifying:  "Verifying",
+		KeyWorkbenchCompacting: "Compacting context…",
+		KeyVerifyTest:          "Test",
+		KeyVerifyBuild:         "Build",
+		KeyVerifyLint:          "Check",
+		KeyXRayOnToast:         "X-Ray Audit ON (full thinking & steps)",
+		KeyXRayOffToast:        "X-Ray Audit OFF (clean Chronicle mode)",
 	},
 }
 
@@ -356,7 +402,30 @@ var ZhCN = Bundle{
 		KeyPaletteHints:        " ↑↓ 选择 · Enter 执行 · Esc 关闭 ",
 		KeyToolFailed:          "失败",
 		KeyDevToolsTitle:       "调试面板",
-		KeyDevToolsDamage:    "d: 脏区",
-		KeyDevToolsBox:       "b: 盒模型",
+		KeyDevToolsDamage:      "d: 脏区",
+		KeyDevToolsBox:         "b: 盒模型",
+		KeyOutcomePkgsPassed:   "{n} 个包通过",
+		KeyOutcomeTestsPassed:  "测试通过",
+		KeyOutcomeBuildPassed:  "构建通过",
+		KeyOutcomeCheckPassed:  "检查通过",
+		KeyBeatExplore:         "勘察",
+		KeyBeatWorking:         "执行",
+		KeyBeatReadCount:       "读 {n}",
+		KeyBeatSearchCount:     "搜 {n}",
+		KeyBeatListCount:       "列 {n}",
+		KeyBeatCmdCount:        "跑 {n}",
+		KeyBeatEditCount:       "改 {n}",
+		KeyBeatRecovered:       "{n} 处已绕过",
+		KeyBeatExpandMore:      "··· 其余 {n} 行已折叠（Ctrl+R 开启 X 光全景）···",
+		KeyWorkbenchThinking:   "思考中",
+		KeyWorkbenchExploring:  "勘察中",
+		KeyWorkbenchWorking:    "执行中",
+		KeyWorkbenchVerifying:  "验证中",
+		KeyWorkbenchCompacting: "正在压缩上下文…",
+		KeyVerifyTest:          "测试",
+		KeyVerifyBuild:         "构建",
+		KeyVerifyLint:          "检查",
+		KeyXRayOnToast:         "已开启 X 光透视（完整思考与步骤）",
+		KeyXRayOffToast:        "已恢复纯净编年史视图",
 	},
 }

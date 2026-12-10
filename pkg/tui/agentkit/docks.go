@@ -23,15 +23,21 @@ import (
 // (allow once / allow for session / allow rule / deny) approval flows, compact
 // inline unified diff preview, keyboard quick-digits, and direct typing to deny
 // with an inline guidance note.
+// defaultApprovalGraceWindow guards newly mounted confirmation docks against
+// premature buffered keypresses (e.g. Enter/digit typed while the composer was focused).
+const defaultApprovalGraceWindow = 250 * time.Millisecond
+
 type ApprovalDock struct {
-	req        ApprovalRequest
-	loc        i18n.Bundle
-	onDecide   func(id string, d Decision)
-	note       *edit.Buffer
-	selected   int
-	optStartY  int
-	lastCursor render.CursorSpec
-	node       *ui.Node
+	req         ApprovalRequest
+	loc         i18n.Bundle
+	onDecide    func(id string, d Decision)
+	note        *edit.Buffer
+	selected    int
+	optStartY   int
+	mountedAt   time.Time
+	gracePeriod time.Duration
+	lastCursor  render.CursorSpec
+	node        *ui.Node
 }
 
 type approvalChoice struct {
@@ -46,13 +52,35 @@ func NewApprovalDock(req ApprovalRequest, loc i18n.Bundle, onDecide func(id stri
 		loc = i18n.EnUS
 	}
 	ad := &ApprovalDock{
-		req:      req,
-		loc:      loc,
-		onDecide: onDecide,
-		note:     edit.NewBuffer(),
+		req:         req,
+		loc:         loc,
+		onDecide:    onDecide,
+		note:        edit.NewBuffer(),
+		gracePeriod: defaultApprovalGraceWindow,
 	}
 	ad.node = ui.NewNode(ad).SetDebugName("ApprovalDock").Focusable(true)
 	return ad
+}
+
+// SetGracePeriod overrides the anti-misfire confirmation grace window (default 250ms).
+func (ad *ApprovalDock) SetGracePeriod(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	ad.gracePeriod = d
+}
+
+func (ad *ApprovalDock) withinGrace(now time.Time) bool {
+	if ad.gracePeriod <= 0 {
+		return false
+	}
+	if ad.mountedAt.IsZero() {
+		return true
+	}
+	if now.IsZero() || !now.After(ad.mountedAt) {
+		return false
+	}
+	return now.Sub(ad.mountedAt) < ad.gracePeriod
 }
 
 // Node returns the underlying ui.Node.
@@ -144,6 +172,13 @@ func (ad *ApprovalDock) Measure(_ *ui.MeasureCtx, availW, availH int) (int, int)
 func (ad *ApprovalDock) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	ad.lastCursor = render.CursorSpec{}
 	ad.optStartY = r.Bottom()
+	if ad.mountedAt.IsZero() {
+		if !ctx.Now.IsZero() {
+			ad.mountedAt = ctx.Now
+		} else {
+			ad.mountedAt = time.Now()
+		}
+	}
 	if r.Empty() {
 		return
 	}
@@ -341,6 +376,9 @@ func (ad *ApprovalDock) handleKey(ctx *ui.EventCtx, ke input.KeyEvent) bool {
 		ad.node.MarkDirty(ui.DirtyPaint)
 		return true
 	case input.KeyEnter:
+		if ad.withinGrace(ctx.Now) {
+			return true
+		}
 		if !ad.note.Empty() {
 			ad.decide(DecisionDeny)
 			return true
@@ -360,6 +398,9 @@ func (ad *ApprovalDock) handleKey(ctx *ui.EventCtx, ke input.KeyEvent) bool {
 			return false
 		}
 		if ad.note.Empty() && len(ke.Text) == 1 && ke.Text[0] >= '1' && ke.Text[0] <= byte('0'+n) {
+			if ad.withinGrace(ctx.Now) {
+				return true
+			}
 			idx := int(ke.Text[0] - '1')
 			ad.selected = idx
 			ad.decide(choices[idx].kind)
@@ -387,18 +428,20 @@ type answerState struct {
 // scrollable compact viewports with ↑/↓ edge cues, quick digits 1-9, Tab/Shift+Tab
 // navigation, direct custom text typing, mouse clicks, and a confirmation summary tab.
 type QuestionWizard struct {
-	set        QuestionSet
-	answers    []answerState
-	step       int // 0..len(Items)-1, or len(Items) for summary tab
-	lastVis    int
-	tabY       int
-	tabSpans   [][2]int // [startX, endX) per tab
-	optStartY  int
-	customY    int
-	onSubmit   func(id string, answers []string)
-	onSkip     func(id string)
-	lastCursor render.CursorSpec
-	node       *ui.Node
+	set         QuestionSet
+	answers     []answerState
+	step        int // 0..len(Items)-1, or len(Items) for summary tab
+	lastVis     int
+	tabY        int
+	tabSpans    [][2]int // [startX, endX) per tab
+	optStartY   int
+	customY     int
+	mountedAt   time.Time
+	gracePeriod time.Duration
+	onSubmit    func(id string, answers []string)
+	onSkip      func(id string)
+	lastCursor  render.CursorSpec
+	node        *ui.Node
 }
 
 // NewQuestionWizard creates a focusable QuestionWizard for qs.
@@ -420,14 +463,36 @@ func NewQuestionWizard(qs QuestionSet, onSubmit func(id string, answers []string
 		}
 	}
 	qw := &QuestionWizard{
-		set:      qs,
-		answers:  ans,
-		lastVis:  4,
-		onSubmit: onSubmit,
-		onSkip:   onSkip,
+		set:         qs,
+		answers:     ans,
+		lastVis:     4,
+		gracePeriod: defaultApprovalGraceWindow,
+		onSubmit:    onSubmit,
+		onSkip:      onSkip,
 	}
 	qw.node = ui.NewNode(qw).SetDebugName("QuestionWizard").Focusable(true)
 	return qw
+}
+
+// SetGracePeriod overrides the anti-misfire confirmation grace window (default 250ms).
+func (qw *QuestionWizard) SetGracePeriod(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	qw.gracePeriod = d
+}
+
+func (qw *QuestionWizard) withinGrace(now time.Time) bool {
+	if qw.gracePeriod <= 0 {
+		return false
+	}
+	if qw.mountedAt.IsZero() {
+		return true
+	}
+	if now.IsZero() || !now.After(qw.mountedAt) {
+		return false
+	}
+	return now.Sub(qw.mountedAt) < qw.gracePeriod
 }
 
 // Node returns the underlying ui.Node.
@@ -590,6 +655,13 @@ func (qw *QuestionWizard) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	qw.tabY = -1
 	qw.optStartY = r.Bottom()
 	qw.customY = -1
+	if qw.mountedAt.IsZero() {
+		if !ctx.Now.IsZero() {
+			qw.mountedAt = ctx.Now
+		} else {
+			qw.mountedAt = time.Now()
+		}
+	}
 	if r.Empty() || len(qw.set.Items) == 0 {
 		return
 	}
@@ -965,6 +1037,9 @@ func (qw *QuestionWizard) handleKey(ctx *ui.EventCtx, ke input.KeyEvent) bool {
 			return true
 		}
 	case input.KeyEnter:
+		if qw.withinGrace(ctx.Now) {
+			return true
+		}
 		if qw.onSummary() || !qw.isMulti() {
 			if !qw.onSummary() && !qw.set.Items[qw.step].MultiSelect && !qw.onCustomRow(qw.step) {
 				qw.answers[qw.step].chosen = qw.answers[qw.step].cursor
@@ -1015,6 +1090,9 @@ func (qw *QuestionWizard) handleKey(ctx *ui.EventCtx, ke input.KeyEvent) bool {
 		}
 		// Quick digit selection 1..9 when not editing the custom text row.
 		if !qw.onCustomRow(qw.step) && len(ke.Text) == 1 && ke.Text[0] >= '1' && ke.Text[0] <= '9' {
+			if qw.withinGrace(ctx.Now) {
+				return true
+			}
 			idx := int(ke.Text[0] - '1')
 			if idx < len(q.Options) {
 				a.cursor = idx

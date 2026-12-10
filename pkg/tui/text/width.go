@@ -143,10 +143,24 @@ func Wrap(s string, maxCols int, mode WidthMode) []WrappedLine {
 	if maxCols <= 0 {
 		return nil
 	}
-	rawLines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	if strings.IndexByte(s, '\r') >= 0 {
+		s = strings.ReplaceAll(s, "\r\n", "\n")
+	}
+	if strings.IndexByte(s, '\n') < 0 {
+		if strings.IndexByte(s, '\t') >= 0 {
+			s = strings.ReplaceAll(s, "\t", "    ")
+		}
+		if s == "" {
+			return []WrappedLine{{}}
+		}
+		return wrapSingleLine(s, maxCols, mode)
+	}
+	rawLines := strings.Split(s, "\n")
 	out := make([]WrappedLine, 0, len(rawLines))
 	for _, raw := range rawLines {
-		raw = strings.ReplaceAll(raw, "\t", "    ")
+		if strings.IndexByte(raw, '\t') >= 0 {
+			raw = strings.ReplaceAll(raw, "\t", "    ")
+		}
 		if raw == "" {
 			out = append(out, WrappedLine{})
 			continue
@@ -157,6 +171,25 @@ func Wrap(s string, maxCols int, mode WidthMode) []WrappedLine {
 }
 
 func wrapSingleLine(raw string, maxCols int, mode WidthMode) []WrappedLine {
+	// Fast path 1: printable ASCII fitting within maxCols needs zero grapheme decoding.
+	if len(raw) <= maxCols {
+		ascii := true
+		for i := 0; i < len(raw); i++ {
+			if raw[i] < 0x20 || raw[i] >= 0x7f {
+				ascii = false
+				break
+			}
+		}
+		if ascii {
+			return []WrappedLine{{Text: raw, Width: len(raw)}}
+		}
+	}
+	// Fast path 2: non-wrapping Unicode/CJK lines avoid building intermediate grapheme slices.
+	if len(raw) <= maxCols*3 {
+		if w := StringWidth(raw, mode); w <= maxCols {
+			return []WrappedLine{{Text: raw, Width: w}}
+		}
+	}
 	var out []WrappedLine
 	type item struct {
 		g string
