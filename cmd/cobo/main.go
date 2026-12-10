@@ -25,6 +25,13 @@ import (
 	"cobo.local/agent/internal/config"
 )
 
+// Build metadata injected at release time via -ldflags.
+var (
+	version = "dev"
+	commit  = "none"
+	date    = "unknown"
+)
+
 // tuiRunner is swapped in unit tests to verify default/flag routing without a TTY.
 var tuiRunner = cobotui.Run
 
@@ -241,6 +248,10 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		printUsage(stderr)
 		return ExitUsage
 	}
+	if args[0] == "version" || args[0] == "--version" || args[0] == "-version" || args[0] == "-v" {
+		fmt.Fprintf(stdout, "cobo %s (%s, %s)\n", version, commit, date)
+		return ExitCompleted
+	}
 	if strings.HasPrefix(args[0], "-") {
 		return runTUI(args, stderr)
 	}
@@ -322,6 +333,7 @@ func printUsage(w io.Writer) {
   cobo config <subcommand> [flags]     Inspect, edit, or validate ~/.cobo/config.json and .cobo/config.json
   cobo reload [flags]                  Hot-reload config, skills, extensions, roles, and idle MCP sessions
   cobo trigger <subcommand> [flags]    Manage zero-token preflight scheduled triggers (list|add|run|enable|disable|delete)
+  cobo version                         Print version and build metadata
 
 Headless exec/run highlights:
   --trust                 Trust workspace .cobo/ config, MCP servers, and extensions

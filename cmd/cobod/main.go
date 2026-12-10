@@ -26,6 +26,13 @@ import (
 	"cobo.local/agent/internal/httpapi"
 )
 
+// Build metadata injected at release time via -ldflags.
+var (
+	version = "dev"
+	commit  = "none"
+	date    = "unknown"
+)
+
 func main() {
 	if err := run(); err != nil {
 		slog.Error("cobod", "error", err)
@@ -39,7 +46,12 @@ func run() error {
 	}
 	path := flag.String("data", defaultData, "Cobo runtime and database directory")
 	workers := flag.Int("workers", 0, "Maximum concurrent runs across distinct workspaces (overrides config.json)")
+	showVersion := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Printf("cobod %s (%s, %s)\n", version, commit, date)
+		return nil
+	}
 	dir, err := filepath.Abs(*path)
 	if err != nil {
 		return err

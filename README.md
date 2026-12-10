@@ -4,6 +4,20 @@ Cobo 是一个本机运行的个人与软件工程 Agent。纯 Go 后台（`cobo
 
 支持 macOS 和 Linux，源码构建需要 **Go 1.26+**。`make build` 使用 **`CGO_ENABLED=0`** 全纯 Go 编译，无需 C 编译器（运行 `make test` 的 `-race` 检测器时需要 CGO；运行 `make demo` 或 JS 扩展时需要 Node.js 22+）。Linux 的受限执行模式需要系统安装 [Bubblewrap](https://github.com/containers/bubblewrap)（`bwrap`）并允许创建非特权用户命名空间。Linux 持久终端通过 `/dev/ptmx` 使用原生 PTY。
 
+## 快速安装（Homebrew）
+
+```sh
+brew install xcfyl/tap/cobo
+cobo
+```
+
+升级与可选常驻后台：
+
+```sh
+brew upgrade cobo
+brew services start cobo   # 可选：由 Homebrew 托管 cobod 常驻后台
+```
+
 ## 可复现演示
 
 ```sh
