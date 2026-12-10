@@ -520,7 +520,7 @@ func isDisplayFilter(s string) bool {
 		return true
 	}
 	switch baseName(fields[0]) {
-	case "head", "tail", "cat", "wc", "sort", "uniq", "cut", "tr", "nl", "column", "fold", "less", "more":
+	case "head", "tail", "cat", "wc", "sort", "uniq", "cut", "tr", "nl", "column", "fold", "less", "more", "awk", "gawk", "mawk", "jq", "yq", "rev", "paste", "expand", "unexpand", "fmt":
 		return true
 	case "sed":
 		for _, f := range fields[1:] {
@@ -576,7 +576,46 @@ func classifyPipeline(pipeline string) (ShellKind, string) {
 	return bestKind, bestVerb
 }
 
+func unwrapShellControlKeywords(cmd string) string {
+	for {
+		cmd = strings.TrimSpace(cmd)
+		cmd = strings.TrimLeft(cmd, "({ ")
+		cmd = strings.TrimRight(cmd, ")} ")
+		cmd = strings.TrimSpace(cmd)
+		if cmd == "" {
+			return ""
+		}
+		fields := strings.Fields(cmd)
+		if len(fields) == 0 {
+			return ""
+		}
+		switch fields[0] {
+		case "done", "fi", "else", "then", "do":
+			if len(fields) == 1 {
+				return ""
+			}
+			cmd = strings.TrimSpace(strings.TrimPrefix(cmd, fields[0]))
+			continue
+		case "if", "elif", "while", "until", "!":
+			if len(fields) == 1 {
+				return ""
+			}
+			cmd = strings.TrimSpace(strings.TrimPrefix(cmd, fields[0]))
+			continue
+		case "for":
+			// Pure loop header `for f in a b c` is read-only control scaffolding;
+			// the actual command in the `do <cmd>` segment will be classified separately.
+			return ""
+		}
+		return cmd
+	}
+}
+
 func classifySingleCommand(cmd string) (ShellKind, string) {
+	cmd = unwrapShellControlKeywords(cmd)
+	if cmd == "" {
+		return ShellRecon, "recon"
+	}
 	fields := strings.Fields(cmd)
 	// Skip leading inline env assignments (`CGO_ENABLED=0 go test ./...`).
 	for len(fields) > 0 && isEnvAssign(fields[0]) {
@@ -589,6 +628,23 @@ func classifySingleCommand(cmd string) (ShellKind, string) {
 	prog := baseName(fields[0])
 	args := fields[1:]
 
+	// Inspect the inner command executed by `xargs` (e.g. `find . | xargs wc -l` -> recon; `xargs rm` -> mutate).
+	if prog == "xargs" {
+		i := 0
+		for i < len(args) && strings.HasPrefix(args[i], "-") {
+			switch args[i] {
+			case "-I", "-L", "-n", "-P", "-d", "-E", "-s":
+				i += 2
+			default:
+				i++
+			}
+		}
+		if i >= len(args) {
+			return ShellRecon, "recon"
+		}
+		return classifySingleCommand(strings.Join(args[i:], " "))
+	}
+
 	// Explicit verify/build/test/lint commands.
 	switch prog {
 	case "go":
@@ -600,8 +656,12 @@ func classifySingleCommand(cmd string) (ShellKind, string) {
 				return ShellVerify, "build"
 			case "vet":
 				return ShellVerify, "lint"
-			case "version", "env", "list", "doc":
+			case "version", "env", "list", "doc", "tool":
 				return ShellRecon, "recon"
+			case "mod":
+				if len(args) > 1 && (args[1] == "graph" || args[1] == "why") {
+					return ShellRecon, "recon"
+				}
 			}
 		}
 		return ShellMutate, "run"
@@ -667,6 +727,92 @@ func classifySingleCommand(cmd string) (ShellKind, string) {
 				return ShellVerify, "build"
 			case "lint":
 				return ShellVerify, "lint"
+			case "ls", "list", "outdated", "view", "info", "why", "-v", "--version":
+				return ShellRecon, "recon"
+			}
+		}
+		return ShellMutate, "run"
+
+	case "pip", "pip3", "uv":
+		if len(args) > 0 {
+			switch args[0] {
+			case "list", "show", "freeze", "check", "-V", "--version":
+				return ShellRecon, "recon"
+			}
+		}
+		return ShellMutate, "run"
+
+	case "gh":
+		if len(args) > 0 {
+			switch args[0] {
+			case "status", "--version":
+				return ShellRecon, "recon"
+			case "pr", "issue", "repo", "run", "release", "workflow", "secret", "variable", "auth":
+				if len(args) > 1 {
+					switch args[1] {
+					case "view", "list", "diff", "checks", "status":
+						return ShellRecon, "recon"
+					}
+				}
+			}
+		}
+		return ShellMutate, "run"
+
+	case "brew":
+		if len(args) > 0 {
+			switch args[0] {
+			case "list", "ls", "info", "search", "outdated", "deps", "uses", "leaves", "config", "doctor", "--prefix", "--version", "--cellar", "--repository":
+				return ShellRecon, "recon"
+			case "tap":
+				if len(args) == 1 {
+					return ShellRecon, "recon"
+				}
+			case "services":
+				if len(args) > 1 && (args[1] == "list" || args[1] == "info") {
+					return ShellRecon, "recon"
+				}
+			}
+		}
+		return ShellMutate, "run"
+
+	case "docker", "podman":
+		if len(args) > 0 {
+			switch args[0] {
+			case "ps", "images", "logs", "inspect", "stats", "version", "info", "top", "port", "diff", "history":
+				return ShellRecon, "recon"
+			case "network", "volume":
+				if len(args) > 1 && (args[1] == "ls" || args[1] == "inspect") {
+					return ShellRecon, "recon"
+				}
+			}
+		}
+		return ShellMutate, "run"
+
+	case "kubectl":
+		if len(args) > 0 {
+			switch args[0] {
+			case "get", "describe", "logs", "explain", "version", "api-resources", "api-versions", "cluster-info", "top", "config":
+				return ShellRecon, "recon"
+			}
+		}
+		return ShellMutate, "run"
+
+	case "defaults":
+		if len(args) > 0 && (args[0] == "read" || args[0] == "domains") {
+			return ShellRecon, "recon"
+		}
+		return ShellMutate, "run"
+
+	case "launchctl":
+		if len(args) > 0 && (args[0] == "list" || args[0] == "print") {
+			return ShellRecon, "recon"
+		}
+		return ShellMutate, "run"
+
+	case "plutil":
+		for _, a := range args {
+			if a == "-p" || a == "-lint" {
+				return ShellRecon, "recon"
 			}
 		}
 		return ShellMutate, "run"
@@ -684,8 +830,24 @@ func classifySingleCommand(cmd string) (ShellKind, string) {
 			}
 			if i < len(args) {
 				switch args[i] {
-				case "status", "log", "diff", "show", "rev-parse", "ls-files", "blame", "describe", "shortlog":
+				case "status", "log", "diff", "show", "rev-parse", "rev-list", "ls-files", "ls-tree",
+					"blame", "describe", "shortlog", "cat-file", "for-each-ref", "name-rev",
+					"merge-base", "show-ref", "grep", "reflog", "count-objects", "check-ignore":
 					return ShellRecon, "recon"
+				case "worktree", "stash":
+					if i+1 < len(args) && args[i+1] == "list" {
+						return ShellRecon, "recon"
+					}
+				case "submodule":
+					if i+1 < len(args) && args[i+1] == "status" {
+						return ShellRecon, "recon"
+					}
+				case "config":
+					for _, a := range args[i+1:] {
+						if a == "--get" || a == "--get-all" || a == "--list" || a == "-l" {
+							return ShellRecon, "recon"
+						}
+					}
 				case "branch", "tag", "remote":
 					// Safe only when read-only (no -d/-D/-m/-f/add/remove/set-url).
 					for _, a := range args[i+1:] {
@@ -717,10 +879,14 @@ func classifySingleCommand(cmd string) (ShellKind, string) {
 
 	case "ls", "ll", "la", "dir", "fd", "tree",
 		"rg", "grep", "egrep", "fgrep", "ag", "ack",
-		"cat", "head", "tail", "bat", "wc", "nl", "cut", "tr", "sort", "uniq", "diff", "comm",
-		"which", "where", "type", "command", "stat", "file", "readlink", "realpath",
-		"pwd", "id", "whoami", "uname", "hostname", "date", "du", "df", "ps", "lsof",
-		"env", "printenv", "echo", "printf", "jq", "strings", "nm", "otool", "ldd":
+		"cat", "head", "tail", "bat", "wc", "nl", "cut", "tr", "sort", "uniq", "diff", "comm", "cmp",
+		"awk", "gawk", "mawk", "column", "fold", "rev", "paste", "join", "expand", "unexpand", "fmt",
+		"which", "where", "type", "command", "stat", "file", "readlink", "realpath", "basename", "dirname",
+		"pwd", "id", "whoami", "uname", "hostname", "date", "cal", "locale", "du", "df", "ps", "pgrep", "lsof",
+		"sysctl", "sw_vers", "arch", "nproc", "lscpu", "free", "uptime", "vm_stat", "iostat",
+		"env", "printenv", "echo", "printf", "jq", "yq", "strings", "nm", "otool", "ldd", "hexdump", "xxd", "od",
+		"md5", "md5sum", "shasum", "sha256sum", "cksum", "seq", "expr", "bc", "test", "[", "[[",
+		"man", "info", "apropos", "whatis", "dig", "nslookup", "host", "whois", "ifconfig", "netstat", "ss", "scutil", "mdls", "mdfind":
 		return ShellRecon, "recon"
 
 	case "node", "python", "python3", "rustc", "clang", "gcc", "swift":

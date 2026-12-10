@@ -306,6 +306,11 @@ func (tr *transcriptRenderer) Measure(b Block, width int, ctx *ui.MeasureCtx) in
 	case BlockWorkBeat:
 		return tr.measureWorkBeat(b, g, ctx)
 	case BlockToolGroup:
+		reasonExtra := 0
+		if tr.tv.showReasoning && strings.TrimSpace(b.Reasoning) != "" {
+			lines := wrapSimple(b.Reasoning, max(10, g.ProseW-2), ctx.WidthMode)
+			reasonExtra = 1 + min(len(lines), maxXRayReasoningLines) + 1
+		}
 		hasActive := false
 		extra := 0
 		for _, c := range b.Calls {
@@ -320,12 +325,12 @@ func (tr *transcriptRenderer) Measure(b Block, width int, ctx *ui.MeasureCtx) in
 					extra++
 				}
 			}
-			return 1 + len(b.Calls) + extra + 1
+			return reasonExtra + 1 + len(b.Calls) + extra + 1
 		}
 		if tr.hasCollapsedOutcome(b) {
-			return 3 // headline + ⎿ outcome echo + breathing line
+			return reasonExtra + 3 // headline + ⎿ outcome echo + breathing line
 		}
-		return 2
+		return reasonExtra + 2
 	case BlockDiff:
 		if b.Diff == nil {
 			return 1
@@ -476,6 +481,21 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 		tr.paintWorkBeat(b, r, g, ctx)
 
 	case BlockToolGroup:
+		baseY := r.Y
+		if tr.tv.showReasoning && strings.TrimSpace(b.Reasoning) != "" && r.H > 0 {
+			buf.DrawText(r.X+g.PadX+g.SpineOff, baseY, 2, "▾ ", th.TextMuted, color.None, 0)
+			buf.DrawTextTrunc(r.X+g.PadX+g.TextOff, baseY, g.ProseW, ctx.T(i18n.KeyReasoningOpen), th.TextMuted, color.None, 0)
+			lines := wrapSimple(b.Reasoning, max(10, g.ProseW-2), mode)
+			shown := min(len(lines), maxXRayReasoningLines)
+			for i := 0; i < shown && baseY+1+i < r.Bottom(); i++ {
+				buf.SetRune(r.X+g.PadX+g.TextOff, baseY+1+i, '│', th.Rail, color.None, 0)
+				buf.DrawTextTrunc(r.X+g.PadX+g.TextOff+2, baseY+1+i, max(0, g.ProseW-2), lines[i], th.TextSecondary, color.None, 0)
+			}
+			baseY += 1 + shown + 1
+		}
+		if baseY >= r.Bottom() {
+			return
+		}
 		var infoStack [8]toolrender.CallInfo
 		var infos []toolrender.CallInfo
 		if len(b.Calls) <= len(infoStack) {
@@ -503,11 +523,11 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 		if anyFail {
 			dotCol = th.Danger
 		}
-		buf.DrawText(r.X+g.PadX+g.SpineOff, r.Y, 2, caret, dotCol, color.None, 0)
+		buf.DrawText(r.X+g.PadX+g.SpineOff, baseY, 2, caret, dotCol, color.None, 0)
 		textX := r.X + g.PadX + g.TextOff
 		if exp {
 			sum := tr.tv.tools.OverviewSummary(infos)
-			buf.DrawTextTrunc(textX, r.Y, g.ProseW, sum, th.TextSecondary, color.None, 0)
+			buf.DrawTextTrunc(textX, baseY, g.ProseW, sum, th.TextSecondary, color.None, 0)
 		} else {
 			mainSum, metaSum := tr.collapsedToolSummary(b, infos, ctx.Locale)
 			failTag := ""
@@ -526,29 +546,29 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 				mainCol = th.TextPrimary
 			}
 			if len(suffixParts) == 0 {
-				buf.DrawTextTrunc(textX, r.Y, g.ProseW, mainSum, mainCol, color.None, 0)
+				buf.DrawTextTrunc(textX, baseY, g.ProseW, mainSum, mainCol, color.None, 0)
 			} else {
 				tail := " · " + strings.Join(suffixParts, " · ")
 				tw := text.StringWidth(tail, mode)
 				if tw+12 < g.ProseW {
 					mainW := g.ProseW - tw
-					drawn := buf.DrawTextTrunc(textX, r.Y, mainW, mainSum, mainCol, color.None, 0)
+					drawn := buf.DrawTextTrunc(textX, baseY, mainW, mainSum, mainCol, color.None, 0)
 					mx := textX + drawn
-					mx += buf.DrawText(mx, r.Y, g.ProseW-drawn, " · ", th.TextMuted, color.None, 0)
+					mx += buf.DrawText(mx, baseY, g.ProseW-drawn, " · ", th.TextMuted, color.None, 0)
 					if failTag != "" {
-						mx += buf.DrawText(mx, r.Y, max(0, textX+g.ProseW-mx), failTag, th.Danger, color.None, buffer.AttrBold)
+						mx += buf.DrawText(mx, baseY, max(0, textX+g.ProseW-mx), failTag, th.Danger, color.None, buffer.AttrBold)
 						if metaSum != "" {
-							mx += buf.DrawText(mx, r.Y, max(0, textX+g.ProseW-mx), " · ", th.TextMuted, color.None, 0)
+							mx += buf.DrawText(mx, baseY, max(0, textX+g.ProseW-mx), " · ", th.TextMuted, color.None, 0)
 						}
 					}
 					if metaSum != "" {
-						buf.DrawTextTrunc(mx, r.Y, max(0, textX+g.ProseW-mx), metaSum, th.TextMuted, color.None, 0)
+						buf.DrawTextTrunc(mx, baseY, max(0, textX+g.ProseW-mx), metaSum, th.TextMuted, color.None, 0)
 					}
 				} else {
-					buf.DrawTextTrunc(textX, r.Y, g.ProseW, mainSum+tail, mainCol, color.None, 0)
+					buf.DrawTextTrunc(textX, baseY, g.ProseW, mainSum+tail, mainCol, color.None, 0)
 				}
 			}
-			if tr.hasCollapsedOutcome(b) && r.H >= 2 {
+			if tr.hasCollapsedOutcome(b) && baseY+1 < r.Bottom() {
 				c := b.Calls[0]
 				echoCol := th.TextMuted
 				glyphCol := th.Rail
@@ -559,12 +579,12 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 					echoCol = th.Success
 					glyphCol = th.Success
 				}
-				buf.DrawText(textX, r.Y+1, 3, "⎿  ", glyphCol, color.None, 0)
-				buf.DrawTextTrunc(textX+3, r.Y+1, max(0, g.ProseW-3), cleanInline(c.Outcome), echoCol, color.None, 0)
+				buf.DrawText(textX, baseY+1, 3, "⎿  ", glyphCol, color.None, 0)
+				buf.DrawTextTrunc(textX+3, baseY+1, max(0, g.ProseW-3), cleanInline(c.Outcome), echoCol, color.None, 0)
 			}
 		}
 		if exp {
-			y := r.Y + 1
+			y := baseY + 1
 			for i, c := range b.Calls {
 				if y >= r.Bottom() {
 					break

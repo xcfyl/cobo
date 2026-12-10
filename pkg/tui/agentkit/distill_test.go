@@ -288,3 +288,93 @@ func TestAppleTerminalAutoQuietPulseZeroExtraTicks(t *testing.T) {
 		t.Fatalf("expected 0 pulse bytes on Apple_Terminal during same second, got %d bytes (%q)", len(mt.Written()), string(mt.Written()))
 	}
 }
+
+func TestDistillNeverEmitsEmptyGhostBeatsAndPreservesCausalOrder(t *testing.T) {
+	reg := toolrender.NewLocalizedRegistry(i18n.ZhCN)
+	steps := []agentkit.RawStep{
+		// Step 1: reasoning + pure todo meta call (no visible tool calls) -> must NOT spawn empty beat!
+		{
+			ID:        "s0",
+			Seq:       1,
+			Reasoning: "First plan the steps with todo.",
+			Calls:     []agentkit.ToolCall{{ID: "t0", Name: "todo", State: "completed"}},
+		},
+		// Step 2: prose + recon call -> prose appears BEFORE calls, recon coalesces with Step 3!
+		{
+			ID:        "s1",
+			Seq:       2,
+			Reasoning: "Announce start and inspect repo.",
+			Text:      "开始检查代码结构。",
+			Calls: []agentkit.ToolCall{
+				{ID: "c1", Name: "shell", Args: map[string]any{"command": "for f in go.mod go.work; do head -5 $f; done"}, State: "completed", DurationMs: 12},
+			},
+		},
+		// Step 3: more recon (awk/xargs/gh) -> merges into the SAME beat as Step 2!
+		{
+			ID:        "s2",
+			Seq:       3,
+			Reasoning: "Count lines with xargs wc and awk.",
+			Calls: []agentkit.ToolCall{
+				{ID: "c2", Name: "shell", Args: map[string]any{"command": "find pkg -name '*.go' | xargs wc -l | awk '{print $1}'"}, State: "completed", DurationMs: 18},
+			},
+		},
+		// Step 4: reasoning + ShellMutate -> flushes beat, attaches reasoning to BlockToolGroup (NO empty ghost beat!).
+		{
+			ID:        "s3",
+			Seq:       4,
+			Reasoning: "Create output directory.",
+			Calls: []agentkit.ToolCall{
+				{ID: "c3", Name: "shell", Args: map[string]any{"command": "mkdir -p out"}, State: "completed", DurationMs: 5},
+			},
+		},
+		// Step 5: reasoning + ShellVerify -> attaches reasoning to BlockToolGroup (NO empty ghost beat!).
+		{
+			ID:        "s4",
+			Seq:       5,
+			Reasoning: "Run unit tests now.",
+			Calls: []agentkit.ToolCall{
+				{ID: "c4", Name: "shell", Args: map[string]any{"command": "go test ./..."}, Result: "ok  a/b  0.1s\n", State: "completed", DurationMs: 110},
+			},
+		},
+	}
+
+	res := agentkit.DistillTurnSteps(steps, "", reg, false)
+	// Expected EXACT sequence:
+	//   [0] BlockAssistant ("开始检查代码结构。", Reasoning contains s0+s1)
+	//   [1] BlockWorkBeat (Commands: 2 coalesced from s1+s2)
+	//   [2] BlockToolGroup (mkdir -p out, Reasoning: "Create output directory.")
+	//   [3] BlockToolGroup (go test ./..., Reasoning: "Run unit tests now.")
+	if len(res.Blocks) != 4 {
+		t.Fatalf("expected 4 blocks with ZERO empty ghost beats, got %d: %+v", len(res.Blocks), res.Blocks)
+	}
+	if res.Blocks[0].Kind != agentkit.BlockAssistant || res.Blocks[0].Text != "开始检查代码结构。" {
+		t.Fatalf("block[0] must be BlockAssistant in causal order, got %+v", res.Blocks[0])
+	}
+	if res.Blocks[1].Kind != agentkit.BlockWorkBeat || res.Blocks[1].Beat == nil || res.Blocks[1].Beat.Commands != 2 {
+		t.Fatalf("block[1] must coalesce s1+s2 recon into 1 beat (Commands=2), got %+v", res.Blocks[1])
+	}
+	if res.Blocks[2].Kind != agentkit.BlockToolGroup || res.Blocks[2].Reasoning != "Create output directory." {
+		t.Fatalf("block[2] must be mkdir BlockToolGroup with attached reasoning, got %+v", res.Blocks[2])
+	}
+	if res.Blocks[3].Kind != agentkit.BlockToolGroup || res.Blocks[3].Reasoning != "Run unit tests now." {
+		t.Fatalf("block[3] must be go test BlockToolGroup with attached reasoning, got %+v", res.Blocks[3])
+	}
+
+	// Verify Clean Chronicle hides BlockToolGroup.Reasoning, and X-Ray (SetShowReasoning(true)) reveals it!
+	tv := agentkit.NewTranscriptView(reg)
+	tv.SetBlocks(res.Blocks)
+	rt := ui.NewRuntime(tv.Node(), theme.Builtins[0])
+	rt.SetLocale(i18n.ZhCN)
+	defer rt.Close()
+	h := testkit.New(110, 26, rt, theme.Builtins[0], nil)
+	clean := h.PlainText()
+	if strings.Contains(clean, "Create output directory.") || strings.Contains(clean, "Run unit tests now.") {
+		t.Fatalf("Clean Chronicle must hide tool-attached reasoning:\n%s", clean)
+	}
+	tv.SetShowReasoning(true)
+	h.Render()
+	xray := h.PlainText()
+	if !strings.Contains(xray, "Create output directory.") || !strings.Contains(xray, "Run unit tests now.") {
+		t.Fatalf("X-Ray mode must unfold tool-attached reasoning:\n%s", xray)
+	}
+}

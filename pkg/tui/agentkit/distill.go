@@ -99,23 +99,51 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 		return openBeat
 	}
 
+	beatHasCalls := func(b *WorkBeatSummary) bool {
+		if b == nil {
+			return false
+		}
+		return b.Reads+b.Searches+b.Lists+b.Commands+b.Edits+b.Subagents+b.Other+b.RecoveredErrors > 0
+	}
+
 	flushBeat := func() {
 		if openBeat == nil {
 			return
 		}
-		b := openBeat
-		id := openBeatID
-		res.Blocks = append(res.Blocks, Block{
-			ID:   id,
-			Kind: BlockWorkBeat,
-			Beat: b,
-		})
-		for _, seq := range openBeatSeqs {
-			recordSeq(seq, id)
+		if beatHasCalls(openBeat) {
+			b := openBeat
+			id := openBeatID
+			res.Blocks = append(res.Blocks, Block{
+				ID:   id,
+				Kind: BlockWorkBeat,
+				Beat: b,
+			})
+			for _, seq := range openBeatSeqs {
+				recordSeq(seq, id)
+			}
 		}
 		openBeat = nil
 		openBeatID = ""
 		openBeatSeqs = nil
+	}
+
+	var pendingReasoning string
+	appendPendingReasoning := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
+		}
+		if pendingReasoning == "" {
+			pendingReasoning = s
+		} else {
+			pendingReasoning += "\n\n" + s
+		}
+	}
+	takeReasoning := func(stepReason string) string {
+		appendPendingReasoning(stepReason)
+		out := pendingReasoning
+		pendingReasoning = ""
+		return out
 	}
 
 	addSampleFile := func(target *WorkBeatSummary, path string) {
@@ -205,10 +233,25 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 			}
 		}
 
-		// Attach reasoning & recon calls into the open WorkBeat when this step is part of
-		// an exploration/tool cycle; attach pure pre-prose reasoning onto BlockAssistant.
-		attachedToProse := false
-		if len(beatCalls) > 0 || (reason != "" && (len(evidenceCalls) > 0 || len(step.Subagents) > 0 || prose == "")) {
+		// True causal order: when an assistant message contains BOTH prose and tool calls,
+		// the model spoke BEFORE invoking those calls. Emit prose first (attaching any
+		// pre-prose reasoning for X-Ray) so it never splits this step's calls from the next step.
+		if prose != "" {
+			flushBeat()
+			id := fmt.Sprintf("seq:%d:text", step.Seq)
+			res.Blocks = append(res.Blocks, Block{
+				ID:        id,
+				Kind:      BlockAssistant,
+				Text:      prose,
+				Reasoning: takeReasoning(reason),
+			})
+			recordSeq(step.Seq, id)
+			reason = ""
+		}
+
+		// Tier-2 recon & recovered detours coalesce across consecutive steps into a
+		// single WorkBeat. Never spawn an empty 0-call WorkBeat purely from reasoning.
+		if len(beatCalls) > 0 {
 			beat := ensureBeat(step)
 			var stepDur int64
 			for _, c := range beatCalls {
@@ -216,17 +259,20 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 				stepDur += c.DurationMs
 			}
 			beat.Steps = append(beat.Steps, BeatStep{
-				Reasoning:  reason,
+				Reasoning:  takeReasoning(reason),
 				Calls:      beatCalls,
 				DurationMs: stepDur,
 			})
-		} else if reason != "" && prose != "" {
-			attachedToProse = true
+			reason = ""
 		}
 
 		// Tier-3 evidence flushes any preceding open WorkBeat first so chronological
 		// causality reads cleanly: [Explored ...] -> [Edited + Diff] -> [Verified + Echo] -> [Prose].
 		if len(evidenceCalls) > 0 || len(step.Subagents) > 0 || len(step.InlineDiffs) > 0 {
+			if len(evidenceCalls) == 0 && openBeat != nil && beatHasCalls(openBeat) && (reason != "" || pendingReasoning != "") {
+				openBeat.Steps = append(openBeat.Steps, BeatStep{Reasoning: takeReasoning(reason)})
+				reason = ""
+			}
 			flushBeat()
 			emittedDiff := make([]bool, len(step.InlineDiffs))
 			for idx, c := range evidenceCalls {
@@ -238,11 +284,16 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 						id = fmt.Sprintf("seq:%d:tool:%d", step.Seq, idx)
 					}
 				}
-				res.Blocks = append(res.Blocks, Block{
+				blk := Block{
 					ID:    id,
 					Kind:  BlockToolGroup,
 					Calls: []ToolCall{c},
-				})
+				}
+				if idx == 0 {
+					blk.Reasoning = takeReasoning(reason)
+					reason = ""
+				}
+				res.Blocks = append(res.Blocks, blk)
 				recordSeq(step.Seq, id)
 				// Pair each edit call immediately with its matching inline diff so a
 				// follow-up verify command (e.g. `go test`) never separates edit & diff.
@@ -268,7 +319,9 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 					ID:        id,
 					Kind:      BlockSubagentTree,
 					Subagents: step.Subagents,
+					Reasoning: takeReasoning(reason),
 				})
+				reason = ""
 				recordSeq(step.Seq, id)
 			}
 			for i := range step.InlineDiffs {
@@ -290,24 +343,18 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 			}
 		}
 
-		// Tier-4 assistant prose flushes any open WorkBeat cleanly before speaking.
-		if prose != "" {
-			flushBeat()
-			id := fmt.Sprintf("seq:%d:text", step.Seq)
-			blk := Block{
-				ID:   id,
-				Kind: BlockAssistant,
-				Text: prose,
+		// Carry forward any leftover reasoning (e.g. pure todo update or active running
+		// call hidden into the Living Workbench) without creating an empty WorkBeat.
+		if reason != "" {
+			if openBeat != nil && beatHasCalls(openBeat) {
+				openBeat.Steps = append(openBeat.Steps, BeatStep{Reasoning: takeReasoning(reason)})
+			} else {
+				appendPendingReasoning(reason)
 			}
-			if attachedToProse {
-				blk.Reasoning = reason
-			}
-			res.Blocks = append(res.Blocks, blk)
-			recordSeq(step.Seq, id)
 		}
 	}
 
-	// Flush any trailing WorkBeat (e.g. a turn that ended after pure recon or is awaiting final prose).
+	// Flush any trailing WorkBeat with real recon calls.
 	flushBeat()
 	return res
 }

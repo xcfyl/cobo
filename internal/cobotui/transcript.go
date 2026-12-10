@@ -266,6 +266,9 @@ func projectBlocksWithBeat(s *SessionState, connState, connErr string, blockBySe
 						preview = previewTailLines(rec.Preview, 3)
 					}
 				}
+				if st == "completed" && res.Failed {
+					st = "failed"
+				}
 				step.Calls = append(step.Calls, agentkit.ToolCall{
 					ID:         c.ID,
 					Name:       c.Name,

@@ -81,6 +81,42 @@ func TestClassifyShellRealWorldCommands(t *testing.T) {
 			wantKind: ShellMutate,
 			wantVerb: "run",
 		},
+		{
+			name:     "awk and xargs wc pipeline is recon",
+			cmd:      `find pkg/tui -name '*.go' | xargs wc -l | sort -rn | awk '{print $1, $2}' | head -20`,
+			wantKind: ShellRecon,
+			wantVerb: "recon",
+		},
+		{
+			name:     "xargs rm is mutation",
+			cmd:      `find /tmp/x -name '*.tmp' | xargs rm -f`,
+			wantKind: ShellMutate,
+			wantVerb: "run",
+		},
+		{
+			name:     "for loop reading files is recon",
+			cmd:      `for f in go.mod go.work; do head -5 "$f"; done`,
+			wantKind: ShellRecon,
+			wantVerb: "recon",
+		},
+		{
+			name:     "for loop removing files is mutation",
+			cmd:      `for f in a b; do rm -f "$f"; done`,
+			wantKind: ShellMutate,
+			wantVerb: "run",
+		},
+		{
+			name:     "if conditional inspecting file is recon",
+			cmd:      `if [ -f go.mod ]; then cat go.mod; fi`,
+			wantKind: ShellRecon,
+			wantVerb: "recon",
+		},
+		{
+			name:     "gh brew docker kubectl read-only commands are recon",
+			cmd:      `gh pr list && brew list && docker ps && kubectl get pods`,
+			wantKind: ShellRecon,
+			wantVerb: "recon",
+		},
 	}
 
 	for _, tc := range cases {
