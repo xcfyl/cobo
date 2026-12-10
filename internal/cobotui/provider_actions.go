@@ -144,54 +144,54 @@ type providerPreset struct {
 
 var builtinProviderPresets = []providerPreset{
 	{
-		ID: "deepseek", Label: "DeepSeek Chat (V3)", Desc: "官方 API · deepseek-chat · 128K 上下文（性价比首选）", Tag: "chat-completions",
+		ID: "deepseek", Label: "DeepSeek Chat (V3)", Desc: "deepseek-chat · 128K · 性价比首选", Tag: "openai",
 		Profile:  app.Profile{Name: "deepseek", Protocol: "chat-completions", URL: "https://api.deepseek.com/v1", Model: "deepseek-chat", Context: 128000, Output: 8192},
 		EnvVar:   "DEEPSEEK_API_KEY",
 		FocusIdx: 6,
 	},
 	{
-		ID: "deepseek-reasoner", Label: "DeepSeek Reasoner (R1)", Desc: "官方 API · deepseek-reasoner · 深度推理", Tag: "chat-completions",
+		ID: "deepseek-reasoner", Label: "DeepSeek Reasoner (R1)", Desc: "deepseek-reasoner · 深度推理", Tag: "openai",
 		Profile:  app.Profile{Name: "deepseek-reasoner", Protocol: "chat-completions", URL: "https://api.deepseek.com/v1", Model: "deepseek-reasoner", Context: 128000, Output: 8192},
 		EnvVar:   "DEEPSEEK_API_KEY",
 		FocusIdx: 6,
 	},
 	{
-		ID: "anthropic", Label: "Anthropic Claude", Desc: "官方 Messages API · claude-sonnet-4-5 · 原生缓存断点", Tag: "anthropic",
+		ID: "anthropic", Label: "Anthropic Claude", Desc: "claude-sonnet-4-5 · 原生缓存断点", Tag: "anthropic",
 		Profile:  app.Profile{Name: "claude", Protocol: "anthropic", URL: "https://api.anthropic.com", Model: "claude-sonnet-4-5", Context: 200000, Output: 8192},
 		EnvVar:   "ANTHROPIC_API_KEY",
 		FocusIdx: 6,
 	},
 	{
-		ID: "openai", Label: "OpenAI (Responses API)", Desc: "官方 Responses API · gpt-5 · 原生 reasoning", Tag: "responses",
+		ID: "openai", Label: "OpenAI (Responses)", Desc: "gpt-5 · 原生 reasoning", Tag: "responses",
 		Profile:  app.Profile{Name: "openai", Protocol: "responses", URL: "https://api.openai.com/v1", Model: "gpt-5", Context: 200000, Output: 16384},
 		EnvVar:   "OPENAI_API_KEY",
 		FocusIdx: 6,
 	},
 	{
-		ID: "gemini", Label: "Google Gemini", Desc: "OpenAI 兼容端点 · gemini-2.5-pro · 1M 上下文", Tag: "chat-completions",
+		ID: "gemini", Label: "Google Gemini", Desc: "gemini-2.5-pro · 1M 上下文", Tag: "openai",
 		Profile:  app.Profile{Name: "gemini", Protocol: "chat-completions", URL: "https://generativelanguage.googleapis.com/v1beta/openai", Model: "gemini-2.5-pro", Context: 1000000, Output: 8192},
 		EnvVar:   "GEMINI_API_KEY",
 		FocusIdx: 6,
 	},
 	{
-		ID: "openrouter", Label: "OpenRouter", Desc: "聚合网关 · 支持多家主流模型", Tag: "chat-completions",
+		ID: "openrouter", Label: "OpenRouter", Desc: "聚合网关 · 支持多家主流模型", Tag: "openai",
 		Profile:  app.Profile{Name: "openrouter", Protocol: "chat-completions", URL: "https://openrouter.ai/api/v1", Model: "anthropic/claude-sonnet-4", Context: 200000, Output: 8192},
 		EnvVar:   "OPENROUTER_API_KEY",
 		FocusIdx: 6,
 	},
 	{
-		ID: "minimax", Label: "MiniMax", Desc: "Anthropic 兼容端点 · MiniMax-M2.5", Tag: "anthropic",
+		ID: "minimax", Label: "MiniMax", Desc: "MiniMax-M2.5 · Anthropic 兼容端点", Tag: "anthropic",
 		Profile:  app.Profile{Name: "minimax", Protocol: "anthropic", URL: "https://api.minimaxi.com/anthropic", Model: "MiniMax-M2.5", Context: 200000, Output: 8192},
 		EnvVar:   "MINIMAX_API_KEY",
 		FocusIdx: 6,
 	},
 	{
-		ID: "ollama", Label: "Ollama（本机免 Key）", Desc: "本机 OpenAI 兼容端点 · http://127.0.0.1:11434/v1", Tag: "local",
+		ID: "ollama", Label: "Ollama（本机免 Key）", Desc: "本机端点 · 127.0.0.1:11434/v1", Tag: "local",
 		Profile:  app.Profile{Name: "ollama", Protocol: "chat-completions", URL: "http://127.0.0.1:11434/v1", Model: "qwen2.5-coder:14b", Context: 65536, Output: 8192},
 		FocusIdx: 3,
 	},
 	{
-		ID: "custom", Label: "自定义提供商…", Desc: "手动填写中转站 / 私有网关 / 任意兼容端点", Tag: "custom",
+		ID: "custom", Label: "自定义提供商…", Desc: "中转站 / 私有网关 / 任意兼容端点", Tag: "custom",
 		Profile:  app.Profile{Protocol: "chat-completions", Context: 128000, Output: 8192},
 		FocusIdx: 0,
 	},
@@ -266,7 +266,7 @@ func (r *Root) openProviderForm(ctx *scene.Context, existing *app.Profile, prese
 		{Name: "model", Label: "模型 ID", Kind: widget.FieldText, Value: p.Model},
 		{Name: "context", Label: "上下文窗口", Kind: widget.FieldText, Value: strconv.Itoa(p.Context)},
 		{Name: "output", Label: "最大输出", Kind: widget.FieldText, Value: strconv.Itoa(p.Output)},
-		{Name: "key", Label: "API Key", Kind: widget.FieldSecret, Value: ""},
+		{Name: "key", Label: "API Key", Kind: widget.FieldSecret, Value: "", Placeholder: "粘贴 API Key…"},
 	})
 	fm.Selected = focusIdx
 	buildProfile := func(vals map[string]string) (app.Profile, string) {

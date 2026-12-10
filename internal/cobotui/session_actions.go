@@ -141,7 +141,7 @@ func (r *Root) execNewSession(ctx *scene.Context, title string) {
 
 func (r *Root) openSessions(ctx *scene.Context) {
 	archived := "false"
-	d := newListDialog(r.alloc, "会话列表", "Enter 切换 · n 新建 · w 新建Worktree · a 归档视图 · x 归档/恢复 · Esc 关闭", 64)
+	d := newListDialog(r.alloc, "会话列表", "Enter 切换 · n 新建 · w Worktree · a 归档视图 · x 归档/恢复", 64)
 	d.list.EmptyText = "加载中…"
 
 	reload := func() {
@@ -173,10 +173,20 @@ func (r *Root) openSessions(ctx *scene.Context) {
 					if s.ID == curID {
 						tag = "● 当前"
 					}
+					title := CleanText(s.Title)
+					wsBase := filepath.Base(s.Workspace)
+					desc := wsBase
+					if ts := formatLocalTimestamp(s.Created); ts != "" {
+						if title == wsBase {
+							desc = ts
+						} else {
+							desc = wsBase + " · " + ts
+						}
+					}
 					listItems[i] = widget.ListItem{
 						ID:          s.ID,
-						Label:       CleanText(s.Title),
-						Description: filepath.Base(s.Workspace),
+						Label:       title,
+						Description: desc,
 						Tag:         tag,
 						Data:        s,
 					}

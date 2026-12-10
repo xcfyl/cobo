@@ -280,6 +280,11 @@ func NewRoot(client *Client, opts Options) *Root {
 				r.openInspector(r.lastCtx)
 			}
 		},
+		OnOpenSetup: func() {
+			if r.lastCtx != nil {
+				r.openSetup(r.lastCtx, nil)
+			}
+		},
 	})
 	r.shell.Transcript().SetSplitDiff(splitDiff)
 
@@ -377,7 +382,7 @@ func (r *Root) syncRecentSignal() {
 		items = append(items, agentkit.RecentSession{
 			ID:      s.ID,
 			Title:   title,
-			Updated: s.Created,
+			Updated: formatLocalTimestamp(s.Created),
 		})
 	}
 	r.sigRecent.Set(items)
@@ -911,7 +916,7 @@ func (r *Root) sendApprovalDecision(ctx *scene.Context, appr *app.Approval, d ag
 				ad.ClearNote()
 			}
 			if ans.Approve {
-				c.ShowToast("已批准（"+ans.Scope+"）", scene.ToastOK)
+				c.ShowToast("已批准（"+formatApprovalScope(ans.Scope)+"）", scene.ToastOK)
 			} else if note != "" {
 				c.ShowToast("已拒绝并发送指导意见", scene.ToastWarn)
 			} else {
@@ -1004,6 +1009,13 @@ func (r *Root) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
 	r.syncSignals(ctx.Now)
 
 	morphed := r.shell.ApprovalDock() != nil || r.shell.QuestionWizard() != nil
+	if morphed {
+		if qw := r.shell.QuestionWizard(); qw != nil && r.rt.Focus().Focused() != qw.Node() {
+			r.rt.Focus().Focus(qw.Node(), ctx.Now)
+		} else if ad := r.shell.ApprovalDock(); ad != nil && r.rt.Focus().Focused() != ad.Node() {
+			r.rt.Focus().Focus(ad.Node(), ctx.Now)
+		}
+	}
 	if !morphed {
 		if ev.Code == input.KeyTab && ev.Mod&input.ModShift != 0 {
 			r.cycleMode(ctx)
@@ -1186,10 +1198,14 @@ func (r *Root) openInspector(ctx *scene.Context) {
 		}
 		items = append(items, widget.ListItem{ID: "mcp", Label: "MCP · " + CleanText(st.Name), Description: st.Transport, Tag: tag})
 	}
+	daemonDesc := "cobod (" + r.connState + ")"
+	if r.client == nil {
+		daemonDesc = "离线预览模式（demo）"
+	}
 	items = append(items, widget.ListItem{
 		ID:          "daemon",
 		Label:       "后台守护进程",
-		Description: "cobod (" + r.connState + ")",
+		Description: daemonDesc,
 		Tag:         ctx.Theme.Name,
 	})
 

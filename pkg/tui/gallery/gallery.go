@@ -177,7 +177,8 @@ func buildOverview(_ i18n.Bundle) *ui.Node {
 		{Label: "md 100t", Value: 13.6, Tone: widget.ToneWarning},
 	})
 	return widget.VStack(
-		widget.Text("Pure-Go Retained Terminal UI Engine").Bold().Tone(widget.ToneAccent).Node(),
+		widget.BrandMark("COBO"),
+		widget.Text("Pure-Go Retained Terminal UI Engine · Chronicle Tape").Bold().Tone(widget.ToneAccent).Node(),
 		widget.Text("Zero CGO · 3 external deps · SoA framebuffer · 64-bit Damage bitsets · SolidJS-style Signal[T]").Dim().Node(),
 		widget.HStack(
 			widget.Badge("CGO=0", widget.ToneSuccess),

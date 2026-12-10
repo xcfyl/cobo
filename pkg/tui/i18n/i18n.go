@@ -56,22 +56,43 @@ const (
 	KeyAllowAlways       Key = "agent.allow_always"
 	KeyDeny              Key = "agent.deny"
 	KeyDenyWithNote      Key = "agent.deny_with_note"
-	KeyApprovalTitle     Key = "agent.approval_title"
-	KeyDenyPlaceholder   Key = "agent.deny_placeholder"
-	KeyReasoningFold     Key = "agent.reasoning_fold"
-	KeyReasoningOpen     Key = "agent.reasoning_open"
-	KeyRequestingToken   Key = "agent.requesting_token"
-	KeyRetryingAttempt   Key = "agent.retrying_attempt"
-	KeyRecentSessions    Key = "agent.recent_sessions"
-	KeyQuestionHint      Key = "agent.question_hint"
-	KeySteer             Key = "agent.steer"
-	KeyFollowUp          Key = "agent.follow_up"
-	KeyWithdraw          Key = "agent.withdraw"
-	KeyCustomOption      Key = "agent.custom_option"
-	KeySummaryTab        Key = "agent.summary_tab"
-	KeyTrustBanner       Key = "agent.trust_banner"
-	KeyTrustAction       Key = "agent.trust_action"
-	KeyDevToolsTitle     Key = "devtools.title"
+	KeyApprovalTitle       Key = "agent.approval_title"
+	KeyApprovalHint        Key = "agent.approval_hint"
+	KeyDenyPlaceholder     Key = "agent.deny_placeholder"
+	KeyReasoningFold       Key = "agent.reasoning_fold"
+	KeyReasoningOpen       Key = "agent.reasoning_open"
+	KeyRequestingToken     Key = "agent.requesting_token"
+	KeyRetryingAttempt     Key = "agent.retrying_attempt"
+	KeyRecentSessions      Key = "agent.recent_sessions"
+	KeyQuestionHint        Key = "agent.question_hint"
+	KeyQuestionHintSingle  Key = "agent.question_hint_single"
+	KeyQuestionHintSummary Key = "agent.question_hint_summary"
+	KeySteer               Key = "agent.steer"
+	KeyFollowUp            Key = "agent.follow_up"
+	KeyWithdraw            Key = "agent.withdraw"
+	KeyCustomOption        Key = "agent.custom_option"
+	KeySummaryTab          Key = "agent.summary_tab"
+	KeyTrustBanner         Key = "agent.trust_banner"
+	KeyTrustAction         Key = "agent.trust_action"
+	KeyTodoTitle           Key = "agent.todo_title"
+	KeyFooterIdle          Key = "agent.footer_idle"
+	KeyFooterTyping        Key = "agent.footer_typing"
+	KeyFooterRunning       Key = "agent.footer_running"
+	KeyFooterNoModel       Key = "agent.footer_no_model"
+	KeyShellModeTag        Key = "agent.shell_mode_tag"
+	KeyWelcomeSetupTitle   Key = "agent.welcome_setup_title"
+	KeyWelcomeSetupBody    Key = "agent.welcome_setup_body"
+	KeyWelcomeQuickHint    Key = "agent.welcome_quick_hint"
+	KeyWelcomeTagline      Key = "agent.welcome_tagline"
+	KeyWelcomeCmdDesc      Key = "agent.welcome_cmd_desc"
+	KeyWelcomeFileDesc     Key = "agent.welcome_file_desc"
+	KeyWelcomeShellDesc    Key = "agent.welcome_shell_desc"
+	KeyWelcomeThemeDesc    Key = "agent.welcome_theme_desc"
+	KeyWelcomePaletteDesc  Key = "agent.welcome_palette_desc"
+	KeyWelcomeHelpDesc     Key = "agent.welcome_help_desc"
+	KeyPaletteHints        Key = "palette.hints"
+	KeyToolFailed          Key = "tool.failed"
+	KeyDevToolsTitle       Key = "devtools.title"
 	KeyDevToolsDamage    Key = "devtools.damage"
 	KeyDevToolsBox       Key = "devtools.box"
 )
@@ -147,6 +168,18 @@ func IsRecommendedOption(opt string) bool {
 		strings.Contains(opt, "[推荐]")
 }
 
+// SplitRecommendedOption strips a trailing recommendation marker from opt and
+// returns the main label plus the clean badge text for subtle accent styling.
+func SplitRecommendedOption(opt string) (mainText, badge string) {
+	trimmed := strings.TrimSpace(opt)
+	for _, suf := range []string{" (Recommended)", "(Recommended)", " [Recommended]", "[Recommended]", "（推荐）", " (推荐)", " [推荐]", "[推荐]"} {
+		if strings.HasSuffix(trimmed, suf) {
+			return strings.TrimSpace(strings.TrimSuffix(trimmed, suf)), strings.TrimSpace(strings.Trim(suf, " ()[]（）"))
+		}
+	}
+	return trimmed, ""
+}
+
 // EnUS is the default English locale bundle.
 var EnUS = Bundle{
 	ID: "en-US",
@@ -195,22 +228,43 @@ var EnUS = Bundle{
 		KeyAllowAlways:       "Always allow",
 		KeyDeny:              "Deny",
 		KeyDenyWithNote:      "Deny (type guidance note)",
-		KeyApprovalTitle:     "Approval",
-		KeyDenyPlaceholder:   "Type directly to deny with guidance note…",
-		KeyReasoningFold:     "reasoning",
-		KeyReasoningOpen:     "reasoning",
-		KeyRequestingToken:   "Waiting for first token…",
-		KeyRetryingAttempt:   "Retrying (attempt {attempt})…",
-		KeyRecentSessions:    "Recent",
-		KeyQuestionHint:      "↑↓ move · Space toggle · 1-9 quick · Tab next · Enter confirm · Esc skip",
-		KeySteer:             "Steer",
-		KeyFollowUp:          "Follow-up",
-		KeyWithdraw:          "Withdraw",
-		KeyCustomOption:      "Type custom answer…",
-		KeySummaryTab:        "Confirm",
-		KeyTrustBanner:       "Untrusted workspace config detected",
-		KeyTrustAction:       "Trust",
-		KeyDevToolsTitle:     "DevTools",
+		KeyApprovalTitle:       "Approval",
+		KeyApprovalHint:        "↑↓ / 1–4 choose · Enter confirm · type to deny · Esc reject",
+		KeyDenyPlaceholder:     "Type directly to deny with guidance note…",
+		KeyReasoningFold:       "reasoning",
+		KeyReasoningOpen:       "reasoning",
+		KeyRequestingToken:     "Waiting for first token…",
+		KeyRetryingAttempt:     "Retrying (attempt {attempt})…",
+		KeyRecentSessions:      "Recent sessions",
+		KeyQuestionHint:        "↑↓ move · Space toggle · 1–9 quick · Tab next · Enter confirm · Esc skip",
+		KeyQuestionHintSingle:  "↑↓ move · 1–9 quick · Tab next · Enter next · Esc skip",
+		KeyQuestionHintSummary: "Enter submit · ←/Tab review · Esc skip",
+		KeySteer:               "Steer",
+		KeyFollowUp:            "Follow-up",
+		KeyWithdraw:            "Withdraw",
+		KeyCustomOption:        "Type custom answer…",
+		KeySummaryTab:          "Confirm",
+		KeyTrustBanner:         "Untrusted workspace config detected",
+		KeyTrustAction:         "Trust",
+		KeyTodoTitle:           "Tasks",
+		KeyFooterIdle:          "? help · ^P commands",
+		KeyFooterTyping:        "↵ send · ^J newline",
+		KeyFooterRunning:       "Tab steer · Esc×2 cancel",
+		KeyFooterNoModel:       "No model · /setup",
+		KeyShellModeTag:        "SHELL",
+		KeyWelcomeSetupTitle:   "No model provider configured yet",
+		KeyWelcomeSetupBody:    "Run /setup to configure DeepSeek, Claude, OpenAI, Gemini, or local Ollama",
+		KeyWelcomeQuickHint:    "/ commands · @ files · ! shell · ^T themes · ^P palette · ? help",
+		KeyWelcomeTagline:      "Darkroom coding instrument · Chronicle Tape",
+		KeyWelcomeCmdDesc:      "commands",
+		KeyWelcomeFileDesc:     "files",
+		KeyWelcomeShellDesc:    "shell",
+		KeyWelcomeThemeDesc:    "themes",
+		KeyWelcomePaletteDesc:  "palette",
+		KeyWelcomeHelpDesc:     "shortcuts",
+		KeyPaletteHints:        " ↑↓ select · Enter run · Esc close ",
+		KeyToolFailed:          "failed",
+		KeyDevToolsTitle:       "DevTools",
 		KeyDevToolsDamage:    "d: damage",
 		KeyDevToolsBox:       "b: box",
 	},
@@ -265,22 +319,43 @@ var ZhCN = Bundle{
 		KeyAllowAlways:       "始终允许",
 		KeyDeny:              "拒绝",
 		KeyDenyWithNote:      "拒绝（可直接打字说明原因）",
-		KeyApprovalTitle:     "审批",
-		KeyDenyPlaceholder:   "直接打字可拒绝并附修改建议…",
-		KeyReasoningFold:     "思考",
-		KeyReasoningOpen:     "思考过程",
-		KeyRequestingToken:   "等待模型首字…",
-		KeyRetryingAttempt:   "第 {attempt} 次重试中…",
-		KeyRecentSessions:    "最近会话",
-		KeyQuestionHint:      "↑↓ 选择 · Space 多选 · 1-9 快选 · Tab 切换 · Enter 确认 · Esc 跳过",
-		KeySteer:             "转向",
-		KeyFollowUp:          "追问",
-		KeyWithdraw:          "撤回",
-		KeyCustomOption:      "输入自定义回答…",
-		KeySummaryTab:        "确认提交",
-		KeyTrustBanner:       "已跳过未信任的项目配置",
-		KeyTrustAction:       "信任",
-		KeyDevToolsTitle:     "调试面板",
+		KeyApprovalTitle:       "审批",
+		KeyApprovalHint:        "↑↓ / 1–4 快选 · Enter 确认 · 直接打字拒绝 · Esc 取消",
+		KeyDenyPlaceholder:     "直接打字可拒绝并附修改建议…",
+		KeyReasoningFold:       "思考",
+		KeyReasoningOpen:       "思考过程",
+		KeyRequestingToken:     "等待模型首字…",
+		KeyRetryingAttempt:     "第 {attempt} 次重试中…",
+		KeyRecentSessions:      "最近会话",
+		KeyQuestionHint:        "↑↓ 选择 · Space 多选 · 1–9 快选 · Tab 切换 · Enter 确认 · Esc 跳过",
+		KeyQuestionHintSingle:  "↑↓ 选择 · 1–9 快选 · Tab 切换 · Enter 下一步 · Esc 跳过",
+		KeyQuestionHintSummary: "Enter 提交回答 · ←/Tab 返回修改 · Esc 跳过",
+		KeySteer:               "转向",
+		KeyFollowUp:            "追问",
+		KeyWithdraw:            "撤回",
+		KeyCustomOption:        "输入自定义回答…",
+		KeySummaryTab:          "确认提交",
+		KeyTrustBanner:         "已跳过未信任的项目配置",
+		KeyTrustAction:         "信任",
+		KeyTodoTitle:           "任务清单",
+		KeyFooterIdle:          "? 快捷键 · ^P 命令",
+		KeyFooterTyping:        "↵ 发送 · ^J 换行",
+		KeyFooterRunning:       "Tab 转向 · Esc×2 取消",
+		KeyFooterNoModel:       "未配置模型 · /setup",
+		KeyShellModeTag:        "SHELL",
+		KeyWelcomeSetupTitle:   "尚未配置模型提供商",
+		KeyWelcomeSetupBody:    "输入 /setup 一键选择 DeepSeek · Claude · OpenAI · Gemini 或本机 Ollama",
+		KeyWelcomeQuickHint:    "/ 命令 · @ 引用文件 · ! 本地 Shell · ^T 换主题 · ^P 命令面板 · ? 快捷键",
+		KeyWelcomeTagline:      "暗房精密编码工作台 · Chronicle Tape",
+		KeyWelcomeCmdDesc:      "命令",
+		KeyWelcomeFileDesc:     "引用文件",
+		KeyWelcomeShellDesc:    "本地 Shell",
+		KeyWelcomeThemeDesc:    "6 套主题",
+		KeyWelcomePaletteDesc:  "命令面板",
+		KeyWelcomeHelpDesc:     "快捷键",
+		KeyPaletteHints:        " ↑↓ 选择 · Enter 执行 · Esc 关闭 ",
+		KeyToolFailed:          "失败",
+		KeyDevToolsTitle:       "调试面板",
 		KeyDevToolsDamage:    "d: 脏区",
 		KeyDevToolsBox:       "b: 盒模型",
 	},

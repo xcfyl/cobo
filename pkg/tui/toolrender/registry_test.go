@@ -393,3 +393,21 @@ func TestCustomExtendedBundle(t *testing.T) {
 		t.Fatalf("custom fallback approval got %q", got)
 	}
 }
+
+func TestSplitNarrativeSummaryAndShellPrefix(t *testing.T) {
+	zhReg := NewLocalizedRegistry(i18n.ZhCN)
+	calls := []CallInfo{
+		{Name: "read_file", Args: map[string]any{"path": "pkg/calc/calc.go"}, DurationMs: 120},
+		{Name: "shell", Args: map[string]any{"command": "go test ./pkg/calc"}, DurationMs: 482},
+	}
+	mainSum, metaSum := zhReg.SplitNarrativeSummary(calls, false)
+	if !strings.Contains(mainSum, "$ go test ./pkg/calc") {
+		t.Fatalf("expected '$ ' shell prefix in main summary, got %q", mainSum)
+	}
+	if metaSum != "602ms" {
+		t.Fatalf("expected split meta duration '602ms', got %q", metaSum)
+	}
+	if strings.Contains(mainSum, "602ms") {
+		t.Fatalf("duration should be split out of mainSum, got %q", mainSum)
+	}
+}

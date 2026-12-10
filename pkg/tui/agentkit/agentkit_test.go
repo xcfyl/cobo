@@ -94,7 +94,7 @@ func TestShellEndToEndWelcomeStreamApprovalQuestionAndQueue(t *testing.T) {
 
 	// 1. Blank session renders WelcomeView + TrustBanner + TodoStrip + QueueStrip.
 	txt := h.PlainText()
-	if !strings.Contains(txt, "TestAgent") || !strings.Contains(txt, "tasks 1/2") || !strings.Contains(txt, "Steer") {
+	if !strings.Contains(txt, "TestAgent") || !strings.Contains(txt, "1/2") || !strings.Contains(txt, "Steer") {
 		t.Fatalf("missing welcome/strips in initial render:\n%s", txt)
 	}
 
@@ -251,6 +251,64 @@ func TestShellScrollJumpDockedInRule(t *testing.T) {
 	h.Render()
 	if !sh.Transcript().AtBottom() {
 		t.Fatalf("expected clicking docked jump badge to scroll back to bottom (row=%d x=%d line=%q)", ruleRow, clickX+1, lines[ruleRow])
+	}
+}
+
+func TestHybridGalleryStageGrid(t *testing.T) {
+	narrow := agentkit.ComputeTapeGrid(60)
+	if narrow.PadX != 1 || narrow.SpineOff != 0 || narrow.TextOff != 2 {
+		t.Fatalf("unexpected narrow grid: %+v", narrow)
+	}
+	std := agentkit.ComputeTapeGrid(116)
+	if std.PadX != 3 || std.FrameW != 110 || std.DiffX != std.PadX+std.TextOff {
+		t.Fatalf("unexpected standard grid: %+v", std)
+	}
+	wide := agentkit.ComputeTapeGrid(156)
+	if wide.FrameW != agentkit.MaxEditorialFrameW || wide.PadX != (156-agentkit.MaxEditorialFrameW)/2 {
+		t.Fatalf("expected centered 114-col editorial stage at 156 cols, got %+v", wide)
+	}
+	if wide.DiffW <= wide.FrameW || wide.DiffX >= wide.PadX {
+		t.Fatalf("expected symmetrical split-diff breakout wider than editorial stage at 156 cols, got %+v", wide)
+	}
+}
+
+func TestApprovalDockTabStaysFocused(t *testing.T) {
+	approval := state.New[*agentkit.ApprovalRequest](&agentkit.ApprovalRequest{
+		ID:           "ap-tab",
+		ToolName:     "edit_file",
+		Headline:     "Confirm edit · calc.go",
+		AllowSession: true,
+		Risk:         widget.ToneWarning,
+	})
+	var got agentkit.Decision
+	sh := agentkit.NewShell(agentkit.ShellConfig{
+		Brand:    "cobo",
+		Locale:   i18n.EnUS,
+		Approval: approval,
+		Blocks: state.New([]agentkit.Block{
+			{ID: "u1", Kind: agentkit.BlockUserTurn, Turn: 1, Text: "fix calc"},
+		}),
+		OnApprove: func(_ string, d agentkit.Decision) {
+			got = d
+			approval.Set(nil)
+		},
+	})
+	rt := ui.NewRuntime(sh.Node(), theme.Builtins[0])
+	h := testkit.New(100, 24, rt, theme.Builtins[0], nil)
+	h.Render()
+
+	// Pressing Tab inside ApprovalDock must cycle choices rather than transferring focus to TranscriptView.
+	h.Press(input.KeyEvent{Code: input.KeyTab})
+	if sh.ApprovalDock() == nil || sh.ApprovalDock().Selected() != 1 {
+		t.Fatalf("expected Tab to advance ApprovalDock selection to 1, got %v", sh.ApprovalDock())
+	}
+	h.Press(input.KeyEvent{Code: input.KeyTab, Mod: input.ModShift})
+	if sh.ApprovalDock().Selected() != 0 {
+		t.Fatalf("expected Shift+Tab to return ApprovalDock selection to 0, got %d", sh.ApprovalDock().Selected())
+	}
+	h.Press(input.KeyEvent{Code: input.KeyEnter})
+	if got.Kind != agentkit.DecisionAllowOnce || approval.Peek() != nil {
+		t.Fatalf("expected Enter after Tab to approve once, got %+v", got)
 	}
 }
 

@@ -33,6 +33,8 @@ type ButtonBuilder struct {
 type buttonElement struct {
 	label   string
 	variant ButtonVariant
+	tone    Tone
+	hasTone bool
 	onClick func()
 }
 
@@ -67,6 +69,13 @@ func (bb *ButtonBuilder) Danger() *ButtonBuilder {
 
 func (bb *ButtonBuilder) Variant(v ButtonVariant) *ButtonBuilder {
 	bb.el.variant = v
+	bb.node.MarkDirty(ui.DirtyPaint)
+	return bb
+}
+
+func (bb *ButtonBuilder) Tone(t Tone) *ButtonBuilder {
+	bb.el.tone = t
+	bb.el.hasTone = true
 	bb.node.MarkDirty(ui.DirtyPaint)
 	return bb
 }
@@ -116,12 +125,25 @@ func (b *buttonElement) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	case BtnGhost:
 		bg = color.None
 		fg = th.Accent
+		if b.hasTone {
+			if b.tone == ToneNeutral {
+				fg = th.TextMuted
+			} else {
+				fg = toneColor(b.tone, th)
+				attr = buffer.AttrBold
+			}
+		}
 		if ctx.Focused {
 			bg = th.Selected
-			fg = th.AccentSoft
+			if !b.hasTone {
+				fg = th.AccentSoft
+			}
 			attr = buffer.AttrBold
 		} else if ctx.Hovered {
 			bg = th.Hover
+			if b.hasTone && b.tone == ToneNeutral {
+				fg = th.TextPrimary
+			}
 		}
 	default: // BtnDefault
 		if ctx.Focused {

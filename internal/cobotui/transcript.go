@@ -13,6 +13,8 @@ import (
 	"cobo.local/agent/internal/app"
 	"github.com/xcfyl/cobo/pkg/tui/agentkit"
 	"github.com/xcfyl/cobo/pkg/tui/diffview"
+	"github.com/xcfyl/cobo/pkg/tui/i18n"
+	"github.com/xcfyl/cobo/pkg/tui/toolrender"
 	"github.com/xcfyl/cobo/pkg/tui/widget"
 )
 
@@ -214,9 +216,13 @@ func projectBlocks(s *SessionState, connState, connErr string, blockBySeq map[in
 						DurationMs: durMs,
 						SpillRef:   extractSpillName(res.Text),
 					})
-					if d := buildEditDiff(c.Name, args); d != nil {
-						inlineDiffs = append(inlineDiffs, *d)
-						diffIDs = append(diffIDs, c.ID)
+					// Only project inline diffs for completed edits so pending approval edits
+					// aren't duplicated above ApprovalDock before the user approves them.
+					if state == "completed" {
+						if d := buildEditDiff(c.Name, args); d != nil {
+							inlineDiffs = append(inlineDiffs, *d)
+							diffIDs = append(diffIDs, c.ID)
+						}
 					}
 				}
 
@@ -341,18 +347,46 @@ func buildEditDiff(toolName string, args map[string]any) *diffview.Diff {
 	return nil
 }
 
+func localizeApprovalReason(reason string) string {
+	clean := strings.TrimSpace(CleanText(reason))
+	switch strings.ToLower(clean) {
+	case "approval required by tool policy.", "approval required by tool policy":
+		return "安全策略要求确认此操作"
+	case "write outside workspace requires approval.", "write outside workspace requires approval":
+		return "工作区外写入需要确认"
+	case "destructive action requires approval.", "destructive action requires approval":
+		return "高风险操作需要确认"
+	default:
+		return clean
+	}
+}
+
+var zhApprovalTools = toolrender.NewLocalizedRegistry(i18n.ZhCN)
+
 func projectApproval(appr *app.Approval, pendingCount int) *agentkit.ApprovalRequest {
 	if appr == nil || isQuestionApproval(appr) {
 		return nil
 	}
 	args := decodeArgs(appr.Args)
-	headline := appr.Tool
+	actionTitle := zhApprovalTools.ApprovalHeadline(toolrender.CallInfo{Name: appr.Tool, Args: args})
+	target := ""
 	if p, _ := args["path"].(string); strings.TrimSpace(p) != "" {
-		headline = p
+		target = p
 	} else if cmd, _ := args["command"].(string); strings.TrimSpace(cmd) != "" {
-		headline = singleLineSnippet(CleanText(cmd), 72)
+		target = "$ " + singleLineSnippet(CleanText(cmd), 72)
 	} else if u, _ := args["url"].(string); strings.TrimSpace(u) != "" {
-		headline = singleLineSnippet(CleanText(u), 72)
+		target = singleLineSnippet(CleanText(u), 72)
+	}
+	headline := actionTitle
+	if target != "" {
+		if headline != "" {
+			headline += " · " + target
+		} else {
+			headline = target
+		}
+	}
+	if headline == "" {
+		headline = appr.Tool
 	}
 	risk := widget.ToneWarning
 	if appr.Tool == "shell" {
@@ -362,7 +396,7 @@ func projectApproval(appr *app.Approval, pendingCount int) *agentkit.ApprovalReq
 		ID:            appr.ID,
 		ToolName:      appr.Tool,
 		Headline:      headline,
-		Detail:        CleanText(appr.Reason),
+		Detail:        localizeApprovalReason(appr.Reason),
 		SuggestedRule: strings.TrimSpace(appr.SuggestedRule),
 		AllowSession:  true,
 		PendingCount:  pendingCount,
@@ -508,4 +542,60 @@ func parseRunTimestamp(raw string) time.Time {
 		}
 	}
 	return time.Time{}
+}
+
+func formatLocalTimestamp(raw string) string {
+	ts := parseRunTimestamp(raw)
+	if ts.IsZero() {
+		return strings.TrimSpace(raw)
+	}
+	loc := ts.In(time.Local)
+	now := time.Now().In(time.Local)
+	age := now.Sub(loc)
+	switch {
+	case age >= 0 && age < time.Minute:
+		return "刚刚"
+	case age >= 0 && age < time.Hour:
+		return fmt.Sprintf("%d 分钟前", int(age.Minutes()))
+	case loc.Year() == now.Year() && loc.YearDay() == now.YearDay():
+		return "今天 " + loc.Format("15:04")
+	case loc.Year() == now.Year():
+		return loc.Format("01-02 15:04")
+	default:
+		return loc.Format("2006-01-02 15:04")
+	}
+}
+
+func formatApprovalScope(scope string) string {
+	switch scope {
+	case "allow_once":
+		return "仅本次"
+	case "allow_session":
+		return "本会话"
+	case "allow_rule":
+		return "永久规则"
+	case "allow_always":
+		return "始终允许"
+	default:
+		return CleanText(scope)
+	}
+}
+
+func localizeToolState(state string) string {
+	switch state {
+	case "completed":
+		return "已完成"
+	case "failed":
+		return "失败"
+	case "running":
+		return "运行中"
+	case "pending":
+		return "等待中"
+	case "denied":
+		return "已拒绝"
+	case "cancelled":
+		return "已取消"
+	default:
+		return CleanText(state)
+	}
 }

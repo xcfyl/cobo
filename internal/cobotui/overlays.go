@@ -13,6 +13,7 @@ import (
 	"github.com/xcfyl/cobo/pkg/tui/buffer"
 	"github.com/xcfyl/cobo/pkg/tui/color"
 	"github.com/xcfyl/cobo/pkg/tui/diffview"
+	"github.com/xcfyl/cobo/pkg/tui/edit"
 	"github.com/xcfyl/cobo/pkg/tui/i18n"
 	"github.com/xcfyl/cobo/pkg/tui/input"
 	"github.com/xcfyl/cobo/pkg/tui/layout"
@@ -39,6 +40,7 @@ func newListDialog(alloc *scene.HitAlloc, title, footer string, capItems uint32)
 	l := widget.NewSelectList(alloc, max(8, capItems))
 	l.Locale = i18n.ZhCN
 	l.LabelWidth = 22
+	l.ShowCount = false
 	return &listDialog{
 		title:  title,
 		footer: footer,
@@ -80,8 +82,14 @@ func (d *listDialog) Paint(ctx *scene.Context, screen buffer.Rect) {
 	box := layout.Center(screen, w, wantH)
 	widget.PaintDialogFrame(ctx, box, d.hitID, t.Accent)
 
-	b.DrawTextTrunc(box.X+3, box.Y+1, max(0, box.W-15), d.title, t.TextPrimary, color.None, buffer.AttrBold)
-	b.DrawText(box.Right()-11, box.Y+1, 8, "Esc 关闭", t.TextMuted, color.None, 0)
+	rightHdr := "Esc 关闭"
+	if len(d.list.Items) > 0 && len(d.list.Items) > max(1, wantH-5) {
+		sel := max(0, min(len(d.list.Items)-1, d.list.Selected))
+		rightHdr = fmt.Sprintf("%d/%d · Esc 关闭", sel+1, len(d.list.Items))
+	}
+	rw := text.StringWidth(rightHdr, b.WidthMode())
+	b.DrawTextTrunc(box.X+3, box.Y+1, max(0, box.W-rw-7), d.title, t.TextPrimary, color.None, buffer.AttrBold)
+	b.DrawText(box.Right()-rw-3, box.Y+1, rw, rightHdr, t.TextMuted, color.None, 0)
 	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
 
 	ly := box.Y + 3
@@ -364,12 +372,17 @@ func (tv *textViewerOverlay) Paint(ctx *scene.Context, screen buffer.Rect) {
 	}
 	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-3), '─', t.Hairline, color.None)
 	body := buffer.Rect{X: box.X + 3, Y: box.Y + 3, W: max(0, box.W-5), H: max(1, box.H-4)}
+	paintFooter := func() {
+		b.DrawTextTrunc(box.X+3, box.Bottom()-1, max(0, box.W-6), " ↑↓/PgUp/PgDn 滚动 · c 复制全部 · 拖选复制 · Esc 关闭 ", t.TextMuted, t.Float, 0)
+	}
 	if tv.loading {
 		b.DrawText(body.X, body.Y, body.W, widget.SpinnerFrame(ctx.Now)+" 加载输出中…", t.TextSecondary, color.None, 0)
+		paintFooter()
 		return
 	}
 	if len(tv.lines) == 0 {
 		b.DrawText(body.X, body.Y, body.W, "（无输出）", t.TextMuted, color.None, 0)
+		paintFooter()
 		return
 	}
 	rows := make([]widget.ScrollRow, len(tv.lines))
@@ -383,7 +396,150 @@ func (tv *textViewerOverlay) Paint(ctx *scene.Context, screen buffer.Rect) {
 	}
 	tv.scroll.BarX = box.Right() - 1
 	tv.scroll.PaintRows(ctx, body, rows)
-	b.DrawTextTrunc(box.X+3, box.Bottom()-1, max(0, box.W-6), " ↑↓/PgUp/PgDn 滚动 · c 复制全部 · 拖选复制 · Esc 关闭 ", t.TextMuted, t.Float, 0)
+	paintFooter()
+}
+
+// findDialog is an in-session search overlay implementing scene.CursorOwner with a real
+// edit.Buffer so hardware IME candidate windows anchor accurately and editing feels native.
+type findDialog struct {
+	title      string
+	query      *edit.Buffer
+	list       *widget.SelectList
+	hitID      uint32
+	lastCursor render.CursorSpec
+	onRefresh  func(q string) []widget.ListItem
+	onPick     func(ctx *scene.Context, it widget.ListItem)
+}
+
+func newFindDialog(
+	alloc *scene.HitAlloc,
+	initial string,
+	onRefresh func(q string) []widget.ListItem,
+	onPick func(ctx *scene.Context, it widget.ListItem),
+) *findDialog {
+	l := widget.NewSelectList(alloc, 64)
+	l.Locale = i18n.ZhCN
+	l.LabelWidth = 12
+	l.ShowCount = false
+	l.EmptyText = "未找到匹配消息"
+	buf := edit.NewBuffer()
+	if strings.TrimSpace(initial) != "" {
+		buf.SetText(strings.TrimSpace(initial))
+	}
+	fd := &findDialog{
+		title:     "会话内搜索 · /find",
+		query:     buf,
+		list:      l,
+		hitID:     alloc.One(),
+		onRefresh: onRefresh,
+		onPick:    onPick,
+	}
+	l.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
+		if fd.onPick != nil {
+			fd.onPick(c, it)
+		}
+	}
+	fd.rebuild()
+	return fd
+}
+
+func (fd *findDialog) rebuild() {
+	if fd.onRefresh != nil {
+		fd.list.SetItems(fd.onRefresh(strings.TrimSpace(fd.query.Text())))
+		fd.list.Selected = 0
+	}
+}
+
+func (fd *findDialog) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
+	if ev.Code == input.KeyEscape {
+		ctx.PopOverlay(true)
+		return true
+	}
+	if ev.Code == input.KeyUp || ev.Code == input.KeyDown || ev.Code == input.KeyPageUp || ev.Code == input.KeyPageDown || ev.Code == input.KeyEnter {
+		fd.list.HandleKey(ctx, ev)
+		return true
+	}
+	switch ev.Code {
+	case input.KeyBackspace:
+		if fd.query.Backspace(ctx.Now) {
+			fd.rebuild()
+		}
+	case input.KeyDelete:
+		if fd.query.Delete(ctx.Now) {
+			fd.rebuild()
+		}
+	case input.KeyLeft:
+		fd.query.MoveLeft(false)
+	case input.KeyRight:
+		fd.query.MoveRight(false)
+	case input.KeyHome:
+		fd.query.MoveLineStart(false)
+	case input.KeyEnd:
+		fd.query.MoveLineEnd(false)
+	case input.KeyText:
+		if ev.Mod == input.ModCtrl && strings.EqualFold(ev.Text, "u") {
+			fd.query.Clear()
+			fd.rebuild()
+			return true
+		}
+		if ev.Mod&(input.ModCtrl|input.ModAlt|input.ModSuper) == 0 && ev.Text != "" {
+			fd.query.Insert(ev.Text, ctx.Now)
+			fd.rebuild()
+		}
+	}
+	return true
+}
+
+func (fd *findDialog) HandlePaste(ctx *scene.Context, ev input.PasteEvent) bool {
+	clean := strings.ReplaceAll(strings.ReplaceAll(ev.Text, "\r\n", " "), "\n", " ")
+	if clean != "" {
+		fd.query.Insert(clean, ctx.Now)
+		fd.rebuild()
+	}
+	return true
+}
+
+func (fd *findDialog) HandleMouse(ctx *scene.Context, ev input.MouseEvent, hitID uint32) bool {
+	return fd.list.HandleMouse(ctx, ev, hitID)
+}
+
+func (fd *findDialog) OnClose(_ *scene.Context, _ bool) {}
+func (fd *findDialog) Cursor(_ *scene.Context) render.CursorSpec { return fd.lastCursor }
+
+func (fd *findDialog) Paint(ctx *scene.Context, screen buffer.Rect) {
+	t := ctx.Theme
+	b := ctx.Buf
+	mode := b.WidthMode()
+	w := min(84, max(42, screen.W-6))
+	vis := max(1, min(len(fd.list.Items), 10))
+	h := min(vis+5, max(7, screen.H-4))
+	box := layout.Center(screen, w, h)
+	widget.PaintDialogFrame(ctx, box, fd.hitID, t.Accent)
+
+	rightTag := fmt.Sprintf("匹配 %d 条 · Esc", len(fd.list.Items))
+	rw := text.StringWidth(rightTag, mode)
+	qMax := max(4, box.W-rw-10)
+	b.DrawText(box.X+3, box.Y+1, 2, "› ", t.Accent, color.None, buffer.AttrBold)
+	q := fd.query.Text()
+	if q == "" {
+		b.DrawTextTrunc(box.X+5, box.Y+1, qMax, "输入关键词搜索对话与工具输出…", t.TextMuted, color.None, 0)
+	} else {
+		b.DrawTextTrunc(box.X+5, box.Y+1, qMax, q, t.TextPrimary, color.None, 0)
+	}
+	b.DrawText(box.Right()-rw-3, box.Y+1, rw, rightTag, t.TextMuted, color.None, 0)
+	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
+
+	listR := buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: max(1, box.H-4)}
+	fd.list.Paint(ctx, listR)
+	b.DrawTextTrunc(box.X+3, box.Bottom()-1, max(0, box.W-6), " ↑↓ 选择 · Enter 跳转 · Ctrl+U 清空 · Esc 关闭 ", t.TextMuted, t.Float, 0)
+
+	beforeW := text.StringWidth(fd.query.Slice(0, fd.query.Cursor()), mode)
+	fd.lastCursor = render.CursorSpec{
+		X:       box.X + 5 + min(qMax, beforeW),
+		Y:       box.Y + 1,
+		Visible: true,
+		Style:   render.CursorBar,
+	}
 }
 
 // subagentsOverlay supports browsing subagents AND live streaming drill-down with bidirectional messaging.

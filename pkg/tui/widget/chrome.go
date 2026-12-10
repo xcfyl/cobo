@@ -3,6 +3,7 @@ package widget
 import (
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/xcfyl/cobo/pkg/tui/anim"
@@ -10,6 +11,8 @@ import (
 	"github.com/xcfyl/cobo/pkg/tui/color"
 	"github.com/xcfyl/cobo/pkg/tui/scene"
 	"github.com/xcfyl/cobo/pkg/tui/text"
+	"github.com/xcfyl/cobo/pkg/tui/theme"
+	"github.com/xcfyl/cobo/pkg/tui/ui"
 )
 
 var brailleSpinner = [10]string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -54,6 +57,148 @@ func DrawFineMeter(b *buffer.Buffer, x, y, w int, ratio float32, fg, trackFG col
 		}
 	}
 	return w
+}
+
+// DrawRailSurface paints a frameless elevated luminance plane with a 1-cell left
+// semantic light rail (`┃`), avoiding four-sided wireframe cages (DESIGN.md §1).
+func DrawRailSurface(b *buffer.Buffer, r buffer.Rect, bg, railCol color.RGBA) {
+	if r.Empty() {
+		return
+	}
+	if !bg.IsNone() {
+		b.FillRect(r, bg)
+	}
+	if !railCol.IsNone() {
+		b.DrawVLine(r.X, r.Y, r.H, '┃', railCol, color.None)
+	}
+}
+
+// brandGlyphs defines an architectural 3-row half-block geometric display typeface
+// (4 columns wide × 6 vertical sub-pixels tall) so any brand name renders crisply
+// across a 3-stop vertical gradient (BrandTop → BrandMid → BrandDeep).
+var brandGlyphs = map[rune][3]string{
+	'a': {"▄▀▀▄", "█▄▄█", "█  █"},
+	'b': {"█▀▀▄", "█▀▀▄", "█▄▄▀"},
+	'c': {"▄▀▀▀", "█   ", "▀▄▄▄"},
+	'd': {"█▀▀▄", "█  █", "█▄▄▀"},
+	'e': {"█▀▀▀", "█▀▀ ", "█▄▄▄"},
+	'f': {"█▀▀▀", "█▀▀ ", "█   "},
+	'g': {"▄▀▀▀", "█ ▀█", "▀▄▄▀"},
+	'h': {"█  █", "█▀▀█", "█  █"},
+	'i': {"▀█▀ ", " █  ", "▄█▄ "},
+	'j': {"  ▀█", "   █", "▀▄▄▀"},
+	'k': {"█ ▄▀", "█▀▄ ", "█  █"},
+	'l': {"█   ", "█   ", "█▄▄▄"},
+	'm': {"█▄ ▄█", "█ ▀ █", "█   █"},
+	'n': {"█▄ █", "█ ▀█", "█  █"},
+	'o': {"▄▀▀▄", "█  █", "▀▄▄▀"},
+	'p': {"█▀▀▄", "█▄▄▀", "█   "},
+	'q': {"▄▀▀▄", "█  █", "▀▄▄█"},
+	'r': {"█▀▀▄", "█▀▀▄", "█  █"},
+	's': {"▄▀▀▀", "▀▀▀▄", "▄▄▄▀"},
+	't': {"▀█▀ ", " █  ", " █  "},
+	'u': {"█  █", "█  █", "▀▄▄▀"},
+	'v': {"█  █", "█  █", " ▀▀ "},
+	'w': {"█   █", "█ ▄ █", "▀▄ ▄▀"},
+	'x': {"▀▄ ▄▀", "  █  ", "▄▀ ▀▄"},
+	'y': {"█  █", "▀▄▄▀", "  █ "},
+	'z': {"▀▀▀█", " ▄▀ ", "█▄▄▄"},
+	'0': {"▄▀▀▄", "█  █", "▀▄▄▀"},
+	'1': {"▄█  ", " █  ", "▄█▄ "},
+	'2': {"▀▀▀▄", "▄▀▀ ", "█▄▄▄"},
+	'3': {"▀▀▀▄", " ▀▀▄", "▄▄▄▀"},
+	'4': {"█  █", "▀▀▀█", "   █"},
+	'5': {"█▀▀▀", "▀▀▀▄", "▄▄▄▀"},
+	'6': {"▄▀▀▀", "█▀▀▄", "▀▄▄▀"},
+	'7': {"▀▀▀█", "  █ ", " █  "},
+	'8': {"▄▀▀▄", "▄▀▀▄", "▀▄▄▀"},
+	'9': {"▄▀▀▄", "▀▄▄█", "▄▄▄▀"},
+	'-': {"    ", "▀▀▀ ", "    "},
+	'_': {"    ", "    ", "▄▄▄▄"},
+	'.': {"  ", "  ", "▄ "},
+	' ': {"  ", "  ", "  "},
+}
+
+func brandMarkRows(label string) ([3]string, int, bool) {
+	clean := strings.TrimSpace(label)
+	if clean == "" {
+		return [3]string{}, 0, false
+	}
+	var b0, b1, b2 strings.Builder
+	w := 0
+	for i, r := range strings.ToLower(clean) {
+		g, ok := brandGlyphs[r]
+		if !ok {
+			return [3]string{}, 0, false
+		}
+		if i > 0 {
+			b0.WriteString("  ")
+			b1.WriteString("  ")
+			b2.WriteString("  ")
+			w += 2
+		}
+		b0.WriteString(g[0])
+		b1.WriteString(g[1])
+		b2.WriteString(g[2])
+		w += len([]rune(g[0]))
+	}
+	return [3]string{b0.String(), b1.String(), b2.String()}, w, true
+}
+
+// MeasureBrandMark returns the rendered cell dimensions of DrawBrandMark for label.
+func MeasureBrandMark(label string) (w, h int) {
+	if _, gw, ok := brandMarkRows(label); ok {
+		return gw, 3
+	}
+	return len([]rune(strings.TrimSpace(label))), 1
+}
+
+// DrawBrandMark paints a 3-row architectural geometric wordmark using the theme's
+// 3-stop vertical gradient (BrandTop → BrandMid → BrandDeep). Falls back cleanly to
+// bold Accent text if label contains unsupported runes or exceeds maxW.
+func DrawBrandMark(b *buffer.Buffer, x, y, maxW int, label string, th theme.Theme) (int, int) {
+	if maxW <= 0 || strings.TrimSpace(label) == "" {
+		return 0, 0
+	}
+	rows, gw, ok := brandMarkRows(label)
+	if !ok || gw > maxW {
+		w := b.DrawTextTrunc(x, y, maxW, strings.TrimSpace(label), th.Accent, color.None, buffer.AttrBold)
+		return w, 1
+	}
+	stops := [3]color.RGBA{th.BrandTop, th.BrandMid, th.BrandDeep}
+	for i := range 3 {
+		col := stops[i]
+		if col.IsNone() {
+			col = th.Accent
+		}
+		b.DrawText(x, y+i, maxW, rows[i], col, color.None, 0)
+	}
+	return gw, 3
+}
+
+type brandMarkEl struct{ label string }
+
+func (b *brandMarkEl) Measure(_ *ui.MeasureCtx, availW, _ int) (int, int) {
+	w, h := MeasureBrandMark(b.label)
+	if availW > 0 && w > availW {
+		return availW, 1
+	}
+	return w, h
+}
+
+func (b *brandMarkEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
+	if r.Empty() {
+		return
+	}
+	DrawBrandMark(ctx.Buf, r.X, r.Y, r.W, b.label, ctx.Theme)
+}
+
+func (b *brandMarkEl) OnEvent(*ui.EventCtx, ui.Event) {}
+
+// BrandMark builds a declarative retained ui.Node rendering label as a 3-row
+// architectural half-block geometric wordmark in the active theme's Brand gradient.
+func BrandMark(label string) *ui.Node {
+	return ui.NewNode(&brandMarkEl{label: label}).SetDebugName("BrandMark")
 }
 
 // RuleSeg is a single colored run inside a RuleBadge embedded on a graduated rule.

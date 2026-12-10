@@ -136,7 +136,7 @@ func TestS2MultiQuestionAskUserInteractiveFlow(t *testing.T) {
 	h.Press(input.KeyEvent{Code: input.KeyDown})
 	h.Press(input.KeyEvent{Code: input.KeyText, Text: " "})
 	plainQ2 := h.PlainText()
-	if !strings.Contains(plainQ2, "[x] 单元测试") || !strings.Contains(plainQ2, "[x] 竞态检测") {
+	if !strings.Contains(plainQ2, "✓  单元测试") || !strings.Contains(plainQ2, "✓  竞态检测") {
 		t.Fatalf("expected checked boxes for Q2 multi-select:\n%s", plainQ2)
 	}
 	h.Type("extra-check")
@@ -321,13 +321,13 @@ func TestS2InlineTodoLiveStripQueuedInputsAndWithdraw(t *testing.T) {
 	root.activeRunStart = h.Now.Add(-12 * time.Second)
 	h.App.StepFrame(h.Now, true)
 	stripPlain := h.PlainText()
-	if !strings.Contains(stripPlain, "1/3 实现撤回接口") {
+	if !strings.Contains(stripPlain, "1/3") || !strings.Contains(stripPlain, "实现撤回接口") {
 		t.Fatalf("expected collapsed 1-line todo strip:\n%s", stripPlain)
 	}
 	if strings.Contains(stripPlain, "补充回归测试") {
 		t.Fatalf("collapsed todo strip should not show pending row:\n%s", stripPlain)
 	}
-	if !strings.Contains(stripPlain, "» 转向") || !strings.Contains(stripPlain, "↳ 追问") || !strings.Contains(stripPlain, "[撤回]") {
+	if !strings.Contains(stripPlain, "转向") || !strings.Contains(stripPlain, "追问") || !strings.Contains(stripPlain, "[撤回]") {
 		t.Fatalf("expected steering & followup queued rows with [撤回]:\n%s", stripPlain)
 	}
 

@@ -206,6 +206,12 @@ type VirtualList[T any, K comparable] struct {
 	lastWheelAt  time.Time
 	lastWheelDir int
 	wheelStreak  int
+
+	// Auto-fade overlay scrollbar state (DESIGN.md §4): zero ticks when settled.
+	barPulsePending bool
+	lastScrollAt    time.Time
+	edgeHover       bool
+	lastBarAlpha    float32
 }
 
 // NewVirtualList creates a VirtualList backed by renderer.
@@ -475,6 +481,82 @@ func (vl *VirtualList[T, K]) AtBottom() bool {
 // Unread returns how many items were appended while scrolled up in TailSticky mode.
 func (vl *VirtualList[T, K]) Unread() int { return vl.unread }
 
+// ScrollProgress returns the normalized scroll position in [0, 1], or 1 when not overflowing.
+func (vl *VirtualList[T, K]) ScrollProgress() float32 {
+	ms := vl.maxScroll()
+	if ms <= 0 {
+		return 1
+	}
+	if vl.tailSticky && vl.pinnedBottom {
+		return 1
+	}
+	p := float32(vl.scrollY) / float32(ms)
+	if p < 0 {
+		return 0
+	}
+	if p > 1 {
+		return 1
+	}
+	return p
+}
+
+const (
+	scrollbarHoldDur = 900 * time.Millisecond
+	scrollbarFadeDur = 450 * time.Millisecond
+)
+
+func (vl *VirtualList[T, K]) scrollbarAlpha(now time.Time) float32 {
+	if !vl.showBar || vl.maxScroll() <= 0 {
+		return 0
+	}
+	resting := float32(0)
+	if !vl.AtBottom() {
+		resting = 0.42
+	}
+	if vl.edgeHover {
+		return 1
+	}
+	if vl.barPulsePending {
+		return 1
+	}
+	if vl.lastScrollAt.IsZero() || now.IsZero() {
+		return resting
+	}
+	age := now.Sub(vl.lastScrollAt)
+	if age <= scrollbarHoldDur {
+		return 1
+	}
+	if age >= scrollbarHoldDur+scrollbarFadeDur {
+		return resting
+	}
+	t := float32(age-scrollbarHoldDur) / float32(scrollbarFadeDur)
+	return 1 - (1-resting)*t
+}
+
+// NeedsTick implements ui.Tickable, keeping idle CPU at 0% once the overlay scrollbar settles.
+func (vl *VirtualList[T, K]) NeedsTick(now time.Time) bool {
+	if !vl.showBar || vl.maxScroll() <= 0 {
+		return false
+	}
+	if vl.barPulsePending {
+		return true
+	}
+	if vl.lastScrollAt.IsZero() || now.IsZero() {
+		return false
+	}
+	return now.Sub(vl.lastScrollAt) < scrollbarHoldDur+scrollbarFadeDur
+}
+
+// Tick implements ui.Tickable, repainting only while the overlay scrollbar opacity is changing.
+func (vl *VirtualList[T, K]) Tick(now time.Time) bool {
+	a := vl.scrollbarAlpha(now)
+	if a != vl.lastBarAlpha {
+		vl.node.MarkDirty(ui.DirtyPaint)
+		return true
+	}
+	return false
+}
+
 // ScrollBy shifts the viewport vertically (delta < 0 scrolls toward older/top rows).
 func (vl *VirtualList[T, K]) ScrollBy(delta int) {
 	if delta == 0 {
@@ -493,6 +575,7 @@ func (vl *VirtualList[T, K]) ScrollBy(delta int) {
 			vl.pinnedBottom = false
 		}
 	}
+	vl.barPulsePending = true
 	vl.node.MarkDirty(ui.DirtyPaint)
 	vl.notifyScroll()
 }
@@ -506,6 +589,7 @@ func (vl *VirtualList[T, K]) ScrollToTop() {
 			vl.unread = 0
 		}
 	}
+	vl.barPulsePending = true
 	vl.node.MarkDirty(ui.DirtyPaint)
 	vl.notifyScroll()
 }
@@ -517,6 +601,7 @@ func (vl *VirtualList[T, K]) ScrollToBottom() {
 	if vl.tailSticky {
 		vl.pinnedBottom = true
 	}
+	vl.barPulsePending = true
 	vl.node.MarkDirty(ui.DirtyPaint)
 	vl.notifyScroll()
 }
@@ -746,13 +831,33 @@ func (vl *VirtualList[T, K]) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	}
 	b.PopScissor()
 
-	// Subtle edge scrollbar thumb when overflowing.
+	// Auto-fade slender overlay scrollbar thumb ('▕') when overflowing:
+	// invisible at bottom rest (zero noise), fades cleanly on scroll or right-edge hover.
+	if vl.barPulsePending && !ctx.Now.IsZero() {
+		vl.lastScrollAt = ctx.Now
+		vl.barPulsePending = false
+	}
 	maxOff := vl.maxScroll()
-	if vl.showBar && total > r.H && r.H >= 2 && r.W >= 2 {
-		thumbH := max(1, r.H*r.H/total)
+	barAlpha := vl.scrollbarAlpha(ctx.Now)
+	vl.lastBarAlpha = barAlpha
+	if barAlpha > 0.01 && total > r.H && r.H >= 2 && r.W >= 2 {
+		pad := 0
+		if r.H >= 6 {
+			pad = 1
+		}
+		trackY := r.Y + pad
+		trackH := max(1, r.H-pad*2)
+		maxThumb := max(2, trackH*60/100)
+		thumbH := min(maxThumb, max(1, trackH*r.H/total))
 		ratio := float32(vl.scrollY) / float32(max(1, maxOff))
-		thumbY := r.Y + int(ratio*float32(r.H-thumbH)+0.5)
-		b.DrawVLine(r.Right()-1, thumbY, thumbH, '│', ctx.Theme.Rail, color.None)
+		thumbY := trackY + int(ratio*float32(max(0, trackH-thumbH))+0.5)
+		thumbCol := ctx.Theme.Rail
+		if vl.edgeHover || barAlpha > 0.85 {
+			thumbCol = ctx.Theme.TextMuted
+		}
+		b.PushOpacity(barAlpha)
+		b.DrawVLine(r.Right()-1, thumbY, thumbH, '▕', thumbCol, color.None)
+		b.PopOpacity()
 	}
 
 	// Floating jump-to-bottom pill when scrolled up in TailSticky mode.
@@ -834,8 +939,16 @@ func (vl *VirtualList[T, K]) indexForHit(subHit uint32, y int) (int, bool) {
 func (vl *VirtualList[T, K]) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 	switch e := ev.(type) {
 	case ui.MouseLeaveEvent:
+		dirty := false
 		if vl.hovered != -1 {
 			vl.hovered = -1
+			dirty = true
+		}
+		if vl.edgeHover {
+			vl.edgeHover = false
+			dirty = true
+		}
+		if dirty {
 			vl.node.MarkDirty(ui.DirtyPaint)
 		}
 	case ui.MouseEvent:
@@ -847,6 +960,11 @@ func (vl *VirtualList[T, K]) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 			vl.ScrollBy(vl.wheelStep(ctx.Now, 1))
 			ctx.StopPropagation()
 		case input.MouseMove:
+			nearEdge := !vl.lastRect.Empty() && e.X >= vl.lastRect.Right()-2 && e.X < vl.lastRect.Right()
+			if nearEdge != vl.edgeHover {
+				vl.edgeHover = nearEdge
+				vl.node.MarkDirty(ui.DirtyPaint)
+			}
 			if ctx.SubHit == vlistJumpPillHit {
 				if vl.hovered != -1 {
 					vl.hovered = -1

@@ -14,6 +14,7 @@ import (
 	"github.com/xcfyl/cobo/pkg/tui/scene"
 	"github.com/xcfyl/cobo/pkg/tui/text"
 	"github.com/xcfyl/cobo/pkg/tui/ui"
+	"github.com/xcfyl/cobo/pkg/tui/widget"
 )
 
 const (
@@ -33,6 +34,7 @@ type AgentComposer struct {
 	MaxVisibleRows int
 	Providers      []edit.AutocompleteProvider
 	SteerMode      bool // when true, submitted messages mark SubmitEvent.Steer=true
+	UseStageGrid   bool // when true (Shell host), aligns the elevated cockpit to ComputeTapeGrid
 
 	OnSubmit      func(ev SubmitEvent)
 	OnOpenEditor  func(draft string)
@@ -40,6 +42,8 @@ type AgentComposer struct {
 	OnPaste       func(raw string) bool // optional interceptor; return true if consumed (e.g. image drop)
 	OnToggleSteer func()                // optional handler for plain Tab when menu/ghost inactive
 	OnHistoryAdd  func(entry string)    // optional hook invoked whenever a prompt is recorded in history
+
+	onVisualChange func()
 
 	node        *ui.Node
 	attachments []Attachment
@@ -145,6 +149,14 @@ func (ac *AgentComposer) Clear() {
 	ac.scrollY = 0
 	ac.dismissCompletion()
 	ac.node.MarkDirty(ui.DirtyLayout | ui.DirtyPaint)
+	if ac.onVisualChange != nil {
+		ac.onVisualChange()
+	}
+}
+
+// IsShellMode reports whether the current draft targets local shell execution (`!cmd`).
+func (ac *AgentComposer) IsShellMode() bool {
+	return !ac.SteerMode && strings.HasPrefix(ac.Buf.Text(), "!")
 }
 
 // CompletionOpen reports whether the anchored completion popover is currently visible.
@@ -170,15 +182,44 @@ func (ac *AgentComposer) promptWidth(mode text.WidthMode) int {
 	return text.StringWidth(ac.activePrompt(), mode)
 }
 
-func (ac *AgentComposer) Measure(ctx *ui.MeasureCtx, availW, _ int) (int, int) {
-	pw := ac.promptWidth(ctx.WidthMode)
-	innerW := max(8, availW-pw)
+func (ac *AgentComposer) stageBounds(r buffer.Rect) (box buffer.Rect, spineX, textX, innerW int) {
+	if ac.UseStageGrid {
+		g := ComputeTapeGrid(r.W)
+		box = buffer.Rect{X: r.X + g.PadX, Y: r.Y, W: max(10, g.FrameW), H: r.H}
+		if g.SpineOff >= 2 {
+			spineX = box.X + g.SpineOff
+			textX = box.X + g.TextOff
+		} else {
+			spineX = box.X + 2
+			textX = box.X + 4
+		}
+		innerW = max(4, box.Right()-textX-1)
+		return box, spineX, textX, innerW
+	}
+	box = r
+	spineX = box.X + 2
+	textX = box.X + 4
+	innerW = max(4, box.Right()-textX-1)
+	return box, spineX, textX, innerW
+}
+
+func (ac *AgentComposer) Measure(ctx *ui.MeasureCtx, availW, availH int) (int, int) {
+	_, _, _, innerW := ac.stageBounds(buffer.Rect{W: max(12, availW), H: 3})
 	vl := ac.Buf.Layout(innerW, ctx.WidthMode)
 	maxR := ac.MaxVisibleRows
 	if maxR <= 0 {
 		maxR = 5
 	}
-	rows := max(1, min(maxR, len(vl.Rows)))
+	textRows := max(1, min(maxR, len(vl.Rows)))
+	if ac.UseStageGrid {
+		// Frameless elevated cockpit: 1 top breathing row (also hosts attachments) + text rows + 1 bottom breathing row.
+		h := textRows + 2
+		if availH > 0 && availH < h {
+			h = max(1, availH)
+		}
+		return availW, h
+	}
+	rows := textRows
 	if len(ac.attachments) > 0 {
 		rows++
 	}
@@ -193,25 +234,79 @@ func (ac *AgentComposer) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	th := ctx.Theme
 	buf := ctx.Buf
 	mode := buf.WidthMode()
-	y := r.Y
+	box, spineX, textX, innerW := ac.stageBounds(r)
 
+	shellMode := ac.IsShellMode()
+	railCol := th.Accent
+	pCol := th.Accent
+	if !ctx.Focused {
+		railCol = th.Rail
+		pCol = th.TextMuted
+	} else if ac.SteerMode {
+		railCol = th.AccentSoft
+		pCol = th.AccentSoft
+	} else if shellMode {
+		railCol = th.Warning
+		pCol = th.Warning
+	}
+
+	// Frameless elevated cockpit plane + left semantic light rail (DESIGN.md §4).
+	if ac.UseStageGrid {
+		widget.DrawRailSurface(buf, box, th.Plane, railCol)
+	} else {
+		widget.DrawRailSurface(buf, box, th.Input, railCol)
+	}
+
+	topPad := 0
+	botPad := 0
+	if ac.UseStageGrid && box.H >= 3 {
+		topPad = 1
+		botPad = 1
+	}
+
+	y := box.Y + topPad
 	if len(ac.attachments) > 0 {
-		cx := r.X
+		attY := box.Y
+		if topPad == 0 {
+			attY = y
+			y++
+		}
+		cx := textX
 		for _, att := range ac.attachments {
 			chip := fmt.Sprintf(" [%s] ", att.Label)
 			cw := text.StringWidth(chip, mode)
-			if cx+cw > r.Right() {
+			if cx+cw > box.Right()-1 {
 				break
 			}
-			buf.DrawText(cx, y, cw, chip, th.AccentSoft, th.Plane, 0)
+			buf.DrawText(cx, attY, cw, chip, th.AccentSoft, th.Float, 0)
 			cx += cw + 1
 		}
-		y++
 	}
 
-	visH := max(1, r.Bottom()-y)
+	// Optional subtle right-aligned mode badge inside the cockpit for shell/steer certainty.
+	modeBadge := ""
+	modeBadgeCol := color.None
+	if ac.SteerMode {
+		modeBadge = " " + ctx.T(i18n.KeySteer) + " "
+		modeBadgeCol = th.AccentSoft
+	} else if shellMode {
+		modeBadge = " " + ctx.T(i18n.KeyShellModeTag) + " "
+		modeBadgeCol = th.Warning
+	}
+	if modeBadge != "" && box.W >= 32 {
+		bw := text.StringWidth(modeBadge, mode)
+		bx := box.Right() - bw - 1
+		by := box.Y
+		if topPad == 0 {
+			by = y
+		}
+		if bx > textX+12 {
+			buf.DrawText(bx, by, bw, modeBadge, modeBadgeCol, th.Float, buffer.AttrBold)
+		}
+	}
+
+	visH := max(1, box.Bottom()-botPad-y)
 	pw := ac.promptWidth(mode)
-	innerW := max(1, r.W-pw)
 	vl := ac.Buf.Layout(innerW, mode)
 
 	if vl.CursorRow < ac.scrollY {
@@ -223,17 +318,13 @@ func (ac *AgentComposer) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 		ac.scrollY = maxOff
 	}
 
-	pCol := th.Accent
-	if !ctx.Focused {
-		pCol = th.TextMuted
-	}
-	buf.DrawText(r.X, y, pw, ac.activePrompt(), pCol, color.None, buffer.AttrBold)
+	buf.DrawText(spineX, y, pw, ac.activePrompt(), pCol, color.None, buffer.AttrBold)
 
 	if ac.Buf.Empty() {
 		ph := ac.Placeholder
-		buf.DrawTextTrunc(r.X+pw, y, innerW, ph, th.TextMuted, color.None, 0)
+		buf.DrawTextTrunc(textX, y, innerW, ph, th.TextMuted, color.None, 0)
 		if ctx.Focused {
-			ac.lastCursor = render.CursorSpec{X: r.X + pw, Y: y, Visible: true, Style: render.CursorBar}
+			ac.lastCursor = render.CursorSpec{X: textX, Y: y, Visible: true, Style: render.CursorBar}
 		}
 		return
 	}
@@ -241,28 +332,29 @@ func (ac *AgentComposer) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	for row := 0; row < visH && ac.scrollY+row < len(vl.Rows); row++ {
 		vr := vl.Rows[ac.scrollY+row]
 		ry := y + row
-		buf.DrawText(r.X+pw, ry, innerW, vr.Text, th.TextPrimary, color.None, 0)
+		textCol := th.TextPrimary
+		buf.DrawText(textX, ry, innerW, vr.Text, textCol, color.None, 0)
 		// Tint atomic inline pills (folded pastes, @file chips) softly.
 		for _, ps := range vr.Pills {
 			w := max(0, min(innerW, ps.EndCol)-ps.StartCol)
 			if w > 0 {
-				buf.TintBackground(buffer.Rect{X: r.X + pw + ps.StartCol, Y: ry, W: w, H: 1}, th.Accent.WithAlpha(42))
+				buf.TintBackground(buffer.Rect{X: textX + ps.StartCol, Y: ry, W: w, H: 1}, th.Accent.WithAlpha(42))
 			}
 		}
 		if vr.HasSel && vr.SelEndCol > vr.SelStartCol {
 			w := min(innerW, vr.SelEndCol) - vr.SelStartCol
 			if w > 0 {
-				buf.TintBackground(buffer.Rect{X: r.X + pw + vr.SelStartCol, Y: ry, W: w, H: 1}, th.Selection)
+				buf.TintBackground(buffer.Rect{X: textX + vr.SelStartCol, Y: ry, W: w, H: 1}, th.Selection)
 			}
 		}
 		if vr.HasCursor {
 			if ghost := ac.Buf.Ghost(); ghost != "" && vr.CursorCol < innerW {
 				firstLine, _, _ := strings.Cut(ghost, "\n")
-				buf.DrawTextTrunc(r.X+pw+vr.CursorCol, ry, innerW-vr.CursorCol, firstLine, th.TextMuted, color.None, 0)
+				buf.DrawTextTrunc(textX+vr.CursorCol, ry, innerW-vr.CursorCol, firstLine, th.TextMuted, color.None, 0)
 			}
 			if ctx.Focused {
 				ac.lastCursor = render.CursorSpec{
-					X:       r.X + pw + min(vr.CursorCol, max(0, innerW-1)),
+					X:       textX + min(vr.CursorCol, max(0, innerW-1)),
 					Y:       ry,
 					Visible: true,
 					Style:   render.CursorBar,
@@ -551,6 +643,9 @@ func (ac *AgentComposer) afterEdit(ctx *ui.EventCtx) {
 	ac.histIdx = -1
 	ac.syncCompletion(ctx)
 	ac.node.MarkDirty(ui.DirtyLayout | ui.DirtyPaint)
+	if ac.onVisualChange != nil {
+		ac.onVisualChange()
+	}
 	if ac.OnChange != nil {
 		ac.OnChange(ac.Buf.Text())
 	}
@@ -571,6 +666,9 @@ func (ac *AgentComposer) applyCompletion(ctx *ui.EventCtx, item edit.CompletionI
 	}
 	ac.syncCompletion(ctx)
 	ac.node.MarkDirty(ui.DirtyLayout | ui.DirtyPaint)
+	if ac.onVisualChange != nil {
+		ac.onVisualChange()
+	}
 }
 
 func (ac *AgentComposer) syncCompletion(ctx *ui.EventCtx) {
@@ -596,31 +694,78 @@ func (ac *AgentComposer) syncCompletion(ctx *ui.EventCtx) {
 	ac.dismissCompletion()
 }
 
+func (ac *AgentComposer) popoverSize(mode text.WidthMode) (w, h, offsetX int) {
+	visRows := min(10, len(ac.compItems))
+	h = visRows + 2 // top & bottom hairline rules
+	nodeW := ac.node.Bounds().W
+	maxW := 86
+	if ac.UseStageGrid && nodeW > 0 {
+		g := ComputeTapeGrid(nodeW)
+		offsetX = g.PadX
+		maxW = min(88, max(32, g.FrameW))
+	} else if nodeW > 0 {
+		maxW = min(84, max(32, nodeW))
+	}
+	maxLbl, maxDesc, maxHint := 0, 0, 0
+	for _, it := range ac.compItems {
+		if lw := text.StringWidth(it.Label, mode); lw > maxLbl {
+			maxLbl = lw
+		}
+		if dw := text.StringWidth(it.Description, mode); dw > maxDesc {
+			maxDesc = dw
+		}
+		hText := itemHint(it)
+		if hw := text.StringWidth(hText, mode); hw > maxHint {
+			maxHint = hw
+		}
+	}
+	need := 5 + min(maxLbl, 28)
+	if maxDesc > 0 {
+		need += 2 + min(maxDesc, 42)
+	}
+	if maxHint > 0 {
+		need += 2 + min(maxHint, 14)
+	}
+	need += 2 // right breathing + closing rail
+	w = min(maxW, max(min(36, maxW), need))
+	return w, h, offsetX
+}
+
+func itemHint(it edit.CompletionItem) string {
+	if it.RightHint != "" {
+		return it.RightHint
+	}
+	if strings.HasSuffix(it.Label, "/") {
+		return "Tab ↵"
+	}
+	return ""
+}
+
 func (ac *AgentComposer) openOrUpdatePopover(ctx *ui.EventCtx) {
-	rows := min(10, len(ac.compItems))
+	popW, popH, offsetX := ac.popoverSize(text.WidthUnicode2027)
 	if ac.compOpen && ac.compListNode != nil {
-		ac.compListNode.Height(layout.Px(rows)).MarkDirty(ui.DirtyLayout | ui.DirtyPaint)
+		ac.compListNode.Size(layout.Px(popW), layout.Px(popH)).MarkDirty(ui.DirtyLayout | ui.DirtyPaint)
 		return
 	}
 	el := &completionPopupEl{ac: ac}
 	pop := ui.NewNode(el).SetDebugName("CompletionPopover").
-		Size(layout.Px(min(84, max(32, ac.node.Bounds().W))), layout.Px(rows))
+		Size(layout.Px(popW), layout.Px(popH))
 	ac.compListNode = pop
 	ac.compOpen = true
 	ac.compHandle = ctx.Runtime.Overlays().Open(pop, ui.OverlayOptions{
 		Layer:        ui.LayerPopover,
-		Shadow:       true,
+		Shadow:       false,
 		LightDismiss: true,
 		TrapFocus:    false,
 		Popover: &ui.PopoverSpec{
 			Anchor:       ac.node,
 			Placement:    ui.PlaceTopStart,
-			Offset:       buffer.Point{X: 0, Y: 1},
+			Offset:       buffer.Point{X: offsetX, Y: 0},
 			Flip:         true,
 			Shift:        true,
 			ClampToAvail: true,
 			MaxWidth:     92,
-			MaxHeight:    10,
+			MaxHeight:    12,
 		},
 		OnClose: func(bool) {
 			ac.compOpen = false
@@ -645,8 +790,13 @@ type completionPopupEl struct {
 	ac *AgentComposer
 }
 
-func (p *completionPopupEl) Measure(_ *ui.MeasureCtx, availW, _ int) (int, int) {
-	return min(availW, 92), max(1, min(10, len(p.ac.compItems)))
+func (p *completionPopupEl) Measure(ctx *ui.MeasureCtx, availW, _ int) (int, int) {
+	mode := text.WidthUnicode2027
+	if ctx != nil {
+		mode = ctx.WidthMode
+	}
+	w, h, _ := p.ac.popoverSize(mode)
+	return min(availW, w), max(3, h)
 }
 
 func (p *completionPopupEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
@@ -655,39 +805,91 @@ func (p *completionPopupEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	}
 	th := ctx.Theme
 	buf := ctx.Buf
-	buf.FillRect(r, th.Float)
-	buf.DrawBorder(r, buffer.BorderLeftRail, th.Accent, color.None)
+	mode := buf.WidthMode()
 
-	vis := r.H
+	// Unified Chronicle Tape floating surface: Float fill + left Accent rail + quiet Rail edges.
+	widget.DrawRailSurface(buf, r, th.Float, th.Accent)
+	edge := th.Rail
+	if r.W > 2 {
+		buf.DrawHLine(r.X+1, r.Y, r.W-2, '─', edge, color.None)
+		buf.SetRune(r.Right()-1, r.Y, '┐', edge, color.None, 0)
+		if r.H > 1 {
+			buf.DrawHLine(r.X+1, r.Bottom()-1, r.W-2, '─', edge, color.None)
+			buf.SetRune(r.Right()-1, r.Bottom()-1, '┘', edge, color.None, 0)
+		}
+		if r.H > 2 {
+			buf.DrawVLine(r.Right()-1, r.Y+1, r.H-2, '│', edge, color.None)
+		}
+	}
+
+	vis := max(1, r.H-2)
+	if r.H <= 2 {
+		vis = r.H
+	}
+	startY := r.Y + 1
+	if r.H <= 2 {
+		startY = r.Y
+	}
 	start := 0
 	if p.ac.compSel >= vis {
 		start = p.ac.compSel - vis + 1
 	}
+
+	// Tuck list counter cleanly into the top rule so it never collides with row shortcuts.
+	if len(p.ac.compItems) > vis && r.H > 2 {
+		cnt := fmt.Sprintf(" %d/%d ", p.ac.compSel+1, len(p.ac.compItems))
+		cw := len(cnt)
+		if r.W > cw+6 {
+			buf.DrawText(r.Right()-cw-2, r.Y, cw, cnt, th.TextMuted, th.Float, 0)
+		}
+	}
+
+	// Compute one shared label column width across visible items so descriptions stay razor-aligned.
+	innerRight := r.Right() - 2
+	maxLblW := 0
+	for i := 0; i < vis && start+i < len(p.ac.compItems); i++ {
+		if lw := text.StringWidth(p.ac.compItems[start+i].Label, mode); lw > maxLblW {
+			maxLblW = lw
+		}
+	}
+	availTotal := max(0, innerRight-(r.X+4))
+	labelColW := min(maxLblW, max(10, availTotal*42/100))
+
 	for i := 0; i < vis && start+i < len(p.ac.compItems); i++ {
 		idx := start + i
 		it := p.ac.compItems[idx]
-		y := r.Y + i
+		y := startY + i
 		fg := th.TextPrimary
+		var attr buffer.Attr
 		if idx == p.ac.compSel {
-			buf.FillRect(buffer.Rect{X: r.X + 1, Y: y, W: max(0, r.W-1), H: 1}, th.Selected)
-			fg = th.Accent
+			buf.FillRect(buffer.Rect{X: r.X + 1, Y: y, W: max(0, r.W-2), H: 1}, th.Selected)
+			fg = th.AccentSoft
+			attr = buffer.AttrBold
 			buf.DrawText(r.X+2, y, 2, "› ", th.Accent, color.None, buffer.AttrBold)
 		}
-		avail := max(0, r.W-5)
-		labelW := avail
-		if it.Description != "" && avail > 20 {
-			labelW = min(max(12, avail*48/100), text.StringWidth(it.Label, buf.WidthMode())+2)
-		}
-		buf.DrawTextTrunc(r.X+4, y, labelW, it.Label, fg, color.None, 0)
-		if it.Description != "" && avail > labelW+2 {
-			buf.DrawTextTrunc(r.X+4+labelW+1, y, avail-labelW-1, it.Description, th.TextMuted, color.None, 0)
-		}
-		if i == 0 && len(p.ac.compItems) > vis {
-			cnt := fmt.Sprintf("%d/%d", p.ac.compSel+1, len(p.ac.compItems))
-			cw := len(cnt)
-			if r.W > cw+6 {
-				buf.DrawText(r.Right()-cw-1, y, cw, cnt, th.TextMuted, color.None, 0)
+
+		// Right-aligned shortcut / folder hint reserved first (DESIGN.md §1.6).
+		hint := itemHint(it)
+		hintW := 0
+		if hint != "" {
+			hw := text.StringWidth(hint, mode)
+			if r.W > hw+labelColW+10 {
+				hintW = hw + 2
+				buf.DrawText(innerRight-hw, y, hw, hint, th.TextMuted, color.None, 0)
 			}
+		}
+
+		rowLimit := max(0, innerRight-hintW-(r.X+4))
+		if it.Description == "" {
+			buf.DrawTextTrunc(r.X+4, y, rowLimit, it.Label, fg, color.None, attr)
+			continue
+		}
+		lw := min(labelColW, rowLimit)
+		buf.DrawTextTrunc(r.X+4, y, lw, it.Label, fg, color.None, attr)
+		descX := r.X + 4 + lw + 2
+		descW := innerRight - hintW - descX
+		if descW > 2 {
+			buf.DrawTextTrunc(descX, y, descW, it.Description, th.TextMuted, color.None, 0)
 		}
 	}
 }
@@ -699,9 +901,17 @@ func (p *completionPopupEl) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 	}
 	r := ctx.CurrentTarget.ContentRect()
 	row := me.Y - r.Y
+	vis := r.H
+	if r.H > 2 {
+		row--
+		vis = r.H - 2
+	}
+	if row < 0 || row >= vis {
+		return
+	}
 	start := 0
-	if p.ac.compSel >= r.H {
-		start = p.ac.compSel - r.H + 1
+	if p.ac.compSel >= vis {
+		start = p.ac.compSel - vis + 1
 	}
 	if idx := start + row; idx >= 0 && idx < len(p.ac.compItems) {
 		p.ac.applyCompletion(ctx, p.ac.compItems[idx], edit.ApplyTab)

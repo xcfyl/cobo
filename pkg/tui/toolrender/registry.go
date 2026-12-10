@@ -175,27 +175,47 @@ func (r *Registry) ApprovalHeadline(c CallInfo) string {
 // single-line editorial sentence (e.g. "Read 2 files · Edit auth/session.go +14 -3 · $ go test · 0.8s").
 // It is meant for the collapsed state, where the header line is the only thing visible.
 func (r *Registry) NarrativeSummary(calls []CallInfo, hasReasoning bool) string {
+	main, meta := r.SplitNarrativeSummary(calls, hasReasoning)
+	if meta == "" {
+		return main
+	}
+	if main == "" {
+		return meta
+	}
+	return main + " · " + meta
+}
+
+// SplitNarrativeSummary returns the primary narrative payload separately from its
+// trailing metadata (badge + duration) so renderers can reserve right-side budget
+// for timing/status before truncating long commands (DESIGN.md §1.6).
+func (r *Registry) SplitNarrativeSummary(calls []CallInfo, hasReasoning bool) (main, meta string) {
 	if len(calls) == 0 {
-		return ""
+		return "", ""
 	}
 	if len(calls) == 1 {
 		desc := r.Describe(calls[0])
-		parts := []string{desc}
+		if r.Lookup(calls[0].Name).Category() == CatCommand && desc != "" && !strings.HasPrefix(desc, "$ ") {
+			desc = "$ " + desc
+		}
+		var metaParts []string
 		if b := r.Badge(calls[0]); b != "" {
-			parts = append(parts, b)
+			metaParts = append(metaParts, b)
 		}
 		if calls[0].DurationMs > 0 {
-			parts = append(parts, FormatDuration(calls[0].DurationMs))
+			metaParts = append(metaParts, FormatDuration(calls[0].DurationMs))
 		}
-		return strings.Join(parts, " · ")
+		return desc, strings.Join(metaParts, " · ")
 	}
 	t := r.tally(calls)
 	if t.cmds == len(calls) {
 		last := r.Describe(calls[len(calls)-1])
-		if t.totalMs > 0 {
-			return last + " · " + FormatDuration(t.totalMs)
+		if last != "" && !strings.HasPrefix(last, "$ ") {
+			last = "$ " + last
 		}
-		return last
+		if t.totalMs > 0 {
+			return last, FormatDuration(t.totalMs)
+		}
+		return last, ""
 	}
 
 	loc := r.Locale()
@@ -227,9 +247,9 @@ func (r *Registry) NarrativeSummary(calls []CallInfo, hasReasoning bool) string 
 		parts = append(parts, loc.T(i18n.KeyToolSummaryReasoning))
 	}
 	if t.totalMs > 0 {
-		parts = append(parts, FormatDuration(t.totalMs))
+		return strings.Join(parts, " · "), FormatDuration(t.totalMs)
 	}
-	return strings.Join(parts, " · ")
+	return strings.Join(parts, " · "), ""
 }
 
 // OverviewSummary is the header line for an expanded (or still running) tool group.

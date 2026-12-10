@@ -703,9 +703,15 @@ func (a *App) paintToasts(screen buffer.Rect, now time.Time) {
 	}
 	t := a.curTheme
 	y := 1
+	stageRight := screen.Right() - 3
+	if screen.W > 120 {
+		stageRight = screen.Right() - (screen.W-114)/2
+	} else if screen.W < 64 {
+		stageRight = screen.Right() - 1
+	}
 	for i := range a.toasts {
 		ts := &a.toasts[i]
-		if y >= screen.H-1 {
+		if y >= screen.H-2 {
 			break
 		}
 		fade := toastFade(*ts, now)
@@ -714,7 +720,8 @@ func (a *App) paintToasts(screen buffer.Rect, now time.Time) {
 		if tw <= 4 {
 			continue
 		}
-		r := buffer.Rect{X: screen.Right() - tw - 2, Y: y, W: tw, H: 1}
+		tx := max(1, stageRight-tw)
+		r := buffer.Rect{X: tx, Y: y, W: tw, H: 1}
 		bar := t.Accent
 		switch ts.tone {
 		case ToastOK:

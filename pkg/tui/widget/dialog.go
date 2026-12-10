@@ -1,6 +1,7 @@
 package widget
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 
@@ -25,10 +26,17 @@ func PaintDialogFrame(ctx *scene.Context, box buffer.Rect, modalHitID uint32, ac
 	if accent.IsNone() {
 		accent = t.Accent
 	}
-	// A one-cell halo of extra scrim keeps backdrop glyphs from butting right up
-	// against the frame, so the modal edge reads cleanly over busy transcripts.
-	b.Scrim(buffer.Rect{X: box.X - 2, Y: box.Y - 1, W: box.W + 4, H: box.H + 2}, t.Scrim)
-	b.DrawDropShadow(box, t.Shadow)
+	// On dark opaque themes, a subtle extra scrim halo keeps busy backdrop glyphs
+	// from crowding the frame; on light themes, skip double-scrimming to avoid a
+	// muddy dark ring around crisp paper dialogs (DESIGN.md §1.4).
+	if !t.Light && !t.Transparent {
+		b.Scrim(buffer.Rect{X: box.X - 2, Y: box.Y - 1, W: box.W + 4, H: box.H + 2}, t.Scrim)
+	}
+	shadowCol := t.Shadow
+	if t.Light && !shadowCol.IsNone() {
+		shadowCol = shadowCol.ScaleAlpha(0.35)
+	}
+	b.DrawDropShadow(box, shadowCol)
 	b.FillRect(box, t.Float)
 	b.DrawBorder(box, buffer.BorderLeftRail, accent, color.None)
 	// Closing rules use Rail rather than Hairline: Hairline is tuned for in-surface
@@ -80,7 +88,8 @@ func NewCommandPalette(alloc *scene.HitAlloc, actions []PaletteAction) *CommandP
 		list:     NewSelectList(alloc, 24),
 		modalHit: alloc.One(),
 	}
-	cp.list.LabelWidth = 22
+	cp.list.LabelWidth = 28
+	cp.list.ShowCount = false
 	cp.list.OnConfirm = func(ctx *scene.Context, _ int, it ListItem) {
 		act := it.Data.(PaletteAction)
 		ctx.PopOverlay(false)
@@ -221,10 +230,20 @@ func (cp *CommandPalette) OnClose(_ *scene.Context, _ bool) {}
 func (cp *CommandPalette) Paint(ctx *scene.Context, screen buffer.Rect) {
 	t := ctx.Theme
 	b := ctx.Buf
-	w := min(74, max(36, screen.W-8))
-	h := min(max(6, min(len(cp.Actions), 10)+4), max(6, screen.H-4))
+	mode := b.WidthMode()
+	w := min(84, max(40, screen.W-6))
+	visItems := max(1, min(len(cp.list.Items), 10))
+	h := min(visItems+4, max(6, screen.H-4))
 	box := layout.Center(screen, w, h)
 	PaintDialogFrame(ctx, box, cp.modalHit, t.Accent)
+
+	rightTag := "Esc"
+	if len(cp.list.Items) > 0 {
+		sel := max(0, min(len(cp.list.Items)-1, cp.list.Selected))
+		rightTag = fmt.Sprintf("%d/%d · Esc", sel+1, len(cp.list.Items))
+	}
+	rtW := text.StringWidth(rightTag, mode)
+	qMax := max(4, box.W-rtW-10)
 
 	q := cp.query.Text()
 	b.DrawText(box.X+3, box.Y+1, 2, "› ", t.Accent, color.None, buffer.AttrBold)
@@ -233,21 +252,23 @@ func (cp *CommandPalette) Paint(ctx *scene.Context, screen buffer.Rect) {
 		if ph == "" {
 			ph = cp.Locale.T(i18n.KeyPaletteSearch)
 		}
-		b.DrawTextTrunc(box.X+5, box.Y+1, max(0, box.W-13), ph, t.TextMuted, color.None, 0)
+		b.DrawTextTrunc(box.X+5, box.Y+1, qMax, ph, t.TextMuted, color.None, 0)
 	} else {
-		b.DrawTextTrunc(box.X+5, box.Y+1, max(0, box.W-13), q, t.TextPrimary, color.None, 0)
+		b.DrawTextTrunc(box.X+5, box.Y+1, qMax, q, t.TextPrimary, color.None, 0)
 	}
-	b.DrawText(box.Right()-6, box.Y+1, 3, "Esc", t.TextMuted, color.None, 0)
+	b.DrawText(box.Right()-rtW-3, box.Y+1, rtW, rightTag, t.TextMuted, color.None, 0)
 	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
 
 	cp.list.Locale = cp.Locale
 	cp.list.EmptyText = cp.Locale.T(i18n.KeyPaletteEmpty)
-	listR := buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: max(0, box.H-4)}
+	cp.list.LabelWidth = min(28, max(16, (box.W-18)*40/100))
+	listR := buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: max(1, box.H-4)}
 	cp.list.Paint(ctx, listR)
+	b.DrawTextTrunc(box.X+3, box.Bottom()-1, max(0, box.W-6), cp.Locale.T(i18n.KeyPaletteHints), t.TextMuted, t.Float, 0)
 
-	beforeW := text.StringWidth(cp.query.Slice(0, cp.query.Cursor()), b.WidthMode())
+	beforeW := text.StringWidth(cp.query.Slice(0, cp.query.Cursor()), mode)
 	cp.lastCursor = render.CursorSpec{
-		X:       box.X + 5 + min(max(0, box.W-13), beforeW),
+		X:       box.X + 5 + min(qMax, beforeW),
 		Y:       box.Y + 1,
 		Visible: true,
 		Style:   render.CursorBar,
@@ -458,12 +479,13 @@ func (hm *HelpModal) OnClose(_ *scene.Context, _ bool) {}
 func (hm *HelpModal) Paint(ctx *scene.Context, screen buffer.Rect) {
 	t := ctx.Theme
 	b := ctx.Buf
-	twoCol := screen.W >= 74
+	mode := b.WidthMode()
+	twoCol := screen.W >= 82
 	rows := max(len(hm.Left), len(hm.Right))
 	if !twoCol {
 		rows = len(hm.Left) + len(hm.Right)
 	}
-	w := min(76, max(36, screen.W-6))
+	w := min(96, max(40, screen.W-6))
 	h := min(rows+6, max(8, screen.H-4))
 	box := layout.Center(screen, w, h)
 	PaintDialogFrame(ctx, box, hm.modalHit, t.Accent)
@@ -473,32 +495,47 @@ func (hm *HelpModal) Paint(ctx *scene.Context, screen buffer.Rect) {
 		title = hm.Locale.T(i18n.KeyHelpTitle)
 	}
 	escLabel := hm.Locale.T(i18n.KeyEscClose)
-	escW := text.StringWidth(escLabel, b.WidthMode())
+	escW := text.StringWidth(escLabel, mode)
 	b.DrawTextTrunc(box.X+3, box.Y+1, max(0, box.W-escW-7), title, t.TextPrimary, color.None, buffer.AttrBold)
 	b.DrawText(box.Right()-escW-3, box.Y+1, escW, escLabel, t.TextMuted, color.None, 0)
 	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
 
-	drawPair := func(x, y, maxW int, p Hint) {
-		b.DrawTextTrunc(x, y, 13, p.Key, t.AccentSoft, color.None, 0)
-		b.DrawTextTrunc(x+13, y, max(0, maxW-13), p.Desc, t.TextSecondary, color.None, 0)
+	// Measure per-column key widths dynamically so shortcut names never truncate (DESIGN.md §1.6).
+	colKeyW := func(items []Hint, colW int) int {
+		kw := 8
+		for _, p := range items {
+			if pw := text.StringWidth(p.Key, mode) + 2; pw > kw {
+				kw = pw
+			}
+		}
+		return min(kw, max(10, colW*46/100))
+	}
+	drawPair := func(x, y, maxW, keyW int, p Hint) {
+		b.DrawTextTrunc(x, y, keyW, p.Key, t.AccentSoft, color.None, 0)
+		b.DrawTextTrunc(x+keyW, y, max(0, maxW-keyW), p.Desc, t.TextSecondary, color.None, 0)
 	}
 
 	bodyH := max(1, box.H-5)
 	if twoCol {
-		half := (box.W - 8) / 2
+		avail := box.W - 8
+		leftW := avail * 44 / 100
+		rightW := avail - leftW
+		lKeyW := colKeyW(hm.Left, leftW)
+		rKeyW := colKeyW(hm.Right, rightW)
 		for i := 0; i < rows && i < bodyH; i++ {
 			y := box.Y + 3 + i
 			if i < len(hm.Left) {
-				drawPair(box.X+3, y, half, hm.Left[i])
+				drawPair(box.X+3, y, leftW, lKeyW, hm.Left[i])
 			}
 			if i < len(hm.Right) {
-				drawPair(box.X+5+half, y, half, hm.Right[i])
+				drawPair(box.X+5+leftW, y, rightW, rKeyW, hm.Right[i])
 			}
 		}
 	} else {
 		all := append(append([]Hint(nil), hm.Left...), hm.Right...)
+		kw := colKeyW(all, box.W-6)
 		for i := 0; i < len(all) && i < bodyH; i++ {
-			drawPair(box.X+3, box.Y+3+i, box.W-6, all[i])
+			drawPair(box.X+3, box.Y+3+i, box.W-6, kw, all[i])
 		}
 	}
 
@@ -523,12 +560,13 @@ const (
 
 // FormField defines a single editable text, secret, toggle, or enum-cycle setting.
 type FormField struct {
-	Name    string
-	Label   string
-	Kind    FieldKind
-	Options []string // for FieldEnum
-	Value   string
-	buf     *edit.Buffer
+	Name        string
+	Label       string
+	Kind        FieldKind
+	Options     []string // for FieldEnum
+	Value       string
+	Placeholder string
+	buf         *edit.Buffer
 }
 
 // Form combines classic forms and Pi-style SettingsList rows (text, secret, bool toggle, enum cycle).
@@ -758,7 +796,11 @@ func (fm *Form) Paint(ctx *scene.Context, r buffer.Rect) {
 			raw := f.buf.Text()
 			masked := strings.Repeat("•", len(text.Graphemes(raw)))
 			if masked == "" {
-				b.DrawText(vx, y, valW, "—", t.TextMuted, color.None, 0)
+				ph := "—"
+				if active && f.Placeholder != "" {
+					ph = f.Placeholder
+				}
+				b.DrawTextTrunc(vx, y, valW, ph, t.TextMuted, color.None, 0)
 			} else {
 				b.DrawTextTrunc(vx, y, valW, masked, t.TextPrimary, color.None, 0)
 			}
@@ -767,8 +809,16 @@ func (fm *Form) Paint(ctx *scene.Context, r buffer.Rect) {
 			}
 		default:
 			raw := f.buf.Text()
-			if raw == "" && !active {
-				b.DrawText(vx, y, valW, "—", t.TextMuted, color.None, 0)
+			if raw == "" {
+				ph := ""
+				if !active {
+					ph = "—"
+				} else if f.Placeholder != "" {
+					ph = f.Placeholder
+				}
+				if ph != "" {
+					b.DrawTextTrunc(vx, y, valW, ph, t.TextMuted, color.None, 0)
+				}
 			} else {
 				b.DrawTextTrunc(vx, y, valW, raw, t.TextPrimary, color.None, 0)
 			}

@@ -46,7 +46,7 @@ var tuiCommands = []tuiCommand{
 	{name: "/undo", title: "文件回滚 (/undo)", description: "按运行检查点恢复工作区", run: (*Root).commandUndo},
 	{name: "/compact", title: "压缩上下文 (/compact)", description: "生成摘要以释放上下文窗口", run: (*Root).execCompactWithHint},
 	{name: "/policy", title: "工具与审批策略 (/policy)", description: "管理禁用工具、审批规则与沙箱网络", run: withoutArguments((*Root).openPolicy)},
-	{name: "/mcp", title: "MCP 服务管理 (/mcp)", description: "检查服务健康状态、启停或新增服务", run: withoutArguments((*Root).openMCP)},
+	{name: "/mcp", title: "MCP 服务管理 (/mcp)", description: "检查服务健康状态、启停或 OAuth 登录", run: withoutArguments((*Root).openMCP)},
 	{name: "/extensions", title: "本地扩展 (/extensions)", description: "查看已加载工具、命令与 Hook", run: withoutArguments((*Root).openExtensions)},
 	{name: "/theme", title: "切换主题 (/theme)", description: "预览主题与透明模式", action: "themes", key: "ctrl+t", chord: "t", run: withoutArguments((*Root).openThemes)},
 	{name: "/info", title: "会话概览 (/info)", description: "查看上下文、改动、检查点和 MCP 状态", action: "sidebar", key: "ctrl+b", chord: "b", aliases: []string{"/sidebar"}, run: withoutArguments((*Root).toggleInspector)},

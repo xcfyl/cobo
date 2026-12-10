@@ -375,8 +375,10 @@ func (s *SessionState) ChangedFilesFromHistory() []ChangedFileStat {
 		return nil
 	}
 	results := s.ToolResultMap()
+	toolState := make(map[string]string, len(s.Snap.Tools))
 	var rewritten map[string]json.RawMessage
 	for _, record := range s.Snap.Tools {
+		toolState[record.ID] = record.State
 		if len(record.EffectiveArgs) != 0 {
 			if rewritten == nil {
 				rewritten = make(map[string]json.RawMessage)
@@ -407,6 +409,9 @@ func (s *SessionState) ChangedFilesFromHistory() []ChangedFileStat {
 			continue
 		}
 		for _, c := range m.Calls {
+			if st, ok := toolState[c.ID]; ok && (st == "pending" || st == "running" || st == "failed" || st == "denied" || st == "cancelled") {
+				continue
+			}
 			if res, ok := results[c.ID]; ok && res.Failed {
 				continue
 			}
@@ -452,7 +457,7 @@ type ModeOption struct {
 
 // ExecutionModes mirrors internal/app/session modes.
 var ExecutionModes = []ModeOption{
-	{ID: "workspace-write", Short: "write", Label: "Write 沙箱", Description: "默认 · 工作区与 /tmp 内免审批写入，越界由系统沙箱拦截"},
+	{ID: "workspace-write", Short: "write", Label: "Write 沙箱", Description: "默认 · 工作区与 /tmp 免审批，越界由沙箱拦截"},
 	{ID: "read-only", Short: "plan", Label: "Plan 只读", Description: "只读分析与规划方案，禁止修改文件与沙箱外写入"},
 	{ID: "full-access", Short: "full", Label: "Full 完全访问", Description: "关闭系统沙箱，允许完整本机访问与网络"},
 }

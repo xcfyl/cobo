@@ -232,7 +232,11 @@ func (tr *transcriptRenderer) Measure(b Block, width int, ctx *ui.MeasureCtx) in
 	switch b.Kind {
 	case BlockUserTurn:
 		lines := wrapSimple(b.Text, g.ProseW, ctx.WidthMode)
-		return max(1, len(lines)) + 1 // +1 trailing breathing line
+		bandH := max(1, len(lines))
+		if g.TextOff >= 5 {
+			bandH += 2 // 1 top + 1 bottom breathing pad echoing the Composer Cockpit
+		}
+		return bandH + 1 // +1 trailing Canvas breathing line
 	case BlockAssistant:
 		if strings.TrimSpace(b.Text) == "" {
 			return 1
@@ -242,6 +246,9 @@ func (tr *transcriptRenderer) Measure(b Block, width int, ctx *ui.MeasureCtx) in
 	case BlockReasoning:
 		exp := tr.tv.showReasoning || tr.tv.expanded[b.ID]
 		if !exp {
+			if b.Streaming {
+				return 2 // breathing row below live streaming tail reasoning
+			}
 			return 1
 		}
 		lines := wrapSimple(b.Text, max(10, g.ProseW-2), ctx.WidthMode)
@@ -263,7 +270,7 @@ func (tr *transcriptRenderer) Measure(b Block, width int, ctx *ui.MeasureCtx) in
 		if b.Diff == nil {
 			return 1
 		}
-		if tr.tv.splitDiff && g.FrameW-g.TextOff >= 60 {
+		if tr.tv.splitDiff && g.DiffW >= 60 {
 			rows := b.Diff.SplitRows()
 			n := min(len(rows), tr.tv.maxDiffLines)
 			if len(rows) > n {
@@ -280,7 +287,11 @@ func (tr *transcriptRenderer) Measure(b Block, width int, ctx *ui.MeasureCtx) in
 	case BlockSubagentTree:
 		return max(1, min(len(b.Subagents), 8)) + 1
 	case BlockNotice:
-		return max(1, len(wrapSimple(b.Text, g.ProseW, ctx.WidthMode))) + 1
+		noticeW := g.ProseW
+		if b.Tone != widget.ToneNeutral {
+			noticeW = max(10, g.FrameW-g.TextOff-2)
+		}
+		return max(1, len(wrapSimple(b.Text, noticeW, ctx.WidthMode))) + 1
 	case BlockCustom:
 		if cr, ok := tr.tv.custom[b.CustomKind]; ok {
 			return max(1, cr.Measure(b, g.FrameW, ctx))
@@ -306,30 +317,48 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 	switch b.Kind {
 	case BlockUserTurn:
 		lines := wrapSimple(b.Text, g.ProseW, mode)
-		bandH := min(max(1, len(lines)), r.H)
-		buf.FillRect(buffer.Rect{X: r.X, Y: r.Y, W: r.W, H: bandH}, th.Plane)
-		if b.Turn > 0 && g.TextOff >= 5 {
-			buf.DrawText(r.X+g.PadX, r.Y, g.TextOff-1, fmt.Sprintf("%02d", b.Turn), th.TextMuted, color.None, 0)
+		padY := 0
+		if g.TextOff >= 5 && r.H >= len(lines)+2 {
+			padY = 1
 		}
-		buf.SetRune(r.X+g.PadX+g.SpineOff, r.Y, '›', th.Accent, color.None, buffer.AttrBold)
+		bandH := min(max(1, len(lines))+padY*2, r.H)
+		bandRect := buffer.Rect{X: r.X + g.PadX, Y: r.Y, W: max(8, g.FrameW), H: bandH}
+		widget.DrawRailSurface(buf, bandRect, th.Plane, th.Accent.WithAlpha(200))
+		textY := r.Y + padY
+		if g.TextOff >= 5 {
+			if b.Turn > 0 {
+				buf.DrawText(bandRect.X+2, textY, 3, fmt.Sprintf("%02d", b.Turn), th.TextMuted, color.None, 0)
+			} else {
+				buf.SetRune(r.X+g.PadX+g.SpineOff, textY, '›', th.Accent, color.None, buffer.AttrBold)
+			}
+		} else {
+			buf.SetRune(r.X+g.PadX+g.SpineOff, textY, '›', th.Accent, color.None, buffer.AttrBold)
+		}
 		badgeW := 0
 		if b.Badge != "" {
 			bw := text.StringWidth(b.Badge, mode)
 			if bw+12 < g.FrameW-g.TextOff {
 				badgeW = bw + 2
-				buf.DrawText(r.X+g.PadX+g.FrameW-bw, r.Y, bw, b.Badge, th.TextMuted, color.None, 0)
+				buf.DrawText(r.X+g.PadX+g.FrameW-bw-2, textY, bw, b.Badge, th.TextMuted, color.None, 0)
 			}
 		}
-		for i := 0; i < bandH && i < len(lines); i++ {
+		for i := 0; i < len(lines) && textY+i < bandRect.Bottom(); i++ {
 			maxW := g.ProseW
 			if i == 0 && badgeW > 0 {
-				maxW = min(maxW, max(8, g.FrameW-g.TextOff-badgeW))
+				maxW = min(maxW, max(8, g.FrameW-g.TextOff-badgeW-2))
 			}
-			buf.DrawTextTrunc(r.X+g.PadX+g.TextOff, r.Y+i, maxW, lines[i], th.TextPrimary, color.None, buffer.AttrBold)
+			buf.DrawTextTrunc(r.X+g.PadX+g.TextOff, textY+i, maxW, lines[i], th.TextPrimary, color.None, buffer.AttrBold)
 		}
 
 	case BlockAssistant:
 		md := tr.tv.mdCache.RenderCached(b.ID, b.Text, g.ProseW, th, mode, b.Streaming)
+		anchorCol := th.BrandMid
+		if anchorCol.IsNone() {
+			anchorCol = th.Accent
+		}
+		if len(md) > 0 && r.H > 0 {
+			buf.SetRune(r.X+g.PadX+g.SpineOff, r.Y, '◆', anchorCol, color.None, 0)
+		}
 		for i := 0; i < len(md) && i < r.H; i++ {
 			markdown.PaintLine(buf, r.X+g.PadX+g.TextOff, r.Y+i, g.ProseW, md[i])
 			buf.SetRowWrapped(r.Y+i, md[i].Wrapped)
@@ -338,6 +367,7 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 	case BlockReasoning:
 		exp := tr.tv.showReasoning || tr.tv.expanded[b.ID]
 		caret := "▸ "
+		caretCol := th.TextMuted
 		summary := b.Title
 		if exp {
 			caret = "▾ "
@@ -347,14 +377,17 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 		} else if summary == "" {
 			summary = ctx.T(i18n.KeyReasoningFold)
 		}
+		if !exp && b.Streaming {
+			caret = "● "
+			caretCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
+		}
 		preview := ""
 		if !exp {
 			preview = " · " + cleanInline(b.Text)
 		}
-		buf.DrawText(r.X+g.PadX+g.SpineOff, r.Y, 2, caret, th.TextMuted, color.None, 0)
-		// Align with the shared TextOff axis and skip italics (CJK has no true italic
-		// face, so synthesized slant hurts legibility). Muted tone + rail mark the aside.
-		buf.DrawTextTrunc(r.X+g.PadX+g.TextOff, r.Y, max(8, g.FrameW-g.TextOff), summary+preview, th.TextMuted, color.None, 0)
+		buf.DrawText(r.X+g.PadX+g.SpineOff, r.Y, 2, caret, caretCol, color.None, 0)
+		// Align to the shared TextOff axis and unified ProseW right edge (DESIGN.md §1.3).
+		buf.DrawTextTrunc(r.X+g.PadX+g.TextOff, r.Y, g.ProseW, summary+preview, th.TextMuted, color.None, 0)
 		if exp {
 			lines := wrapSimple(b.Text, max(10, g.ProseW-2), mode)
 			for i := 0; i < len(lines) && i < 64 && i+1 < r.H; i++ {
@@ -388,15 +421,49 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 			dotCol = th.Danger
 		}
 		buf.DrawText(r.X+g.PadX+g.SpineOff, r.Y, 2, caret, dotCol, color.None, 0)
-		// Expanded: child rows already spell out every call, so the header only counts.
-		// Collapsed: the header is all you see, so it carries the full narrative.
-		var sum string
+		textX := r.X + g.PadX + g.TextOff
 		if exp {
-			sum = tr.tv.tools.OverviewSummary(infos)
+			sum := tr.tv.tools.OverviewSummary(infos)
+			buf.DrawTextTrunc(textX, r.Y, g.ProseW, sum, th.TextSecondary, color.None, 0)
 		} else {
-			sum = tr.tv.tools.NarrativeSummary(infos, false)
+			// Reserve right-side budget for failure badge & timing so long commands never
+			// slice off execution duration or failure state (DESIGN.md §1.6).
+			mainSum, metaSum := tr.tv.tools.SplitNarrativeSummary(infos, false)
+			failTag := ""
+			if anyFail {
+				failTag = "✕ " + ctx.T(i18n.KeyToolFailed)
+			}
+			suffixParts := make([]string, 0, 2)
+			if failTag != "" {
+				suffixParts = append(suffixParts, failTag)
+			}
+			if metaSum != "" {
+				suffixParts = append(suffixParts, metaSum)
+			}
+			if len(suffixParts) == 0 {
+				buf.DrawTextTrunc(textX, r.Y, g.ProseW, mainSum, th.TextSecondary, color.None, 0)
+			} else {
+				tail := " · " + strings.Join(suffixParts, " · ")
+				tw := text.StringWidth(tail, mode)
+				if tw+12 < g.ProseW {
+					mainW := g.ProseW - tw
+					drawn := buf.DrawTextTrunc(textX, r.Y, mainW, mainSum, th.TextSecondary, color.None, 0)
+					mx := textX + drawn
+					mx += buf.DrawText(mx, r.Y, g.ProseW-drawn, " · ", th.TextMuted, color.None, 0)
+					if failTag != "" {
+						mx += buf.DrawText(mx, r.Y, max(0, textX+g.ProseW-mx), failTag, th.Danger, color.None, buffer.AttrBold)
+						if metaSum != "" {
+							mx += buf.DrawText(mx, r.Y, max(0, textX+g.ProseW-mx), " · ", th.TextMuted, color.None, 0)
+						}
+					}
+					if metaSum != "" {
+						buf.DrawTextTrunc(mx, r.Y, max(0, textX+g.ProseW-mx), metaSum, th.TextMuted, color.None, 0)
+					}
+				} else {
+					buf.DrawTextTrunc(textX, r.Y, g.ProseW, mainSum+tail, th.TextSecondary, color.None, 0)
+				}
+			}
 		}
-		buf.DrawTextTrunc(r.X+g.PadX+g.TextOff, r.Y, g.ProseW, sum, th.TextSecondary, color.None, 0)
 		if exp {
 			y := r.Y + 1
 			for i, c := range b.Calls {
@@ -415,25 +482,49 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 				case "running", "pending":
 					stGlyph, stCol = "●", widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
 				}
-				buf.DrawText(r.X+g.PadX+g.TextOff, y, 2, stGlyph+" ", stCol, color.None, 0)
-				line := tr.tv.tools.Describe(infos[i])
+				buf.DrawText(textX, y, 2, stGlyph+" ", stCol, color.None, 0)
+				desc := tr.tv.tools.Describe(infos[i])
+				if tr.tv.tools.Lookup(c.Name).Category() == toolrender.CatCommand && desc != "" && !strings.HasPrefix(desc, "$ ") {
+					desc = "$ " + desc
+				}
+				var metaParts []string
 				if badge := tr.tv.tools.Badge(infos[i]); badge != "" {
-					line += " · " + badge
+					metaParts = append(metaParts, badge)
 				}
 				if c.DurationMs > 0 {
-					line += " · " + toolrender.FormatDuration(c.DurationMs)
+					metaParts = append(metaParts, toolrender.FormatDuration(c.DurationMs))
 				}
-				buf.DrawTextTrunc(r.X+g.PadX+g.TextOff+2, y, max(0, g.ProseW-2), line, th.TextSecondary, color.None, 0)
+				rowW := max(0, g.ProseW-2)
+				descCol := th.TextSecondary
+				if c.State == "running" || c.State == "pending" {
+					descCol = th.TextPrimary
+				}
+				if len(metaParts) > 0 {
+					tail := " · " + strings.Join(metaParts, " · ")
+					tw := text.StringWidth(tail, mode)
+					if tw+12 < rowW {
+						drawn := buf.DrawTextTrunc(textX+2, y, rowW-tw, desc, descCol, color.None, 0)
+						buf.DrawTextTrunc(textX+2+drawn, y, rowW-drawn, tail, th.TextMuted, color.None, 0)
+					} else {
+						buf.DrawTextTrunc(textX+2, y, rowW, desc+tail, descCol, color.None, 0)
+					}
+				} else {
+					buf.DrawTextTrunc(textX+2, y, rowW, desc, descCol, color.None, 0)
+				}
 				y++
 				if c.State == "running" || c.State == "pending" {
 					shownPrev := min(len(c.Preview), 3)
-					for pi := range shownPrev {
-						if y >= r.Bottom() {
-							break
+					if shownPrev > 0 && y < r.Bottom() {
+						wellH := min(shownPrev, r.Bottom()-y)
+						wellW := max(8, g.ProseW)
+						buf.FillRect(buffer.Rect{X: textX, Y: y, W: wellW, H: wellH}, th.Recess)
+						for pi := range wellH {
+							line := c.Preview[pi]
+							lineCol := previewLineColor(line, th)
+							buf.SetRune(textX, y, '│', th.Rail, color.None, 0)
+							buf.DrawTextTrunc(textX+2, y, max(0, wellW-3), line, lineCol, color.None, 0)
+							y++
 						}
-						buf.SetRune(r.X+g.PadX+g.TextOff, y, '│', th.Hairline, color.None, 0)
-						buf.DrawTextTrunc(r.X+g.PadX+g.TextOff+2, y, max(0, g.ProseW-2), c.Preview[pi], th.TextMuted, color.None, 0)
-						y++
 					}
 				}
 			}
@@ -443,8 +534,8 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 		if b.Diff == nil {
 			return
 		}
-		dx := r.X + g.PadX + g.TextOff
-		dw := max(12, g.FrameW-g.TextOff)
+		dx := r.X + g.DiffX
+		dw := max(12, g.DiffW)
 		hdr := fmt.Sprintf("%s  +%d -%d", b.Diff.Path, b.Diff.Added, b.Diff.Removed)
 		buf.DrawTextTrunc(dx, r.Y, dw, hdr, th.TextSecondary, color.None, buffer.AttrBold)
 		if tr.tv.splitDiff && dw >= 60 {
@@ -471,10 +562,57 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 
 	case BlockNotice:
 		col := noticeColor(b.Tone, th)
-		lines := wrapSimple(b.Text, g.ProseW, mode)
-		for i := 0; i < len(lines) && i < r.H; i++ {
-			buf.SetRune(r.X+g.PadX+g.SpineOff, r.Y+i, '▎', col, color.None, 0)
-			buf.DrawTextTrunc(r.X+g.PadX+g.TextOff, r.Y+i, g.ProseW, lines[i], col, color.None, 0)
+		if b.Tone == widget.ToneNeutral {
+			// Quiet Chronicle milestone seam (e.g. context compaction boundary).
+			lines := wrapSimple(b.Text, g.ProseW, mode)
+			tx := r.X + g.PadX + g.TextOff
+			for i := 0; i < len(lines) && i < r.H; i++ {
+				if i == 0 {
+					lbl := " ◇ " + lines[i] + " "
+					lw := text.StringWidth(lbl, mode)
+					if g.ProseW > lw+6 {
+						buf.DrawHLine(tx, r.Y, 2, '─', th.Hairline, color.None)
+						buf.DrawText(tx+2, r.Y, 3, " ◇ ", th.Rail, color.None, 0)
+						drawn := buf.DrawTextTrunc(tx+5, r.Y, max(4, g.ProseW-7), lines[i], th.TextMuted, color.None, 0)
+						trailX := tx + 5 + drawn + 1
+						if trailW := tx + g.ProseW - trailX; trailW > 0 {
+							buf.DrawHLine(trailX, r.Y, trailW, '─', th.Hairline, color.None)
+						}
+					} else {
+						buf.DrawTextTrunc(tx, r.Y, g.ProseW, "◇ "+lines[i], th.TextMuted, color.None, 0)
+					}
+				} else {
+					buf.DrawTextTrunc(tx+5, r.Y+i, max(4, g.ProseW-5), lines[i], th.TextMuted, color.None, 0)
+				}
+			}
+			break
+		}
+		// Semantic alert micro-card aligned to StageGrid: tinted Plane + left ┃ rail + crisp TextPrimary.
+		stageX := r.X + g.PadX
+		stageW := max(10, g.FrameW)
+		spineX := max(stageX+2, stageX+g.SpineOff)
+		textX := max(spineX+2, stageX+g.TextOff)
+		textW := max(8, stageX+stageW-2-textX)
+		lines := wrapSimple(b.Text, textW, mode)
+		cardH := min(max(1, len(lines)), r.H)
+		base := th.Plane
+		if base.IsNone() {
+			base = th.Canvas
+		}
+		tintBG := col.WithAlpha(18).Over(base)
+		widget.DrawRailSurface(buf, buffer.Rect{X: stageX, Y: r.Y, W: stageW, H: cardH}, tintBG, col)
+		buf.DrawText(spineX, r.Y, 2, noticeIcon(b.Tone), col, color.None, buffer.AttrBold)
+		for i := 0; i < cardH && i < len(lines); i++ {
+			if i == 0 {
+				if lead, rest, ok := splitNoticeLead(lines[i]); ok {
+					lw := buf.DrawTextTrunc(textX, r.Y, textW, lead, col, color.None, buffer.AttrBold)
+					if rem := textW - lw; rem > 0 {
+						buf.DrawTextTrunc(textX+lw, r.Y, rem, rest, th.TextPrimary, color.None, 0)
+					}
+					continue
+				}
+			}
+			buf.DrawTextTrunc(textX, r.Y+i, textW, lines[i], th.TextPrimary, color.None, 0)
 		}
 
 	case BlockCustom:
@@ -510,6 +648,48 @@ func noticeColor(tone widget.Tone, th theme.Theme) color.RGBA {
 		return th.Danger
 	default:
 		return th.TextSecondary
+	}
+}
+
+func noticeIcon(tone widget.Tone) string {
+	switch tone {
+	case widget.ToneSuccess:
+		return "✓"
+	case widget.ToneWarning:
+		return "▲"
+	case widget.ToneDanger:
+		return "✕"
+	default:
+		return "ℹ"
+	}
+}
+
+// splitNoticeLead splits a short structured prefix ending in "：" or ": " so
+// alert cards highlight the error/status label while keeping body prose crisp.
+func splitNoticeLead(s string) (lead, rest string, ok bool) {
+	for _, sep := range []string{"\uff1a", ": "} {
+		if idx := strings.Index(s, sep); idx > 0 && idx <= 28 {
+			end := idx + len(sep)
+			if end < len(s) {
+				return s[:end], s[end:], true
+			}
+		}
+	}
+	return "", "", false
+}
+
+func previewLineColor(line string, th theme.Theme) color.RGBA {
+	trim := strings.TrimSpace(line)
+	low := strings.ToLower(trim)
+	switch {
+	case strings.HasPrefix(trim, "--- FAIL"), strings.HasPrefix(trim, "FAIL"),
+		strings.Contains(low, "error:"), strings.Contains(low, "panic:"):
+		return th.Danger
+	case strings.HasPrefix(trim, "--- PASS"), strings.HasPrefix(trim, "PASS"),
+		strings.HasPrefix(trim, "ok  "), strings.HasPrefix(trim, "ok\t"):
+		return th.Success
+	default:
+		return th.TextMuted
 	}
 }
 

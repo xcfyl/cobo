@@ -15,7 +15,6 @@ import (
 	"cobo.local/agent/internal/config"
 	"github.com/xcfyl/cobo/pkg/tui/agentkit"
 	"github.com/xcfyl/cobo/pkg/tui/i18n"
-	"github.com/xcfyl/cobo/pkg/tui/input"
 	"github.com/xcfyl/cobo/pkg/tui/scene"
 	"github.com/xcfyl/cobo/pkg/tui/theme"
 	"github.com/xcfyl/cobo/pkg/tui/widget"
@@ -326,7 +325,8 @@ func (r *Root) openConfig(ctx *scene.Context) {
 		ws = r.state.Snap.Session.Workspace
 		sid = r.state.Snap.Session.ID
 	}
-	d := newListDialog(r.alloc, "生效配置 (~/.cobo/config.json)", "↑↓ 浏览 · Esc 关闭", 34)
+	d := newListDialog(r.alloc, "生效配置", "↑↓ 浏览", 34)
+	d.list.LabelWidth = 28
 	d.list.EmptyText = "加载中…"
 	ctx.PushOverlay(d)
 	go func() {
@@ -335,6 +335,9 @@ func (r *Root) openConfig(ctx *scene.Context) {
 			if err != nil {
 				d.list.EmptyText = "加载失败：" + CleanText(err.Error())
 				return
+			}
+			if res.Paths.Global != "" {
+				d.title = "生效配置 · " + shortHomePath(res.Paths.Global)
 			}
 			keys := make([]string, 0, len(res.Sources))
 			for k := range res.Sources {
@@ -406,7 +409,8 @@ func (r *Root) openTrust(ctx *scene.Context, arg string) {
 		}()
 		return
 	}
-	d := newListDialog(r.alloc, "工作区信任 (/trust)", "Enter 切换 · Esc 关闭", 24)
+	d := newListDialog(r.alloc, "工作区信任 (/trust)", "Enter 切换", 24)
+	d.list.LabelWidth = 28
 	d.list.EmptyText = "加载中…"
 	ctx.PushOverlay(d)
 	go func() {
@@ -416,15 +420,15 @@ func (r *Root) openTrust(ctx *scene.Context, arg string) {
 				d.list.EmptyText = "读取失败：" + CleanText(err.Error())
 				return
 			}
-			statusLabel := "未信任（项目级 MCP / 扩展 / 危险配置已拦截）"
+			statusLabel := "未信任（项目级 MCP / 扩展已拦截）"
 			if !st.HasProject {
 				statusLabel = "该仓库无项目级可执行配置"
 			} else if st.Trusted {
-				statusLabel = "已信任 (hash: " + st.ConfigHash + ")"
+				statusLabel = "已信任"
 			}
 			d.list.SetItems([]widget.ListItem{
-				{ID: "allow", Label: "信任此仓库的 .cobo/ 配置与扩展", Description: statusLabel, Tag: "allow"},
-				{ID: "revoke", Label: "撤销信任（沙箱外项目配置将被跳过）", Description: CleanText(st.Workspace), Tag: "deny"},
+				{ID: "allow", Label: "信任此仓库的 .cobo/ 配置", Description: statusLabel, Tag: "信任"},
+				{ID: "revoke", Label: "撤销工作区信任", Description: shortHomePath(CleanText(st.Workspace)), Tag: "撤销"},
 			})
 			d.list.OnConfirm = func(cc *scene.Context, _ int, it widget.ListItem) {
 				cc.PopOverlay(false)
@@ -693,14 +697,11 @@ func (r *Root) openFind(ctx *scene.Context, initialQuery string) {
 		ctx.ShowToast("当前会话暂无可搜索消息", scene.ToastInfo)
 		return
 	}
-	d := newListDialog(r.alloc, "会话内搜索 · /find", "直接输入关键词 · ↑↓ 选择 · Enter 跳转 · Esc 关闭", 64)
-	d.list.LabelWidth = 14
-	query := strings.TrimSpace(initialQuery)
-
 	type hitTarget struct {
-		seq int64
+		seq  int64
+		turn int
 	}
-	refresh := func() {
+	buildItems := func(query string) []widget.ListItem {
 		qLower := strings.ToLower(query)
 		var items []widget.ListItem
 		turn := 0
@@ -732,7 +733,6 @@ func (r *Root) openFind(ctx *scene.Context, initialQuery string) {
 			case "tool":
 				roleTag = fmt.Sprintf("#%02d 输出", turn)
 				body = m.Text
-				// Map tool result back to nearest preceding assistant message row.
 				for k := len(r.state.Snap.Messages) - 1; k >= 0; k-- {
 					pm := r.state.Snap.Messages[k]
 					if pm.Seq < m.Seq && pm.Role == "assistant" && len(pm.Calls) > 0 {
@@ -750,51 +750,20 @@ func (r *Root) openFind(ctx *scene.Context, initialQuery string) {
 			items = append(items, widget.ListItem{
 				ID:          fmt.Sprintf("seq:%d", m.Seq),
 				Label:       roleTag,
-				Description: excerptSnippet(body, query, 90),
-				Tag:         fmt.Sprintf("seq %d", m.Seq),
-				Data:        hitTarget{seq: targetSeq},
+				Description: excerptSnippet(body, query, 96),
+				Data:        hitTarget{seq: targetSeq, turn: turn},
 			})
 		}
-		if query == "" {
-			d.subtitle = fmt.Sprintf("输入关键词过滤 · 共 %d 条", len(items))
-		} else {
-			d.subtitle = fmt.Sprintf("关键词：%s · 匹配 %d 条", query, len(items))
-		}
-		d.list.EmptyText = "未找到匹配消息"
-		d.list.SetItems(items)
+		return items
 	}
-	refresh()
 
-	d.onKey = func(_ *scene.Context, ev input.KeyEvent) bool {
-		switch ev.Code {
-		case input.KeyBackspace:
-			if len(query) > 0 {
-				rs := []rune(query)
-				query = string(rs[:len(rs)-1])
-				refresh()
-				return true
-			}
-		case input.KeyText:
-			if ev.Mod == 0 && ev.Text != "" {
-				query += ev.Text
-				refresh()
-				return true
-			}
-			if ev.Mod == input.ModCtrl && strings.EqualFold(ev.Text, "u") {
-				query = ""
-				refresh()
-				return true
-			}
-		}
-		return false
-	}
-	d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
+	fd := newFindDialog(r.alloc, initialQuery, buildItems, func(c *scene.Context, it widget.ListItem) {
 		c.PopOverlay(false)
 		tgt := it.Data.(hitTarget)
 		if bid, ok := r.blockBySeq[tgt.seq]; ok {
 			r.shell.Transcript().ScrollToBlock(bid)
-			c.ShowToast(fmt.Sprintf("已跳转到 seq #%d（End 回到底部）", tgt.seq), scene.ToastInfo)
+			c.ShowToast(fmt.Sprintf("已跳转到第 %d 轮（End 回到底部）", max(1, tgt.turn)), scene.ToastInfo)
 		}
-	}
-	ctx.PushOverlay(d)
+	})
+	ctx.PushOverlay(fd)
 }

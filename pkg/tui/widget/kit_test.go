@@ -246,3 +246,41 @@ func TestSplitPaneInputsTableTreeAndDevViews(t *testing.T) {
 		t.Fatal("expected Esc to cancel OpenConfirmDialog")
 	}
 }
+
+func TestBrandMarkAndAutoFadeScrollbar(t *testing.T) {
+	w, h := widget.MeasureBrandMark("COBO")
+	if h != 3 || w != 22 {
+		t.Fatalf("expected 22x3 BrandMark for COBO, got %dx%d", w, h)
+	}
+	bm := widget.BrandMark("COBO")
+	vl := widget.NewVirtualList[varItem, int](varRenderer{})
+	vl.SetTailSticky(true)
+	rows := make([]varItem, 60)
+	for i := range rows {
+		rows[i] = varItem{id: i, text: fmt.Sprintf("line %02d", i), h: 1}
+	}
+	vl.SetItems(rows, func(it varItem) int { return it.id })
+
+	root := widget.VStack(bm, vl.Node().Flex(1))
+	rt := ui.NewRuntime(root, theme.Builtins[0])
+	th := testkit.New(60, 16, rt, theme.Builtins[0], nil)
+	th.Render()
+
+	if !strings.Contains(th.PlainText(), "▄▀▀▀") {
+		t.Fatalf("expected geometric BrandMark output:\n%s", th.PlainText())
+	}
+	// At rest at bottom, VirtualList auto-fade scrollbar must incur zero idle ticks.
+	if vl.NeedsTick(th.Now) {
+		t.Fatal("expected VirtualList NeedsTick=false when idle at bottom")
+	}
+	// Scrolling up wakes the auto-fade scrollbar and reports ScrollProgress < 1.
+	vl.ScrollBy(-15)
+	th.Render()
+	prog := vl.ScrollProgress()
+	if prog < 0 || prog >= 1 {
+		t.Fatalf("unexpected ScrollProgress while scrolled up: %v", prog)
+	}
+	if !strings.Contains(th.PlainText(), "▕") {
+		t.Fatalf("expected slender '▕' scrollbar thumb while scrolled:\n%s", th.PlainText())
+	}
+}

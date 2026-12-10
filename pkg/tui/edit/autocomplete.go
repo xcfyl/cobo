@@ -86,13 +86,13 @@ func (p *SlashProvider) Match(buf *Buffer) *CompletionMatch {
 	}
 	for i := 1; i < len(raw); i++ {
 		c := raw[i]
-		ok := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+		ok := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == ':'
 		if !ok {
 			return nil
 		}
 	}
 	all := p.Commands()
-	var prefix, sub []CompletionItem
+	var exact, prefix, sub []CompletionItem
 	q := raw[1:]
 	for _, cmd := range all {
 		it := CompletionItem{
@@ -102,13 +102,15 @@ func (p *SlashProvider) Match(buf *Buffer) *CompletionMatch {
 			RightHint:   cmd.Hint,
 			Value:       cmd,
 		}
-		if strings.HasPrefix(cmd.Name, raw) {
+		if cmd.Name == raw {
+			exact = append(exact, it)
+		} else if strings.HasPrefix(cmd.Name, raw) {
 			prefix = append(prefix, it)
 		} else if q != "" && strings.Contains(strings.TrimPrefix(cmd.Name, "/"), q) {
 			sub = append(sub, it)
 		}
 	}
-	items := prefix
+	items := append(exact, prefix...)
 	if len(items) == 0 {
 		items = sub
 	}

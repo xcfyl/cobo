@@ -173,7 +173,7 @@ func (r *Root) openLogs(ctx *scene.Context) {
 	if r.state == nil {
 		return
 	}
-	d := newListDialog(r.alloc, "工具调用日志", "↑↓ 选择 · Enter 查看完整输出 · Esc 关闭", 64)
+	d := newListDialog(r.alloc, "工具调用日志", "↑↓ 选择 · Enter 查看完整输出", 64)
 	d.list.EmptyText = "当前会话暂无工具调用记录"
 	callByID := make(map[string]agent.Call)
 	for _, m := range r.state.Snap.Messages {
@@ -189,7 +189,7 @@ func (r *Root) openLogs(ctx *scene.Context) {
 		if cl, ok := callByID[rec.ID]; ok {
 			info.Args = decodeArgs(cl.Args)
 		}
-		tag := rec.State
+		tag := localizeToolState(rec.State)
 		if rec.Execution != nil && rec.Execution.DurationMs > 0 {
 			tag += " · " + toolrender.FormatDuration(rec.Execution.DurationMs)
 		}
@@ -209,11 +209,44 @@ func (r *Root) openLogs(ctx *scene.Context) {
 	ctx.PushOverlay(d)
 }
 
+func (r *Root) toolDisplayTitle(callID string) string {
+	if r.state == nil {
+		return callID
+	}
+	var toolName string
+	var args map[string]any
+	for _, m := range r.state.Snap.Messages {
+		for _, c := range m.Calls {
+			if c.ID == callID {
+				toolName = c.Name
+				args = decodeArgs(c.Args)
+				break
+			}
+		}
+		if toolName != "" {
+			break
+		}
+	}
+	if toolName == "" {
+		if rec := r.state.ToolByID(callID); rec != nil {
+			toolName = rec.Name
+		}
+	}
+	if toolName == "" {
+		return singleLineSnippet(callID, 16)
+	}
+	desc := r.tools.Describe(toolrender.CallInfo{Name: toolName, Args: args})
+	if desc == "" || desc == toolName {
+		return toolName
+	}
+	return toolName + " · " + singleLineSnippet(desc, 52)
+}
+
 func (r *Root) openToolLog(ctx *scene.Context, callID string) {
 	if r.state == nil {
 		return
 	}
-	tv := newTextViewerOverlay(r.alloc, "工具输出 · "+callID, "", nil)
+	tv := newTextViewerOverlay(r.alloc, "工具输出 · "+r.toolDisplayTitle(callID), "", nil)
 	tv.loading = true
 	ctx.PushOverlay(tv)
 	sid := r.state.Snap.Session.ID
@@ -290,7 +323,7 @@ func (r *Root) openUndo(ctx *scene.Context) {
 		return
 	}
 	sid := r.state.Snap.Session.ID
-	d := newListDialog(r.alloc, "回滚检查点 (/undo)", "↑↓ 选择 · Enter 回滚该 Run · t 回滚最近一轮 · Esc 取消", 32)
+	d := newListDialog(r.alloc, "回滚检查点 (/undo)", "↑↓ 选择 · Enter 回滚该次变更 · t 回滚最近一轮", 32)
 	d.list.EmptyText = "加载中…"
 	hasCheckpoints := false
 	d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
@@ -326,14 +359,43 @@ func (r *Root) openUndo(ctx *scene.Context) {
 			}
 			cps := status.Checkpoints
 			hasCheckpoints = len(cps) != 0
+			type userTurnInfo struct {
+				seq    int64
+				turn   int
+				prompt string
+			}
+			var userTurns []userTurnInfo
+			if r.state != nil {
+				for _, m := range r.state.Snap.Messages {
+					if m.Role == "user" {
+						userTurns = append(userTurns, userTurnInfo{
+							seq:    m.Seq,
+							turn:   len(userTurns) + 1,
+							prompt: singleLineSnippet(CleanText(m.Text), 42),
+						})
+					}
+				}
+			}
 			items := make([]widget.ListItem, len(cps))
 			for i := range cps {
 				cp := cps[len(cps)-1-i]
+				turnLabel := cp.Turn
+				desc := ""
+				for j := len(userTurns) - 1; j >= 0; j-- {
+					if cp.Seq == 0 || userTurns[j].seq <= cp.Seq {
+						turnLabel = userTurns[j].turn
+						desc = userTurns[j].prompt
+						break
+					}
+				}
+				if desc == "" {
+					desc = "工作区文件快照"
+				}
 				items[i] = widget.ListItem{
 					ID:          fmt.Sprintf("%d", cp.ID),
-					Label:       fmt.Sprintf("#%d · Turn %d", cp.ID, cp.Turn),
-					Description: "run " + cp.RunID,
-					Tag:         cp.Created,
+					Label:       fmt.Sprintf("检查点 #%d · 第 %d 轮", cp.ID, max(1, turnLabel)),
+					Description: desc,
+					Tag:         formatLocalTimestamp(cp.Created),
 					Data:        cp,
 				}
 			}

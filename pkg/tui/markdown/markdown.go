@@ -439,6 +439,9 @@ func renderBlockquote(raw string, width int, th theme.Theme, mode text.WidthMode
 			if il.Runs[ri].FG == th.TextPrimary {
 				il.Runs[ri].FG = th.TextSecondary
 			}
+			if il.Runs[ri].FG != th.Accent {
+				il.Runs[ri].Attr |= buffer.AttrItalic
+			}
 		}
 		out = append(out, il)
 	}
@@ -473,11 +476,17 @@ func renderCallout(b Block, width int, th theme.Theme, mode text.WidthMode, opts
 		return renderBlockquote(b.Raw, width, th, mode, opts, codeBlockID)
 	}
 	icon, accent := calloutStyle(alertType, th)
+	base := th.Plane
+	if base.IsNone() {
+		base = th.Canvas
+	}
+	tintBG := accent.WithAlpha(16).Over(base)
 	badgeW := max(1, width-2)
 	badge := text.Truncate(icon+" "+alertType, badgeW, "…", mode)
 	out := []Line{{
 		Rail:   '┃',
 		RailFG: accent,
+		FillBG: tintBG,
 		Runs:   []Run{{Text: badge, FG: accent, Attr: buffer.AttrBold}},
 	}}
 
@@ -509,6 +518,9 @@ func renderCallout(b Block, width int, th theme.Theme, mode text.WidthMode, opts
 		}
 		il.Rail = '┃'
 		il.RailFG = accent
+		if il.FillBG.IsNone() {
+			il.FillBG = tintBG
+		}
 		out = append(out, il)
 	}
 	return out
@@ -565,19 +577,34 @@ func renderCodeBlock(lang, body string, hasBody bool, blockID int, width int, th
 		label = "code"
 	}
 	innerW := max(1, width-2)
+	var rawLines []string
+	if hasBody {
+		rawLines = strings.Split(body, "\n")
+	}
+	hdrRuns := []Run{{Text: text.Truncate(label, innerW, "…", mode), FG: th.TextSecondary}}
+	if len(rawLines) > 0 {
+		stat := strconv.Itoa(len(rawLines)) + "L"
+		lw := text.StringWidth(label, mode)
+		sw := len(stat)
+		if innerW > lw+sw+4 {
+			hdrRuns = []Run{
+				{Text: label, FG: th.TextSecondary},
+				{Text: strings.Repeat(" ", innerW-lw-sw-1), FG: th.TextMuted},
+				{Text: stat, FG: th.TextMuted},
+			}
+		}
+	}
 	lines := []Line{{
 		FillBG:      th.Plane,
-		Rail:        '│',
+		Rail:        '┃',
 		RailFG:      th.Rail,
-		Runs:        []Run{{Text: text.Truncate(label, innerW, "…", mode), FG: th.TextMuted}},
+		Runs:        hdrRuns,
 		CodeBlockID: blockID,
 		CopyText:    body,
 	}}
 	if !hasBody {
 		return lines
 	}
-
-	rawLines := strings.Split(body, "\n")
 	showNums := opts.ShowLineNumbers
 	numW := 0
 	gutterW := 0
@@ -710,20 +737,38 @@ func renderTable(raw string, width int, th theme.Theme, mode text.WidthMode) []L
 	for ri, row := range grid {
 		runs := make([]Run, 0, cols*2-1)
 		var attr buffer.Attr
+		rowBG := color.None
 		if ri == 0 {
 			attr = buffer.AttrBold
+			rowBG = th.Plane
+		} else if ri%2 == 0 {
+			rowBG = th.Recess
 		}
 		for c := range cols {
 			if c > 0 {
-				runs = append(runs, Run{Text: " │ ", FG: th.Hairline})
+				runs = append(runs, Run{Text: "   ", FG: th.Hairline, BG: rowBG})
 			}
-			cell := inlinePlain(cellAt(row, c), th)
+			rawCell := strings.TrimSpace(cellAt(row, c))
+			isCodeCell := len(rawCell) >= 2 && strings.HasPrefix(rawCell, "`") && strings.HasSuffix(rawCell, "`") && !strings.Contains(rawCell[1:len(rawCell)-1], "`")
+			cell := inlinePlain(rawCell, th)
 			trunc := text.Truncate(cell, widths[c], "…", mode)
 			pad := max(0, widths[c]-text.StringWidth(trunc, mode))
 			leftPad, rightPad := alignPads(aligns[c], pad)
+			cellFG := th.TextPrimary
+			if ri > 0 {
+				switch {
+				case isCodeCell:
+					cellFG = th.Accent
+				case aligns[c] == alignRight:
+					cellFG = th.TextSecondary
+				case c > 0:
+					cellFG = th.TextSecondary
+				}
+			}
 			runs = append(runs, Run{
 				Text: strings.Repeat(" ", leftPad) + trunc + strings.Repeat(" ", rightPad),
-				FG:   th.TextPrimary,
+				FG:   cellFG,
+				BG:   rowBG,
 				Attr: attr,
 			})
 		}
@@ -733,7 +778,7 @@ func renderTable(raw string, width int, th theme.Theme, mode text.WidthMode) []L
 			for c := range cols {
 				segs[c] = strings.Repeat("─", widths[c])
 			}
-			out = append(out, Line{Runs: []Run{{Text: strings.Join(segs, "─┼─"), FG: th.Hairline}}})
+			out = append(out, Line{Runs: []Run{{Text: strings.Join(segs, "───"), FG: th.Rail}}})
 		}
 	}
 	return out
@@ -752,6 +797,11 @@ func renderTableNarrow(grid [][]string, cols, width int, th theme.Theme, mode te
 		return wrapRuns([]Run{{Text: strings.Join(hdr, " · "), FG: th.TextPrimary, Attr: buffer.AttrBold}}, width, mode)
 	}
 	var out []Line
+	useRail := width >= 6
+	innerW := width
+	if useRail {
+		innerW = max(1, width-2)
+	}
 	for r := 1; r < len(grid); r++ {
 		if r > 1 {
 			out = append(out, Line{})
@@ -761,7 +811,14 @@ func renderTableNarrow(grid [][]string, cols, width int, th theme.Theme, mode te
 			vv := cellAt(grid[r], c)
 			runs := append([]Run{{Text: hv + "  ", FG: th.TextPrimary, Attr: buffer.AttrBold}},
 				parseInline(vv, th.TextSecondary, 0, th)...)
-			out = append(out, wrapRuns(runs, width, mode)...)
+			for _, ln := range wrapRuns(runs, innerW, mode) {
+				if useRail {
+					ln.Rail = '│'
+					ln.RailFG = th.Rail
+				}
+				ln.FillBG = th.Recess
+				out = append(out, ln)
+			}
 		}
 	}
 	return out

@@ -57,7 +57,7 @@ func toneTintBG(t Tone, th theme.Theme) color.RGBA {
 	if base.IsNone() {
 		base = th.Canvas
 	}
-	return toneColor(t, th).WithAlpha(36).Over(base)
+	return toneColor(t, th).WithAlpha(20).Over(base)
 }
 
 // Layout container helpers forwarding directly to pkg/tui/ui.
@@ -1149,10 +1149,10 @@ func Banner(msg string, tone Tone, actionLabel string, onAction, onDismiss func(
 	row.Add(Text(icon).Tone(tone).Bold().Node().Width(layout.Px(1)).NoShrink())
 	row.Add(Text(msg).Node().Flex(1).Width(layout.Flex(1)))
 	if actionLabel != "" && onAction != nil {
-		row.Add(Button(actionLabel, onAction).Ghost().Node())
+		row.Add(Button(actionLabel, onAction).Ghost().Tone(tone).Node())
 	}
 	if onDismiss != nil {
-		row.Add(Button("×", onDismiss).Ghost().Node())
+		row.Add(Button("×", onDismiss).Ghost().Tone(ToneNeutral).Node())
 	}
 	return row
 }

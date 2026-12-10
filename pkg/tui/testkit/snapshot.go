@@ -147,14 +147,17 @@ func RenderBufferSVG(buf *buffer.Buffer, opts SVGOptions) string {
 	}
 	sb.WriteByte('\n')
 
-	// Pass 2: styled text runs, curly underlines, and OSC 8 hyperlinks.
-	fmt.Fprintf(&sb, `<g font-family="%s" font-size="%d" xml:space="preserve">`,
+	// Pass 2: exact cell-grid geometric box/block primitives (Kitty/Ghostty-style crisp
+	// vector shaders so BrandMark, rails, hairlines, meters, and sparklines never drift
+	// across macOS/Linux/GitHub fallback fonts) + styled text runs & OSC 8 hyperlinks.
+	fmt.Fprintf(&sb, `<g font-family="%s" font-size="%d" xml:space="preserve" style="white-space:pre">`,
 		html.EscapeString(o.FontFamily), o.FontSize)
 	sb.WriteByte('\n')
 	baseline := o.CellH * 0.78
 
 	for y := range rows {
-		py := oy + float64(y)*o.CellH + baseline
+		cellY := oy + float64(y)*o.CellH
+		py := cellY + baseline
 		for x := 0; x < cols; {
 			c := buf.CellAt(x, y)
 			if c.Width == 0 {
@@ -168,6 +171,10 @@ func RenderBufferSVG(buf *buffer.Buffer, opts SVGOptions) string {
 			fg := c.FG
 			if fg.IsNone() {
 				fg = o.DefaultFG
+			}
+			if c.Width == 1 && c.Link == "" && emitSVGGeometric(&sb, c.Text, ox+float64(x)*o.CellW, cellY, o.CellW, o.CellH, fg, c.Attr&buffer.AttrDim != 0) {
+				x++
+				continue
 			}
 			var run strings.Builder
 			run.WriteString(c.Text)
@@ -183,7 +190,7 @@ func RenderBufferSVG(buf *buffer.Buffer, opts SVGOptions) string {
 				if nfg.IsNone() {
 					nfg = o.DefaultFG
 				}
-				if nfg != fg || nc.Attr != c.Attr || nc.Link != c.Link || nc.ULColor != c.ULColor || nc.Width != 1 || c.Width != 1 {
+				if nfg != fg || nc.Attr != c.Attr || nc.Link != c.Link || nc.ULColor != c.ULColor || nc.Width != 1 || c.Width != 1 || isSVGGeometric(nc.Text) {
 					break
 				}
 				run.WriteString(nc.Text)
@@ -233,4 +240,98 @@ func RenderBufferSVG(buf *buffer.Buffer, opts SVGOptions) string {
 
 func hexRGB(c color.RGBA) string {
 	return fmt.Sprintf("#%02x%02x%02x", c.R, c.G, c.B)
+}
+
+func isSVGGeometric(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	var r rune
+	for i, ch := range s {
+		if i > 0 {
+			return false
+		}
+		r = ch
+	}
+	switch {
+	case r == '─' || r == '━' || r == '│' || r == '┃' || r == '┌' || r == '┐' || r == '└' || r == '┘' || r == '├':
+		return true
+	case r == '▀' || r == '▄' || r == '█' || r == '▌' || r == '▐' || r == '▕':
+		return true
+	case r >= '▁' && r <= '▇':
+		return true
+	case r >= '▉' && r <= '▏':
+		return true
+	}
+	return false
+}
+
+func emitSVGGeometric(sb *strings.Builder, s string, x, y, cw, ch float64, fg color.RGBA, dim bool) bool {
+	if !isSVGGeometric(s) {
+		return false
+	}
+	var r rune
+	for _, chRune := range s {
+		r = chRune
+		break
+	}
+	fill := hexRGB(fg)
+	op := ""
+	if dim {
+		op = ` opacity="0.6"`
+	}
+	rect := func(rx, ry, rw, rh float64) {
+		fmt.Fprintf(sb, `<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" fill="%s"%s/>`, rx, ry, rw, rh, fill, op)
+	}
+	midX := x + cw*0.5
+	midY := y + ch*0.5
+	switch {
+	case r == '█':
+		rect(x, y, cw+0.25, ch+0.25)
+	case r == '▀':
+		rect(x, y, cw+0.25, ch*0.5+0.25)
+	case r == '▄':
+		rect(x, midY, cw+0.25, ch*0.5+0.25)
+	case r == '▌':
+		rect(x, y, cw*0.5+0.25, ch+0.25)
+	case r == '▐':
+		rect(midX, y, cw*0.5+0.25, ch+0.25)
+	case r == '▕':
+		w := max(1.6, cw*0.22)
+		rect(x+cw-w, y, w, ch+0.25)
+	case r >= '▁' && r <= '▇':
+		frac := float64(r-'▁'+1) / 8.0
+		h := ch * frac
+		rect(x, y+ch-h, cw+0.25, h+0.25)
+	case r >= '▉' && r <= '▏':
+		frac := float64(8-int(r-'▉')-1) / 8.0
+		rect(x, y, cw*frac+0.25, ch+0.25)
+	case r == '─':
+		rect(x, midY-0.5, cw+0.25, 1.0)
+	case r == '━':
+		rect(x, midY-1.1, cw+0.25, 2.2)
+	case r == '│':
+		rect(midX-0.5, y, 1.0, ch+0.25)
+	case r == '┃':
+		w := max(2.2, cw*0.28)
+		rect(x+cw*0.34, y, w, ch+0.25)
+	case r == '┌':
+		rect(midX-0.5, midY-0.5, cw*0.5+0.75, 1.0)
+		rect(midX-0.5, midY-0.5, 1.0, ch*0.5+0.75)
+	case r == '┐':
+		rect(x, midY-0.5, cw*0.5+0.5, 1.0)
+		rect(midX-0.5, midY-0.5, 1.0, ch*0.5+0.75)
+	case r == '└':
+		rect(midX-0.5, midY-0.5, cw*0.5+0.75, 1.0)
+		rect(midX-0.5, y, 1.0, ch*0.5+0.5)
+	case r == '┘':
+		rect(x, midY-0.5, cw*0.5+0.5, 1.0)
+		rect(midX-0.5, y, 1.0, ch*0.5+0.5)
+	case r == '├':
+		rect(midX-0.5, y, 1.0, ch+0.25)
+		rect(midX-0.5, midY-0.5, cw*0.5+0.75, 1.0)
+	default:
+		return false
+	}
+	return true
 }

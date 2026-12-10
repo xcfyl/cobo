@@ -194,30 +194,75 @@ func DefaultToolRegistry(loc ...i18n.Bundle) *toolrender.Registry {
 	return toolrender.NewDefaultRegistry()
 }
 
-// TapeGrid defines the shared single-axis vertical alignment grid across TopBar,
-// TranscriptView, StatusStrips, and AgentComposer.
+// TapeGrid defines the shared Hybrid Gallery Stage alignment guides across TopBar,
+// WelcomeView, TranscriptView, StatusStrips, ComposerDock, ApprovalDock, and QuestionWizard.
+//
+// Responsive proportions (DESIGN.md §2):
+//   - Narrow (< 64 cols): compact full-bleed stage (PadX=1, SpineOff=0, TextOff=2).
+//   - Standard (64..120 cols): full width with crisp 3-col margins.
+//   - Wide (> 120 cols): centered editorial stage (max FrameW=114) with symmetrical
+//     margins, while split diffs break out symmetrically up to 144 cols when screenW >= 134.
 type TapeGrid struct {
 	PadX     int
 	SpineOff int
 	TextOff  int
 	FrameW   int
 	ProseW   int
+	DiffX    int
+	DiffW    int
+	ScrollX  int
 }
 
-// ComputeTapeGrid computes responsive Chronicle Tape alignment guides for screenW.
+const (
+	// MaxEditorialFrameW caps the centered reading/composer column on wide terminals.
+	MaxEditorialFrameW = 114
+	// MaxBreakoutDiffW caps centered split-diff breakout width on wide terminals.
+	MaxBreakoutDiffW = 144
+)
+
+// ComputeTapeGrid computes responsive Hybrid Gallery Stage alignment guides for screenW.
 func ComputeTapeGrid(screenW int) TapeGrid {
-	padX, spineOff, textOff := 3, 3, 6
 	if screenW < 64 {
-		padX, spineOff, textOff = 1, 0, 2
+		padX, spineOff, textOff := 1, 0, 2
+		frameW := max(12, screenW-padX*2)
+		proseW := max(12, frameW-textOff)
+		return TapeGrid{
+			PadX:     padX,
+			SpineOff: spineOff,
+			TextOff:  textOff,
+			FrameW:   frameW,
+			ProseW:   proseW,
+			DiffX:    padX + textOff,
+			DiffW:    proseW,
+			ScrollX:  max(0, screenW-1),
+		}
 	}
+
+	spineOff, textOff := 3, 6
+	padX := 3
 	frameW := max(12, screenW-padX*2)
-	proseW := min(max(12, frameW-textOff), 104)
+	if screenW > MaxEditorialFrameW+6 {
+		frameW = MaxEditorialFrameW
+		padX = (screenW - frameW) / 2
+	}
+	proseW := max(12, frameW-textOff)
+
+	diffX := padX + textOff
+	diffW := proseW
+	if screenW >= 134 {
+		diffW = min(screenW-8, MaxBreakoutDiffW)
+		diffX = (screenW - diffW) / 2
+	}
+
 	return TapeGrid{
 		PadX:     padX,
 		SpineOff: spineOff,
 		TextOff:  textOff,
 		FrameW:   frameW,
 		ProseW:   proseW,
+		DiffX:    diffX,
+		DiffW:    diffW,
+		ScrollX:  max(0, screenW-1),
 	}
 }
 

@@ -118,7 +118,7 @@ func (ad *ApprovalDock) diffRowBudget(availH int) int {
 	if ad.req.Diff == nil {
 		return 0
 	}
-	base := 2 + len(ad.choices(ad.loc)) // top rule + header + choices
+	base := 5 + len(ad.choices(ad.loc)) // topPad + header + hairline + choices + botPad + footer
 	if ad.req.Detail != "" {
 		base++
 	}
@@ -130,7 +130,7 @@ func (ad *ApprovalDock) diffRowBudget(availH int) int {
 }
 
 func (ad *ApprovalDock) Measure(_ *ui.MeasureCtx, availW, availH int) (int, int) {
-	h := 2 + len(ad.choices(ad.loc)) // top rule + header + options
+	h := 5 + len(ad.choices(ad.loc)) // topPad + header + hairline + choices + botPad + footer
 	if ad.req.Detail != "" {
 		h++
 	}
@@ -138,7 +138,7 @@ func (ad *ApprovalDock) Measure(_ *ui.MeasureCtx, availW, availH int) (int, int)
 	if availH > 0 {
 		h = min(h, availH)
 	}
-	return availW, max(4, h)
+	return availW, max(5, h)
 }
 
 func (ad *ApprovalDock) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
@@ -153,51 +153,83 @@ func (ad *ApprovalDock) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	g := ComputeTapeGrid(r.W)
 	x := r.X + g.PadX
 	w := max(12, g.FrameW)
-	y := r.Y
 
-	buf.FillRect(r, th.Recess)
 	accent := noticeColor(ad.req.Risk, th)
 	if ad.req.Risk == widget.ToneNeutral {
 		accent = th.Warning
 	}
-	buf.DrawHLine(x, y, w, '─', accent, color.None)
-	tag := " ◇ " + ctx.T(i18n.KeyApprovalTitle)
-	if ad.req.PendingCount > 1 {
-		tag += fmt.Sprintf(" (+%d)", ad.req.PendingCount-1)
+	// Unified Morphing Dock grammar (DESIGN.md §4): elevated Plane + left semantic rail + Canvas footer.
+	footerY := r.Bottom() - 1
+	dockH := max(1, r.H-1)
+	if r.H <= 3 {
+		dockH = r.H
+		footerY = -1
 	}
-	tag += " "
-	buf.DrawTextTrunc(x+2, y, max(0, w-4), tag, accent, th.Recess, buffer.AttrBold)
-	y++
+	dockBox := buffer.Rect{X: x, Y: r.Y, W: w, H: dockH}
+	widget.DrawRailSurface(buf, dockBox, th.Plane, accent)
 
-	// Headline row (tool + path/command).
-	if y < r.Bottom() {
-		hdr := ad.req.Headline
-		if hdr == "" {
-			hdr = ad.req.ToolName
-		} else if ad.req.ToolName != "" && !strings.Contains(hdr, ad.req.ToolName) {
-			hdr = ad.req.ToolName + " · " + hdr
-		}
-		buf.DrawTextTrunc(x+1, y, max(0, w-2), cleanInline(hdr), th.TextPrimary, color.None, buffer.AttrBold)
-		y++
+	spineX := max(x+2, x+g.SpineOff)
+	textX := max(spineX+2, x+g.TextOff)
+	insetRight := x + w - 2
+	if insetRight <= textX+4 {
+		spineX = x + 2
+		textX = x + 4
+		insetRight = x + w - 1
 	}
+	textW := max(8, insetRight-textX)
 
 	choices := ad.choices(ctx.Locale)
 	needForOpts := len(choices)
-	if ad.req.Detail != "" && y+needForOpts < r.Bottom() {
-		buf.DrawTextTrunc(x+1, y, max(0, w-2), cleanInline(ad.req.Detail), th.TextMuted, color.None, 0)
+	padY := 0
+	if dockH >= needForOpts+5 {
+		padY = 1
+	}
+	y := r.Y + padY
+	contentBot := dockBox.Bottom() - padY
+
+	// Header row: ◇ + bold localized headline on Chronicle axes, quiet approval badge right-aligned.
+	if y < contentBot {
+		buf.SetRune(spineX, y, '◇', accent, color.None, buffer.AttrBold)
+		badge := " ◇ " + ctx.T(i18n.KeyApprovalTitle)
+		if ad.req.PendingCount > 1 {
+			badge += fmt.Sprintf(" +%d", ad.req.PendingCount-1)
+		}
+		badge += " "
+		bw := text.StringWidth(badge, mode)
+		hdrMax := textW
+		if textW > bw+10 {
+			hdrMax = textW - bw - 2
+			buf.DrawText(insetRight-bw, y, bw, badge, accent, th.Recess, buffer.AttrBold)
+		}
+		hdr := ad.req.Headline
+		if hdr == "" {
+			hdr = ad.req.ToolName
+		}
+		buf.DrawTextTrunc(textX, y, hdrMax, cleanInline(hdr), th.TextPrimary, color.None, buffer.AttrBold)
+		y++
+	}
+
+	if ad.req.Detail != "" && y+needForOpts < contentBot {
+		buf.DrawTextTrunc(textX, y, textW, cleanInline(ad.req.Detail), th.TextMuted, color.None, 0)
+		y++
+	}
+
+	// Quiet inset hairline separating header/detail from preview & options.
+	if y+needForOpts < contentBot {
+		buf.DrawHLine(spineX, y, max(0, insetRight-spineX), '─', th.Hairline, color.None)
 		y++
 	}
 
 	// Optional inline compact unified diff when vertical space allows.
 	if ad.req.Diff != nil {
-		diffRoom := min(6, r.Bottom()-y-needForOpts)
+		diffRoom := min(6, contentBot-y-needForOpts)
 		if diffRoom > 0 {
 			rows, _ := ad.req.Diff.UnifiedRows(diffRoom)
 			for _, dr := range rows {
-				if y+needForOpts >= r.Bottom() {
+				if y+needForOpts >= contentBot {
 					break
 				}
-				diffview.PaintUnifiedRow(buf, x+1, y, max(8, w-2), dr, th)
+				diffview.PaintUnifiedRow(buf, textX, y, textW, dr, th)
 				y++
 			}
 		}
@@ -205,37 +237,51 @@ func (ad *ApprovalDock) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 
 	ad.optStartY = y
 	denyIdx := ad.denyIndex()
+	hlX := x + 2
+	hlW := max(0, insetRight-hlX)
 	for i, ch := range choices {
-		if y >= r.Bottom() {
+		if y >= contentBot {
 			break
 		}
 		isSel := ad.selected == i
-		fg := th.TextSecondary
-		var attr buffer.Attr
+		toneCol := noticeColor(ch.tone, th)
 		if isSel {
-			buf.FillRect(buffer.Rect{X: x, Y: y, W: w, H: 1}, th.Selected)
-			fg = noticeColor(ch.tone, th)
-			attr = buffer.AttrBold
+			buf.FillRect(buffer.Rect{X: hlX, Y: y, W: hlW, H: 1}, th.Selected)
+			buf.SetRune(spineX, y, '❯', toneCol, color.None, buffer.AttrBold)
 		}
-		prefix := fmt.Sprintf("  %d. ", i+1)
+		numCol := th.TextMuted
+		var numAttr buffer.Attr
+		lblCol := th.TextSecondary
+		var lblAttr buffer.Attr
 		if isSel {
-			prefix = fmt.Sprintf("❯ %d. ", i+1)
+			numCol = toneCol
+			numAttr = buffer.AttrBold
+			lblCol = th.TextPrimary
+			lblAttr = buffer.AttrBold
 		}
-		line := prefix + ch.label
+		numStr := fmt.Sprintf("%d", i+1)
+		buf.DrawText(textX, y, 2, numStr, numCol, color.None, numAttr)
+		lblX := textX + 3
+		lblW := max(4, insetRight-lblX)
+		lbl := ch.label
 		if i == denyIdx && !ad.note.Empty() {
-			line = prefix + ctx.T(i18n.KeyDeny) + ": " + ad.note.Text()
+			lbl = ctx.T(i18n.KeyDeny) + ": " + ad.note.Text()
 		}
-		buf.DrawTextTrunc(x+1, y, max(0, w-2), line, fg, color.None, attr)
+		buf.DrawTextTrunc(lblX, y, lblW, lbl, lblCol, color.None, lblAttr)
 		if i == denyIdx && isSel && ctx.Focused && !ad.note.Empty() {
-			cx := x + 1 + text.StringWidth(line, mode)
+			cx := lblX + text.StringWidth(lbl, mode)
 			ad.lastCursor = render.CursorSpec{
-				X:       min(x+w-1, cx),
+				X:       min(insetRight-1, cx),
 				Y:       y,
 				Visible: true,
 				Style:   render.CursorBar,
 			}
 		}
 		y++
+	}
+
+	if footerY >= 0 {
+		buf.DrawTextTrunc(x+1, footerY, max(0, w-2), ctx.T(i18n.KeyApprovalHint), th.TextMuted, color.None, 0)
 	}
 }
 
@@ -284,6 +330,14 @@ func (ad *ApprovalDock) handleKey(ctx *ui.EventCtx, ke input.KeyEvent) bool {
 		return true
 	case input.KeyDown:
 		ad.selected = (ad.selected + 1) % n
+		ad.node.MarkDirty(ui.DirtyPaint)
+		return true
+	case input.KeyTab:
+		if ke.Mod&input.ModShift != 0 {
+			ad.selected = (ad.selected - 1 + n) % n
+		} else {
+			ad.selected = (ad.selected + 1) % n
+		}
 		ad.node.MarkDirty(ui.DirtyPaint)
 		return true
 	case input.KeyEnter:
@@ -340,6 +394,7 @@ type QuestionWizard struct {
 	tabY       int
 	tabSpans   [][2]int // [startX, endX) per tab
 	optStartY  int
+	customY    int
 	onSubmit   func(id string, answers []string)
 	onSkip     func(id string)
 	lastCursor render.CursorSpec
@@ -442,13 +497,21 @@ func (qw *QuestionWizard) ensureVisible(qi, vis int) {
 		return
 	}
 	a := &qw.answers[qi]
-	rc := qw.rowCount(qi)
-	if a.cursor < a.scroll {
-		a.scroll = a.cursor
-	} else if a.cursor >= a.scroll+vis {
-		a.scroll = a.cursor - vis + 1
+	optN := len(qw.set.Items[qi].Options)
+	if optN <= 0 {
+		a.scroll = 0
+		return
 	}
-	if maxOff := max(0, rc-vis); a.scroll > maxOff {
+	cur := a.cursor
+	if cur >= optN {
+		cur = optN - 1
+	}
+	if cur < a.scroll {
+		a.scroll = cur
+	} else if cur >= a.scroll+vis {
+		a.scroll = cur - vis + 1
+	}
+	if maxOff := max(0, optN-vis); a.scroll > maxOff {
 		a.scroll = maxOff
 	}
 	if a.scroll < 0 {
@@ -495,21 +558,30 @@ func (qw *QuestionWizard) Answers() []string {
 
 func (qw *QuestionWizard) Measure(_ *ui.MeasureCtx, availW, availH int) (int, int) {
 	if len(qw.set.Items) == 0 {
-		return availW, 3
+		return availW, 4
 	}
-	bodyRows := len(qw.set.Items) + 1
-	if !qw.onSummary() {
-		bodyRows = min(5, qw.rowCount(qw.step))
+	var bodyRows int
+	if qw.onSummary() {
+		bodyRows = max(1, len(qw.set.Items))
+	} else {
+		q := qw.set.Items[qw.step]
+		bodyRows = min(5, len(q.Options))
+		if q.AllowCustom {
+			if bodyRows > 0 {
+				bodyRows += 2 // 1 breathing gap + 1 recessed custom input well
+			} else {
+				bodyRows = 1
+			}
+		}
+		if bodyRows == 0 {
+			bodyRows = 1
+		}
 	}
-	tabsRow := 0
-	if qw.isMulti() {
-		tabsRow = 1
-	}
-	want := 1 + tabsRow + 1 + bodyRows + 1 // rule + tabs + question + body + hint
+	want := 1 + 1 + 1 + bodyRows + 1 + 1 // topPad + header + hairline + body + botPad + footer
 	if availH > 0 {
 		want = min(want, availH)
 	}
-	return availW, max(4, want)
+	return availW, max(5, want)
 }
 
 func (qw *QuestionWizard) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
@@ -517,6 +589,7 @@ func (qw *QuestionWizard) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	qw.tabSpans = qw.tabSpans[:0]
 	qw.tabY = -1
 	qw.optStartY = r.Bottom()
+	qw.customY = -1
 	if r.Empty() || len(qw.set.Items) == 0 {
 		return
 	}
@@ -526,114 +599,265 @@ func (qw *QuestionWizard) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	g := ComputeTapeGrid(r.W)
 	x := r.X + g.PadX
 	w := max(12, g.FrameW)
-	y := r.Y
 
-	buf.FillRect(r, th.Recess)
-	buf.DrawBorder(r, buffer.BorderLeftRail, th.Accent, color.None)
-	buf.DrawHLine(x, y, w, '─', th.Accent, color.None)
-	y++
+	footerY := r.Bottom() - 1
+	dockH := max(1, r.H-1)
+	if r.H <= 3 {
+		dockH = r.H
+		footerY = -1
+	}
+	dockBox := buffer.Rect{X: x, Y: r.Y, W: w, H: dockH}
+	widget.DrawRailSurface(buf, dockBox, th.Plane, th.Accent)
 
-	if qw.isMulti() && y < r.Bottom() {
-		qw.tabY = y
-		cx := x
+	spineX := max(x+2, x+g.SpineOff)
+	textX := max(spineX+2, x+g.TextOff)
+	insetRight := x + w - 2
+	if insetRight <= textX+4 {
+		spineX = x + 2
+		textX = x + 4
+		insetRight = x + w - 1
+	}
+	textW := max(8, insetRight-textX)
+	hlX := x + 2
+	hlW := max(0, insetRight-hlX)
+
+	padY := 0
+	if dockH >= 6 {
+		padY = 1
+	}
+	y := r.Y + padY
+	contentBot := dockBox.Bottom() - padY
+
+	// Prepare minimal Swiss step indicators (Q1 / Q2 / summary) when multi-question.
+	type stepToken struct {
+		lbl      string
+		fg       color.RGBA
+		bg       color.RGBA
+		attr     buffer.Attr
+		width    int
+		answered bool
+	}
+	var steps []stepToken
+	stepperW := 0
+	if qw.isMulti() {
+		steps = make([]stepToken, 0, qw.totalTabs())
 		for i := range qw.totalTabs() {
-			lbl := fmt.Sprintf(" Q%d ", i+1)
+			var lbl string
+			answered := false
 			if i == len(qw.set.Items) {
-				lbl = " " + ctx.T(i18n.KeySummaryTab) + " "
+				lbl = ctx.T(i18n.KeySummaryTab)
+			} else {
+				a := qw.answers[i]
+				if qw.set.Items[i].MultiSelect {
+					answered = len(a.selected) > 0 || strings.TrimSpace(a.custom.Text()) != ""
+				} else {
+					answered = a.chosen >= 0 || strings.TrimSpace(a.custom.Text()) != ""
+				}
+				if answered && i != qw.step {
+					lbl = fmt.Sprintf("Q%d ✓", i+1)
+				} else {
+					lbl = fmt.Sprintf("Q%d", i+1)
+				}
 			}
 			fg, bg := th.TextMuted, color.None
 			var attr buffer.Attr
 			if i == qw.step {
-				fg, bg, attr = th.Accent, th.Selected, buffer.AttrBold
+				lbl = " " + lbl + " "
+				fg, bg, attr = th.AccentSoft, th.Selected, buffer.AttrBold
+			} else if answered {
+				fg = th.Success
 			}
-			n := buf.DrawText(cx, y, max(0, x+w-cx), lbl, fg, bg, attr)
-			qw.tabSpans = append(qw.tabSpans, [2]int{cx, cx + n})
-			cx += n + 1
+			tw := text.StringWidth(lbl, mode)
+			if i > 0 {
+				stepperW += 3 // " · "
+			}
+			stepperW += tw
+			steps = append(steps, stepToken{lbl: lbl, fg: fg, bg: bg, attr: attr, width: tw, answered: answered})
 		}
+	}
+
+	paintStepper := func(sy, sx int) {
+		qw.tabY = sy
+		cx := sx
+		for i, st := range steps {
+			if i > 0 {
+				cx += buf.DrawText(cx, sy, max(0, insetRight-cx), " · ", th.Rail, color.None, 0)
+			}
+			n := buf.DrawText(cx, sy, max(0, insetRight-cx), st.lbl, st.fg, st.bg, st.attr)
+			qw.tabSpans = append(qw.tabSpans, [2]int{cx, cx + n})
+			cx += n
+		}
+	}
+
+	// Header row: ◆ + bold question/summary title on Chronicle axes, Swiss stepper right-aligned.
+	headerTitle := ctx.T(i18n.KeySummaryTab)
+	if !qw.onSummary() {
+		headerTitle = cleanInline(qw.set.Items[qw.step].Question)
+	}
+	titleW := text.StringWidth(headerTitle, mode)
+	if y < contentBot {
+		if len(steps) > 0 && stepperW < textW && titleW+stepperW+4 > textW && y+2 < contentBot {
+			// Long question: give the stepper its own quiet row right-aligned above the title.
+			paintStepper(y, insetRight-stepperW)
+			y++
+		}
+		buf.SetRune(spineX, y, '◆', th.Accent, color.None, 0)
+		hdrMax := textW
+		if len(steps) > 0 && qw.tabY < 0 && stepperW+8 < textW {
+			hdrMax = textW - stepperW - 3
+			paintStepper(y, insetRight-stepperW)
+		}
+		buf.DrawTextTrunc(textX, y, hdrMax, headerTitle, th.TextPrimary, color.None, buffer.AttrBold)
 		y++
 	}
 
-	footerY := r.Bottom() - 1
+	// Subtle inset hairline separating header from body.
+	if y+1 < contentBot {
+		buf.DrawHLine(spineX, y, max(0, insetRight-spineX), '─', th.Hairline, color.None)
+		y++
+	}
+
 	if qw.onSummary() {
-		if y < footerY {
-			buf.DrawTextTrunc(x, y, w, ctx.T(i18n.KeySummaryTab), th.TextPrimary, color.None, buffer.AttrBold)
-			y++
-		}
 		vals := qw.Answers()
 		for i, q := range qw.set.Items {
-			if y >= footerY {
+			if y >= contentBot {
 				break
 			}
-			line := fmt.Sprintf("%d. %s → %s", i+1, cleanInline(q.Question), vals[i])
-			buf.DrawTextTrunc(x, y, w, line, th.TextSecondary, color.None, 0)
+			numStr := fmt.Sprintf("%02d", i+1)
+			buf.DrawText(textX, y, 2, numStr, th.TextMuted, color.None, 0)
+			cx := textX + 4
+			rem := max(0, insetRight-cx)
+			qStr := cleanInline(q.Question)
+			ansStr := vals[i]
+			ansW := text.StringWidth(ansStr, mode)
+			qMax := max(10, rem-min(ansW, rem/2)-5)
+			qwDrawn := buf.DrawTextTrunc(cx, y, qMax, qStr, th.TextSecondary, color.None, 0)
+			cx += qwDrawn
+			if cx+5 < insetRight {
+				cx += buf.DrawText(cx, y, 5, "  →  ", th.Rail, color.None, 0)
+				buf.DrawTextTrunc(cx, y, max(0, insetRight-cx), ansStr, th.TextPrimary, color.None, buffer.AttrBold)
+			}
 			y++
 		}
 	} else {
 		q := qw.set.Items[qw.step]
-		if y < footerY {
-			buf.DrawTextTrunc(x, y, w, cleanInline(q.Question), th.TextPrimary, color.None, buffer.AttrBold)
-			y++
-		}
-		vis := max(1, footerY-y)
-		qw.lastVis = vis
-		qw.ensureVisible(qw.step, vis)
 		a := qw.answers[qw.step]
-		rc := qw.rowCount(qw.step)
+		availBody := max(1, contentBot-y)
+		customReserve := 0
+		customGap := 0
+		if q.AllowCustom {
+			customReserve = 1
+			if len(q.Options) > 0 && availBody >= len(q.Options)+2 {
+				customGap = 1
+			}
+		}
+		optN := len(q.Options)
+		optVis := max(0, availBody-customReserve-customGap)
+		if optN > 0 && optVis == 0 {
+			optVis = 1
+		}
+		qw.lastVis = max(1, optVis)
+		qw.ensureVisible(qw.step, optVis)
 		qw.optStartY = y
 
-		for slot := 0; slot < vis && a.scroll+slot < rc && y < footerY; slot++ {
+		for slot := 0; slot < optVis && a.scroll+slot < optN && y < contentBot-customReserve; slot++ {
 			idx := a.scroll + slot
 			isCur := a.cursor == idx
 			if isCur {
-				buf.FillRect(buffer.Rect{X: x, Y: y, W: w, H: 1}, th.Selected)
+				buf.FillRect(buffer.Rect{X: hlX, Y: y, W: hlW, H: 1}, th.Selected)
+				buf.SetRune(spineX, y, '❯', th.Accent, color.None, buffer.AttrBold)
+			} else if !q.MultiSelect && a.chosen == idx {
+				buf.SetRune(spineX, y, '●', th.Success, color.None, 0)
 			}
-			cue := ""
+
+			rowRight := insetRight
 			if slot == 0 && a.scroll > 0 {
-				cue = "↑"
-			} else if slot == vis-1 && a.scroll+vis < rc {
-				cue = "↓"
+				buf.DrawText(insetRight-1, y, 1, "↑", th.TextMuted, color.None, 0)
+				rowRight -= 2
+			} else if slot == optVis-1 && a.scroll+optVis < optN {
+				buf.DrawText(insetRight-1, y, 1, "↓", th.TextMuted, color.None, 0)
+				rowRight -= 2
 			}
-			rowW := max(0, w-1)
-			if cue != "" {
-				rowW = max(0, rowW-2)
-				buf.DrawText(x+w-1, y, 1, cue, th.TextMuted, color.None, 0)
-			}
-			if idx < len(q.Options) {
-				opt := q.Options[idx]
-				fg := th.TextPrimary
-				if isCur {
-					fg = th.Accent
-				}
-				prefix := fmt.Sprintf("%d. ", idx+1)
-				if q.MultiSelect {
-					if a.selected[idx] {
-						prefix = "[x] "
-					} else {
-						prefix = "[ ] "
-					}
-				} else if a.chosen == idx {
-					prefix = "● "
-				}
-				buf.DrawTextTrunc(x+1, y, rowW, prefix+opt, fg, color.None, 0)
-			} else {
-				txt := a.custom.Text()
-				if txt == "" {
-					buf.DrawTextTrunc(x+1, y, rowW, "✎ "+ctx.T(i18n.KeyCustomOption), th.TextMuted, color.None, 0)
+
+			// Index / checkbox prefix at textX, label cleanly offset by 3 cols.
+			if q.MultiSelect {
+				if a.selected[idx] {
+					buf.DrawText(textX, y, 2, "✓ ", th.Success, color.None, buffer.AttrBold)
 				} else {
-					line := "✎ " + txt
-					buf.DrawTextTrunc(x+1, y, rowW, line, th.TextPrimary, color.None, 0)
+					buf.DrawText(textX, y, 2, "○ ", th.TextMuted, color.None, 0)
 				}
-				if isCur && ctx.Focused {
-					cx := x + 1 + text.StringWidth("✎ "+txt, mode)
-					qw.lastCursor = render.CursorSpec{X: min(x+w-1, cx), Y: y, Visible: true, Style: render.CursorBar}
+			} else {
+				numCol := th.TextMuted
+				var numAttr buffer.Attr
+				if isCur {
+					numCol = th.Accent
+					numAttr = buffer.AttrBold
 				}
+				buf.DrawText(textX, y, 2, fmt.Sprintf("%d", idx+1), numCol, color.None, numAttr)
+			}
+
+			lblX := textX + 3
+			lblMax := max(4, rowRight-lblX)
+			mainLbl, recBadge := i18n.SplitRecommendedOption(q.Options[idx])
+			lblCol := th.TextSecondary
+			var lblAttr buffer.Attr
+			if isCur {
+				lblCol = th.TextPrimary
+				lblAttr = buffer.AttrBold
+			}
+			if recBadge != "" {
+				tag := " (" + recBadge + ")"
+				tw := text.StringWidth(tag, mode)
+				if tw+8 < lblMax {
+					drawn := buf.DrawTextTrunc(lblX, y, lblMax-tw, mainLbl, lblCol, color.None, lblAttr)
+					buf.DrawText(lblX+drawn, y, tw, tag, th.AccentSoft, color.None, 0)
+				} else {
+					buf.DrawTextTrunc(lblX, y, lblMax, q.Options[idx], lblCol, color.None, lblAttr)
+				}
+			} else {
+				buf.DrawTextTrunc(lblX, y, lblMax, mainLbl, lblCol, color.None, lblAttr)
 			}
 			y++
 		}
+
+		// Dedicated recessed inline input well for custom answers.
+		if q.AllowCustom && y < contentBot {
+			if customGap > 0 && y+1 < contentBot {
+				y++
+			}
+			qw.customY = y
+			isCur := a.cursor == optN
+			wellBG := th.Recess
+			if isCur {
+				wellBG = th.Selected
+			}
+			buf.FillRect(buffer.Rect{X: hlX, Y: y, W: hlW, H: 1}, wellBG)
+			txt := a.custom.Text()
+			iconCol := th.TextMuted
+			if isCur || txt != "" {
+				iconCol = th.Accent
+			}
+			buf.DrawText(spineX, y, 2, "✎ ", iconCol, color.None, 0)
+			if txt == "" {
+				buf.DrawTextTrunc(textX, y, textW, ctx.T(i18n.KeyCustomOption), th.TextMuted, color.None, 0)
+			} else {
+				buf.DrawTextTrunc(textX, y, textW, txt, th.TextPrimary, color.None, 0)
+			}
+			if isCur && ctx.Focused {
+				cx := textX + text.StringWidth(txt, mode)
+				qw.lastCursor = render.CursorSpec{X: min(insetRight-1, cx), Y: y, Visible: true, Style: render.CursorBar}
+			}
+		}
 	}
 
-	if footerY > r.Y {
-		buf.DrawTextTrunc(x, footerY, w, ctx.T(i18n.KeyQuestionHint), th.TextMuted, color.None, 0)
+	if footerY >= 0 {
+		hintKey := i18n.KeyQuestionHintSingle
+		if qw.onSummary() {
+			hintKey = i18n.KeyQuestionHintSummary
+		} else if qw.set.Items[qw.step].MultiSelect {
+			hintKey = i18n.KeyQuestionHint
+		}
+		buf.DrawTextTrunc(x+1, footerY, max(0, w-2), ctx.T(hintKey), th.TextMuted, color.None, 0)
 	}
 }
 
@@ -673,16 +897,22 @@ func (qw *QuestionWizard) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 			}
 		}
 		if !qw.onSummary() {
+			q := qw.set.Items[qw.step]
+			if q.AllowCustom && e.Y == qw.customY {
+				qw.answers[qw.step].cursor = len(q.Options)
+				qw.node.MarkDirty(ui.DirtyPaint)
+				ctx.StopPropagation()
+				return
+			}
 			slot := e.Y - qw.optStartY
 			if slot >= 0 && slot < qw.lastVis {
 				a := &qw.answers[qw.step]
 				idx := a.scroll + slot
-				if idx >= 0 && idx < qw.rowCount(qw.step) {
+				if idx >= 0 && idx < len(q.Options) {
 					a.cursor = idx
-					q := qw.set.Items[qw.step]
-					if q.MultiSelect && idx < len(q.Options) {
+					if q.MultiSelect {
 						a.selected[idx] = !a.selected[idx]
-					} else if !q.MultiSelect && idx < len(q.Options) {
+					} else {
 						a.chosen = idx
 					}
 					qw.node.MarkDirty(ui.DirtyPaint)
@@ -907,8 +1137,15 @@ func paintSubagentLines(buf *buffer.Buffer, x, y, w, h int, items []SubagentInfo
 			parts = append(parts, d)
 		}
 		if it.Summary != "" {
-			parts = append(parts, cleanInline(it.Summary))
+			parts = append(parts, stripMarkdownInline(it.Summary))
 		}
 		buf.DrawTextTrunc(x+5, ry, max(0, w-5), strings.Join(parts, " · "), th.TextSecondary, color.None, 0)
 	}
+}
+
+func stripMarkdownInline(s string) string {
+	s = cleanInline(s)
+	s = strings.TrimLeft(s, "#> ")
+	repl := strings.NewReplacer("**", "", "__", "", "`", "", " ## ", " · ", " ### ", " · ", " # ", " · ")
+	return strings.TrimSpace(strings.Join(strings.Fields(repl.Replace(s)), " "))
 }

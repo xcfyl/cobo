@@ -51,6 +51,7 @@ type ShellConfig struct {
 	OnClickDiff       func()
 	OnClickSubagents  func()
 	OnClickContext    func()
+	OnOpenSetup       func()
 }
 
 // Shell assembles TopBar, TranscriptView / WelcomeView, StatusStrips, and the
@@ -97,20 +98,25 @@ func NewShell(cfg ShellConfig) *Shell {
 		queue:      NewQueueStrip(cfg.OnWithdrawQueue),
 		meter:      NewContextMeter(),
 		dockSlot:   widget.VStack().SetDebugName("DockSlot"),
-		trustSlot:  widget.Box().SetDebugName("TrustSlot"),
+		trustSlot:  widget.VStack().Align(layout.AlignCenter).SetDebugName("TrustSlot"),
 	}
 	sh.transcript.OnLoadToolLog = cfg.OnLoadToolLog
 	sh.transcript.OnInspectSubagent = cfg.OnInspectSubagent
 	sh.composer.OnSubmit = cfg.OnSubmit
 	sh.composer.OnOpenEditor = cfg.OnOpenEditor
+	sh.composer.UseStageGrid = true
 
 	topBar := ui.NewNode(&shellTopBarEl{sh: sh}).Height(layout.Px(2)).SetDebugName("TopBar")
 	rule := ui.NewNode(&shellRuleEl{sh: sh}).Height(layout.Px(1)).SetDebugName("DockRule")
-	// Dock the jump-to-bottom control inside DockRule instead of overlaying the
+	sh.composer.onVisualChange = func() {
+		rule.MarkDirty(ui.DirtyPaint)
+	}
+	// Dock the jump-to-bottom control inside the Optical Footer instead of overlaying the
 	// last visible transcript line; syncDock re-enables the overlay pill if the
 	// prompt dock morphs into ApprovalDock or QuestionWizard.
 	sh.transcript.List().SetShowJumpPill(false)
 	sh.transcript.List().SetOnScroll(func() {
+		topBar.MarkDirty(ui.DirtyPaint)
 		rule.MarkDirty(ui.DirtyPaint)
 	})
 
@@ -135,11 +141,11 @@ func NewShell(cfg ShellConfig) *Shell {
 	}
 
 	strips := widget.VStack(sh.trustSlot, sh.todos.Node(), sh.queue.Node()).
-		Padding(layout.PadXY(3, 0)).SetDebugName("StatusStrips")
+		SetDebugName("StatusStrips")
 
 	sh.promptDock = widget.VStack(
+		sh.composer.Node(),
 		rule,
-		widget.Box(sh.composer.Node()).Padding(layout.PadXY(3, 0)),
 	).SetDebugName("PromptDock")
 
 	sh.dockSlot.SetChildren([]*ui.Node{sh.promptDock})
@@ -155,6 +161,9 @@ func NewShell(cfg ShellConfig) *Shell {
 			}
 			n.MarkDirty(ui.DirtyPaint)
 			rule.MarkDirty(ui.DirtyPaint)
+			if !sh.showingTx {
+				sh.bodySlot.MarkDirty(ui.DirtyPaint)
+			}
 			return nil
 		})
 	}
@@ -177,16 +186,16 @@ func NewShell(cfg ShellConfig) *Shell {
 					sh.trustBanner = TrustBanner(loc, cfg.OnTrustWorkspace, func() {
 						sh.trustHide = true
 						sh.trustBanner = nil
-						n.ClearChildren()
+						n.Padding(layout.Insets{}).ClearChildren()
 						if cfg.OnDismissTrust != nil {
 							cfg.OnDismissTrust()
 						}
-					})
-					n.SetChildren([]*ui.Node{sh.trustBanner})
+					}).Width(layout.Pct(100)).MaxSize(MaxEditorialFrameW, 0)
+					n.Padding(layout.Insets{Left: 3, Right: 3, Bottom: 1}).SetChildren([]*ui.Node{sh.trustBanner})
 				}
 			} else if sh.trustBanner != nil {
 				sh.trustBanner = nil
-				n.ClearChildren()
+				n.Padding(layout.Insets{}).ClearChildren()
 			}
 			return nil
 		})
@@ -306,7 +315,13 @@ func (sh *Shell) syncBody() {
 
 func (sh *Shell) showWelcome(recent []RecentSession) {
 	sh.showingTx = false
-	sh.bodySlot.SetChildren([]*ui.Node{WelcomeView(sh.cfg.Brand, sh.cfg.Subtitle, recent, sh.cfg.OnOpenSession).Flex(1)})
+	setupFn := sh.cfg.OnOpenSetup
+	if setupFn == nil {
+		setupFn = sh.cfg.OnClickModel
+	}
+	sh.bodySlot.SetChildren([]*ui.Node{
+		newShellWelcomeNode(sh.cfg.Brand, sh.cfg.Subtitle, sh.cfg.Status, recent, sh.cfg.OnOpenSession, setupFn).Flex(1),
+	})
 }
 
 // Composer returns the embedded AgentComposer for history, draft, or attachment calls.
@@ -338,12 +353,12 @@ func (sh *Shell) ResetTrustDismiss() {
 		sh.trustBanner = TrustBanner(loc, sh.cfg.OnTrustWorkspace, func() {
 			sh.trustHide = true
 			sh.trustBanner = nil
-			sh.trustSlot.ClearChildren()
+			sh.trustSlot.Padding(layout.Insets{}).ClearChildren()
 			if sh.cfg.OnDismissTrust != nil {
 				sh.cfg.OnDismissTrust()
 			}
-		})
-		sh.trustSlot.SetChildren([]*ui.Node{sh.trustBanner})
+		}).Width(layout.Pct(100)).MaxSize(MaxEditorialFrameW, 0)
+		sh.trustSlot.Padding(layout.Insets{Left: 3, Right: 3, Bottom: 1}).SetChildren([]*ui.Node{sh.trustBanner})
 	}
 }
 
@@ -376,13 +391,6 @@ func (t *shellTopBarEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	if t.sh.cfg.Status != nil {
 		st = t.sh.cfg.Status.Peek()
 	}
-	left := t.sh.cfg.Brand
-	if st.Workspace != "" {
-		left += " · " + st.Workspace
-	}
-	if st.Branch != "" {
-		left += " (" + st.Branch + ")"
-	}
 
 	type chip struct {
 		text string
@@ -395,9 +403,6 @@ func (t *shellTopBarEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	}
 	if st.DiffFiles > 0 {
 		chips = append(chips, chip{text: fmt.Sprintf("Δ%d", st.DiffFiles), col: th.TextSecondary, kind: "diff"})
-	}
-	if st.Model != "" {
-		chips = append(chips, chip{text: st.Model, col: th.TextMuted, kind: "model"})
 	}
 	if st.Mode != "" {
 		chips = append(chips, chip{text: st.Mode, col: th.TextMuted, kind: "mode"})
@@ -418,7 +423,7 @@ func (t *shellTopBarEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 		}
 		if sepW > 0 {
 			rx -= sepW
-			ctx.Buf.DrawText(rx, r.Y, sepW, " · ", th.Hairline, color.None, 0)
+			ctx.Buf.DrawText(rx, r.Y, sepW, " · ", th.Rail, color.None, 0)
 		}
 		rx -= cw
 		ctx.Buf.DrawText(rx, r.Y, cw, ch.text, ch.col, color.None, 0)
@@ -434,9 +439,30 @@ func (t *shellTopBarEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 		}
 	}
 	leftMax := max(4, rx-(r.X+g.PadX)-2)
-	ctx.Buf.DrawTextTrunc(r.X+g.PadX, r.Y, leftMax, left, th.TextPrimary, color.None, buffer.AttrBold)
+	brandCol := th.BrandMid
+	if brandCol.IsNone() {
+		brandCol = th.Accent
+	}
+	cx := r.X + g.PadX
+	bw := ctx.Buf.DrawTextTrunc(cx, r.Y, leftMax, t.sh.cfg.Brand, brandCol, color.None, buffer.AttrBold)
+	cx += bw
+	rem := leftMax - bw
+	if st.Workspace != "" && rem > 4 {
+		sw := ctx.Buf.DrawText(cx, r.Y, min(3, rem), " · ", th.Rail, color.None, 0)
+		cx += sw
+		rem -= sw
+		wsText := st.Workspace
+		if st.Branch != "" {
+			wsText += " (" + st.Branch + ")"
+		}
+		ctx.Buf.DrawTextTrunc(cx, r.Y, rem, wsText, th.TextSecondary, color.None, 0)
+	} else if st.Branch != "" && rem > 4 {
+		ctx.Buf.DrawTextTrunc(cx, r.Y, rem, " ("+st.Branch+")", th.TextMuted, color.None, 0)
+	}
 
-	if r.H > 1 {
+	// Sticky whisper-quiet hairline appears only when scrolled past top;
+	// otherwise row 1 remains pure Canvas breathing space (DESIGN.md §4).
+	if r.H > 1 && t.sh.showingTx && t.sh.transcript.List().ScrollOffset() > 0 {
 		ctx.Buf.DrawHLine(r.X+g.PadX, r.Y+1, g.FrameW, '─', th.Hairline, color.None)
 	}
 }
@@ -463,11 +489,15 @@ func (t *shellTopBarEl) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 }
 
 type shellRuleEl struct {
-	sh     *Shell
-	ctxX0  int
-	ctxX1  int
-	jumpX0 int
-	jumpX1 int
+	sh      *Shell
+	modelX0 int
+	modelX1 int
+	modeX0  int
+	modeX1  int
+	ctxX0   int
+	ctxX1   int
+	jumpX0  int
+	jumpX1  int
 }
 
 func (sr *shellRuleEl) Measure(_ *ui.MeasureCtx, availW, _ int) (int, int) { return availW, 1 }
@@ -479,6 +509,8 @@ func (sr *shellRuleEl) NeedsTick(_ time.Time) bool {
 func (sr *shellRuleEl) Tick(_ time.Time) bool { return sr.NeedsTick(time.Time{}) }
 
 func (sr *shellRuleEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
+	sr.modelX0, sr.modelX1 = 0, 0
+	sr.modeX0, sr.modeX1 = 0, 0
 	sr.ctxX0, sr.ctxX1 = 0, 0
 	sr.jumpX0, sr.jumpX1 = 0, 0
 	if r.Empty() {
@@ -493,40 +525,57 @@ func (sr *shellRuleEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	}
 	frameLeft := r.X + g.PadX
 	frameRight := frameLeft + g.FrameW
-	ctx.Buf.DrawHLine(frameLeft, r.Y, g.FrameW, '─', th.Hairline, color.None)
-	dotCol := th.Success
-	if st.Running {
-		dotCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
-	} else if st.ConnState == "error" {
-		dotCol = th.Danger
-	} else if st.ConnState == "reconnecting" {
-		dotCol = th.Warning
-	}
-	label := " ● "
-	if st.Model != "" {
-		label += st.Model + " "
-	}
-	if st.Running {
-		if d := formatCompactDuration(st.Elapsed); d != "" {
-			label += "· " + d + " "
-		}
-	}
-	leftX := frameLeft + 2
-	leftMax := max(0, g.FrameW-4)
-	lw := min(leftMax, text.StringWidth(label, mode))
-	ctx.Buf.DrawTextTrunc(leftX, r.Y, leftMax, label, dotCol, th.Canvas, 0)
-	leftEnd := leftX + lw
+	cx := frameLeft + 1
 
-	// Prepare optional context meter (full and compact forms).
-	pctFull, pctCompact := "", ""
-	if st.ContextWindow > 0 && st.ContextUsed > 0 {
-		pctVal := int(float64(st.ContextUsed)*100/float64(st.ContextWindow) + 0.5)
-		pctCompact = fmt.Sprintf(" %d%% ctx ", pctVal)
-		pctFull = pctCompact
-		if st.CacheHitRatio >= 0.05 && g.FrameW >= 72 {
-			pctFull = fmt.Sprintf(" %d%% ctx · cache %.0f%% ", pctVal, st.CacheHitRatio*100)
+	// Left telemetry cluster: single focal LED (only the dot pulses while running) + steady model/mode/elapsed.
+	if st.Model == "" && !st.Running && st.ConnState != "error" && st.ConnState != "reconnecting" {
+		cx += ctx.Buf.DrawText(cx, r.Y, 2, "○ ", th.Warning, color.None, 0)
+		noMod := ctx.T(i18n.KeyFooterNoModel)
+		nw := ctx.Buf.DrawTextTrunc(cx, r.Y, max(0, frameRight-cx-1), noMod, th.Warning, color.None, 0)
+		sr.modelX0, sr.modelX1 = cx, cx+nw
+		cx += nw
+	} else {
+		dotCol := th.Success
+		if st.Running {
+			dotCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
+		} else if st.ConnState == "error" {
+			dotCol = th.Danger
+		} else if st.ConnState == "reconnecting" {
+			dotCol = th.Warning
+		}
+		cx += ctx.Buf.DrawText(cx, r.Y, 2, "● ", dotCol, color.None, 0)
+		if st.Model != "" && cx < frameRight-4 {
+			mw := ctx.Buf.DrawTextTrunc(cx, r.Y, max(0, min(32, frameRight-cx-2)), st.Model, th.TextSecondary, color.None, 0)
+			sr.modelX0, sr.modelX1 = cx, cx+mw
+			cx += mw
+		}
+		if st.Mode != "" && cx+text.StringWidth(st.Mode, mode)+5 < frameRight {
+			cx += ctx.Buf.DrawText(cx, r.Y, 3, " · ", th.Rail, color.None, 0)
+			mdw := ctx.Buf.DrawText(cx, r.Y, frameRight-cx, st.Mode, th.TextMuted, color.None, 0)
+			sr.modeX0, sr.modeX1 = cx, cx+mdw
+			cx += mdw
+		}
+		if st.Running {
+			if d := formatCompactDuration(st.Elapsed); d != "" && cx+len(d)+4 < frameRight {
+				cx += ctx.Buf.DrawText(cx, r.Y, 3, " · ", th.Rail, color.None, 0)
+				cx += ctx.Buf.DrawText(cx, r.Y, frameRight-cx, d, th.AccentSoft, color.None, 0)
+			}
 		}
 	}
+	leftEnd := cx
+
+	// Right context-aware micro-hints (quiet TextMuted, shed gracefully on narrow terminals).
+	var rightHint string
+	switch {
+	case st.Running:
+		rightHint = ctx.T(i18n.KeyFooterRunning)
+	case !sr.sh.composer.Buf.Empty():
+		rightHint = ctx.T(i18n.KeyFooterTyping)
+	default:
+		rightHint = ctx.T(i18n.KeyFooterIdle)
+	}
+	rightEdge := frameRight - 1
+	rightUsed := 0
 
 	// Prepare optional jump-to-bottom control when scrolled above the transcript tail.
 	jumpLabel := ""
@@ -540,44 +589,80 @@ func (sr *shellRuleEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 		}
 	}
 
-	pct := pctFull
-	rightLimit := frameRight - 2
+	// Prepare optical context meter (fine hairline bar + percentage + optional cache).
+	hasCtx := st.ContextWindow > 0 && st.ContextUsed > 0
+	var ctxRatio float32
+	ctxPct := 0
+	ctxFull, ctxCompact := "", ""
+	if hasCtx {
+		ctxRatio = float32(st.ContextUsed) / float32(st.ContextWindow)
+		ctxPct = int(float64(st.ContextUsed)*100/float64(st.ContextWindow) + 0.5)
+		ctxCompact = fmt.Sprintf("%d%% ctx", ctxPct)
+		ctxFull = ctxCompact
+		if st.CacheHitRatio >= 0.05 {
+			ctxFull = fmt.Sprintf("%d%% ctx · cache %.0f%%", ctxPct, st.CacheHitRatio*100)
+		}
+	}
+
+	// Draw right micro-hint only when enough horizontal space remains after left + center cluster.
+	hintW := text.StringWidth(rightHint, mode)
+	centerReserve := 0
+	if jumpLabel != "" {
+		centerReserve = text.StringWidth(jumpLabel, mode) + 4
+	} else if hasCtx {
+		centerReserve = 8 + 1 + text.StringWidth(ctxCompact, mode) + 4
+	}
+	if hintW > 0 && rightEdge-hintW > leftEnd+centerReserve+2 {
+		hx := rightEdge - hintW
+		ctx.Buf.DrawText(hx, r.Y, hintW, rightHint, th.TextMuted, color.None, 0)
+		rightUsed = hintW + 3
+	}
+
+	gapLeft := leftEnd + 2
+	gapRight := rightEdge - rightUsed
+	availGap := gapRight - gapLeft
+
 	if jumpLabel != "" {
 		jw := text.StringWidth(jumpLabel, mode)
-		fitWith := func(p string) bool {
-			pw := text.StringWidth(p, mode)
-			gapRight := rightLimit
-			if pw > 0 {
-				gapRight -= pw + 2
-			}
-			return gapRight-(leftEnd+2) >= jw
-		}
-		if pct != "" && !fitWith(pct) {
-			if pctCompact != pct && fitWith(pctCompact) {
-				pct = pctCompact
-			} else {
-				pct = ""
-			}
-		}
-		gapLeft := leftEnd + 2
-		gapRight := rightLimit
-		if pct != "" {
-			gapRight -= text.StringWidth(pct, mode) + 2
-		}
-		if gapRight-gapLeft >= jw {
-			jx := gapLeft + (gapRight-gapLeft-jw)/2
+		if availGap >= jw {
+			jx := gapLeft + (availGap-jw)/2
 			ctx.Buf.FillRect(buffer.Rect{X: jx, Y: r.Y, W: jw, H: 1}, th.Float)
 			ctx.Buf.DrawTextTrunc(jx, r.Y, jw, jumpLabel, jumpFG, color.None, buffer.AttrBold)
 			sr.jumpX0, sr.jumpX1 = jx, jx+jw
 		}
+		return
 	}
 
-	if pct != "" {
-		pw := text.StringWidth(pct, mode)
-		if pw+lw+6 < g.FrameW {
-			px := rightLimit - pw
-			ctx.Buf.DrawText(px, r.Y, pw, pct, th.TextMuted, th.Canvas, 0)
-			sr.ctxX0, sr.ctxX1 = px, px+pw
+	if hasCtx && availGap >= 8 {
+		barW := 8
+		lbl := ctxFull
+		need := barW + 1 + text.StringWidth(lbl, mode)
+		if need > availGap {
+			lbl = ctxCompact
+			need = barW + 1 + text.StringWidth(lbl, mode)
+		}
+		if need > availGap {
+			barW = 0
+			need = text.StringWidth(lbl, mode)
+		}
+		if need <= availGap {
+			mx := gapLeft + 1
+			if rightUsed == 0 {
+				mx = rightEdge - need
+			}
+			meterCol := th.Accent
+			if ctxRatio >= 0.90 {
+				meterCol = th.Danger
+			} else if ctxRatio >= 0.75 {
+				meterCol = th.Warning
+			}
+			sr.ctxX0 = mx
+			if barW > 0 {
+				widget.DrawFineMeter(ctx.Buf, mx, r.Y, barW, ctxRatio, meterCol, th.Hairline)
+				mx += barW + 1
+			}
+			lw := ctx.Buf.DrawText(mx, r.Y, rightEdge-mx, lbl, th.TextMuted, color.None, 0)
+			sr.ctxX1 = mx + lw
 		}
 	}
 }
@@ -589,6 +674,20 @@ func (sr *shellRuleEl) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 	}
 	if me.X >= sr.jumpX0 && me.X < sr.jumpX1 {
 		sr.sh.transcript.ScrollToBottom()
+		ctx.StopPropagation()
+		return
+	}
+	if me.X >= sr.modelX0 && me.X < sr.modelX1 {
+		if sr.sh.cfg.Status != nil && sr.sh.cfg.Status.Peek().Model == "" && sr.sh.cfg.OnOpenSetup != nil {
+			sr.sh.cfg.OnOpenSetup()
+		} else if sr.sh.cfg.OnClickModel != nil {
+			sr.sh.cfg.OnClickModel()
+		}
+		ctx.StopPropagation()
+		return
+	}
+	if me.X >= sr.modeX0 && me.X < sr.modeX1 && sr.sh.cfg.OnClickMode != nil {
+		sr.sh.cfg.OnClickMode()
 		ctx.StopPropagation()
 		return
 	}

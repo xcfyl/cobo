@@ -235,3 +235,37 @@ func TestAtFileLiveDirectoryBrowseAndDrillDown(t *testing.T) {
 		t.Fatalf("expected trailing space for file, got %q", got)
 	}
 }
+
+func TestSlashProviderExactMatchAndColonCommands(t *testing.T) {
+	cmds := []SlashCommand{
+		{Name: "/model", Description: "switch model"},
+		{Name: "/mode", Description: "switch mode"},
+		{Name: "/skill:review", Description: "code review skill"},
+		{Name: "/mcp:github:pr", Description: "github pr prompt"},
+	}
+	sp := &SlashProvider{Commands: func() []SlashCommand { return cmds }}
+	b := NewBuffer()
+
+	// Exact match must win over earlier prefix match (/mode beats /model).
+	b.SetText("/mode")
+	m := sp.Match(b)
+	if m == nil || len(m.Items) < 2 || m.Items[0].Label != "/mode" {
+		t.Fatalf("expected exact match /mode at index 0, got %+v", m)
+	}
+	res := sp.Apply(b, m, m.Items[0], ApplyEnter)
+	if res.Submit != "/mode" {
+		t.Fatalf("expected Enter on /mode to submit /mode, got %+v", res)
+	}
+
+	// Colon-namespaced /skill: and /mcp: commands keep matching past ':'.
+	b.SetText("/skill:re")
+	m2 := sp.Match(b)
+	if m2 == nil || len(m2.Items) != 1 || m2.Items[0].Label != "/skill:review" {
+		t.Fatalf("expected /skill:review match, got %+v", m2)
+	}
+	b.SetText("/mcp:github:")
+	m3 := sp.Match(b)
+	if m3 == nil || len(m3.Items) != 1 || m3.Items[0].Label != "/mcp:github:pr" {
+		t.Fatalf("expected /mcp:github:pr match, got %+v", m3)
+	}
+}

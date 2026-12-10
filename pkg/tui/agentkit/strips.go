@@ -10,6 +10,7 @@ import (
 	"github.com/xcfyl/cobo/pkg/tui/i18n"
 	"github.com/xcfyl/cobo/pkg/tui/input"
 	"github.com/xcfyl/cobo/pkg/tui/layout"
+	"github.com/xcfyl/cobo/pkg/tui/state"
 	"github.com/xcfyl/cobo/pkg/tui/text"
 	"github.com/xcfyl/cobo/pkg/tui/ui"
 	"github.com/xcfyl/cobo/pkg/tui/widget"
@@ -73,7 +74,14 @@ func (ts *TodoStrip) Toggle() bool {
 }
 
 func (ts *TodoStrip) NeedsTick(_ time.Time) bool {
-	return ts.status.Running && !ts.status.HasActiveTool && ts.Rows() > 0
+	if !ts.status.Running || ts.Rows() == 0 {
+		return false
+	}
+	if !ts.status.HasActiveTool {
+		return true
+	}
+	_, active, _, _ := ts.summarize()
+	return active > 0
 }
 
 func (ts *TodoStrip) Tick(_ time.Time) bool { return ts.NeedsTick(time.Time{}) }
@@ -108,14 +116,15 @@ func (ts *TodoStrip) Rows() int {
 	if len(ts.items) > 0 {
 		done, active, pending, _ := ts.summarize()
 		if ts.expanded {
-			return 1 + min(len(ts.items), maxInlineTodos)
+			// header + inset hairline + items + 1 Canvas breathing row below
+			return 2 + min(len(ts.items), maxInlineTodos) + 1
 		}
 		if active > 0 || pending > 0 || (ts.status.Running && done < len(ts.items)) {
-			return 1
+			return 2 // 1 recessed instrument strip + 1 Canvas breathing row below
 		}
 	}
 	if ts.status.Running && !ts.status.HasActiveTool && (ts.status.Phase == "requesting" || ts.status.Phase == "retrying") {
-		return 1
+		return 2
 	}
 	return 0
 }
@@ -128,8 +137,20 @@ func (ts *TodoStrip) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	if r.Empty() {
 		return
 	}
+	g := ComputeTapeGrid(r.W)
+	stage := buffer.Rect{X: r.X + g.PadX, Y: r.Y, W: max(8, g.FrameW), H: r.H}
 	th := ctx.Theme
-	mode := ctx.Buf.WidthMode()
+	buf := ctx.Buf
+	mode := buf.WidthMode()
+	spineX := max(stage.X+2, stage.X+g.SpineOff)
+	textX := max(spineX+2, stage.X+g.TextOff)
+	insetRight := stage.Right() - 2
+	if insetRight <= textX+4 {
+		spineX = stage.X + 2
+		textX = stage.X + 4
+		insetRight = stage.Right() - 1
+	}
+
 	done, active, pending, focus := ts.summarize()
 	showTodos := len(ts.items) > 0 && (ts.expanded || active > 0 || pending > 0 || (ts.status.Running && done < len(ts.items)))
 	if !showTodos {
@@ -147,64 +168,151 @@ func (ts *TodoStrip) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 			return
 		}
 		dotCol := widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
-		ctx.Buf.DrawText(r.X, r.Y, 2, "● ", dotCol, color.None, 0)
+		buf.DrawText(spineX, stage.Y, 2, "● ", dotCol, color.None, 0)
 		right := formatCompactDuration(ts.status.Elapsed)
-		textW := max(0, r.W-2)
+		textW := max(0, insetRight-textX)
 		if right != "" {
 			rw := text.StringWidth(right, mode)
 			if rw+6 < textW {
-				ctx.Buf.DrawText(r.Right()-rw, r.Y, rw, right, th.TextMuted, color.None, 0)
+				buf.DrawText(insetRight-rw, stage.Y, rw, right, th.TextMuted, color.None, 0)
 				textW -= rw + 2
 			}
 		}
-		ctx.Buf.DrawTextTrunc(r.X+2, r.Y, textW, msg, th.TextMuted, color.None, 0)
+		buf.DrawTextTrunc(textX, stage.Y, textW, msg, th.TextMuted, color.None, 0)
 		return
 	}
 
+	// Reserve the last row as pure Canvas breathing space above the Composer Cockpit.
+	cardH := stage.H
+	if cardH > 1 {
+		cardH--
+	}
+	card := buffer.Rect{X: stage.X, Y: stage.Y, W: stage.W, H: cardH}
+	railCol := th.Rail
+	if active > 0 || ts.status.Running {
+		railCol = th.Accent.WithAlpha(185)
+	} else if done == len(ts.items) && len(ts.items) > 0 {
+		railCol = th.Success.WithAlpha(185)
+	}
+	bg := th.Recess
+	if ctx.Hovered && !ts.expanded {
+		bg = th.Plane
+	}
+	widget.DrawRailSurface(buf, card, bg, railCol)
+
+	// Right optical telemetry cluster: miniature hairline gauge + tabular done/total + ^X u hint.
+	total := len(ts.items)
+	ratio := float32(done) / float32(max(1, total))
+	meterCol := th.Accent
+	if done == total && total > 0 {
+		meterCol = th.Success
+	}
+	fracStr := fmt.Sprintf("%d/%d", done, total)
+	fracW := len(fracStr)
+	hintStr := "^X u"
+	hintW := len(hintStr)
+	rx := insetRight
+
+	showHint := stage.W >= 72
+	if showHint && rx-hintW > textX+14 {
+		rx -= hintW
+		buf.DrawText(rx, card.Y, hintW, hintStr, th.TextMuted, color.None, 0)
+		rx -= 3
+		buf.DrawText(rx, card.Y, 3, " · ", th.Rail, color.None, 0)
+	}
+	if rx-fracW > textX+10 {
+		rx -= fracW
+		fracCol := th.TextSecondary
+		if done == total && total > 0 {
+			fracCol = th.Success
+		}
+		buf.DrawText(rx, card.Y, fracW, fracStr, fracCol, color.None, 0)
+	}
+	const barW = 6
+	if stage.W >= 54 && rx-barW-2 > textX+10 {
+		rx -= barW + 1
+		widget.DrawFineMeter(buf, rx, card.Y, barW, ratio, meterCol, th.Hairline)
+	}
+
+	// Left header cluster on Chronicle axes: caret at spineX, live status glyph + title at textX.
 	caret := "▸"
 	if ts.expanded {
 		caret = "▾"
 	}
-	var hdr string
-	if strings.HasPrefix(ctx.Locale.ID, "zh") {
-		hdr = fmt.Sprintf("%s %d/%d", caret, done, len(ts.items))
-		if focus != "" {
-			hdr += " " + focus
-		}
+	caretCol := th.TextMuted
+	if ctx.Hovered || ts.expanded {
+		caretCol = th.Accent
+	}
+	buf.DrawText(spineX, card.Y, 2, caret, caretCol, color.None, 0)
+
+	leftMax := max(4, rx-textX-2)
+	if ts.expanded {
+		buf.DrawTextTrunc(textX, card.Y, leftMax, ctx.T(i18n.KeyTodoTitle), th.TextPrimary, color.None, buffer.AttrBold)
 	} else {
-		hdr = fmt.Sprintf("%s tasks %d/%d", caret, done, len(ts.items))
-		if focus != "" {
-			hdr += " · " + focus
+		cx := textX
+		rem := leftMax
+		var glyph string
+		var glyphCol color.RGBA
+		titleCol := th.TextSecondary
+		var titleAttr buffer.Attr
+		switch {
+		case active > 0:
+			glyph = "● "
+			if ts.status.Running {
+				glyphCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
+			} else {
+				glyphCol = th.Accent
+			}
+			titleCol = th.TextPrimary
+		case done == total && total > 0:
+			glyph = "✓ "
+			glyphCol = th.Success
+		default:
+			glyph = "○ "
+			glyphCol = th.TextMuted
 		}
-	}
-	right := ""
-	if ts.status.Running && !ts.status.HasActiveTool {
-		right = formatCompactDuration(ts.status.Elapsed)
-	}
-	textW := r.W
-	if right != "" {
-		rw := text.StringWidth(right, mode)
-		if rw+6 < textW {
-			ctx.Buf.DrawText(r.Right()-rw, r.Y, rw, right, th.TextMuted, color.None, 0)
-			textW -= rw + 2
+		if rem > 3 {
+			buf.DrawText(cx, card.Y, 2, glyph, glyphCol, color.None, 0)
+			cx += 2
+			rem -= 2
 		}
+		label := focus
+		if label == "" {
+			label = ctx.T(i18n.KeyTodoTitle)
+		}
+		buf.DrawTextTrunc(cx, card.Y, rem, label, titleCol, color.None, titleAttr)
 	}
-	ctx.Buf.DrawTextTrunc(r.X, r.Y, textW, hdr, th.TextSecondary, color.None, 0)
-	if !ts.expanded {
+
+	if !ts.expanded || cardH <= 1 {
 		return
 	}
-	shown := min(len(ts.items), min(maxInlineTodos, r.H-1))
+	rowY := card.Y + 1
+	if rowY+1 < card.Bottom() {
+		buf.DrawHLine(spineX, rowY, max(0, insetRight-spineX), '─', th.Hairline, color.None)
+		rowY++
+	}
+	shown := min(len(ts.items), min(maxInlineTodos, card.Bottom()-rowY))
 	for i := range shown {
 		it := ts.items[i]
-		mark, col := "○ ", th.TextMuted
+		mark, markCol := "○ ", th.TextMuted
+		itemCol := th.TextSecondary
+		var itemAttr buffer.Attr
 		switch it.Status {
 		case "completed":
-			mark, col = "✓ ", th.Success
+			mark, markCol = "✓ ", th.Success
+			itemCol = th.TextMuted
 		case "in_progress":
-			mark, col = "● ", th.Accent
+			mark = "● "
+			if ts.status.Running {
+				markCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
+			} else {
+				markCol = th.Accent
+			}
+			itemCol = th.TextPrimary
+			itemAttr = buffer.AttrBold
 		}
-		ctx.Buf.DrawText(r.X+2, r.Y+1+i, 2, mark, col, color.None, 0)
-		ctx.Buf.DrawTextTrunc(r.X+4, r.Y+1+i, max(0, r.W-4), cleanInline(it.Content), th.TextSecondary, color.None, 0)
+		buf.DrawText(textX, rowY+i, 2, mark, markCol, color.None, 0)
+		buf.DrawTextTrunc(textX+2, rowY+i, max(0, insetRight-(textX+2)), cleanInline(it.Content), itemCol, color.None, itemAttr)
 	}
 }
 
@@ -248,34 +356,61 @@ func (qs *QueueStrip) SetItems(items []QueuedInput) {
 }
 
 func (qs *QueueStrip) Measure(_ *ui.MeasureCtx, availW, _ int) (int, int) {
-	return availW, min(len(qs.items), maxQueueVisible)
+	n := min(len(qs.items), maxQueueVisible)
+	if n == 0 {
+		return availW, 0
+	}
+	return availW, n + 1 // +1 Canvas breathing row below
 }
 
 func (qs *QueueStrip) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	if r.Empty() || len(qs.items) == 0 {
 		return
 	}
+	g := ComputeTapeGrid(r.W)
+	stage := buffer.Rect{X: r.X + g.PadX, Y: r.Y, W: max(8, g.FrameW), H: r.H}
 	th := ctx.Theme
-	mode := ctx.Buf.WidthMode()
+	buf := ctx.Buf
+	mode := buf.WidthMode()
+	spineX := max(stage.X+2, stage.X+g.SpineOff)
+	textX := max(spineX+2, stage.X+g.TextOff)
+	insetRight := stage.Right() - 2
+	if insetRight <= textX+4 {
+		spineX = stage.X + 2
+		textX = stage.X + 4
+		insetRight = stage.Right() - 1
+	}
+
 	btnLbl := "[" + ctx.T(i18n.KeyWithdraw) + "]"
 	btnW := text.StringWidth(btnLbl, mode)
-	shown := min(len(qs.items), min(maxQueueVisible, r.H))
+	shown := min(len(qs.items), min(maxQueueVisible, max(1, stage.H-1)))
+	if stage.H == 1 {
+		shown = min(len(qs.items), 1)
+	}
+	card := buffer.Rect{X: stage.X, Y: stage.Y, W: stage.W, H: shown}
+	railCol := th.Rail
+	for i := range shown {
+		if qs.items[i].Steer {
+			railCol = th.AccentSoft
+			break
+		}
+	}
+	widget.DrawRailSurface(buf, card, th.Recess, railCol)
 	for i := range shown {
 		it := qs.items[i]
-		y := r.Y + i
-		tag := "↳ " + ctx.T(i18n.KeyFollowUp)
-		col := th.TextSecondary
+		y := card.Y + i
+		glyph, tag, col := "↳", ctx.T(i18n.KeyFollowUp), th.TextSecondary
 		if it.Steer {
-			tag = "» " + ctx.T(i18n.KeySteer)
-			col = th.Accent
+			glyph, tag, col = "»", ctx.T(i18n.KeySteer), th.AccentSoft
 		}
-		textW := max(0, r.W-btnW-2)
-		ctx.Buf.DrawTextTrunc(r.X, y, textW, tag+" · "+cleanInline(it.Text), col, color.None, 0)
-		if r.W > btnW+6 {
-			bx := r.Right() - btnW
-			ctx.Buf.DrawText(bx, y, btnW, btnLbl, th.TextMuted, color.None, 0)
+		buf.DrawText(spineX, y, 2, glyph, col, color.None, buffer.AttrBold)
+		textW := max(0, insetRight-textX-btnW-2)
+		buf.DrawTextTrunc(textX, y, textW, tag+" · "+cleanInline(it.Text), col, color.None, 0)
+		if insetRight-textX > btnW+6 {
+			bx := insetRight - btnW
+			buf.DrawText(bx, y, btnW, btnLbl, th.TextMuted, color.None, 0)
 			if id := qs.WithdrawHitID(i); id != 0 {
-				ctx.Buf.RegisterHit(buffer.Rect{X: bx, Y: y, W: btnW, H: 1}, id)
+				buf.RegisterHit(buffer.Rect{X: bx, Y: y, W: btnW, H: 1}, id)
 			}
 		}
 	}
@@ -364,34 +499,305 @@ func (cm *ContextMeter) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	ctx.Buf.DrawTextTrunc(cx, r.Y, max(0, r.Right()-cx), label, th.TextMuted, color.None, 0)
 }
 
-// WelcomeView renders a clean, minimal blank-session landing view with recent sessions.
+// WelcomeView renders an editorial blank-session landing stage with a 3-stop
+// gradient geometric BrandMark, environment telemetry, and left-aligned recent sessions.
 func WelcomeView(brand, subtitle string, recent []RecentSession, onOpen func(id string)) *ui.Node {
+	return newShellWelcomeNode(brand, subtitle, nil, recent, onOpen, nil)
+}
+
+func newShellWelcomeNode(
+	brand, subtitle string,
+	status state.Readonly[RunStatus],
+	recent []RecentSession,
+	onOpen func(id string),
+	onSetup func(),
+) *ui.Node {
 	if brand == "" {
 		brand = "Agent"
 	}
-	col := widget.VStack(
-		widget.Text(brand).Bold().Tone(widget.ToneAccent).Node(),
-	).Gap(1).Padding(layout.PadXY(3, 2)).SetDebugName("WelcomeView")
-	if subtitle != "" {
-		col.Add(widget.Text(subtitle).Dim().Node())
+	we := &welcomeEl{
+		brand:    brand,
+		subtitle: subtitle,
+		status:   status,
+		recent:   append([]RecentSession(nil), recent...),
+		onOpen:   onOpen,
+		onSetup:  onSetup,
+		hovered:  -1,
 	}
-	if len(recent) > 0 {
-		col.Add(widget.Divider(false))
-		for i, rs := range recent {
-			if i >= 5 {
-				break
-			}
-			sess := rs
-			lbl := sess.Title
-			if sess.Updated != "" {
-				lbl += "  " + sess.Updated
-			}
-			col.Add(widget.Button(lbl, func() {
-				if onOpen != nil {
-					onOpen(sess.ID)
-				}
-			}).Ghost().Node())
+	we.node = ui.NewNode(we).SetDebugName("WelcomeView")
+	return we.node
+}
+
+type welcomeEl struct {
+	brand    string
+	subtitle string
+	status   state.Readonly[RunStatus]
+	recent   []RecentSession
+	onOpen   func(id string)
+	onSetup  func()
+
+	node       *ui.Node
+	hovered    int
+	setupHover bool
+	setupRect  buffer.Rect
+	recentRows []buffer.Rect
+}
+
+func (we *welcomeEl) Measure(_ *ui.MeasureCtx, availW, availH int) (int, int) {
+	return max(12, availW), max(8, availH)
+}
+
+func (we *welcomeEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
+	we.setupRect = buffer.Rect{}
+	we.recentRows = we.recentRows[:0]
+	if r.Empty() {
+		return
+	}
+	th := ctx.Theme
+	buf := ctx.Buf
+	mode := buf.WidthMode()
+	g := ComputeTapeGrid(r.W)
+	x := r.X + g.PadX
+	w := max(12, g.FrameW)
+
+	var st RunStatus
+	hasStatus := we.status != nil
+	if hasStatus {
+		st = we.status.Peek()
+	}
+	needsSetup := hasStatus && st.Model == "" && !st.Running && st.ConnState != "error" && st.ConnState != "reconnecting"
+
+	markW, markH := widget.MeasureBrandMark(we.brand)
+	sideBySide := markH == 3 && w >= markW+32
+	heroH := markH
+	if !sideBySide {
+		heroH += 2
+	}
+
+	shownRecent := min(len(we.recent), 5)
+	midH := 2 // quick-start 2 rows
+	if needsSetup {
+		midH = 3 // setup callout card
+	} else if shownRecent > 0 {
+		midH = 1 + shownRecent
+	}
+
+	// Total editorial block height: hero + 1 gap + 1 hairline + 1 gap + mid + (optional footer hint).
+	extraHintH := 0
+	if !needsSetup && shownRecent > 0 {
+		extraHintH = 2 // 1 gap + 1 quick hint row
+	}
+	totalH := heroH + 3 + midH + extraHintH
+	startY := r.Y + max(1, (r.H-totalH)*36/100)
+	if startY+totalH > r.Bottom() {
+		startY = max(r.Y, r.Bottom()-totalH)
+	}
+	y := startY
+
+	// 1. 3-stop gradient architectural brand wordmark + telemetry meta.
+	gw, gh := widget.DrawBrandMark(buf, x, y, w, we.brand, th)
+
+	envParts := make([]string, 0, 4)
+	if st.Workspace != "" {
+		ws := st.Workspace
+		if st.Branch != "" {
+			ws += " (" + st.Branch + ")"
+		}
+		envParts = append(envParts, ws)
+	}
+	if st.Model != "" {
+		envParts = append(envParts, st.Model)
+	}
+	if st.Mode != "" {
+		envParts = append(envParts, st.Mode)
+	}
+	envLine := strings.Join(envParts, " · ")
+
+	tagLine := strings.TrimSpace(we.subtitle)
+	if tagLine == "" || strings.Contains(tagLine, "Ctrl+P") || strings.Contains(tagLine, "/ commands") {
+		tagLine = ctx.T(i18n.KeyWelcomeTagline)
+	}
+
+	if sideBySide && gh == 3 {
+		mx := x + gw + 4
+		mw := max(0, x+w-mx)
+		buf.DrawTextTrunc(mx, y+1, mw, tagLine, th.TextSecondary, color.None, 0)
+		if envLine != "" {
+			buf.DrawTextTrunc(mx, y+2, mw, envLine, th.TextMuted, color.None, 0)
+		}
+		y += gh
+	} else {
+		y += gh
+		if y < r.Bottom() {
+			y++
+			buf.DrawTextTrunc(x, y, w, tagLine, th.TextSecondary, color.None, 0)
+			y++
+		}
+		if envLine != "" && y < r.Bottom() {
+			buf.DrawTextTrunc(x, y, w, envLine, th.TextMuted, color.None, 0)
+			y++
 		}
 	}
-	return col
+
+	// 2. Quiet hairline separator spanning the full editorial stage.
+	y++
+	if y >= r.Bottom() {
+		return
+	}
+	buf.DrawHLine(x, y, w, '─', th.Hairline, color.None)
+	y += 2
+	if y >= r.Bottom() {
+		return
+	}
+
+	// 3. Context-sensitive center section: Setup onboarding / Recent sessions / Quick keys.
+	if needsSetup {
+		cardH := min(3, r.Bottom()-y)
+		cardW := w
+		card := buffer.Rect{X: x, Y: y, W: cardW, H: cardH}
+		bg := th.Plane
+		if we.setupHover {
+			bg = th.Hover
+		}
+		widget.DrawRailSurface(buf, card, bg, th.Warning)
+		we.setupRect = card
+		if cardH >= 1 {
+			badge := " /setup "
+			bw := text.StringWidth(badge, mode)
+			titleMax := max(8, cardW-bw-5)
+			buf.DrawTextTrunc(x+3, y, titleMax, ctx.T(i18n.KeyWelcomeSetupTitle), th.TextPrimary, color.None, buffer.AttrBold)
+			if cardW > bw+12 {
+				buf.DrawText(x+cardW-bw-1, y, bw, badge, th.Warning, th.Float, buffer.AttrBold)
+			}
+		}
+		if cardH >= 2 {
+			buf.DrawTextTrunc(x+3, y+1, max(8, cardW-4), ctx.T(i18n.KeyWelcomeSetupBody), th.TextSecondary, color.None, 0)
+		}
+		return
+	}
+
+	if shownRecent > 0 {
+		secW := min(w, 96)
+		secTitle := ctx.T(i18n.KeyRecentSessions)
+		buf.DrawTextTrunc(x, y, max(8, secW-12), secTitle, th.TextMuted, color.None, 0)
+		allHint := "Ctrl+X s"
+		if secW > text.StringWidth(secTitle, mode)+len(allHint)+4 {
+			buf.DrawText(x+secW-len(allHint), y, len(allHint), allHint, th.TextMuted, color.None, 0)
+		}
+		y++
+		for i := range shownRecent {
+			if y >= r.Bottom() {
+				break
+			}
+			rs := we.recent[i]
+			rowR := buffer.Rect{X: x, Y: y, W: secW, H: 1}
+			we.recentRows = append(we.recentRows, rowR)
+			hov := we.hovered == i
+			if hov {
+				buf.FillRect(rowR, th.Hover)
+			}
+			glyphCol := th.Rail
+			titleCol := th.TextSecondary
+			var attr buffer.Attr
+			if hov {
+				glyphCol = th.Accent
+				titleCol = th.TextPrimary
+				attr = buffer.AttrBold
+			}
+			buf.DrawText(x, y, 2, "› ", glyphCol, color.None, attr)
+			rightW := 0
+			if rs.Updated != "" {
+				uw := text.StringWidth(rs.Updated, mode)
+				if secW > uw+14 {
+					rightW = uw + 2
+					buf.DrawText(x+secW-uw, y, uw, rs.Updated, th.TextMuted, color.None, 0)
+				}
+			}
+			buf.DrawTextTrunc(x+2, y, max(6, secW-2-rightW), cleanInline(rs.Title), titleCol, color.None, attr)
+			y++
+		}
+		y++
+		if y < r.Bottom() {
+			buf.DrawTextTrunc(x, y, min(w, 84), ctx.T(i18n.KeyWelcomeQuickHint), th.TextMuted, color.None, 0)
+		}
+		return
+	}
+
+	// Clean editorial 2-row keycap primer when workspace is fresh and ready.
+	type primer struct {
+		key  string
+		desc string
+	}
+	row1 := []primer{
+		{"/", ctx.T(i18n.KeyWelcomeCmdDesc)},
+		{"@", ctx.T(i18n.KeyWelcomeFileDesc)},
+		{"!", ctx.T(i18n.KeyWelcomeShellDesc)},
+	}
+	row2 := []primer{
+		{"^T", ctx.T(i18n.KeyWelcomeThemeDesc)},
+		{"^P", ctx.T(i18n.KeyWelcomePaletteDesc)},
+		{"?", ctx.T(i18n.KeyWelcomeHelpDesc)},
+	}
+	paintRow := func(py int, items []primer) {
+		if py >= r.Bottom() {
+			return
+		}
+		cx := x
+		colStep := max(16, min(26, w/3))
+		for idx, it := range items {
+			px := x + idx*colStep
+			if px >= x+w-4 {
+				break
+			}
+			kw := buf.DrawText(px, py, max(0, x+w-px), it.key, th.AccentSoft, color.None, buffer.AttrBold)
+			cx = px + kw + 1
+			buf.DrawTextTrunc(cx, py, max(0, min(colStep-kw-2, x+w-cx)), it.desc, th.TextMuted, color.None, 0)
+		}
+	}
+	paintRow(y, row1)
+	paintRow(y+1, row2)
+}
+
+func (we *welcomeEl) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
+	switch e := ev.(type) {
+	case ui.MouseLeaveEvent:
+		if we.hovered != -1 || we.setupHover {
+			we.hovered = -1
+			we.setupHover = false
+			we.node.MarkDirty(ui.DirtyPaint)
+		}
+	case ui.MouseEvent:
+		switch e.Kind {
+		case input.MouseMove:
+			sh := !we.setupRect.Empty() && we.setupRect.Contains(e.X, e.Y)
+			hv := -1
+			for i, rr := range we.recentRows {
+				if rr.Contains(e.X, e.Y) {
+					hv = i
+					break
+				}
+			}
+			if sh != we.setupHover || hv != we.hovered {
+				we.setupHover = sh
+				we.hovered = hv
+				we.node.MarkDirty(ui.DirtyPaint)
+			}
+		case input.MousePress:
+			if e.Button != input.ButtonLeft {
+				return
+			}
+			if !we.setupRect.Empty() && we.setupRect.Contains(e.X, e.Y) && we.onSetup != nil {
+				we.onSetup()
+				ctx.StopPropagation()
+				return
+			}
+			for i, rr := range we.recentRows {
+				if rr.Contains(e.X, e.Y) && i < len(we.recent) && we.onOpen != nil {
+					we.onOpen(we.recent[i].ID)
+					ctx.StopPropagation()
+					return
+				}
+			}
+		}
+	}
 }
