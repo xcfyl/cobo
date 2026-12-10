@@ -124,6 +124,7 @@ jobs:
             service do
               run [opt_bin/"cobod"]
               keep_alive true
+              environment_variables PATH: std_service_path_env
               log_path var/"log/cobod.log"
               error_log_path var/"log/cobod.log"
             end
