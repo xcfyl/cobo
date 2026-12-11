@@ -54,6 +54,7 @@ type ShellConfig struct {
 	OnClickDiff       func()
 	OnClickSubagents  func()
 	OnClickContext    func()
+	OnClickSession    func()
 	OnOpenSetup       func()
 }
 
@@ -414,20 +415,25 @@ func (sh *Shell) ResetTrustDismiss() {
 }
 
 type shellTopBarEl struct {
-	sh      *Shell
-	modelX0 int
-	modelX1 int
-	modeX0  int
-	modeX1  int
-	diffX0  int
-	diffX1  int
-	subX0   int
-	subX1   int
+	sh        *Shell
+	barY      int
+	sessionX0 int
+	sessionX1 int
+	modelX0   int
+	modelX1   int
+	modeX0    int
+	modeX1    int
+	diffX0    int
+	diffX1    int
+	subX0     int
+	subX1     int
 }
 
 func (t *shellTopBarEl) Measure(_ *ui.MeasureCtx, availW, _ int) (int, int) { return availW, 2 }
 
 func (t *shellTopBarEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
+	t.barY = r.Y
+	t.sessionX0, t.sessionX1 = 0, 0
 	t.modelX0, t.modelX1 = 0, 0
 	t.modeX0, t.modeX1 = 0, 0
 	t.diffX0, t.diffX1 = 0, 0
@@ -490,6 +496,7 @@ func (t *shellTopBarEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 		}
 	}
 	leftMax := max(4, rx-(r.X+g.PadX)-2)
+	leftLimit := r.X + g.PadX + leftMax
 	brandCol := th.BrandMid
 	if brandCol.IsNone() {
 		brandCol = th.Accent
@@ -498,16 +505,85 @@ func (t *shellTopBarEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	bw := ctx.Buf.DrawTextTrunc(cx, r.Y, leftMax, t.sh.cfg.Brand, brandCol, color.None, buffer.AttrBold)
 	cx += bw
 	rem := leftMax - bw
-	if st.Workspace != "" && rem > 4 {
-		sw := ctx.Buf.DrawText(cx, r.Y, min(3, rem), " · ", th.Rail, color.None, 0)
+
+	const sep = " · "
+	const sepW = 3
+	wsRaw := strings.TrimSpace(st.Workspace)
+	wsText := wsRaw
+	if wsText != "" && st.Branch != "" {
+		wsText += " (" + st.Branch + ")"
+	}
+	title := cleanInline(st.SessionTitle)
+	showTitle := title != "" && (wsRaw == "" || title != workspaceBaseName(wsRaw))
+
+	switch {
+	case wsText != "" && showTitle:
+		wsW := text.StringWidth(wsText, mode)
+		titleW := text.StringWidth(title, mode)
+		compactWs := compactWorkspaceLabel(wsRaw, st.Branch)
+		compactWsW := text.StringWidth(compactWs, mode)
+		switch {
+		case rem <= sepW:
+		case sepW+wsW+sepW+titleW <= rem:
+			cx += ctx.Buf.DrawText(cx, r.Y, sepW, sep, th.Rail, color.None, 0)
+			cx += ctx.Buf.DrawTextTrunc(cx, r.Y, wsW, wsText, th.TextSecondary, color.None, 0)
+			cx += ctx.Buf.DrawText(cx, r.Y, sepW, sep, th.Rail, color.None, 0)
+			tw := ctx.Buf.DrawTextTrunc(cx, r.Y, max(0, leftLimit-cx), title, th.TextPrimary, color.None, 0)
+			t.sessionX0, t.sessionX1 = cx, cx+tw
+		case compactWsW < wsW && sepW+compactWsW+sepW+titleW <= rem:
+			cx += ctx.Buf.DrawText(cx, r.Y, sepW, sep, th.Rail, color.None, 0)
+			cx += ctx.Buf.DrawTextTrunc(cx, r.Y, compactWsW, compactWs, th.TextSecondary, color.None, 0)
+			cx += ctx.Buf.DrawText(cx, r.Y, sepW, sep, th.Rail, color.None, 0)
+			tw := ctx.Buf.DrawTextTrunc(cx, r.Y, max(0, leftLimit-cx), title, th.TextPrimary, color.None, 0)
+			t.sessionX0, t.sessionX1 = cx, cx+tw
+		case rem <= 18:
+			cx += ctx.Buf.DrawText(cx, r.Y, sepW, sep, th.Rail, color.None, 0)
+			tw := ctx.Buf.DrawTextTrunc(cx, r.Y, max(0, leftLimit-cx), title, th.TextPrimary, color.None, 0)
+			t.sessionX0, t.sessionX1 = cx, cx+tw
+		default:
+			usable := rem - sepW*2
+			maxWs := max(8, usable*35/100)
+			wsShow, wsShowW := wsText, wsW
+			if wsShowW > maxWs && compactWsW < wsW {
+				wsShow, wsShowW = compactWs, compactWsW
+			}
+			wsBudget := min(wsShowW, maxWs)
+			if titleW < usable-wsBudget {
+				wsBudget = min(wsShowW, usable-titleW)
+			}
+			cx += ctx.Buf.DrawText(cx, r.Y, sepW, sep, th.Rail, color.None, 0)
+			cx += ctx.Buf.DrawTextTrunc(cx, r.Y, wsBudget, wsShow, th.TextSecondary, color.None, 0)
+			cx += ctx.Buf.DrawText(cx, r.Y, min(sepW, max(0, leftLimit-cx)), sep, th.Rail, color.None, 0)
+			tw := ctx.Buf.DrawTextTrunc(cx, r.Y, max(0, leftLimit-cx), title, th.TextPrimary, color.None, 0)
+			t.sessionX0, t.sessionX1 = cx, cx+tw
+		}
+	case wsText != "" && rem > 4:
+		sw := ctx.Buf.DrawText(cx, r.Y, min(sepW, rem), sep, th.Rail, color.None, 0)
 		cx += sw
 		rem -= sw
-		wsText := st.Workspace
+		ww := ctx.Buf.DrawTextTrunc(cx, r.Y, rem, wsText, th.TextSecondary, color.None, 0)
+		t.sessionX0, t.sessionX1 = cx, cx+ww
+	case showTitle && rem > 4:
+		sw := ctx.Buf.DrawText(cx, r.Y, min(sepW, rem), sep, th.Rail, color.None, 0)
+		cx += sw
+		rem -= sw
+		branchSuffix := ""
+		branchW := 0
 		if st.Branch != "" {
-			wsText += " (" + st.Branch + ")"
+			branchSuffix = " (" + st.Branch + ")"
+			branchW = text.StringWidth(branchSuffix, mode)
 		}
-		ctx.Buf.DrawTextTrunc(cx, r.Y, rem, wsText, th.TextSecondary, color.None, 0)
-	} else if st.Branch != "" && rem > 4 {
+		titleBudget := rem
+		if branchW > 0 && rem > branchW+6 {
+			titleBudget = rem - branchW
+		}
+		tw := ctx.Buf.DrawTextTrunc(cx, r.Y, titleBudget, title, th.TextPrimary, color.None, 0)
+		t.sessionX0, t.sessionX1 = cx, cx+tw
+		cx += tw
+		if branchW > 0 && leftLimit-cx >= branchW {
+			ctx.Buf.DrawTextTrunc(cx, r.Y, leftLimit-cx, branchSuffix, th.TextMuted, color.None, 0)
+		}
+	case st.Branch != "" && rem > 4:
 		ctx.Buf.DrawTextTrunc(cx, r.Y, rem, " ("+st.Branch+")", th.TextMuted, color.None, 0)
 	}
 
@@ -518,12 +594,47 @@ func (t *shellTopBarEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	}
 }
 
+func workspaceBaseName(ws string) string {
+	ws = strings.TrimRight(strings.TrimSpace(ws), "/\\")
+	if ws == "" {
+		return ""
+	}
+	if i := strings.LastIndexAny(ws, "/\\"); i >= 0 {
+		return ws[i+1:]
+	}
+	return ws
+}
+
+func compactWorkspaceLabel(ws, branch string) string {
+	ws = strings.TrimRight(strings.TrimSpace(ws), "/\\")
+	if ws == "" {
+		return ""
+	}
+	out := ws
+	if i := strings.LastIndexAny(ws, "/\\"); i >= 0 {
+		base := ws[i+1:]
+		if base != "" && ws[:i] != "" {
+			out = "…/" + base
+		}
+	}
+	if branch != "" {
+		out += " (" + branch + ")"
+	}
+	return out
+}
+
 func (t *shellTopBarEl) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 	me, ok := ev.(ui.MouseEvent)
 	if !ok || me.Kind != input.MousePress || me.Button != input.ButtonLeft {
 		return
 	}
+	if me.Y != t.barY {
+		return
+	}
 	switch {
+	case me.X >= t.sessionX0 && me.X < t.sessionX1 && t.sh.cfg.OnClickSession != nil:
+		t.sh.cfg.OnClickSession()
+		ctx.StopPropagation()
 	case me.X >= t.modelX0 && me.X < t.modelX1 && t.sh.cfg.OnClickModel != nil:
 		t.sh.cfg.OnClickModel()
 		ctx.StopPropagation()

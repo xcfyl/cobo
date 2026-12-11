@@ -23,6 +23,7 @@ import (
 	"github.com/xcfyl/cobo/internal/cobotui"
 	"github.com/xcfyl/cobo/internal/config"
 	"github.com/xcfyl/cobo/internal/daemonctl"
+	"github.com/xcfyl/cobo/internal/protocol"
 )
 
 // Build metadata injected at release time via -ldflags.
@@ -91,6 +92,9 @@ func ensureDaemonStarted(homeDir string, noAutoStart bool) (client, error) {
 	if err != nil {
 		return client{}, err
 	}
+	if res.ProtocolMismatch != nil {
+		return client{}, res.ProtocolMismatch
+	}
 	return client{
 		baseURL: res.Endpoint.URL,
 		token:   res.Endpoint.Token,
@@ -142,6 +146,9 @@ func (c client) doJSON(ctx context.Context, method, path string, body any, out a
 		return err
 	}
 	defer resp.Body.Close()
+	if mm := protocol.CheckResponse(resp.StatusCode, resp.Header, version); mm != nil {
+		return mm
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		return err

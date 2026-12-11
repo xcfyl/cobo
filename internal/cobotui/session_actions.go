@@ -96,11 +96,24 @@ func (r *Root) openRenameForm(ctx *scene.Context, sid, currentTitle string, onDo
 }
 
 func (r *Root) applySessionRename(ctx *scene.Context, sid, title string, onDone func(*scene.Context)) {
-	if r.client == nil {
+	updateLocalTitle := func(nextTitle string) {
 		if r.state != nil && r.state.Snap.Session.ID == sid {
-			r.state.Snap.Session.Title = title
+			r.state.Snap.Session.Title = nextTitle
 			r.state.Version++
 		}
+		changedRecent := false
+		for i := range r.recentSessions {
+			if r.recentSessions[i].ID == sid {
+				r.recentSessions[i].Title = nextTitle
+				changedRecent = true
+			}
+		}
+		if changedRecent {
+			r.syncRecentSignal()
+		}
+	}
+	if r.client == nil {
+		updateLocalTitle(title)
 		ctx.ShowToast(r.tr("Renamed session: ", "已重命名会话：")+CleanText(title), scene.ToastOK)
 		if onDone != nil {
 			onDone(ctx)
@@ -114,10 +127,7 @@ func (r *Root) applySessionRename(ctx *scene.Context, sid, title string, onDone 
 				c.ShowToast(r.tr("Rename failed: ", "重命名失败：")+CleanText(err.Error()), scene.ToastError)
 				return
 			}
-			if r.state != nil && r.state.Snap.Session.ID == sid {
-				r.state.Snap.Session.Title = updated.Title
-				r.state.Version++
-			}
+			updateLocalTitle(updated.Title)
 			c.ShowToast(r.tr("Renamed session: ", "已重命名会话：")+CleanText(updated.Title), scene.ToastOK)
 			if onDone != nil {
 				onDone(c)
@@ -433,7 +443,63 @@ func (r *Root) openSessionsWithQuery(ctx *scene.Context, query string) {
 	d := newListDialog(r.alloc, r.locale, baseTitle, r.tr("Enter switch · n new · r rename · w worktree · a archive · x toggle", "Enter 切换 · n 新建 · r 重命名 · w Worktree · a 归档视图 · x 归档/恢复"), 64)
 	d.list.EmptyText = r.tr("Loading…", "加载中…")
 
+	populate := func(items []app.Session) {
+		if archived == "true" {
+			d.title = r.tr("Sessions (Archived)", "会话列表（已归档）")
+		} else {
+			d.title = baseTitle
+		}
+		d.list.EmptyText = r.tr("No sessions found (press n to create)", "未找到会话（按 n 新建）")
+		curID := ""
+		if r.state != nil {
+			curID = r.state.Snap.Session.ID
+		}
+		listItems := make([]widget.ListItem, len(items))
+		sel := 0
+		for i, s := range items {
+			if s.ID == curID {
+				sel = i
+			}
+			tag := ModeShort(s.Mode)
+			if s.ID == curID {
+				tag = r.tr("● current", "● 当前")
+			}
+			title := CleanText(s.Title)
+			wsBase := filepath.Base(s.Workspace)
+			desc := wsBase
+			if ts := formatLocalTimestampLoc(r.locale, s.Created); ts != "" {
+				if title == wsBase {
+					desc = ts
+				} else {
+					desc = wsBase + " · " + ts
+				}
+			}
+			listItems[i] = widget.ListItem{
+				ID:          s.ID,
+				Label:       title,
+				Description: desc,
+				Tag:         tag,
+				Data:        s,
+			}
+		}
+		d.list.SetItems(listItems)
+		d.list.Selected = sel
+	}
+
 	reload := func() {
+		if r.client == nil {
+			var local []app.Session
+			if r.state != nil && r.state.Loaded {
+				local = append(local, r.state.Snap.Session)
+			}
+			for _, s := range r.recentSessions {
+				if len(local) == 0 || s.ID != local[0].ID {
+					local = append(local, s)
+				}
+			}
+			populate(local)
+			return
+		}
 		go func() {
 			items, err := r.client.Sessions(r.appCtx, query, archived)
 			ctx.Post(func(*scene.Context) {
@@ -442,46 +508,7 @@ func (r *Root) openSessionsWithQuery(ctx *scene.Context, query string) {
 					d.list.SetItems(nil)
 					return
 				}
-				if archived == "true" {
-					d.title = r.tr("Sessions (Archived)", "会话列表（已归档）")
-				} else {
-					d.title = baseTitle
-				}
-				d.list.EmptyText = r.tr("No sessions found (press n to create)", "未找到会话（按 n 新建）")
-				curID := ""
-				if r.state != nil {
-					curID = r.state.Snap.Session.ID
-				}
-				listItems := make([]widget.ListItem, len(items))
-				sel := 0
-				for i, s := range items {
-					if s.ID == curID {
-						sel = i
-					}
-					tag := ModeShort(s.Mode)
-					if s.ID == curID {
-						tag = r.tr("● current", "● 当前")
-					}
-					title := CleanText(s.Title)
-					wsBase := filepath.Base(s.Workspace)
-					desc := wsBase
-					if ts := formatLocalTimestampLoc(r.locale, s.Created); ts != "" {
-						if title == wsBase {
-							desc = ts
-						} else {
-							desc = wsBase + " · " + ts
-						}
-					}
-					listItems[i] = widget.ListItem{
-						ID:          s.ID,
-						Label:       title,
-						Description: desc,
-						Tag:         tag,
-						Data:        s,
-					}
-				}
-				d.list.SetItems(listItems)
-				d.list.Selected = sel
+				populate(items)
 			})
 		}()
 	}
@@ -489,9 +516,15 @@ func (r *Root) openSessionsWithQuery(ctx *scene.Context, query string) {
 	d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
 		s := it.Data.(app.Session)
 		c.PopOverlay(false)
-		r.attachSession(c, s.ID)
+		if r.client != nil {
+			r.attachSession(c, s.ID)
+		}
 	}
 	createNew := func(c *scene.Context, worktree bool) {
+		if r.client == nil {
+			c.ShowToast(r.tr("Offline preview mode · run `cobo` to connect to daemon", "离线预览模式 · 运行 cobo 连接真实后台"), scene.ToastInfo)
+			return
+		}
 		ws := r.opts.Workspace
 		if ws == "" && r.state != nil {
 			ws = r.state.Snap.Session.Workspace
@@ -535,6 +568,10 @@ func (r *Root) openSessionsWithQuery(ctx *scene.Context, query string) {
 			reload()
 			return true
 		case "x":
+			if r.client == nil {
+				c.ShowToast(r.tr("Offline preview mode · run `cobo` to connect to daemon", "离线预览模式 · 运行 cobo 连接真实后台"), scene.ToastInfo)
+				return true
+			}
 			if it, ok := d.list.Current(); ok {
 				s := it.Data.(app.Session)
 				nextArch := !s.Archived

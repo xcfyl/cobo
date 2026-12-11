@@ -20,6 +20,7 @@ import (
 
 	"github.com/xcfyl/cobo/internal/app"
 	"github.com/xcfyl/cobo/internal/config"
+	"github.com/xcfyl/cobo/internal/protocol"
 	"github.com/xcfyl/cobo/pkg/tui/text"
 )
 
@@ -43,11 +44,20 @@ func (e *APIError) Error() string { return e.Message }
 // Client talks to cobod over authenticated loopback HTTP and SSE,
 // reusing internal/app protocol structs directly with zero codegen.
 type Client struct {
-	homeDir     string
-	explicitURL string
-	explicitTok string
-	http        *http.Client
-	streamHTTP  *http.Client
+	homeDir       string
+	explicitURL   string
+	explicitTok   string
+	clientVersion string
+	http          *http.Client
+	streamHTTP    *http.Client
+}
+
+// SetClientVersion records the compiled CLI/TUI release version used for
+// directional protocol mismatch diagnostics.
+func (c *Client) SetClientVersion(v string) {
+	if c != nil {
+		c.clientVersion = strings.TrimSpace(v)
+	}
 }
 
 type endpointEntry struct {
@@ -164,6 +174,10 @@ func (c *Client) doRequest(ctx context.Context, cli *http.Client, method, path s
 	resp, err := cli.Do(req)
 	if err != nil {
 		return nil, err
+	}
+	if mm := protocol.CheckResponse(resp.StatusCode, resp.Header, c.clientVersion); mm != nil {
+		_ = resp.Body.Close()
+		return nil, mm
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()

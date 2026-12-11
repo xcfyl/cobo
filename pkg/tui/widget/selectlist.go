@@ -2,6 +2,7 @@ package widget
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/xcfyl/cobo/pkg/tui/buffer"
 	"github.com/xcfyl/cobo/pkg/tui/color"
@@ -35,16 +36,18 @@ type SelectList struct {
 	EmptyText  string
 	Locale     i18n.Bundle
 	WrapAround bool
+	WrapRows   bool // wrap overflowing labels/descriptions cleanly onto continuation lines instead of truncating with "…"
 	ShowCount  bool
-	LabelWidth int // 0 = natural inline width
+	LabelWidth int // optional preferred label column ceiling (0 = auto)
 	HitBase    uint32
 	HitCap     uint32
 
 	OnChange  func(ctx *scene.Context, idx int, item ListItem)
 	OnConfirm func(ctx *scene.Context, idx int, item ListItem)
 
-	lastFirst  int
-	lastHeight int
+	lastFirst    int
+	lastHeight   int
+	lastVisCount int
 }
 
 // NewSelectList allocates a SelectList with dedicated HitGrid ID slots.
@@ -59,6 +62,7 @@ func NewSelectList(alloc *scene.HitAlloc, maxVisible uint32) *SelectList {
 	return &SelectList{
 		Hovered:    -1,
 		WrapAround: true,
+		WrapRows:   true,
 		ShowCount:  true,
 		HitBase:    base,
 		HitCap:     maxVisible,
@@ -114,7 +118,11 @@ func (l *SelectList) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
 	if len(l.Items) == 0 {
 		return false
 	}
-	step := max(1, l.lastHeight-1)
+	visCount := l.lastVisCount
+	if visCount <= 0 {
+		visCount = l.lastHeight
+	}
+	step := max(1, visCount-1)
 	switch ev.Code {
 	case input.KeyUp:
 		return l.Move(ctx, -1)
@@ -209,39 +217,214 @@ func (l *SelectList) indexFromHit(hitID uint32) (int, bool) {
 	return idx, true
 }
 
-// IdealWidth measures the natural total row width (including left gutter, optional
-// swatches, label, description, and right tag) and the natural label column width
-// across all items, enabling floating dialogs to size themselves to fit content
-// without premature truncation.
+const maxSelectItemLines = 4
+
+// IdealWidth measures the exact SelectList width needed so every item's label,
+// description, swatches, and tag fit on one crisp row without truncation,
+// along with the natural tight label column width across items.
 func (l *SelectList) IdealWidth(mode text.WidthMode) (totalW, labelW int) {
 	if len(l.Items) == 0 {
 		return 36, 16
 	}
-	maxLbl, maxDesc, maxTag, maxSwatch := 0, 0, 0, 0
+	maxLblAll, maxLblDesc := 0, 0
 	for _, it := range l.Items {
-		if sw := itemSwatchWidth(it); sw > maxSwatch {
-			maxSwatch = sw
+		lw := text.StringWidth(it.Label, mode)
+		if lw > maxLblAll {
+			maxLblAll = lw
 		}
-		if lw := text.StringWidth(it.Label, mode); lw > maxLbl {
-			maxLbl = lw
-		}
-		if dw := text.StringWidth(it.Description, mode); dw > maxDesc {
-			maxDesc = dw
-		}
-		if tw := text.StringWidth(it.Tag, mode); tw > maxTag {
-			maxTag = tw
+		if it.Description != "" && lw > maxLblDesc {
+			maxLblDesc = lw
 		}
 	}
-	labelW = min(maxLbl, 34)
-	row := 2 + maxSwatch + labelW // left gutter (▎ + space) + swatches + label
-	if maxDesc > 0 {
-		row += 2 + maxDesc
+	colLbl := min(maxLblDesc, 36)
+	maxRow := 36
+	for _, it := range l.Items {
+		sw := itemSwatchWidth(it)
+		lw := text.StringWidth(it.Label, mode)
+		dw := text.StringWidth(it.Description, mode)
+		tw := text.StringWidth(it.Tag, mode)
+		row := 2 + sw
+		if it.Description != "" {
+			row += max(colLbl, min(lw, 36)) + 2 + dw
+		} else {
+			row += lw
+		}
+		if tw > 0 {
+			row += 2 + tw
+		}
+		row += 2 // right breathing margin + tag separation matching Paint
+		if row > maxRow {
+			maxRow = row
+		}
 	}
-	if maxTag > 0 {
-		row += 2 + maxTag
+	return maxRow, max(12, min(maxLblAll, 36))
+}
+
+func (l *SelectList) effectiveLabelCol(listW int, mode text.WidthMode) int {
+	maxLblDesc := 0
+	for _, it := range l.Items {
+		if it.Description != "" {
+			if lw := text.StringWidth(it.Label, mode); lw > maxLblDesc {
+				maxLblDesc = lw
+			}
+		}
 	}
-	row += 2 // right breathing padding
-	return max(36, row), max(12, labelW)
+	if maxLblDesc == 0 {
+		return 0
+	}
+	if !l.WrapRows && l.LabelWidth > 0 {
+		return min(l.LabelWidth, max(12, (listW-10)*42/100))
+	}
+	desired := min(maxLblDesc, 36)
+	maxAllowed := max(12, (listW-10)*42/100)
+	return min(desired, maxAllowed)
+}
+
+func (l *SelectList) useStackedLayout(listW, colLbl int, mode text.WidthMode) bool {
+	if !l.WrapRows || colLbl <= 0 {
+		return false
+	}
+	for _, it := range l.Items {
+		if it.Description == "" {
+			continue
+		}
+		sw := itemSwatchWidth(it)
+		rw := 0
+		if it.Tag != "" {
+			rw = text.StringWidth(it.Tag, mode) + 2
+		}
+		avail := max(0, listW-2-sw-rw-2)
+		descBudget := avail - colLbl - 2
+		if descBudget < 34 && text.StringWidth(it.Description, mode) > max(0, descBudget) {
+			return true
+		}
+	}
+	return false
+}
+
+type selectRowPlan struct {
+	stacked    bool
+	labelLines []string
+	descLines  []string
+	rightStr   string
+	rightW     int
+	swatchW    int
+	colLbl     int
+	descIndent int
+	totalRows  int
+}
+
+func wrapSelectLines(s string, width, maxLines int, mode text.WidthMode) []string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+	if width <= 0 {
+		width = 1
+	}
+	wl := text.Wrap(s, width, mode)
+	if len(wl) == 0 {
+		return []string{s}
+	}
+	if maxLines <= 0 || len(wl) <= maxLines {
+		out := make([]string, len(wl))
+		for i, line := range wl {
+			out[i] = line.Text
+		}
+		return out
+	}
+	out := make([]string, maxLines)
+	for i := 0; i < maxLines; i++ {
+		out[i] = wl[i].Text
+	}
+	out[maxLines-1] = text.Truncate(out[maxLines-1], width, "…", mode)
+	return out
+}
+
+func (l *SelectList) planItem(it ListItem, listW, colLbl int, stacked bool, counter string, mode text.WidthMode) selectRowPlan {
+	rightStr := it.Tag
+	if counter != "" {
+		if rightStr == "" {
+			rightStr = counter
+		} else {
+			rightStr = rightStr + "  " + counter
+		}
+	}
+	rightW := 0
+	if rightStr != "" {
+		rightW = text.StringWidth(rightStr, mode) + 2
+	}
+	sw := itemSwatchWidth(it)
+	avail := max(0, listW-2-sw-rightW-2)
+	plan := selectRowPlan{
+		rightStr: rightStr,
+		rightW:   rightW,
+		swatchW:  sw,
+		colLbl:   colLbl,
+	}
+
+	if !l.WrapRows {
+		plan.labelLines = []string{it.Label}
+		if it.Description != "" {
+			plan.descLines = []string{it.Description}
+		}
+		plan.totalRows = 1
+		return plan
+	}
+
+	if it.Description == "" {
+		plan.labelLines = wrapSelectLines(it.Label, max(6, avail), maxSelectItemLines, mode)
+		if len(plan.labelLines) == 0 {
+			plan.labelLines = []string{""}
+		}
+		plan.totalRows = len(plan.labelLines)
+		return plan
+	}
+
+	lblW := text.StringWidth(it.Label, mode)
+	descBudget := avail - colLbl - 2
+	if stacked || colLbl <= 0 || lblW > colLbl || descBudget < 20 {
+		plan.stacked = true
+		plan.labelLines = wrapSelectLines(it.Label, max(6, avail), 2, mode)
+		if len(plan.labelLines) == 0 {
+			plan.labelLines = []string{""}
+		}
+		descIndent := 4 + sw
+		if sw > 0 {
+			descIndent = 2 + sw
+		}
+		plan.descIndent = descIndent
+		descW := max(8, listW-descIndent-2)
+		plan.descLines = wrapSelectLines(it.Description, descW, maxSelectItemLines, mode)
+		plan.totalRows = len(plan.labelLines) + len(plan.descLines)
+		return plan
+	}
+
+	plan.labelLines = []string{it.Label}
+	plan.descLines = wrapSelectLines(it.Description, descBudget, maxSelectItemLines, mode)
+	if len(plan.descLines) == 0 {
+		plan.descLines = []string{""}
+	}
+	plan.totalRows = max(1, len(plan.descLines))
+	return plan
+}
+
+// TotalHeight returns the exact total number of terminal rows required to render all items
+// inside listW (independent of Selected, guaranteeing zero dialog height jitter).
+func (l *SelectList) TotalHeight(listW int, mode text.WidthMode) int {
+	if len(l.Items) == 0 || listW <= 0 {
+		return max(1, len(l.Items))
+	}
+	if !l.WrapRows {
+		return len(l.Items)
+	}
+	colLbl := l.effectiveLabelCol(listW, mode)
+	stacked := l.useStackedLayout(listW, colLbl, mode)
+	total := 0
+	for _, it := range l.Items {
+		total += l.planItem(it, listW, colLbl, stacked, "", mode).totalRows
+	}
+	return max(1, total)
 }
 
 func itemSwatchWidth(it ListItem) int {
@@ -261,6 +444,18 @@ func (l *SelectList) SelectedOverflow(listW int, mode text.WidthMode) (labelClip
 	if !ok || listW <= 0 {
 		return false, false, ListItem{}
 	}
+	if l.WrapRows {
+		colLbl := l.effectiveLabelCol(listW, mode)
+		stacked := l.useStackedLayout(listW, colLbl, mode)
+		plan := l.planItem(it, listW, colLbl, stacked, "", mode)
+		if len(plan.labelLines) > 0 && strings.HasSuffix(plan.labelLines[len(plan.labelLines)-1], "…") && !strings.HasSuffix(strings.TrimSpace(it.Label), "…") {
+			labelClipped = true
+		}
+		if len(plan.descLines) > 0 && strings.HasSuffix(plan.descLines[len(plan.descLines)-1], "…") && !strings.HasSuffix(strings.TrimSpace(it.Description), "…") {
+			descClipped = true
+		}
+		return labelClipped, descClipped, it
+	}
 	rightW := 0
 	if it.Tag != "" {
 		rightW = text.StringWidth(it.Tag, mode) + 2
@@ -270,14 +465,15 @@ func (l *SelectList) SelectedOverflow(listW int, mode text.WidthMode) (labelClip
 	if it.Description == "" {
 		return lblW > avail, false, it
 	}
+	colLbl := l.effectiveLabelCol(listW, mode)
 	lblBudget := avail
-	if l.LabelWidth > 0 && l.LabelWidth < avail {
-		lblBudget = l.LabelWidth
+	if colLbl > 0 && colLbl < avail {
+		lblBudget = colLbl
 	}
 	labelClipped = lblW > lblBudget
 	drawn := min(lblW, lblBudget)
-	if l.LabelWidth > 0 {
-		drawn = max(drawn, min(l.LabelWidth, avail))
+	if colLbl > 0 {
+		drawn = max(drawn, min(colLbl, avail))
 	}
 	descBudget := max(0, avail-drawn-2)
 	descClipped = text.StringWidth(it.Description, mode) > descBudget
@@ -296,6 +492,7 @@ func (l *SelectList) Paint(ctx *scene.Context, r buffer.Rect) {
 
 	if len(l.Items) == 0 {
 		l.lastFirst = 0
+		l.lastVisCount = 0
 		empty := l.EmptyText
 		if empty == "" {
 			empty = l.Locale.T(i18n.KeyEmptyList)
@@ -306,37 +503,88 @@ func (l *SelectList) Paint(ctx *scene.Context, r buffer.Rect) {
 
 	sel := max(0, min(len(l.Items)-1, l.Selected))
 	l.Selected = sel
-	first := max(0, sel-r.H+1)
+
+	colLbl := l.effectiveLabelCol(r.W, mode)
+	stacked := l.useStackedLayout(r.W, colLbl, mode)
+
+	heights := make([]int, len(l.Items))
+	totalRows := 0
+	for i, it := range l.Items {
+		h := l.planItem(it, r.W, colLbl, stacked, "", mode).totalRows
+		heights[i] = h
+		totalRows += h
+	}
+
+	first := l.lastFirst
+	if first < 0 || first >= len(l.Items) {
+		first = 0
+	}
+	if sel < first {
+		first = sel
+	}
+	// Advance first until sel fits completely inside the viewport height r.H.
+	usedToSel := 0
+	for i := first; i <= sel; i++ {
+		usedToSel += heights[i]
+	}
+	for usedToSel > r.H && first < sel {
+		usedToSel -= heights[first]
+		first++
+	}
+	// Pull first back when viewport has slack below the last item.
+	if first > 0 {
+		tailRows := 0
+		for i := first; i < len(l.Items); i++ {
+			tailRows += heights[i]
+		}
+		for first > 0 && tailRows+heights[first-1] <= r.H {
+			first--
+			tailRows += heights[first]
+		}
+	}
 	l.lastFirst = first
 
 	counter := ""
-	if l.ShowCount && len(l.Items) > r.H {
+	if l.ShowCount && totalRows > r.H {
 		counter = fmt.Sprintf("%d/%d", sel+1, len(l.Items))
 	}
 
 	b.PushScissor(r)
-	for i := 0; i < r.H && first+i < len(l.Items); i++ {
-		idx := first + i
+	y := r.Y
+	visCount := 0
+	for idx := first; idx < len(l.Items) && y < r.Bottom(); idx++ {
 		it := l.Items[idx]
-		y := r.Y + i
-		rowR := buffer.Rect{X: r.X, Y: y, W: r.W, H: 1}
-		if l.HitBase != 0 && uint32(i) < l.HitCap {
-			b.RegisterHit(rowR, l.HitBase+uint32(i))
+		rowCounter := ""
+		if idx == first {
+			rowCounter = counter
 		}
+		plan := l.planItem(it, r.W, colLbl, stacked, rowCounter, mode)
+		itemH := plan.totalRows
+		drawH := min(itemH, r.Bottom()-y)
+		if drawH <= 0 {
+			break
+		}
+		itemR := buffer.Rect{X: r.X, Y: y, W: r.W, H: drawH}
+		if l.HitBase != 0 && uint32(visCount) < l.HitCap {
+			b.RegisterHit(itemR, l.HitBase+uint32(visCount))
+		}
+		visCount++
+
 		active := idx == sel
 		if active {
-			b.FillRect(rowR, t.Selected)
+			b.FillRect(itemR, t.Selected)
 		} else if idx == l.Hovered {
-			b.FillRect(rowR, t.Hover)
+			b.FillRect(itemR, t.Hover)
 		}
 
-		// Precision 1/4-width vertical light bar (▎) on active row instead of coarse '>'.
-		cx := r.X
+		// Precision 1/4-width vertical light bar (▎) spans all lines of the active item.
 		if active {
-			b.SetRune(cx, y, '▎', t.Accent, color.None, 0)
+			for ry := y; ry < y+drawH; ry++ {
+				b.SetRune(r.X, ry, '▎', t.Accent, color.None, 0)
+			}
 		}
-		cx += 2
 
+		cx := r.X + 2
 		if len(it.Swatches) > 0 {
 			if !it.ChipBG.IsNone() {
 				b.SetRune(cx, y, ' ', color.None, it.ChipBG, 0)
@@ -348,7 +596,6 @@ func (l *SelectList) Paint(ctx *scene.Context, r buffer.Rect) {
 				b.SetRune(cx, y, ' ', color.None, it.ChipBG, 0)
 				cx += 2
 			} else {
-				// Airy circular micro-jewels (● ● ●) with breathing space between rows.
 				for si, sw := range it.Swatches {
 					if si > 0 {
 						cx++
@@ -360,25 +607,15 @@ func (l *SelectList) Paint(ctx *scene.Context, r buffer.Rect) {
 			}
 		}
 
-		rightStr := it.Tag
 		rightColor := it.TagColor
 		if rightColor.IsNone() {
 			rightColor = t.TextSecondary
 		}
-		if i == 0 && counter != "" {
-			if rightStr == "" {
-				rightStr = counter
-				rightColor = t.TextMuted
-			} else {
-				rightStr = rightStr + "  " + counter
-			}
-		}
-		rightW := 0
-		if rightStr != "" {
-			rightW = text.StringWidth(rightStr, mode) + 2
+		if idx == first && counter != "" && it.Tag == "" {
+			rightColor = t.TextMuted
 		}
 
-		avail := max(0, r.Right()-cx-rightW-1)
+		avail := max(0, r.Right()-cx-plan.rightW-2)
 		lblFG := t.TextPrimary
 		var lblAttr buffer.Attr
 		if active {
@@ -388,20 +625,98 @@ func (l *SelectList) Paint(ctx *scene.Context, r buffer.Rect) {
 			lblFG = t.Accent
 		}
 
-		lblBudget := avail
-		if it.Description != "" && l.LabelWidth > 0 && l.LabelWidth < avail {
-			lblBudget = l.LabelWidth
+		descFG := t.TextMuted
+		if active {
+			descFG = t.TextSecondary
 		}
-		drawn := drawTextTruncHighlighted(b, cx, y, lblBudget, it.Label, it.MatchPositions, lblFG, lblAttr, t.Accent, buffer.AttrBold)
-		if it.Description != "" && l.LabelWidth > 0 {
-			drawn = max(drawn, min(l.LabelWidth, avail))
+
+		if !l.WrapRows {
+			lblBudget := avail
+			if it.Description != "" && colLbl > 0 && colLbl < avail {
+				lblBudget = colLbl
+			}
+			drawn := drawTextTruncHighlighted(b, cx, y, lblBudget, it.Label, it.MatchPositions, lblFG, lblAttr, t.Accent, buffer.AttrBold)
+			if it.Description != "" && colLbl > 0 {
+				drawn = max(drawn, min(colLbl, avail))
+			}
+			if it.Description != "" && avail-drawn > 3 {
+				b.DrawTextTrunc(cx+drawn+2, y, avail-drawn-2, it.Description, descFG, color.None, 0)
+			}
+		} else if plan.stacked {
+			runeOff := 0
+			curY := y
+			for li, line := range plan.labelLines {
+				if curY >= y+drawH {
+					break
+				}
+				lineAvail := avail
+				if li > 0 {
+					lineAvail = max(0, r.Right()-cx-1)
+				}
+				drawTextTruncHighlightedOffset(b, cx, curY, lineAvail, line, it.MatchPositions, runeOff, lblFG, lblAttr, t.Accent, buffer.AttrBold)
+				runeOff += len([]rune(line))
+				curY++
+			}
+			descX := r.X + plan.descIndent
+			descW := max(0, r.Right()-descX-2)
+			for _, dline := range plan.descLines {
+				if curY >= y+drawH {
+					break
+				}
+				b.DrawTextTrunc(descX, curY, descW, dline, descFG, color.None, 0)
+				curY++
+			}
+		} else if len(plan.descLines) == 0 {
+			runeOff := 0
+			for li, line := range plan.labelLines {
+				ry := y + li
+				if ry >= y+drawH {
+					break
+				}
+				lineAvail := avail
+				if li > 0 {
+					lineAvail = max(0, r.Right()-cx-1)
+				}
+				drawTextTruncHighlightedOffset(b, cx, ry, lineAvail, line, it.MatchPositions, runeOff, lblFG, lblAttr, t.Accent, buffer.AttrBold)
+				runeOff += len([]rune(line))
+			}
+		} else {
+			lblBudget := min(colLbl, avail)
+			drawTextTruncHighlighted(b, cx, y, lblBudget, it.Label, it.MatchPositions, lblFG, lblAttr, t.Accent, buffer.AttrBold)
+			descX := cx + colLbl + 2
+			descW := max(0, avail-colLbl-2)
+			for di, dline := range plan.descLines {
+				ry := y + di
+				if ry >= y+drawH {
+					break
+				}
+				b.DrawTextTrunc(descX, ry, descW, dline, descFG, color.None, 0)
+			}
 		}
-		if it.Description != "" && avail-drawn > 3 {
-			b.DrawTextTrunc(cx+drawn+2, y, avail-drawn-2, it.Description, t.TextMuted, color.None, 0)
+
+		if plan.rightStr != "" && r.W > plan.rightW+4 {
+			b.DrawText(r.Right()-plan.rightW, y, plan.rightW-1, plan.rightStr, rightColor, color.None, 0)
 		}
-		if rightStr != "" && r.W > rightW+4 {
-			b.DrawText(r.Right()-rightW, y, rightW-1, rightStr, rightColor, color.None, 0)
+		y += drawH
+	}
+	l.lastVisCount = visCount
+	b.PopScissor()
+}
+
+func drawTextTruncHighlightedOffset(
+	b *buffer.Buffer, x, y, maxW int, s string, positions []int, runeOffset int,
+	baseFG color.RGBA, baseAttr buffer.Attr, hiFG color.RGBA, hiAttr buffer.Attr,
+) int {
+	if len(positions) == 0 {
+		return b.DrawTextTrunc(x, y, maxW, s, baseFG, color.None, baseAttr)
+	}
+	shifted := make([]int, 0, len(positions))
+	lineRunes := len([]rune(s))
+	for _, p := range positions {
+		rel := p - runeOffset
+		if rel >= 0 && rel < lineRunes {
+			shifted = append(shifted, rel)
 		}
 	}
-	b.PopScissor()
+	return drawTextTruncHighlighted(b, x, y, maxW, s, shifted, baseFG, baseAttr, hiFG, hiAttr)
 }

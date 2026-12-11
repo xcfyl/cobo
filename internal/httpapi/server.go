@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/xcfyl/cobo/internal/app"
+	"github.com/xcfyl/cobo/internal/protocol"
 )
 
 type server struct{ s *app.Service }
@@ -81,6 +82,7 @@ func NewWithOptions(s *app.Service, token string, opts Options) http.Handler {
 			send(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
+		protocol.SetHeaders(w.Header(), opts.Version)
 		mux.ServeHTTP(w, r)
 	})
 }

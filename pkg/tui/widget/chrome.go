@@ -9,6 +9,7 @@ import (
 	"github.com/xcfyl/cobo/pkg/tui/anim"
 	"github.com/xcfyl/cobo/pkg/tui/buffer"
 	"github.com/xcfyl/cobo/pkg/tui/color"
+	"github.com/xcfyl/cobo/pkg/tui/input"
 	"github.com/xcfyl/cobo/pkg/tui/scene"
 	"github.com/xcfyl/cobo/pkg/tui/text"
 	"github.com/xcfyl/cobo/pkg/tui/theme"
@@ -540,22 +541,209 @@ func (bc Breadcrumb) Paint(ctx *scene.Context, r buffer.Rect) {
 	}
 }
 
-// Tabs renders a quiet horizontal tab strip with subtle underline indicator on active item.
+// Tabs renders a quiet horizontal tab strip with subtle underline indicator on
+// the active item, automatic horizontal scrolling when labels exceed the
+// available width, and clickable ◂ / ▸ overflow cues.
 type Tabs struct {
 	Labels   []string
 	Active   int
-	HitBase  uint32 // must reserve >= len(Labels) IDs
+	HitBase  uint32 // legacy direct mapping when HitCap == 0; windowed slots + arrows via NewTabs
+	HitCap   uint32
 	OnSelect func(ctx *scene.Context, idx int)
+
+	scrollOff int
+	lastFirst int
+	lastLast  int
+	hasLeft   bool
+	hasRight  bool
+}
+
+// NewTabs allocates a Tabs widget with dedicated HitGrid IDs for clickable ◂/▸
+// overflow cues plus up to maxVisible simultaneously rendered tabs (supporting
+// arbitrarily many total tabs via horizontal scrolling).
+func NewTabs(alloc *scene.HitAlloc, maxVisible uint32) *Tabs {
+	if maxVisible == 0 {
+		maxVisible = 64
+	}
+	capIDs := maxVisible + 2 // +0: left cue, +1: right cue, +2..: visible tab slots
+	var base uint32
+	if alloc != nil {
+		base = alloc.Range(capIDs)
+	}
+	return &Tabs{
+		HitBase:  base,
+		HitCap:   capIDs,
+		lastLast: -1,
+	}
+}
+
+// SetLabels replaces the tab labels, clamps active, and resets scroll state.
+func (tb *Tabs) SetLabels(labels []string, active int) {
+	tb.Labels = labels
+	tb.scrollOff = 0
+	tb.lastFirst = 0
+	tb.lastLast = -1
+	tb.hasLeft = false
+	tb.hasRight = false
+	if len(labels) == 0 {
+		tb.Active = 0
+		return
+	}
+	tb.Active = max(0, min(len(labels)-1, active))
+}
+
+// VisibleRange returns the inclusive [first, last] tab index range rendered on
+// the most recent Paint call (last < first when empty).
+func (tb *Tabs) VisibleRange() (first, last int) {
+	return tb.lastFirst, tb.lastLast
+}
+
+func (tb *Tabs) selectIndex(ctx *scene.Context, idx int) {
+	if idx < 0 || idx >= len(tb.Labels) {
+		return
+	}
+	tb.Active = idx
+	if tb.OnSelect != nil {
+		tb.OnSelect(ctx, idx)
+	}
+}
+
+// HandleMouse handles left clicks on visible tabs and ◂/▸ overflow cues.
+func (tb *Tabs) HandleMouse(ctx *scene.Context, ev input.MouseEvent, hitID uint32) bool {
+	if ev.Kind != input.MousePress || ev.Button != input.ButtonLeft {
+		return false
+	}
+	if len(tb.Labels) == 0 || tb.HitBase == 0 {
+		return false
+	}
+	if tb.HitCap >= 3 {
+		if hitID == tb.HitBase && tb.hasLeft {
+			tb.selectIndex(ctx, max(0, tb.lastFirst-1))
+			return true
+		}
+		if hitID == tb.HitBase+1 && tb.hasRight {
+			tb.selectIndex(ctx, min(len(tb.Labels)-1, tb.lastLast+1))
+			return true
+		}
+		if hitID >= tb.HitBase+2 && hitID < tb.HitBase+tb.HitCap {
+			idx := tb.lastFirst + int(hitID-(tb.HitBase+2))
+			if idx >= tb.lastFirst && idx <= tb.lastLast && idx < len(tb.Labels) {
+				tb.selectIndex(ctx, idx)
+				return true
+			}
+		}
+		return false
+	}
+	if tb.HitCap == 0 && hitID >= tb.HitBase && hitID < tb.HitBase+uint32(len(tb.Labels)) {
+		tb.selectIndex(ctx, int(hitID-tb.HitBase))
+		return true
+	}
+	return false
 }
 
 func (tb *Tabs) Paint(ctx *scene.Context, r buffer.Rect) {
-	if r.Empty() {
+	if r.Empty() || len(tb.Labels) == 0 {
+		tb.scrollOff = 0
+		tb.lastFirst = 0
+		tb.lastLast = -1
+		tb.hasLeft = false
+		tb.hasRight = false
 		return
 	}
 	t := ctx.Theme
-	x := r.X
+	b := ctx.Buf
+	mode := b.WidthMode()
+	n := len(tb.Labels)
+
+	widths := make([]int, n)
 	for i, lbl := range tb.Labels {
-		if x >= r.Right() {
+		widths[i] = text.StringWidth(lbl, mode) + 2 // " " + lbl + " "
+	}
+	spanWidth := func(a, z int) int {
+		if a > z {
+			return 0
+		}
+		total := z - a // 1-col gap between adjacent tabs
+		for i := a; i <= z; i++ {
+			total += widths[i]
+		}
+		return total
+	}
+
+	cw := 0
+	switch {
+	case r.W >= 8:
+		cw = 2
+	case r.W >= 4:
+		cw = 1
+	}
+
+	computeWindow := func(first int) (last int, hasLeft, hasRight bool, budget int) {
+		hasLeft = first > 0
+		leftW := 0
+		if hasLeft {
+			leftW = cw
+		}
+		budgetNoRight := max(0, r.W-leftW)
+		if first == n-1 || spanWidth(first, n-1) <= budgetNoRight {
+			return n - 1, hasLeft, false, budgetNoRight
+		}
+		budget = max(0, budgetNoRight-cw)
+		last = first
+		used := widths[first]
+		for last+1 < n && used+1+widths[last+1] <= budget {
+			last++
+			used += 1 + widths[last]
+		}
+		return last, hasLeft, true, budget
+	}
+
+	first := max(0, min(n-1, tb.scrollOff))
+	hasActive := tb.Active >= 0 && tb.Active < n
+	if hasActive && tb.Active < first {
+		first = tb.Active
+	}
+	last, hasLeft, hasRight, budget := computeWindow(first)
+	if hasActive {
+		for last < tb.Active && first < tb.Active {
+			first++
+			last, hasLeft, hasRight, budget = computeWindow(first)
+		}
+	}
+	// Pull first back when viewport has slack after the last tab (e.g. terminal widened).
+	for first > 0 && !hasRight {
+		candLast, _, candRight, _ := computeWindow(first - 1)
+		if candRight || candLast < n-1 {
+			break
+		}
+		first--
+		last, hasLeft, hasRight, budget = computeWindow(first)
+	}
+
+	tb.scrollOff = first
+	tb.lastFirst = first
+	tb.lastLast = last
+	tb.hasLeft = hasLeft && cw > 0
+	tb.hasRight = hasRight && cw > 0
+
+	x := r.X
+	if tb.hasLeft {
+		b.SetRune(r.X, r.Y, '◂', t.Accent, color.None, 0)
+		if tb.HitBase != 0 && tb.HitCap >= 3 {
+			b.RegisterHit(buffer.Rect{X: r.X, Y: r.Y, W: cw, H: 1}, tb.HitBase)
+		}
+		x += cw
+	}
+	tabRight := x + budget
+	if tb.hasRight {
+		b.SetRune(r.Right()-1, r.Y, '▸', t.Accent, color.None, 0)
+		if tb.HitBase != 0 && tb.HitCap >= 3 {
+			b.RegisterHit(buffer.Rect{X: r.Right() - cw, Y: r.Y, W: cw, H: 1}, tb.HitBase+1)
+		}
+	}
+
+	for i := first; i <= last; i++ {
+		if x >= tabRight {
 			break
 		}
 		active := i == tb.Active
@@ -565,12 +753,26 @@ func (tb *Tabs) Paint(ctx *scene.Context, r buffer.Rect) {
 			fg = t.AccentSoft
 			attr = buffer.AttrBold
 		}
-		w := ctx.Buf.DrawText(x, r.Y, r.Right()-x, " "+lbl+" ", fg, color.None, attr)
-		if active && r.H >= 2 {
-			ctx.Buf.DrawHLine(x, r.Y+1, w, '─', t.Accent, color.None)
+		avail := tabRight - x
+		pill := " " + tb.Labels[i] + " "
+		var w int
+		if widths[i] <= avail {
+			w = b.DrawText(x, r.Y, avail, pill, fg, color.None, attr)
+		} else {
+			w = b.DrawTextTrunc(x, r.Y, avail, pill, fg, color.None, attr)
 		}
-		if tb.HitBase != 0 {
-			ctx.Buf.RegisterHit(buffer.Rect{X: x, Y: r.Y, W: w, H: 1}, tb.HitBase+uint32(i))
+		if active && r.H >= 2 && w > 0 {
+			b.DrawHLine(x, r.Y+1, w, '─', t.Accent, color.None)
+		}
+		if tb.HitBase != 0 && w > 0 {
+			if tb.HitCap >= 3 {
+				slot := uint32(i - first)
+				if slot < tb.HitCap-2 {
+					b.RegisterHit(buffer.Rect{X: x, Y: r.Y, W: w, H: 1}, tb.HitBase+2+slot)
+				}
+			} else if tb.HitCap == 0 {
+				b.RegisterHit(buffer.Rect{X: x, Y: r.Y, W: w, H: 1}, tb.HitBase+uint32(i))
+			}
 		}
 		x += w + 1
 	}

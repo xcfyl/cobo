@@ -8,6 +8,7 @@ import (
 	"github.com/xcfyl/cobo/pkg/tui/buffer"
 	"github.com/xcfyl/cobo/pkg/tui/color"
 	"github.com/xcfyl/cobo/pkg/tui/edit"
+	"github.com/xcfyl/cobo/pkg/tui/hitgrid"
 	"github.com/xcfyl/cobo/pkg/tui/i18n"
 	"github.com/xcfyl/cobo/pkg/tui/input"
 	"github.com/xcfyl/cobo/pkg/tui/render"
@@ -435,27 +436,166 @@ func TestCommandPaletteFitsWideAndShowsDetailStripWhenNarrow(t *testing.T) {
 	alloc := scene.NewHitAlloc()
 	actions := []widget.PaletteAction{
 		{ID: "/mode", Name: "Execution mode (/mode)", Description: "Choose read-only, workspace-write, or full-access", Shortcut: "Ctrl+X m"},
+		{ID: "/help", Name: "Help", Description: "Short help", Shortcut: "?"},
 		{ID: "toggle_reasoning", Name: "Toggle thinking & details", Description: "Expand or fold all thinking chains and exploration steps", Shortcut: "Ctrl+R"},
 	}
 	cp := widget.NewCommandPalette(alloc, actions)
 	cp.Locale = i18n.EnUS
 
-	// 1) Wide screen (120 cols): expands up to 102 cols so full descriptions render with zero ellipsis!
+	boxSpan := func(b *buffer.Buffer) (topY, botY int) {
+		topY, botY = -1, -1
+		for y, line := range b.PlainLines() {
+			if strings.Contains(line, "╭") && topY < 0 {
+				topY = y
+			}
+			if strings.Contains(line, "╰") {
+				botY = y
+			}
+		}
+		return topY, botY
+	}
+
+	listBody := func(b *buffer.Buffer) string {
+		top, bot := boxSpan(b)
+		lines := b.PlainLines()
+		if top < 0 || bot <= top+3 {
+			return ""
+		}
+		return strings.Join(lines[top+3:bot-1], "\n")
+	}
+
+	// 1) Wide screen (120 cols): expands to fit so full descriptions render on 1 line with zero ellipsis!
 	bWide := buffer.New(120, 24, text.NewGraphemePool())
 	ctxWide := &scene.Context{Buf: bWide, Theme: theme.Default(false), Width: 120, Height: 24}
 	cp.Paint(ctxWide, buffer.Rect{W: 120, H: 24})
-	wideOut := bWide.ExtractText(bWide.Bounds(), buffer.Point{}, buffer.Point{X: 119, Y: 23})
+	wideOut := listBody(bWide)
 	if !strings.Contains(wideOut, "full-access") || !strings.Contains(wideOut, "exploration steps") {
 		t.Fatalf("wide CommandPalette should show full descriptions without truncation:\n%s", wideOut)
 	}
+	if strings.Contains(wideOut, "…") {
+		t.Fatalf("wide CommandPalette list rows must not contain ellipsis:\n%s", wideOut)
+	}
 
-	// 2) Narrow screen (72 cols): row truncates cleanly, AND automatic DetailStrip reveals full text!
-	bNarrow := buffer.New(72, 24, text.NewGraphemePool())
-	ctxNarrow := &scene.Context{Buf: bNarrow, Theme: theme.Default(false), Width: 72, Height: 24}
-	cp.Paint(ctxNarrow, buffer.Rect{W: 72, H: 24})
-	narrowOut := bNarrow.ExtractText(bNarrow.Bounds(), buffer.Point{}, buffer.Point{X: 71, Y: 23})
-	if !strings.Contains(narrowOut, "full-access") {
-		t.Fatalf("narrow CommandPalette DetailStrip must reveal complete selected description:\n%s", narrowOut)
+	// 2) Narrow screen (68 cols): EVERY row wraps cleanly without ellipsis AND dialog height never jumps on ↑/↓!
+	bNarrow := buffer.New(68, 24, text.NewGraphemePool())
+	ctxNarrow := &scene.Context{Buf: bNarrow, Theme: theme.Default(false), Width: 68, Height: 24}
+	cp.Paint(ctxNarrow, buffer.Rect{W: 68, H: 24})
+	top0, bot0 := boxSpan(bNarrow)
+	narrowOut := listBody(bNarrow)
+	if !strings.Contains(narrowOut, "full-access") || !strings.Contains(narrowOut, "exploration") || !strings.Contains(narrowOut, "steps") {
+		t.Fatalf("narrow CommandPalette must wrap and show complete descriptions for ALL items:\n%s", narrowOut)
+	}
+	if strings.Contains(narrowOut, "…") {
+		t.Fatalf("narrow CommandPalette list rows must not truncate items with ellipsis:\n%s", narrowOut)
+	}
+	// Navigate down to short item ("Help") and verify dialog top/bottom Y never jump.
+	cp.HandleKey(ctxNarrow, input.KeyEvent{Code: input.KeyDown})
+	bNarrow.Clear(ctxNarrow.Theme.Canvas)
+	cp.Paint(ctxNarrow, buffer.Rect{W: 68, H: 24})
+	top1, bot1 := boxSpan(bNarrow)
+	if top0 != top1 || bot0 != bot1 {
+		t.Fatalf("CommandPalette height jumped on selection change: before=(%d..%d) after=(%d..%d)", top0, bot0, top1, bot1)
+	}
+}
+
+func TestSelectListWrapsCJKItemsCleanlyAndClickWrappedRow(t *testing.T) {
+	alloc := scene.NewHitAlloc()
+	sl := widget.NewSelectList(alloc, 16)
+	sl.Locale = i18n.ZhCN
+	sl.ShowCount = false
+	sl.LabelWidth = 18 // intentionally wider than widest label (13 cols) to verify no wasted blank gap
+	sl.SetItems([]widget.ListItem{
+		{ID: "write", Label: "Write 沙箱", Description: "默认 · 工作区与 /tmp 免审批，越界由沙箱拦截", Tag: "● 当前"},
+		{ID: "plan", Label: "Plan 只读", Description: "只读分析与规划方案，禁止修改文件与沙箱外写入"},
+		{ID: "full", Label: "Full 完全访问", Description: "关闭系统沙箱，允许完整本机访问与网络"},
+	})
+	var picked string
+	sl.OnConfirm = func(_ *scene.Context, _ int, it widget.ListItem) { picked = it.ID }
+
+	// 1) IdealWidth fits all 3 rows on 1 line with zero ellipsis.
+	idealW, _ := sl.IdealWidth(text.WidthUnicode2027)
+	bWide := buffer.New(idealW, 6, text.NewGraphemePool())
+	ctxWide := &scene.Context{Buf: bWide, Theme: theme.Default(false), Width: idealW, Height: 6}
+	sl.Paint(ctxWide, buffer.Rect{W: idealW, H: 6})
+	wideOut := strings.Join(bWide.PlainLines(), "\n")
+	if !strings.Contains(wideOut, "越界由沙箱拦截") || !strings.Contains(wideOut, "沙箱外写入") || !strings.Contains(wideOut, "访问与网络") {
+		t.Fatalf("SelectList at IdealWidth=%d should fit all descriptions in full:\n%s", idealW, wideOut)
+	}
+	if strings.Contains(wideOut, "…") {
+		t.Fatalf("SelectList at IdealWidth=%d should have zero ellipsis:\n%s", idealW, wideOut)
+	}
+	if gotH := sl.TotalHeight(idealW, text.WidthUnicode2027); gotH != 3 {
+		t.Fatalf("expected 3 single-line rows at IdealWidth=%d, got %d", idealW, gotH)
+	}
+
+	// 2) Narrow width (54 cols): stacks/wraps cleanly with ZERO ellipsis and clicking line 2 still confirms item!
+	narrowW := 54
+	totalH := sl.TotalHeight(narrowW, text.WidthUnicode2027)
+	if totalH < 6 {
+		t.Fatalf("expected stacked multi-line height >= 6 at narrowW=%d, got %d", narrowW, totalH)
+	}
+	bNarrow := buffer.New(narrowW, totalH, text.NewGraphemePool())
+	hg := hitgrid.New(narrowW, totalH)
+	bNarrow.AttachHitGrid(hg)
+	ctxNarrow := &scene.Context{Buf: bNarrow, Theme: theme.Default(false), Width: narrowW, Height: totalH}
+	sl.Paint(ctxNarrow, buffer.Rect{W: narrowW, H: totalH})
+	narrowOut := strings.Join(bNarrow.PlainLines(), "\n")
+	if !strings.Contains(narrowOut, "越界由沙箱拦截") || !strings.Contains(narrowOut, "沙箱外写入") || !strings.Contains(narrowOut, "访问与网络") {
+		t.Fatalf("narrow SelectList must render all descriptions in full:\n%s", narrowOut)
+	}
+	if strings.Contains(narrowOut, "…") {
+		t.Fatalf("narrow SelectList must not truncate with ellipsis:\n%s", narrowOut)
+	}
+	// Hit testing on row 3 (description line of second item "plan") selects & confirms "plan".
+	hitID := hg.At(4, 3)
+	if !sl.HandleMouse(ctxNarrow, input.MouseEvent{Kind: input.MousePress, Button: input.ButtonLeft, X: 4, Y: 3}, hitID) || picked != "plan" {
+		t.Fatalf("expected clicking wrapped description line of second item to confirm 'plan', got picked=%q hitID=%d", picked, hitID)
+	}
+}
+
+func TestHelpModalAndThemePickerZeroTruncation(t *testing.T) {
+	alloc := scene.NewHitAlloc()
+	hm := widget.NewHelpModal(alloc, "快捷键", []widget.Hint{
+		{Key: "Ctrl+X m", Desc: "快速切换只读规划、工作区沙箱写入与完全访问三种权限模式"},
+	}, []widget.Hint{
+		{Key: "Ctrl+P", Desc: "打开命令面板并模糊搜索全部内置命令与扩展操作"},
+	})
+	hm.Locale = i18n.ZhCN
+	b := buffer.New(52, 16, text.NewGraphemePool())
+	ctx := &scene.Context{Buf: b, Theme: theme.Default(false), Width: 52, Height: 16}
+	hm.Paint(ctx, buffer.Rect{W: 52, H: 16})
+	out := strings.Join(b.PlainLines(), "\n")
+	if !strings.Contains(out, "三种权限模式") || !strings.Contains(out, "扩展操作") {
+		t.Fatalf("narrow HelpModal should wrap descriptions instead of truncating:\n%s", out)
+	}
+
+	// ThemePicker keeps a fixed box height across all theme selections.
+	tp := widget.NewThemePicker(alloc, theme.Builtins[0], theme.Builtins, nil)
+	tp.Locale = i18n.ZhCN
+	bT := buffer.New(50, 22, text.NewGraphemePool())
+	ctxT := &scene.Context{Buf: bT, Theme: theme.Default(false), Width: 50, Height: 22}
+	tp.Paint(ctxT, buffer.Rect{W: 50, H: 22})
+	findBounds := func() (int, int) {
+		top, bot := -1, -1
+		for y, ln := range bT.PlainLines() {
+			if strings.Contains(ln, "╭") && top < 0 {
+				top = y
+			}
+			if strings.Contains(ln, "╰") {
+				bot = y
+			}
+		}
+		return top, bot
+	}
+	t0, b0 := findBounds()
+	for range len(theme.Builtins) {
+		tp.HandleKey(ctxT, input.KeyEvent{Code: input.KeyDown})
+		bT.Clear(ctxT.Theme.Canvas)
+		tp.Paint(ctxT, buffer.Rect{W: 50, H: 22})
+		ti, bi := findBounds()
+		if ti != t0 || bi != b0 {
+			t.Fatalf("ThemePicker height jumped: (%d..%d) -> (%d..%d)", t0, b0, ti, bi)
+		}
 	}
 }
 
@@ -474,5 +614,150 @@ func TestFormScrollsLongTextInputsAndWrapsLongErrors(t *testing.T) {
 	}
 	if !strings.Contains(out, "probing provider endpoint") {
 		t.Fatalf("Form should wrap long error message across multiple lines:\n%s", out)
+	}
+}
+
+func TestTabsHorizontalScrollingAndClicks(t *testing.T) {
+	alloc := scene.NewHitAlloc()
+	labels := []string{
+		"progress.md",
+		"ci.yml",
+		"FEATURE-PARITY-STATUS.json",
+		"command-palette.png",
+		"app.spec.ts",
+		"package.json",
+		"prepare.mjs",
+		"verify.mjs",
+		"main.ts",
+		"preload.ts",
+		"renderer.tsx",
+		"ipc.ts",
+		"store.ts",
+		"README.md",
+	}
+	tabs := widget.NewTabs(alloc, 32)
+	tabs.SetLabels(labels, 0)
+	selected := -1
+	tabs.OnSelect = func(_ *scene.Context, idx int) { selected = idx }
+
+	paintAt := func(w int) (*buffer.Buffer, *hitgrid.Grid, *scene.Context, []string) {
+		b := buffer.New(w, 2, text.NewGraphemePool())
+		hg := hitgrid.New(w, 2)
+		b.AttachHitGrid(hg)
+		ctx := &scene.Context{Buf: b, Theme: theme.Default(false), Width: w, Height: 2}
+		tabs.Paint(ctx, buffer.Rect{W: w, H: 2})
+		return b, hg, ctx, b.PlainLines()
+	}
+
+	// 1. At 80 cols, initial window starts at 0, shows right cue ▸, no left cue ◂,
+	// and never clips a filename mid-word.
+	_, hg, ctx, lines := paintAt(80)
+	first, last := tabs.VisibleRange()
+	if first != 0 || last >= len(labels)-1 {
+		t.Fatalf("expected initial clipped window starting at 0, got [%d..%d]", first, last)
+	}
+	if strings.Contains(lines[0], "◂") || !strings.HasSuffix(lines[0], "▸") {
+		t.Fatalf("expected right cue only on initial frame, got %q", lines[0])
+	}
+	if !strings.Contains(lines[0], labels[0]) || !strings.Contains(lines[0], labels[last]) {
+		t.Fatalf("expected first and last visible labels in full, got %q", lines[0])
+	}
+	if strings.Contains(lines[0], labels[last+1]) {
+		t.Fatalf("offscreen tab %q should not leak into row %q", labels[last+1], lines[0])
+	}
+
+	// 2. Advancing Active across every single tab (0..13) keeps the active label
+	// completely visible with an underline, scrolling left/right as needed.
+	for i := range labels {
+		tabs.Active = i
+		_, _, _, lines = paintAt(80)
+		f, l := tabs.VisibleRange()
+		if i < f || i > l {
+			t.Fatalf("active tab %d (%s) out of visible range [%d..%d]", i, labels[i], f, l)
+		}
+		if !strings.Contains(lines[0], labels[i]) {
+			t.Fatalf("active tab %d (%s) not rendered in row %q", i, labels[i], lines[0])
+		}
+		if !strings.Contains(lines[1], "─") {
+			t.Fatalf("expected active underline for tab %d (%s), row1=%q", i, labels[i], lines[1])
+		}
+		if f > 0 && !strings.HasPrefix(lines[0], "◂") {
+			t.Fatalf("expected left cue ◂ when first=%d, got %q", f, lines[0])
+		}
+		if f == 0 && strings.HasPrefix(lines[0], "◂") {
+			t.Fatalf("unexpected left cue ◂ when first=0, got %q", lines[0])
+		}
+		if l < len(labels)-1 && !strings.HasSuffix(lines[0], "▸") {
+			t.Fatalf("expected right cue ▸ when last=%d, got %q", l, lines[0])
+		}
+		if l == len(labels)-1 && strings.HasSuffix(lines[0], "▸") {
+			t.Fatalf("unexpected right cue ▸ when last=%d, got %q", l, lines[0])
+		}
+	}
+
+	// 3. Wrapping back to 0 snaps cleanly to the start.
+	tabs.Active = 0
+	_, hg, ctx, lines = paintAt(80)
+	f0, l0 := tabs.VisibleRange()
+	if f0 != 0 || strings.HasPrefix(lines[0], "◂") || !strings.HasSuffix(lines[0], "▸") {
+		t.Fatalf("expected wrap to 0 to reset window, range=[%d..%d] row=%q", f0, l0, lines[0])
+	}
+
+	// 4. Clicking ▸ selects l0+1 and scrolls right; clicking ◂ scrolls left.
+	rightHit := hg.At(79, 0)
+	if !tabs.HandleMouse(ctx, input.MouseEvent{Kind: input.MousePress, Button: input.ButtonLeft, X: 79, Y: 0}, rightHit) {
+		t.Fatalf("expected clicking ▸ (hit=%d) to be handled", rightHit)
+	}
+	if selected != l0+1 || tabs.Active != l0+1 {
+		t.Fatalf("clicking ▸ selected %d (active=%d), want %d", selected, tabs.Active, l0+1)
+	}
+	_, hg, ctx, lines = paintAt(80)
+	f1, l1 := tabs.VisibleRange()
+	if f1 == 0 || tabs.Active < f1 || tabs.Active > l1 {
+		t.Fatalf("expected viewport to scroll right after clicking ▸, active=%d range=[%d..%d]", tabs.Active, f1, l1)
+	}
+	leftHit := hg.At(0, 0)
+	if !tabs.HandleMouse(ctx, input.MouseEvent{Kind: input.MousePress, Button: input.ButtonLeft, X: 0, Y: 0}, leftHit) {
+		t.Fatalf("expected clicking ◂ (hit=%d) to be handled", leftHit)
+	}
+	if selected != f1-1 || tabs.Active != f1-1 {
+		t.Fatalf("clicking ◂ selected %d (active=%d), want %d", selected, tabs.Active, f1-1)
+	}
+
+	// 5. Clicking a scrolled-in tab past index 32 (verifies no 32-tab cap).
+	many := make([]string, 45)
+	for i := range many {
+		many[i] = strings.Repeat("f", 2) + string(rune('a'+(i%26))) + "_" + strings.Repeat("x", 4)
+	}
+	many[40] = "target_40.go"
+	tabs.SetLabels(many, 40)
+	_, hg, ctx, lines = paintAt(80)
+	col := strings.Index(lines[0], "target_40.go")
+	if col < 0 {
+		t.Fatalf("expected target_40.go visible when active=40, got %q", lines[0])
+	}
+	selected = -1
+	tabHit := hg.At(col+1, 0)
+	if !tabs.HandleMouse(ctx, input.MouseEvent{Kind: input.MousePress, Button: input.ButtonLeft, X: col + 1, Y: 0}, tabHit) || selected != 40 {
+		t.Fatalf("clicking scrolled-in tab 40 failed: hit=%d selected=%d", tabHit, selected)
+	}
+
+	// 6. Widening the viewport pulls scrollOff back to fill slack and hides arrows when all fit.
+	tabs.SetLabels(labels, len(labels)-1)
+	_, _, _, _ = paintAt(80)
+	_, _, _, wideLines := paintAt(300)
+	fw, lw := tabs.VisibleRange()
+	if fw != 0 || lw != len(labels)-1 {
+		t.Fatalf("expected widened viewport to show all tabs [0..%d], got [%d..%d]", len(labels)-1, fw, lw)
+	}
+	if strings.Contains(wideLines[0], "◂") || strings.Contains(wideLines[0], "▸") {
+		t.Fatalf("expected no overflow cues when all tabs fit, got %q", wideLines[0])
+	}
+
+	// 7. Single tab wider than viewport truncates gracefully without colliding with cues.
+	tabs.SetLabels([]string{"a.go", "extremely-long-file-name-that-exceeds-viewport.tsx", "z.go"}, 1)
+	_, _, _, narrowLines := paintAt(24)
+	if !strings.HasPrefix(narrowLines[0], "◂") || !strings.HasSuffix(narrowLines[0], "▸") || !strings.Contains(narrowLines[0], "…") {
+		t.Fatalf("expected single overflowing middle tab to truncate with cues, got %q", narrowLines[0])
 	}
 }

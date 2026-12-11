@@ -10,6 +10,7 @@ import (
 	"github.com/xcfyl/cobo/pkg/tui/i18n"
 	"github.com/xcfyl/cobo/pkg/tui/input"
 	"github.com/xcfyl/cobo/pkg/tui/layout"
+	"github.com/xcfyl/cobo/pkg/tui/text"
 	"github.com/xcfyl/cobo/pkg/tui/ui"
 )
 
@@ -147,7 +148,15 @@ type fuzzyListRenderer[T any] struct {
 	onPick func(T)
 }
 
-func (r *fuzzyListRenderer[T]) Measure(_ fuzzyListRow[T], _ int, _ *ui.MeasureCtx) int { return 1 }
+func (r *fuzzyListRenderer[T]) Measure(row fuzzyListRow[T], width int, ctx *ui.MeasureCtx) int {
+	mode := text.WidthUnicode2027
+	if ctx != nil {
+		mode = ctx.WidthMode
+	}
+	innerW := max(8, width-2)
+	lines := text.Wrap(row.label, innerW, mode)
+	return max(1, min(3, len(lines)))
+}
 
 func (r *fuzzyListRenderer[T]) Paint(row fuzzyListRow[T], _ int, rect buffer.Rect, st ItemState, ctx *ui.PaintCtx) {
 	fg := ctx.Theme.TextPrimary
@@ -157,12 +166,30 @@ func (r *fuzzyListRenderer[T]) Paint(row fuzzyListRow[T], _ int, rect buffer.Rec
 	} else if st.Hovered {
 		ctx.Buf.FillRect(rect, ctx.Theme.Hover)
 	}
-	mark := "  "
-	if st.Selected {
-		mark = "▎ "
+	for ry := rect.Y; ry < rect.Bottom(); ry++ {
+		if st.Selected {
+			ctx.Buf.SetRune(rect.X, ry, '▎', ctx.Theme.Accent, color.None, 0)
+		}
 	}
-	ctx.Buf.DrawText(rect.X, rect.Y, 2, mark, ctx.Theme.Accent, color.None, 0)
-	paintFuzzyText(ctx.Buf, rect.X+2, rect.Y, max(0, rect.W-2), row.label, row.positions, fg, ctx.Theme.Accent)
+	innerW := max(1, rect.W-2)
+	lines := wrapSelectLines(row.label, innerW, max(1, rect.H), ctx.Buf.WidthMode())
+	runeOff := 0
+	for i, line := range lines {
+		ry := rect.Y + i
+		if ry >= rect.Bottom() {
+			break
+		}
+		shifted := make([]int, 0, len(row.positions))
+		lineRunes := len([]rune(line))
+		for _, p := range row.positions {
+			rel := p - runeOff
+			if rel >= 0 && rel < lineRunes {
+				shifted = append(shifted, rel)
+			}
+		}
+		paintFuzzyText(ctx.Buf, rect.X+2, ry, innerW, line, shifted, fg, ctx.Theme.Accent)
+		runeOff += lineRunes
+	}
 }
 
 func paintFuzzyText(b *buffer.Buffer, x, y, maxW int, s string, positions []int, fg, hi color.RGBA) {

@@ -426,6 +426,149 @@ func TestOverflowWrappingAcrossApprovalQuestionAndExpandedTodo(t *testing.T) {
 	}
 }
 
+func TestShellTopBarSessionTitleDisplayAndClick(t *testing.T) {
+	status := state.New(agentkit.RunStatus{
+		SessionTitle: "pi-desktop",
+		Workspace:    "~/Try/pi-desktop",
+		Mode:         "write",
+		DiffFiles:    2,
+	})
+	clicks := 0
+	sh := agentkit.NewShell(agentkit.ShellConfig{
+		Brand:          "cobo",
+		Locale:         i18n.ZhCN,
+		Status:         status,
+		OnClickSession: func() { clicks++ },
+	})
+	rt := ui.NewRuntime(sh.Node(), theme.Builtins[0])
+	defer rt.Close()
+	h := testkit.New(116, 20, rt, theme.Builtins[0], nil)
+	h.Render()
+
+	// 1. Default session title equal to workspace basename stays clean and non-redundant.
+	row0 := h.Lines()[0]
+	if !strings.Contains(row0, "cobo · ~/Try/pi-desktop") || strings.Contains(row0, "pi-desktop · pi-desktop") {
+		t.Fatalf("expected non-redundant default TopBar, got %q", row0)
+	}
+
+	// 2. Renamed CJK session title appears immediately beside workspace while preserving right chips.
+	status.Set(agentkit.RunStatus{
+		SessionTitle: "修复会话名称展示",
+		Workspace:    "~/Try/pi-desktop",
+		Mode:         "write",
+		DiffFiles:    2,
+	})
+	h.Render()
+	row0 = h.Lines()[0]
+	if !strings.Contains(row0, "cobo · ~/Try/pi-desktop · 修复会话名称展示") {
+		t.Fatalf("expected renamed session title in TopBar, got %q", row0)
+	}
+	if !strings.Contains(row0, "Δ2 · write") {
+		t.Fatalf("expected right telemetry chips preserved in TopBar, got %q", row0)
+	}
+
+	// Clicking the rendered session title invokes OnClickSession; clicking row 1 does not.
+	titleByteIdx := strings.Index(row0, "修复会话名称展示")
+	clickX := 0
+	for _, r := range row0[:titleByteIdx] {
+		if r > 0x7f && r != '·' && r != '…' && r != 'Δ' && r != '⊕' {
+			clickX += 2
+		} else {
+			clickX++
+		}
+	}
+	h.Click(clickX+1, 1)
+	if clicks != 0 {
+		t.Fatalf("expected click on breathing row 1 to be ignored, got %d", clicks)
+	}
+	h.Click(clickX+1, 0)
+	if clicks != 1 {
+		t.Fatalf("expected click on TopBar session title to invoke OnClickSession, got %d", clicks)
+	}
+
+	// 3. Deep workspace path on narrow viewport compacts directory path so the full title fits.
+	hNarrow := testkit.New(62, 20, rt, theme.Builtins[0], nil)
+	status.Set(agentkit.RunStatus{
+		SessionTitle: "修复会话名称展示",
+		Workspace:    "~/Documents/Projects/acme/services/pi-desktop",
+		Mode:         "write",
+	})
+	hNarrow.Render()
+	narrowRow0 := hNarrow.Lines()[0]
+	if !strings.Contains(narrowRow0, "…/pi-desktop · 修复会话名称展示") || !strings.Contains(narrowRow0, "write") {
+		t.Fatalf("expected compacted workspace + full title on narrow TopBar, got %q", narrowRow0)
+	}
+
+	// 4. Empty workspace renders Brand · SessionTitle (branch).
+	status.Set(agentkit.RunStatus{
+		SessionTitle: "Sprint 1",
+		Branch:       "feat/ui",
+		Mode:         "write",
+	})
+	h.Render()
+	row0 = h.Lines()[0]
+	if !strings.Contains(row0, "cobo · Sprint 1 (feat/ui)") {
+		t.Fatalf("expected workspace-less TopBar with session title and branch, got %q", row0)
+	}
+}
+
+func TestCompletionPopoverWrapsWithoutEllipsisOrHeightJump(t *testing.T) {
+	slash := &edit.SlashProvider{Commands: func() []edit.SlashCommand {
+		return []edit.SlashCommand{
+			{Name: "/permission", Description: "选择只读、工作区写入或完全访问沙箱模式并管理细粒度工具规则"},
+			{Name: "/help", Description: "帮助"},
+			{Name: "/clear", Description: "清空当前会话上下文并清屏（保留当前会话、模型与 Worktree）"},
+		}
+	}}
+	sh := agentkit.NewShell(agentkit.ShellConfig{
+		Brand:       "cobo",
+		Locale:      i18n.ZhCN,
+		Completions: []edit.AutocompleteProvider{slash},
+	})
+	rt := ui.NewRuntime(sh.Node(), theme.Builtins[0])
+	defer rt.Close()
+	h := testkit.New(62, 24, rt, theme.Builtins[0], nil)
+	rt.Focus().Focus(sh.Composer().Node(), h.Now)
+
+	h.Type("/")
+	if !sh.Composer().CompletionOpen() {
+		t.Fatal("expected completion popover open for /")
+	}
+	popSpan := func() (int, int) {
+		top, bot := -1, -1
+		for y, ln := range h.Lines() {
+			if strings.Contains(ln, "╭") && top < 0 {
+				top = y
+			}
+			if strings.Contains(ln, "╰") {
+				bot = y
+			}
+		}
+		return top, bot
+	}
+
+	out0 := h.PlainText()
+	top0, bot0 := popSpan()
+	if !strings.Contains(out0, "细粒度工具规则") || !strings.Contains(out0, "Worktree）") {
+		t.Fatalf("narrow CompletionPopover should wrap all descriptions cleanly without truncation:\n%s", out0)
+	}
+	if top0 < 0 || bot0 < 0 {
+		t.Fatalf("expected popover border in output:\n%s", out0)
+	}
+	for y := top0; y <= bot0; y++ {
+		if strings.Contains(h.Lines()[y], "…") {
+			t.Fatalf("CompletionPopover must not truncate descriptions with ellipsis on row %d: %q", y, h.Lines()[y])
+		}
+	}
+
+	// Arrow down to short "/help" item -> popover height must stay 100% identical (zero jump).
+	h.Press(input.KeyEvent{Code: input.KeyDown})
+	top1, bot1 := popSpan()
+	if top0 != top1 || bot0 != bot1 {
+		t.Fatalf("CompletionPopover height jumped on selection change: before=(%d..%d) after=(%d..%d)", top0, bot0, top1, bot1)
+	}
+}
+
 func BenchmarkStreaming500Turns(b *testing.B) {
 	tv := agentkit.NewTranscriptView(agentkit.DefaultToolRegistry(i18n.EnUS))
 	blocks := make([]agentkit.Block, 0, 1001)

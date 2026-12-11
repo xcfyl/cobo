@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xcfyl/cobo/internal/protocol"
 )
 
 func writeJSONFile(t *testing.T, path string, v any) {
@@ -153,5 +155,37 @@ func TestInspectLegacyDaemonDetectionAndTailLog(t *testing.T) {
 	}
 	if len(lines) != 2 || lines[0] != "line3" || lines[1] != "line4" {
 		t.Fatalf("unexpected tail lines: %#v", lines)
+	}
+}
+
+func TestInspectAndEnsureStartedReportProtocolMismatch(t *testing.T) {
+	home := t.TempDir()
+	tok := strings.Repeat("c", 64)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(protocol.HeaderProtocol, "1")
+		w.Header().Set(protocol.HeaderSchema, "old123456789")
+		w.Header().Set(protocol.HeaderVersion, "0.1.15")
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	writeJSONFile(t, filepath.Join(home, "endpoint.json"), map[string]any{
+		"url":   srv.URL,
+		"token": tok,
+	})
+	st := Inspect(context.Background(), home, "0.1.17")
+	if !st.Running || st.Healthy || !st.Stale || st.ProtocolMismatch == nil {
+		t.Fatalf("expected running protocol-mismatch status, got %+v", st)
+	}
+	if st.ProtocolMismatch.Kind != protocol.MismatchServerOutdated {
+		t.Fatalf("expected MismatchServerOutdated, got %+v", st.ProtocolMismatch)
+	}
+
+	ens, err := EnsureStarted(context.Background(), home, "0.1.17", false)
+	if err != nil {
+		t.Fatalf("EnsureStarted unexpected err: %v", err)
+	}
+	if ens.ProtocolMismatch == nil || ens.ProtocolMismatch.Kind != protocol.MismatchServerOutdated {
+		t.Fatalf("expected EnsureStarted to surface ProtocolMismatch instead of spawning duplicate daemon, got %+v", ens)
 	}
 }

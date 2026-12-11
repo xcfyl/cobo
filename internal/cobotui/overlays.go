@@ -80,48 +80,43 @@ func (d *listDialog) Paint(ctx *scene.Context, screen buffer.Rect) {
 	mode := b.WidthMode()
 	idealW, _ := d.list.IdealWidth(mode)
 	maxW := min(102, max(38, screen.W-6))
-	w := min(maxW, max(min(74, maxW), idealW+4))
+	w := min(maxW, max(min(74, maxW), idealW+2))
+	if d.title != "" {
+		escW := text.StringWidth(d.list.Locale.T(i18n.KeyEscClose), mode)
+		titleW := text.StringWidth(d.title, mode) + escW + 14
+		w = min(maxW, max(w, titleW))
+	}
 	if d.subtitle != "" {
 		subW := text.StringWidth(d.subtitle, mode) + 6
 		w = min(maxW, max(w, subW))
 	}
-
-	origLabelW := d.list.LabelWidth
-	if origLabelW > 0 {
-		d.list.LabelWidth = min(origLabelW, max(14, (w-16)*42/100))
-		defer func() { d.list.LabelWidth = origLabelW }()
+	if d.footer != "" {
+		footW := text.StringWidth(d.footer, mode) + 6
+		w = min(maxW, max(w, footW))
 	}
 
 	var subLines []text.WrappedLine
 	if d.subtitle != "" {
 		subLines = text.Wrap(d.subtitle, max(12, w-6), mode)
-		if len(subLines) > 2 {
-			subLines = subLines[:2]
+		if len(subLines) > 3 {
+			subLines = subLines[:3]
 		}
-	}
-	lblClip, descClip, selIt := d.list.SelectedOverflow(max(0, w-2), mode)
-	detailLines := widget.DetailStripLines(w, selIt, lblClip, descClip, 3, mode)
-	detailH := 0
-	if len(detailLines) > 0 {
-		detailH = 1 + len(detailLines)
 	}
 
 	extra := 5
 	if d.footer != "" {
 		extra = 6
 	}
+	listW := max(0, w-2)
+	totalRows := d.list.TotalHeight(listW, mode)
 	maxH := max(8, screen.H-4)
-	wantH := min(max(8, len(d.list.Items)+extra+len(subLines)+detailH), maxH)
-	if detailH > 0 && wantH-extra-len(subLines)-detailH < 1 {
-		detailLines = nil
-		detailH = 0
-	}
+	wantH := min(max(8, totalRows+extra+len(subLines)), maxH)
 	box := layout.Center(screen, w, wantH)
 	widget.PaintDialogFrame(ctx, box, d.hitID, t.Accent)
 
 	rightHdr := d.list.Locale.T(i18n.KeyEscClose)
-	visRows := max(1, wantH-extra-len(subLines)-detailH)
-	if len(d.list.Items) > 0 && len(d.list.Items) > visRows {
+	visRows := max(1, wantH-extra-len(subLines))
+	if len(d.list.Items) > 0 && (totalRows > visRows || len(d.list.Items) > visRows) {
 		sel := max(0, min(len(d.list.Items)-1, d.list.Selected))
 		rightHdr = fmt.Sprintf("%d/%d · %s", sel+1, len(d.list.Items), rightHdr)
 	}
@@ -140,12 +135,9 @@ func (d *listDialog) Paint(ctx *scene.Context, screen buffer.Rect) {
 	if d.footer != "" {
 		bottomPad = 2
 	}
-	listH := max(1, box.Bottom()-bottomPad-detailH-ly)
+	listH := max(1, box.Bottom()-bottomPad-ly)
 	listR := buffer.Rect{X: box.X + 1, Y: ly, W: max(0, box.W-2), H: listH}
 	d.list.Paint(ctx, listR)
-	if detailH > 0 {
-		widget.PaintDetailStrip(ctx, box, listR.Bottom(), detailLines)
-	}
 	if d.footer != "" {
 		widget.PaintDialogFooterText(ctx, box, d.footer)
 	}
@@ -235,12 +227,26 @@ func newDiffInspectorOverlay(alloc *scene.HitAlloc, loc i18n.Bundle, diffs []dif
 	do := &diffInspectorOverlay{
 		split:   split,
 		scroll:  sb,
-		tabs:    &widget.Tabs{HitBase: alloc.Range(32)},
+		tabs:    widget.NewTabs(alloc, 64),
 		hitID:   alloc.One(),
 		onSplit: onSplit,
 	}
+	do.tabs.OnSelect = func(_ *scene.Context, idx int) {
+		do.selectFile(idx)
+	}
 	do.setDiffs(diffs, active)
 	return do
+}
+
+func (do *diffInspectorOverlay) selectFile(idx int) {
+	if len(do.diffs) == 0 {
+		return
+	}
+	idx = max(0, min(len(do.diffs)-1, idx))
+	do.active = idx
+	do.tabs.Active = idx
+	do.scroll.ScrollOff = 0
+	do.scrollX = 0
 }
 
 func (do *diffInspectorOverlay) setDiffs(diffs []diffview.Diff, active int) {
@@ -250,20 +256,19 @@ func (do *diffInspectorOverlay) setDiffs(diffs []diffview.Diff, active int) {
 	do.maxPanX = 0
 	if len(diffs) == 0 {
 		do.active = 0
-		do.tabs.Labels = nil
+		do.tabs.SetLabels(nil, 0)
 		return
 	}
 	do.active = max(0, min(len(diffs)-1, active))
-	labels := make([]string, min(len(diffs), 32))
+	labels := make([]string, len(diffs))
 	for i := range labels {
-		p := diffs[i].Path
+		p := CleanText(diffs[i].Path)
 		if p == "" {
 			p = fmt.Sprintf("file-%d", i+1)
 		}
 		labels[i] = filepath.Base(p)
 	}
-	do.tabs.Labels = labels
-	do.tabs.Active = do.active
+	do.tabs.SetLabels(labels, do.active)
 	do.scroll.ScrollOff = 0
 }
 
@@ -304,10 +309,11 @@ func (do *diffInspectorOverlay) HandleKey(ctx *scene.Context, ev input.KeyEvent)
 		return true
 	case input.KeyTab:
 		if len(do.diffs) > 1 {
-			do.active = (do.active + 1) % len(do.diffs)
-			do.tabs.Active = do.active
-			do.scroll.ScrollOff = 0
-			do.scrollX = 0
+			delta := 1
+			if ev.Mod&input.ModShift != 0 {
+				delta = -1
+			}
+			do.selectFile((do.active + delta + len(do.diffs)) % len(do.diffs))
 		}
 		return true
 	case input.KeyText:
@@ -354,14 +360,8 @@ func (do *diffInspectorOverlay) HandleMouse(ctx *scene.Context, ev input.MouseEv
 			return do.panBy(6)
 		}
 	case input.MousePress:
-		if ev.Button == input.ButtonLeft && len(do.tabs.Labels) > 0 {
-			if hitID >= do.tabs.HitBase && hitID < do.tabs.HitBase+uint32(len(do.tabs.Labels)) {
-				do.active = int(hitID - do.tabs.HitBase)
-				do.tabs.Active = do.active
-				do.scroll.ScrollOff = 0
-				do.scrollX = 0
-				return true
-			}
+		if do.tabs.HandleMouse(ctx, ev, hitID) {
+			return true
 		}
 	}
 	return do.scroll.HandleMouse(ctx, ev, hitID)
@@ -446,7 +446,7 @@ func (do *diffInspectorOverlay) Paint(ctx *scene.Context, screen buffer.Rect) {
 	// Keep scrollbar tucked on outer dialog edge so code chevron stays clean.
 	do.scroll.BarX = box.Right() - 2
 	do.scroll.PaintRows(ctx, body, rows)
-	widget.PaintDialogFooterText(ctx, box, trLoc(loc, "Tab files · s split/unified · ←→ pan · ↑↓ scroll · Esc close", "Tab 切换文件 · s 双栏/统一 · ←→ 横移 · ↑↓ 滚动 · Esc 关闭"))
+	widget.PaintDialogFooterText(ctx, box, trLoc(loc, "Tab/Shift+Tab files · s split/unified · ←→ pan · ↑↓ scroll · Esc close", "Tab/Shift+Tab 切换文件 · s 双栏/统一 · ←→ 横移 · ↑↓ 滚动 · Esc 关闭"))
 }
 
 // textViewerOverlay displays scrollable ANSI-cleaned text (tool logs, !shell output).
@@ -528,13 +528,26 @@ func (tv *textViewerOverlay) Paint(ctx *scene.Context, screen buffer.Rect) {
 		paintFooter()
 		return
 	}
-	rows := make([]widget.ScrollRow, len(tv.lines))
-	for i, l := range tv.lines {
-		ln := l
-		rows[i] = widget.ScrollRow{
-			Paint: func(c *scene.Context, x, y, rw int) {
-				c.Buf.DrawTextTrunc(x, y, rw, ln, t.TextSecondary, color.None, 0)
-			},
+	wrapW := max(12, body.W)
+	mode := b.WidthMode()
+	rows := make([]widget.ScrollRow, 0, len(tv.lines))
+	for _, l := range tv.lines {
+		if l == "" {
+			rows = append(rows, widget.ScrollRow{})
+			continue
+		}
+		wrapped := text.Wrap(l, wrapW, mode)
+		if len(wrapped) == 0 {
+			rows = append(rows, widget.ScrollRow{})
+			continue
+		}
+		for _, wl := range wrapped {
+			ln := wl.Text
+			rows = append(rows, widget.ScrollRow{
+				Paint: func(c *scene.Context, x, y, rw int) {
+					c.Buf.DrawTextTrunc(x, y, rw, ln, t.TextSecondary, color.None, 0)
+				},
+			})
 		}
 	}
 	tv.scroll.BarX = box.Right() - 2
@@ -659,19 +672,10 @@ func (fd *findDialog) Paint(ctx *scene.Context, screen buffer.Rect) {
 	mode := b.WidthMode()
 	idealW, _ := fd.list.IdealWidth(mode)
 	maxW := min(102, max(42, screen.W-6))
-	w := min(maxW, max(min(80, maxW), idealW+4))
-	lblClip, descClip, selIt := fd.list.SelectedOverflow(max(0, w-2), mode)
-	detailLines := widget.DetailStripLines(w, selIt, lblClip, descClip, 3, mode)
-	detailH := 0
-	if len(detailLines) > 0 {
-		detailH = 1 + len(detailLines)
-	}
-	vis := max(1, min(len(fd.list.Items), 10))
-	h := min(vis+5+detailH, max(7, screen.H-4))
-	if detailH > 0 && h-5-detailH < 1 {
-		detailLines = nil
-		detailH = 0
-	}
+	w := min(maxW, max(min(80, maxW), idealW+2))
+	totalRows := fd.list.TotalHeight(max(0, w-2), mode)
+	vis := max(1, min(totalRows, 14))
+	h := min(vis+5, max(7, screen.H-4))
 	box := layout.Center(screen, w, h)
 	widget.PaintDialogFrame(ctx, box, fd.hitID, t.Accent)
 
@@ -695,12 +699,9 @@ func (fd *findDialog) Paint(ctx *scene.Context, screen buffer.Rect) {
 	b.DrawText(well.Right()-rw-1, well.Y, rw, rightTag, t.TextMuted, color.None, 0)
 	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
 
-	listH := max(1, box.H-5-detailH)
+	listH := max(1, box.H-5)
 	listR := buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: listH}
 	fd.list.Paint(ctx, listR)
-	if detailH > 0 {
-		widget.PaintDetailStrip(ctx, box, listR.Bottom(), detailLines)
-	}
 	widget.PaintDialogFooterText(ctx, box, trLoc(loc, "↑↓ select · Enter jump · ^U clear · Esc close", "↑↓ 选择 · Enter 跳转 · ^U 清空 · Esc 关闭"))
 
 	fd.lastCursor = render.CursorSpec{
@@ -1088,17 +1089,8 @@ func (so *subagentsOverlay) Paint(ctx *scene.Context, screen buffer.Rect) {
 		b.DrawTextTrunc(box.X+5, box.Y+1, max(0, box.W-escW-9), hdrTitle, t.TextPrimary, color.None, buffer.AttrBold)
 		b.DrawText(box.Right()-escW-3, box.Y+1, escW, escLbl, t.TextMuted, color.None, 0)
 		b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
-		lblClip, descClip, selIt := so.list.SelectedOverflow(max(0, box.W-2), mode)
-		detailLines := widget.DetailStripLines(box.W, selIt, lblClip, descClip, 3, mode)
-		detailH := 0
-		if len(detailLines) > 0 && box.H-5-(1+len(detailLines)) >= 1 {
-			detailH = 1 + len(detailLines)
-		}
-		listR := buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: max(1, box.H-5-detailH)}
+		listR := buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: max(1, box.H-5)}
 		so.list.Paint(ctx, listR)
-		if detailH > 0 {
-			widget.PaintDetailStrip(ctx, box, listR.Bottom(), detailLines)
-		}
 		widget.PaintDialogFooterText(ctx, box, footerTxt)
 		return
 	}

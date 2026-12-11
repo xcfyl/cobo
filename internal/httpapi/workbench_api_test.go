@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/xcfyl/cobo/internal/app"
+	"github.com/xcfyl/cobo/internal/protocol"
 )
 
 func TestUnifiedWorkbenchEndpoints(t *testing.T) {
@@ -195,5 +196,23 @@ func TestUnifiedWorkbenchEndpoints(t *testing.T) {
 	call(t, api.URL, "GET", "/doctor?workspace="+ws+"&session="+sess.ID, nil, &doc)
 	if len(doc.Checks) < 5 {
 		t.Fatalf("expected doctor checks, got %+v", doc)
+	}
+
+	// Verify protocol headers are emitted on both 200 and 404 responses.
+	for _, path := range []string{"/v1/daemon/health", "/v1/does-not-exist"} {
+		req, err := http.NewRequest(http.MethodGet, api.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer test-token")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		_ = resp.Body.Close()
+		info, ok := protocol.FromHeaders(resp.Header)
+		if !ok || info.Protocol != protocol.Version || info.Schema != protocol.SchemaHash {
+			t.Fatalf("GET %s missing/mismatched protocol headers: ok=%v info=%+v", path, ok, info)
+		}
 	}
 }

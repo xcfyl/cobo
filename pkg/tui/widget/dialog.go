@@ -385,26 +385,16 @@ func (cp *CommandPalette) Paint(ctx *scene.Context, screen buffer.Rect) {
 	t := ctx.Theme
 	b := ctx.Buf
 	mode := b.WidthMode()
-	idealW, idealLblW := cp.list.IdealWidth(mode)
+	idealW, _ := cp.list.IdealWidth(mode)
 	maxModalW := min(102, max(40, screen.W-6))
-	w := min(maxModalW, max(min(72, maxModalW), idealW+4))
+	w := min(maxModalW, max(min(72, maxModalW), idealW+2))
 	cp.list.Locale = cp.Locale
 	cp.list.EmptyText = cp.Locale.T(i18n.KeyPaletteEmpty)
-	cp.list.LabelWidth = min(idealLblW, max(16, (w-20)*38/100))
 
-	lblClip, descClip, selIt := cp.list.SelectedOverflow(max(0, w-2), mode)
-	detailLines := DetailStripLines(w, selIt, lblClip, descClip, 2, mode)
-	detailH := 0
-	if len(detailLines) > 0 {
-		detailH = 1 + len(detailLines)
-	}
-	visItems := max(1, min(len(cp.list.Items), 10))
-	// Layout: top-bezel + recessed-search + hairline + list(visItems) + optional detail + footer-tray + bottom-bezel.
-	h := min(visItems+5+detailH, max(7, screen.H-4))
-	if detailH > 0 && h-5-detailH < 1 {
-		detailLines = nil
-		detailH = 0
-	}
+	totalRows := cp.list.TotalHeight(max(0, w-2), mode)
+	visRows := max(1, min(totalRows, 14))
+	// Layout: top-bezel + recessed-search + hairline + wrapped list(visRows) + footer-tray + bottom-bezel.
+	h := min(visRows+5, max(7, screen.H-4))
 	box := layout.Center(screen, w, h)
 	PaintDialogFrame(ctx, box, cp.modalHit, t.Accent)
 
@@ -437,12 +427,9 @@ func (cp *CommandPalette) Paint(ctx *scene.Context, screen buffer.Rect) {
 	b.DrawText(well.Right()-rtW-1, well.Y, rtW, rightTag, t.TextMuted, color.None, 0)
 	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
 
-	listH := max(1, box.H-5-detailH)
+	listH := max(1, box.H-5)
 	listR := buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: listH}
 	cp.list.Paint(ctx, listR)
-	if detailH > 0 {
-		PaintDetailStrip(ctx, box, listR.Bottom(), detailLines)
-	}
 	PaintDialogFooterText(ctx, box, cp.Locale.T(i18n.KeyPaletteHints))
 
 	cp.lastCursor = render.CursorSpec{
@@ -545,13 +532,34 @@ func (tp *ThemePicker) OnClose(ctx *scene.Context, cancelled bool) {
 	}
 }
 
+func (tp *ThemePicker) themeDescription(th theme.Theme) string {
+	desc := th.Description
+	if th.ID != "" {
+		key := i18n.Key("theme.desc." + th.ID)
+		if locDesc := tp.Locale.T(key); locDesc != string(key) {
+			desc = locDesc
+		}
+	}
+	return desc
+}
+
 func (tp *ThemePicker) Paint(ctx *scene.Context, screen buffer.Rect) {
 	t := ctx.Theme
 	b := ctx.Buf
 	mode := b.WidthMode()
-	w := min(66, max(40, screen.W-8))
-	// Layout: top-bezel · title · rule · list(n) · rule · description(2) · footer-tray · bottom-bezel.
-	h := min(len(tp.Themes)+8, max(9, screen.H-4))
+	w := min(76, max(40, screen.W-8))
+	descW := max(12, w-6)
+	descH := 2
+	for _, th := range tp.Themes {
+		if d := tp.themeDescription(th); d != "" {
+			if n := len(text.Wrap(d, descW, mode)); n > descH {
+				descH = min(4, n)
+			}
+		}
+	}
+	// Layout: top-bezel · title · rule · list(n) · rule · description(descH) · footer-tray · bottom-bezel.
+	chromeH := 6 + descH
+	h := min(len(tp.Themes)+chromeH, max(9, screen.H-4))
 	box := layout.Center(screen, w, h)
 	PaintDialogFrame(ctx, box, tp.modalHit, t.Accent)
 
@@ -581,31 +589,24 @@ func (tp *ThemePicker) Paint(ctx *scene.Context, screen buffer.Rect) {
 		}
 	}
 	tp.list.Locale = tp.Locale
-	listH := max(1, box.H-8)
+	listH := max(1, box.H-chromeH)
 	listR := buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: listH}
 	tp.list.Paint(ctx, listR)
 
-	// Full localized description of the highlighted theme instead of per-row truncation.
+	// Full localized description of the highlighted theme in a fixed-height pane (zero jump, zero truncation).
 	ruleY := listR.Bottom()
 	b.DrawHLine(box.X+2, ruleY, max(0, box.W-4), '─', t.Hairline, color.None)
 	if it, ok := tp.list.Current(); ok {
 		if th, ok := it.Data.(theme.Theme); ok {
-			desc := th.Description
-			if th.ID != "" {
-				key := i18n.Key("theme.desc." + th.ID)
-				if locDesc := tp.Locale.T(key); locDesc != string(key) {
-					desc = locDesc
-				}
-			}
-			if desc != "" {
-				descW := max(0, box.W-6)
-				lines := text.Wrap(desc, descW, mode)
-				for i := 0; i < len(lines) && i < 2 && ruleY+1+i < box.Bottom()-2; i++ {
+			if desc := tp.themeDescription(th); desc != "" {
+				lines := text.Wrap(desc, max(12, box.W-6), mode)
+				availDesc := max(0, box.Bottom()-2-(ruleY+1))
+				for i := 0; i < len(lines) && i < availDesc; i++ {
 					line := lines[i].Text
-					if i == 1 && len(lines) > 2 {
-						line = text.Truncate(line, descW, "…", mode)
+					if i == availDesc-1 && len(lines) > availDesc {
+						line = text.Truncate(line, max(12, box.W-6), "…", mode)
 					}
-					b.DrawTextTrunc(box.X+3, ruleY+1+i, descW, line, t.TextSecondary, color.None, 0)
+					b.DrawTextTrunc(box.X+3, ruleY+1+i, max(0, box.W-6), line, t.TextSecondary, color.None, 0)
 				}
 			}
 		}
@@ -716,16 +717,51 @@ func (hm *HelpModal) Paint(ctx *scene.Context, screen buffer.Rect) {
 	lKeyNeed, lColNeed := colNeed(hm.Left)
 	rKeyNeed, rColNeed := colNeed(hm.Right)
 	w := min(102, max(40, screen.W-6))
-	// Use two columns only when both columns fit cleanly without clipping descriptions.
+	// Use two columns strictly when both columns fit 100% without clipping any description.
 	twoCol := len(hm.Left) > 0 && len(hm.Right) > 0 && (w-8) >= lColNeed+rColNeed+2
-	if !twoCol && len(hm.Left) > 0 && len(hm.Right) > 0 && screen.W >= 96 && (w-8) >= (lColNeed+rColNeed)*88/100 {
-		twoCol = true
+
+	type singleRow struct {
+		key  string
+		desc string
 	}
+	var singleRows []singleRow
+	singleKeyW := 10
+	if !twoCol {
+		all := append(append([]Hint(nil), hm.Left...), hm.Right...)
+		singleKeyW, _ = colNeed(all)
+		singleKeyW = min(singleKeyW, max(10, (w-6)*44/100))
+		descW := max(12, (w-6)-singleKeyW)
+		for _, p := range all {
+			wrapped := text.Wrap(p.Desc, descW, mode)
+			if len(wrapped) == 0 {
+				singleRows = append(singleRows, singleRow{key: p.Key})
+				continue
+			}
+			for i, wl := range wrapped {
+				k := ""
+				if i == 0 {
+					k = p.Key
+				}
+				singleRows = append(singleRows, singleRow{key: k, desc: wl.Text})
+			}
+		}
+	}
+
+	mStatus := hm.Locale.T(i18n.KeyMouseOnStatus)
+	mCol := t.TextMuted
+	if !ctx.MouseOn {
+		mStatus = hm.Locale.T(i18n.KeyMouseOffStatus)
+		mCol = t.Success
+	}
+	footerLines := text.Wrap(mStatus, max(12, w-6), mode)
+	footerH := max(1, min(2, len(footerLines)))
+	chromeH := 6 + footerH
+
 	rows := max(len(hm.Left), len(hm.Right))
 	if !twoCol {
-		rows = len(hm.Left) + len(hm.Right)
+		rows = len(singleRows)
 	}
-	h := min(rows+7, max(9, screen.H-4))
+	h := min(rows+chromeH, max(9, screen.H-4))
 	box := layout.Center(screen, w, h)
 	PaintDialogFrame(ctx, box, hm.modalHit, t.Accent)
 
@@ -745,7 +781,7 @@ func (hm *HelpModal) Paint(ctx *scene.Context, screen buffer.Rect) {
 		b.DrawTextTrunc(x+keyW, y, max(0, maxW-keyW), p.Desc, t.TextSecondary, color.None, 0)
 	}
 
-	bodyH := max(1, box.H-7)
+	bodyH := max(1, box.H-chromeH)
 	hm.maxScr = max(0, rows-bodyH)
 	if hm.scroll > hm.maxScr {
 		hm.scroll = hm.maxScr
@@ -768,11 +804,13 @@ func (hm *HelpModal) Paint(ctx *scene.Context, screen buffer.Rect) {
 			}
 		}
 	} else {
-		all := append(append([]Hint(nil), hm.Left...), hm.Right...)
-		kw, _ := colNeed(all)
-		kw = min(kw, max(10, (box.W-6)*44/100))
-		for i := 0; i < bodyH && hm.scroll+i < len(all); i++ {
-			drawPair(box.X+3, box.Y+3+i, box.W-6, kw, all[hm.scroll+i])
+		for i := 0; i < bodyH && hm.scroll+i < len(singleRows); i++ {
+			sr := singleRows[hm.scroll+i]
+			y := box.Y + 3 + i
+			if sr.key != "" {
+				b.DrawTextTrunc(box.X+3, y, singleKeyW, sr.key, t.AccentSoft, color.None, 0)
+			}
+			b.DrawTextTrunc(box.X+3+singleKeyW, y, max(0, box.W-6-singleKeyW), sr.desc, t.TextSecondary, color.None, 0)
 		}
 	}
 	if hm.scroll > 0 {
@@ -782,16 +820,16 @@ func (hm *HelpModal) Paint(ctx *scene.Context, screen buffer.Rect) {
 		b.DrawText(box.Right()-3, box.Y+2+bodyH, 1, "↓", t.TextMuted, color.None, 0)
 	}
 
-	// Dedicated recessed footer tray for mouse-capture toggle status.
-	fy := box.Bottom() - 2
-	b.FillRect(buffer.Rect{X: box.X + 1, Y: fy, W: max(0, box.W-2), H: 1}, dialogFooterBG(t))
-	mStatus := hm.Locale.T(i18n.KeyMouseOnStatus)
-	mCol := t.TextMuted
-	if !ctx.MouseOn {
-		mStatus = hm.Locale.T(i18n.KeyMouseOffStatus)
-		mCol = t.Success
+	// Dedicated recessed footer tray for mouse-capture toggle status (wraps cleanly on narrow screens).
+	fy := box.Bottom() - 1 - footerH
+	b.FillRect(buffer.Rect{X: box.X + 1, Y: fy, W: max(0, box.W-2), H: footerH}, dialogFooterBG(t))
+	for i := 0; i < footerH && i < len(footerLines); i++ {
+		line := footerLines[i].Text
+		if i == footerH-1 && len(footerLines) > footerH {
+			line = text.Truncate(line, max(12, box.W-6), "…", mode)
+		}
+		b.DrawTextTrunc(box.X+3, fy+i, max(0, box.W-6), line, mCol, color.None, 0)
 	}
-	b.DrawTextTrunc(box.X+3, fy, max(0, box.W-6), mStatus, mCol, color.None, 0)
 }
 
 // FieldKind identifies the interaction style of a Form/SettingsList row.

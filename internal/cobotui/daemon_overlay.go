@@ -456,13 +456,25 @@ func (do *daemonOverlay) Paint(ctx *scene.Context, screen buffer.Rect) {
 	}
 
 	labelColW := 12
+	valW := max(12, innerW-labelColW-2)
 	for _, row := range rows {
 		if y >= box.Bottom()-7 {
 			break
 		}
 		b.DrawTextTrunc(innerX, y, labelColW, row.label, t.TextMuted, color.None, 0)
-		b.DrawTextTrunc(innerX+labelColW+2, y, max(0, innerW-labelColW-2), row.val, row.col, color.None, 0)
-		y++
+		wrapped := text.Wrap(row.val, valW, mode)
+		if len(wrapped) == 0 {
+			y++
+			continue
+		}
+		for li := 0; li < len(wrapped) && li < 2 && y < box.Bottom()-7; li++ {
+			line := wrapped[li].Text
+			if li == 1 && len(wrapped) > 2 {
+				line = text.Truncate(line, valW, "…", mode)
+			}
+			b.DrawTextTrunc(innerX+labelColW+2, y, valW, line, row.col, color.None, 0)
+			y++
+		}
 	}
 
 	if do.errMsg != "" && y < box.Bottom()-5 {

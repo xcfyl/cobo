@@ -173,6 +173,25 @@ func printDaemonUsage(w io.Writer) {
 }
 
 func printDaemonStatus(w io.Writer, st daemonctl.Status) {
+	if st.ProtocolMismatch != nil {
+		fmt.Fprintf(w, "status:    running (protocol mismatch)\n")
+		if st.Endpoint.Version != "" {
+			fmt.Fprintf(w, "version:   %s\n", displayDaemonVersion(st))
+		}
+		if st.Endpoint.PID > 0 {
+			fmt.Fprintf(w, "pid:       %d\n", st.Endpoint.PID)
+		}
+		if st.Endpoint.URL != "" {
+			fmt.Fprintf(w, "endpoint:  %s\n", st.Endpoint.URL)
+		}
+		fmt.Fprintf(w, "data dir:  %s\n", st.DataDir)
+		fmt.Fprintf(w, "log file:  %s\n", st.LogPath)
+		if st.InstalledBinary != "" {
+			fmt.Fprintf(w, "installed: %s\n", st.InstalledBinary)
+		}
+		fmt.Fprintf(w, "detail:    %s\n", st.ProtocolMismatch.Error())
+		return
+	}
 	if !st.Healthy {
 		fmt.Fprintf(w, "status:    stopped\n")
 		fmt.Fprintf(w, "data dir:  %s\n", st.DataDir)

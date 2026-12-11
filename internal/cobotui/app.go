@@ -3,6 +3,7 @@ package cobotui
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/xcfyl/cobo/internal/app"
 	"github.com/xcfyl/cobo/internal/daemonctl"
+	"github.com/xcfyl/cobo/internal/protocol"
 	"github.com/xcfyl/cobo/pkg/tui/agentkit"
 	"github.com/xcfyl/cobo/pkg/tui/buffer"
 	"github.com/xcfyl/cobo/pkg/tui/edit"
@@ -154,6 +156,9 @@ func NewRoot(client *Client, opts Options) *Root {
 		sideOpen = *prefs.SideOpen
 	}
 	appCtx, appCancel := context.WithCancel(context.Background())
+	if client != nil && strings.TrimSpace(opts.ClientVersion) != "" {
+		client.SetClientVersion(opts.ClientVersion)
+	}
 	loc := ResolveInitialLocale(opts)
 	tools := toolrender.NewLocalizedRegistry(loc)
 
@@ -308,6 +313,16 @@ func NewRoot(client *Client, opts Options) *Root {
 				r.sideOpen = true
 				r.persistTUILocal()
 				r.openInspector(r.lastCtx)
+			}
+		},
+		OnClickSession: func() {
+			if r.lastCtx == nil {
+				return
+			}
+			if r.client != nil {
+				r.openSessions(r.lastCtx)
+			} else {
+				r.commandRename(r.lastCtx, "")
 			}
 		},
 		OnOpenSetup: func() {
@@ -828,8 +843,14 @@ func (r *Root) bootstrap(ctx *scene.Context) {
 			if r.appCtx.Err() != nil {
 				return
 			}
-			ctx.Post(func(*scene.Context) {
+			ctx.Post(func(c *scene.Context) {
 				r.connState = "error"
+				var mm *protocol.MismatchError
+				if errors.As(err, &mm) {
+					r.connErr = mm.SummaryLoc(isZH(r.locale))
+					c.ShowToast(r.connErr, scene.ToastError)
+					return
+				}
 				r.connErr = err.Error()
 			})
 			return
@@ -1375,7 +1396,16 @@ func (r *Root) openInspector(ctx *scene.Context) {
 	}
 	var items []widget.ListItem
 
-	// Model, Permission, Effort & Goal at top for instant visibility.
+	// Session title, Model, Permission, Effort & Goal at top for instant visibility.
+	sessionDesc := strings.TrimSpace(r.cachedTitle)
+	if sessionDesc == "" && r.state != nil {
+		sessionDesc = CleanText(r.state.Snap.Session.Title)
+	}
+	if sessionDesc == "" {
+		sessionDesc = r.tr("Untitled", "未命名")
+	}
+	items = append(items, widget.ListItem{ID: "session", Label: r.tr("Session", "会话名称"), Description: sessionDesc, Tag: "/rename"})
+
 	modelDesc := r.activeModelName()
 	if modelDesc == "" {
 		modelDesc = r.tr("Not configured (press Enter to set up)", "未配置（按 Enter 设置）")
@@ -1521,6 +1551,8 @@ func (r *Root) openInspector(ctx *scene.Context) {
 	d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
 		c.PopOverlay(false)
 		switch {
+		case it.ID == "session":
+			r.commandRename(c, "")
 		case it.ID == "model":
 			r.openModels(c)
 		case it.ID == "permission":
@@ -1553,11 +1585,16 @@ func (r *Root) openInspector(ctx *scene.Context) {
 }
 
 func (r *Root) syncTerminalTitle(ctx *scene.Context, ws string, appr *app.Approval) {
-	label := filepath.Base(strings.TrimSpace(ws))
-	if label == "" || label == "." || label == "/" {
-		label = "cobo"
-	} else {
-		label = "cobo · " + label
+	name := strings.TrimSpace(r.cachedTitle)
+	if name == "" {
+		base := filepath.Base(strings.TrimSpace(ws))
+		if base != "" && base != "." && base != "/" {
+			name = base
+		}
+	}
+	label := "cobo"
+	if name != "" {
+		label = "cobo · " + name
 	}
 	switch {
 	case appr != nil && isQuestionApproval(appr):

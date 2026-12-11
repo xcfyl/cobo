@@ -338,13 +338,20 @@ func TestAllUnifiedWorkbenchSlashCommandsAndOverlays(t *testing.T) {
 		h.Press(input.KeyEvent{Code: input.KeyEnter})
 	}
 
-	// 1. /rename Sprint 1
+	// 1. /rename Sprint 1 -> immediately updates TopBar, terminal title, and session state
 	runCmd("/rename Sprint 1")
 	waitForPost(t, h, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		return lastRename == "Sprint 1" && root.state.Snap.Session.Title == "Sprint 1"
 	})
+	h.Render()
+	if row0 := h.Lines()[0]; !strings.Contains(row0, "Sprint 1") {
+		t.Fatalf("expected renamed session title in TopBar row 0, got %q", row0)
+	}
+	if out := string(h.Term.Written()); !strings.Contains(out, "cobo · Sprint 1") {
+		t.Fatalf("expected OSC 2 terminal title updated to Sprint 1, output=%q", out)
+	}
 
 	// 2. /model claude -> direct switch
 	runCmd("/model claude")
@@ -478,11 +485,12 @@ func TestAllUnifiedWorkbenchSlashCommandsAndOverlays(t *testing.T) {
 	})
 	h.Press(input.KeyEvent{Code: input.KeyEscape})
 
-	// 18. /status overlay
+	// 18. /status overlay (advance virtual clock past earlier toasts so modal header renders unobstructed)
+	h.Advance(6 * time.Second)
 	runCmd("/status")
 	h.Advance(50 * time.Millisecond)
-	if plain := h.PlainText(); !strings.Contains(plain, "Session Status (/status)") || !strings.Contains(plain, "Reasoning effort") || !strings.Contains(plain, "Session goal") {
-		t.Fatalf("expected /status overview items:\n%s", plain)
+	if plain := h.PlainText(); !strings.Contains(plain, "Session Status (/status)") || !strings.Contains(plain, "Sprint 1") || !strings.Contains(plain, "Reasoning effort") || !strings.Contains(plain, "Session goal") {
+		t.Fatalf("expected /status overview items including session title:\n%s", plain)
 	}
 	h.Press(input.KeyEvent{Code: input.KeyEscape})
 
@@ -493,4 +501,145 @@ func TestAllUnifiedWorkbenchSlashCommandsAndOverlays(t *testing.T) {
 		t.Fatalf("expected /worktree manager overlay:\n%s", plain)
 	}
 	h.Press(input.KeyEvent{Code: input.KeyEscape})
+}
+
+func TestRenameUpdatesTopBarRecentAndTopBarClick(t *testing.T) {
+	root := NewRoot(nil, Options{HomeDir: t.TempDir(), Language: "zh"})
+	defer root.Close()
+	root.recentSessions = []app.Session{
+		{ID: "s1", Title: "pi-desktop", Workspace: "/tmp/pi-desktop", Mode: "workspace-write"},
+	}
+	root.syncRecentSignal()
+	root.SetSnapshot(app.Snapshot{
+		Session: app.Session{ID: "s1", Title: "pi-desktop", Workspace: "/tmp/pi-desktop", Mode: "workspace-write"},
+	})
+	h := testkit.New(116, 26, root, theme.Default(false), BuildKeymap())
+	h.App.OnAction(root.HandleAction)
+
+	// Default title matching workspace basename stays clean in TopBar.
+	if row0 := h.Lines()[0]; strings.Contains(row0, "pi-desktop · pi-desktop") {
+		t.Fatalf("unexpected duplicated basename in TopBar: %q", row0)
+	}
+
+	// Rename session via /rename in preview mode -> TopBar, OSC 2 title, and recentSessions all update.
+	h.Type("/rename 会话标题展示")
+	h.Press(input.KeyEvent{Code: input.KeyEnter})
+	h.Render()
+	row0 := h.Lines()[0]
+	if !strings.Contains(row0, "会话标题展示") {
+		t.Fatalf("expected renamed title in TopBar row 0, got %q", row0)
+	}
+	if out := string(h.Term.Written()); !strings.Contains(out, "cobo · 会话标题展示") {
+		t.Fatalf("expected OSC 2 title updated to renamed session, got %q", out)
+	}
+	if got := root.recentSessions[0].Title; got != "会话标题展示" {
+		t.Fatalf("expected recentSessions title synced, got %q", got)
+	}
+
+	// Clicking the session title on TopBar opens rename form in preview mode.
+	titleIdx := strings.Index(row0, "会话标题展示")
+	clickX := 0
+	for _, r := range row0[:titleIdx] {
+		if r > 0x7f && r != '·' && r != '…' {
+			clickX += 2
+		} else {
+			clickX++
+		}
+	}
+	h.Click(clickX+1, 0)
+	if !h.App.HasOverlay() || !strings.Contains(h.PlainText(), "重命名会话 (/rename)") {
+		t.Fatalf("expected clicking TopBar session title in preview mode to open rename form:\n%s", h.PlainText())
+	}
+	h.Press(input.KeyEvent{Code: input.KeyEscape})
+
+	// /sessions in preview mode lists local session safely without nil-client panic.
+	h.Type("/sessions")
+	h.Press(input.KeyEvent{Code: input.KeyEnter})
+	h.Render()
+	if !h.App.HasOverlay() || !strings.Contains(h.PlainText(), "会话标题展示") {
+		t.Fatalf("expected /sessions overlay in preview mode to display renamed session:\n%s", h.PlainText())
+	}
+	h.Press(input.KeyEvent{Code: input.KeyEscape})
+}
+
+func TestPermissionDialogZeroTruncationAndZeroHeightJump(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cols int
+		rows int
+	}{
+		{name: "wide_120x26", cols: 120, rows: 26},
+		{name: "narrow_62x26", cols: 62, rows: 26},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := NewRoot(nil, Options{HomeDir: t.TempDir(), Language: "zh"})
+			defer root.Close()
+			root.SetSnapshot(app.Snapshot{
+				Session: app.Session{ID: "s1", Title: "pi-desktop", Workspace: "/tmp/pi-desktop", Mode: "workspace-write"},
+			})
+			h := testkit.New(tc.cols, tc.rows, root, theme.Default(false), BuildKeymap())
+			h.App.OnAction(root.HandleAction)
+
+			h.Type("/permission")
+			h.Press(input.KeyEvent{Code: input.KeyEnter})
+			h.Render()
+
+			dialogBounds := func() (top, bot int, body string) {
+				top, bot = -1, -1
+				lines := h.Lines()
+				for y, ln := range lines {
+					if strings.Contains(ln, "╭") && top < 0 {
+						top = y
+					}
+					if strings.Contains(ln, "╰") {
+						bot = y
+					}
+				}
+				if top >= 0 && bot >= top {
+					var inner []string
+					for y := top; y <= bot; y++ {
+						ln := lines[y]
+						l := strings.IndexAny(ln, "╭│╰")
+						r := strings.LastIndexAny(ln, "╮│╯")
+						if l >= 0 && r > l {
+							inner = append(inner, ln[l:r+len("│")])
+						} else {
+							inner = append(inner, ln)
+						}
+					}
+					body = strings.Join(inner, "\n")
+				}
+				return top, bot, body
+			}
+
+			top0, bot0, body0 := dialogBounds()
+			if top0 < 0 || bot0 < 0 {
+				t.Fatalf("expected /permission dialog frame:\n%s", h.PlainText())
+			}
+			for _, want := range []string{"越界由沙箱拦截", "沙箱外写入", "访问与网络"} {
+				if !strings.Contains(body0, want) {
+					t.Fatalf("missing untruncated text %q in /permission:\n%s", want, body0)
+				}
+			}
+			if strings.Contains(body0, "…") || strings.Contains(body0, "...") {
+				t.Fatalf("/permission must have zero truncation ellipsis:\n%s", body0)
+			}
+			// Must NOT repeat Write description in an extra jumping bottom box.
+			if strings.Count(body0, "越界由沙箱拦截") != 1 {
+				t.Fatalf("expected Write description rendered once (no duplicate bottom strip):\n%s", body0)
+			}
+
+			// Arrow down to Plan and Full: dialog top/bottom Y must never jump!
+			for step := range 2 {
+				h.Press(input.KeyEvent{Code: input.KeyDown})
+				ti, bi, bodyi := dialogBounds()
+				if ti != top0 || bi != bot0 {
+					t.Fatalf("step %d: /permission height jumped: before=(%d..%d) after=(%d..%d)\n%s", step+1, top0, bot0, ti, bi, bodyi)
+				}
+				if strings.Contains(bodyi, "…") || strings.Contains(bodyi, "...") {
+					t.Fatalf("step %d: /permission contains truncation ellipsis:\n%s", step+1, bodyi)
+				}
+			}
+		})
+	}
 }

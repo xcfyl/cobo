@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/xcfyl/cobo/internal/config"
+	"github.com/xcfyl/cobo/internal/protocol"
 )
 
 // Endpoint mirrors ~/.cobo/endpoint.json published by cobod.
@@ -55,9 +56,10 @@ type Status struct {
 	StaleReason     string   `json:"staleReason,omitempty"`
 	Endpoint        Endpoint `json:"endpoint,omitempty"`
 	Health          Health   `json:"health,omitempty"`
-	InstalledBinary string   `json:"installedBinary,omitempty"`
-	InstalledMtime  int64    `json:"installedMtime,omitempty"`
-	Error           string   `json:"error,omitempty"`
+	InstalledBinary  string                  `json:"installedBinary,omitempty"`
+	InstalledMtime   int64                   `json:"installedMtime,omitempty"`
+	ProtocolMismatch *protocol.MismatchError `json:"protocolMismatch,omitempty"`
+	Error            string                  `json:"error,omitempty"`
 }
 
 // ActiveRunsError indicates cobod refused graceful shutdown because runs are active.
@@ -103,6 +105,7 @@ type EnsureResult struct {
 	ActiveRuns         int
 	PreviousVersion    string
 	CurrentVersion     string
+	ProtocolMismatch   *protocol.MismatchError
 }
 
 // FindBinary locates the cobod executable: sibling next to the current binary first,
@@ -194,8 +197,14 @@ func validateEndpoint(ep Endpoint) error {
 	return nil
 }
 
-// CheckHealth pings GET /v1/daemon/health on ep.
+// CheckHealth pings GET /v1/daemon/health on ep without a client build version string.
 func CheckHealth(ctx context.Context, ep Endpoint) (Health, error) {
+	return CheckHealthWithVersion(ctx, ep, "")
+}
+
+// CheckHealthWithVersion pings GET /v1/daemon/health on ep and checks protocol
+// compatibility headers against the compiled client protocol.
+func CheckHealthWithVersion(ctx context.Context, ep Endpoint, clientVersion string) (Health, error) {
 	if err := validateEndpoint(ep); err != nil {
 		return Health{}, err
 	}
@@ -212,6 +221,9 @@ func CheckHealth(ctx context.Context, ep Endpoint) (Health, error) {
 		return Health{}, err
 	}
 	defer resp.Body.Close()
+	if mm := protocol.CheckResponse(resp.StatusCode, resp.Header, clientVersion); mm != nil {
+		return Health{}, mm
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return Health{}, err
@@ -254,8 +266,22 @@ func Inspect(ctx context.Context, homeDir, clientVersion string) Status {
 	st.Endpoint = ep
 	hctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
-	h, err := CheckHealth(hctx, ep)
+	h, err := CheckHealthWithVersion(hctx, ep, clientVersion)
 	if err != nil {
+		var mm *protocol.MismatchError
+		if errors.As(err, &mm) {
+			st.Running = true
+			st.Healthy = false
+			st.Stale = true
+			st.Legacy = mm.Kind == protocol.MismatchLegacyServer
+			st.ProtocolMismatch = mm
+			st.StaleReason = mm.Error()
+			st.Error = mm.Error()
+			if st.Endpoint.Version == "" && mm.Server.Version != "" {
+				st.Endpoint.Version = mm.Server.Version
+			}
+			return st
+		}
 		st.Error = err.Error()
 		return st
 	}
@@ -520,6 +546,13 @@ func EnsureStarted(ctx context.Context, homeDir, clientVersion string, noAutoSta
 		return EnsureResult{}, err
 	}
 	st := Inspect(ctx, dir, clientVersion)
+	if st.ProtocolMismatch != nil {
+		return EnsureResult{
+			Endpoint:         st.Endpoint,
+			CurrentVersion:   st.Endpoint.Version,
+			ProtocolMismatch: st.ProtocolMismatch,
+		}, nil
+	}
 	if st.Healthy {
 		if !st.Stale || !ShouldAutoStart(dir, noAutoStart) {
 			return EnsureResult{

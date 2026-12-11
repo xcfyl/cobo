@@ -32,10 +32,10 @@ This charter codifies the visual grammar, spatial geometry, material elevation, 
 6. **Right-Budget Reservation**
    Metadata suffixes (`· 14 lines · 230ms`, `· failed`), keyboard shortcut names, and right-aligned tags always reserve width first; only variable middle payloads (long paths, long shell scripts, prose previews) truncate with `…`.
 
-7. **Zero Silent Loss (Content-First Overflow Discipline)**
-   Single-line truncation (`…`) is acceptable only on intentionally collapsed overview rows — never as an information dead-end:
-   - **Floating Selection Lists** (`CommandPalette`, `listDialog`, `findDialog`, `subagentsOverlay`, completion popovers) expand to content width up to the 102-col Swiss stage ceiling; whenever the highlighted row still clips, an automatic hairline-separated **Detail Strip** reveals its complete wrapped text above the footer.
-   - **Decision & Expanded Surfaces** (`ApprovalDock` commands/reasons, `QuestionWizard` questions/options, expanded `TodoStrip`, error `Toast`s, `Form` errors/subtitles) wrap across multiple lines so users never approve a truncated command or answer a half-visible question.
+7. **Zero Silent Loss & Zero Height Jump (Content-First Overflow Discipline)**
+   Single-line truncation (`…`) is acceptable only on intentionally collapsed overview rows — never as an information dead-end, and never paired with a conditional bottom strip that bounces modal height on `↑`/`↓`:
+   - **Floating Selection Lists & Popovers** (`SelectList`, `CommandPalette`, `listDialog`, `findDialog`, `subagentsOverlay`, `CompletionPopover`, `OpenListDialog`, `HelpModal`, `textViewerOverlay`) expand to exact content width up to the 102-col Swiss stage ceiling; any item that still exceeds one row wraps cleanly onto continuation lines (or switches to full-width stacked rows on narrow viewports) so **every item is readable in full with zero `…` and zero modal height jitter** while navigating.
+   - **Decision & Expanded Surfaces** (`ApprovalDock` commands/reasons, `QuestionWizard` questions/options, expanded `TodoStrip`, error `Toast`s, `Form` errors/subtitles, `ThemePicker` descriptions) wrap across multiple lines so users never approve a truncated command or answer a half-visible question.
    - **Single-Line Inputs** (`Form`, search wells, inline notes) use cursor-following horizontal viewports (`text.VisibleWindow`) with subtle `‹`/`›` cues so typed text never disappears off the right edge.
 
 ---

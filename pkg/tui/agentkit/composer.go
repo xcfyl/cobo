@@ -55,13 +55,21 @@ type AgentComposer struct {
 	lastCursor  render.CursorSpec
 
 	// Active completion popover state.
-	compProvider edit.AutocompleteProvider
-	compMatch    *edit.CompletionMatch
-	compItems    []edit.CompletionItem
-	compSel      int
-	compHandle   ui.OverlayHandle
-	compOpen     bool
-	compListNode *ui.Node
+	compProvider    edit.AutocompleteProvider
+	compMatch       *edit.CompletionMatch
+	compItems       []edit.CompletionItem
+	compSel         int
+	compScrollFirst int
+	compSpans       []compRowSpan
+	compHandle      ui.OverlayHandle
+	compOpen        bool
+	compListNode    *ui.Node
+}
+
+type compRowSpan struct {
+	idx    int
+	startY int
+	endY   int
 }
 
 // NewAgentComposer creates a focusable AgentComposer node.
@@ -690,9 +698,99 @@ func (ac *AgentComposer) syncCompletion(ctx *ui.EventCtx) {
 	ac.dismissCompletion()
 }
 
+type compItemPlan struct {
+	stacked    bool
+	labelLines []string
+	descLines  []string
+	hint       string
+	hintW      int
+	totalRows  int
+}
+
+func (ac *AgentComposer) completionColumnLayout(popW int, mode text.WidthMode) (labelColW int, stacked bool) {
+	maxLblDesc := 0
+	for _, it := range ac.compItems {
+		if it.Description != "" {
+			if lw := text.StringWidth(it.Label, mode); lw > maxLblDesc {
+				maxLblDesc = lw
+			}
+		}
+	}
+	if maxLblDesc == 0 {
+		return 0, false
+	}
+	availTotal := max(0, popW-6) // r.X+4 to r.Right()-2
+	labelColW = min(maxLblDesc, max(12, availTotal*42/100))
+	for _, it := range ac.compItems {
+		if it.Description == "" {
+			continue
+		}
+		hintW := 0
+		if h := itemHint(it); h != "" {
+			hw := text.StringWidth(h, mode)
+			if popW > hw+labelColW+10 {
+				hintW = hw + 2
+			}
+		}
+		descW := availTotal - hintW - labelColW - 2
+		if descW < 30 && text.StringWidth(it.Description, mode) > max(0, descW) {
+			return labelColW, true
+		}
+	}
+	return labelColW, false
+}
+
+func (ac *AgentComposer) planCompletionItem(it edit.CompletionItem, popW, labelColW int, stacked bool, mode text.WidthMode) compItemPlan {
+	innerW := max(6, popW-6) // r.X+4 .. r.Right()-2
+	hint := itemHint(it)
+	hintW := 0
+	if hint != "" {
+		hw := text.StringWidth(hint, mode)
+		if popW > hw+max(10, labelColW)+10 {
+			hintW = hw + 2
+		} else {
+			hint = ""
+		}
+	}
+	rowLimit := max(6, innerW-hintW)
+	if it.Description == "" {
+		lns := wrapCapped(it.Label, rowLimit, 3, mode)
+		if len(lns) == 0 {
+			lns = []string{""}
+		}
+		return compItemPlan{labelLines: lns, hint: hint, hintW: hintW, totalRows: len(lns)}
+	}
+	lblW := text.StringWidth(it.Label, mode)
+	descW := rowLimit - labelColW - 2
+	if stacked || labelColW <= 0 || lblW > labelColW || descW < 20 {
+		lns := wrapCapped(it.Label, rowLimit, 2, mode)
+		if len(lns) == 0 {
+			lns = []string{""}
+		}
+		descLines := wrapCapped(it.Description, max(8, innerW-2), 3, mode)
+		return compItemPlan{
+			stacked:    true,
+			labelLines: lns,
+			descLines:  descLines,
+			hint:       hint,
+			hintW:      hintW,
+			totalRows:  len(lns) + len(descLines),
+		}
+	}
+	descLines := wrapCapped(it.Description, descW, 3, mode)
+	if len(descLines) == 0 {
+		descLines = []string{""}
+	}
+	return compItemPlan{
+		labelLines: []string{it.Label},
+		descLines:  descLines,
+		hint:       hint,
+		hintW:      hintW,
+		totalRows:  max(1, len(descLines)),
+	}
+}
+
 func (ac *AgentComposer) popoverSize(mode text.WidthMode) (w, h, offsetX int) {
-	visRows := min(10, len(ac.compItems))
-	h = visRows + 2 // top & bottom hairline rules
 	nodeW := ac.node.Bounds().W
 	maxW := 86
 	if ac.UseStageGrid && nodeW > 0 {
@@ -702,73 +800,44 @@ func (ac *AgentComposer) popoverSize(mode text.WidthMode) (w, h, offsetX int) {
 	} else if nodeW > 0 {
 		maxW = min(100, max(32, nodeW))
 	}
-	maxLbl, maxDesc, maxHint := 0, 0, 0
+	maxLblDesc := 0
 	for _, it := range ac.compItems {
-		if lw := text.StringWidth(it.Label, mode); lw > maxLbl {
-			maxLbl = lw
-		}
-		if dw := text.StringWidth(it.Description, mode); dw > maxDesc {
-			maxDesc = dw
-		}
-		hText := itemHint(it)
-		if hw := text.StringWidth(hText, mode); hw > maxHint {
-			maxHint = hw
+		if it.Description != "" {
+			if lw := text.StringWidth(it.Label, mode); lw > maxLblDesc {
+				maxLblDesc = lw
+			}
 		}
 	}
-	need := 5 + min(maxLbl, 36)
-	if maxDesc > 0 {
-		need += 2 + min(maxDesc, 64)
+	colLbl := min(maxLblDesc, 36)
+	need := 36
+	for _, it := range ac.compItems {
+		lw := text.StringWidth(it.Label, mode)
+		dw := text.StringWidth(it.Description, mode)
+		hw := text.StringWidth(itemHint(it), mode)
+		row := 4
+		if dw > 0 {
+			row += max(colLbl, min(lw, 36)) + 2 + dw
+		} else {
+			row += lw
+		}
+		if hw > 0 {
+			row += 2 + hw
+		}
+		row += 2 // right breathing + closing bezel
+		if row > need {
+			need = row
+		}
 	}
-	if maxHint > 0 {
-		need += 2 + min(maxHint, 16)
-	}
-	need += 2 // right breathing + closing rail
 	w = min(maxW, max(min(36, maxW), need))
-	if ac.selectedCompletionOverflows(w, mode) != "" {
-		h += 2 // hairline + full detail preview row for selected item
-	}
-	return w, h, offsetX
-}
 
-func (ac *AgentComposer) selectedCompletionOverflows(popW int, mode text.WidthMode) string {
-	if ac.compSel < 0 || ac.compSel >= len(ac.compItems) || popW <= 12 {
-		return ""
+	labelColW, stacked := ac.completionColumnLayout(w, mode)
+	totalRows := 0
+	for _, it := range ac.compItems {
+		totalRows += ac.planCompletionItem(it, w, labelColW, stacked, mode).totalRows
 	}
-	it := ac.compItems[ac.compSel]
-	innerRight := popW - 2
-	availTotal := max(0, innerRight-4)
-	maxLblW := 0
-	for _, x := range ac.compItems {
-		if lw := text.StringWidth(x.Label, mode); lw > maxLblW {
-			maxLblW = lw
-		}
-	}
-	labelColW := min(maxLblW, max(10, availTotal*42/100))
-	hintW := 0
-	if hint := itemHint(it); hint != "" {
-		hw := text.StringWidth(hint, mode)
-		if popW > hw+labelColW+10 {
-			hintW = hw + 2
-		}
-	}
-	rowLimit := max(0, innerRight-hintW-4)
-	if it.Description == "" {
-		if text.StringWidth(it.Label, mode) > rowLimit {
-			return it.Label
-		}
-		return ""
-	}
-	lw := min(labelColW, rowLimit)
-	lblClip := text.StringWidth(it.Label, mode) > lw
-	descW := max(0, innerRight-hintW-(4+lw+2))
-	descClip := text.StringWidth(it.Description, mode) > descW
-	if !lblClip && !descClip {
-		return ""
-	}
-	if lblClip {
-		return it.Label + " — " + it.Description
-	}
-	return it.Description
+	visRows := min(12, max(1, totalRows))
+	h = visRows + 2 // top & bottom hairline rules (independent of compSel -> zero height jump!)
+	return w, h, offsetX
 }
 
 func itemHint(it edit.CompletionItem) string {
@@ -823,6 +892,8 @@ func (ac *AgentComposer) dismissCompletion() {
 	ac.compMatch = nil
 	ac.compItems = nil
 	ac.compSel = 0
+	ac.compScrollFirst = 0
+	ac.compSpans = nil
 	ac.compListNode = nil
 }
 
@@ -872,85 +943,142 @@ func (p *completionPopupEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 		buf.SetRune(r.Right()-1, r.Bottom()-1, '╯', rimDim, color.None, 0)
 	}
 
-	detailText := p.ac.selectedCompletionOverflows(r.W, mode)
-	detailH := 0
-	if detailText != "" && r.H > 5 {
-		detailH = 2 // hairline + full detail row
-	}
-	vis := max(1, r.H-2-detailH)
-	if r.H <= 2 {
-		vis = r.H
-	}
+	visRows := max(1, r.H-2)
 	startY := r.Y + 1
 	if r.H <= 2 {
+		visRows = r.H
 		startY = r.Y
 	}
-	start := 0
-	if p.ac.compSel >= vis {
-		start = p.ac.compSel - vis + 1
+
+	labelColW, stacked := p.ac.completionColumnLayout(r.W, mode)
+	plans := make([]compItemPlan, len(p.ac.compItems))
+	totalRows := 0
+	for i, it := range p.ac.compItems {
+		plans[i] = p.ac.planCompletionItem(it, r.W, labelColW, stacked, mode)
+		totalRows += plans[i].totalRows
 	}
 
+	sel := max(0, min(len(p.ac.compItems)-1, p.ac.compSel))
+	p.ac.compSel = sel
+	first := p.ac.compScrollFirst
+	if first < 0 || first >= len(p.ac.compItems) {
+		first = 0
+	}
+	if sel < first {
+		first = sel
+	}
+	usedToSel := 0
+	for i := first; i <= sel; i++ {
+		usedToSel += plans[i].totalRows
+	}
+	for usedToSel > visRows && first < sel {
+		usedToSel -= plans[first].totalRows
+		first++
+	}
+	if first > 0 {
+		tailRows := 0
+		for i := first; i < len(p.ac.compItems); i++ {
+			tailRows += plans[i].totalRows
+		}
+		for first > 0 && tailRows+plans[first-1].totalRows <= visRows {
+			first--
+			tailRows += plans[first].totalRows
+		}
+	}
+	p.ac.compScrollFirst = first
+
 	// Tuck list counter cleanly into the top rule so it never collides with row shortcuts.
-	if len(p.ac.compItems) > vis && r.H > 2 {
-		cnt := fmt.Sprintf(" %d/%d ", p.ac.compSel+1, len(p.ac.compItems))
+	if totalRows > visRows && r.H > 2 {
+		cnt := fmt.Sprintf(" %d/%d ", sel+1, len(p.ac.compItems))
 		cw := len(cnt)
 		if r.W > cw+6 {
 			buf.DrawText(r.Right()-cw-2, r.Y, cw, cnt, th.TextMuted, th.Float, 0)
 		}
 	}
 
-	// Compute one shared label column width across visible items so descriptions stay razor-aligned.
 	innerRight := r.Right() - 2
-	maxLblW := 0
-	for i := 0; i < vis && start+i < len(p.ac.compItems); i++ {
-		if lw := text.StringWidth(p.ac.compItems[start+i].Label, mode); lw > maxLblW {
-			maxLblW = lw
+	p.ac.compSpans = p.ac.compSpans[:0]
+	y := startY
+	endY := startY + visRows
+	for idx := first; idx < len(p.ac.compItems) && y < endY; idx++ {
+		plan := plans[idx]
+		drawH := min(plan.totalRows, endY-y)
+		if drawH <= 0 {
+			break
 		}
-	}
-	availTotal := max(0, innerRight-(r.X+4))
-	labelColW := min(maxLblW, max(10, availTotal*42/100))
+		p.ac.compSpans = append(p.ac.compSpans, compRowSpan{idx: idx, startY: y, endY: y + drawH})
 
-	for i := 0; i < vis && start+i < len(p.ac.compItems); i++ {
-		idx := start + i
-		it := p.ac.compItems[idx]
-		y := startY + i
 		fg := th.TextPrimary
+		descFG := th.TextMuted
 		var attr buffer.Attr
-		if idx == p.ac.compSel {
-			buf.FillRect(buffer.Rect{X: r.X + 1, Y: y, W: max(0, r.W-2), H: 1}, th.Selected)
+		if idx == sel {
+			buf.FillRect(buffer.Rect{X: r.X + 1, Y: y, W: max(0, r.W-2), H: drawH}, th.Selected)
 			fg = th.AccentSoft
+			descFG = th.TextSecondary
 			attr = buffer.AttrBold
-			buf.SetRune(r.X+1, y, '▎', th.Accent, color.None, 0)
-		}
-
-		// Right-aligned shortcut / folder hint reserved first (DESIGN.md §1.6).
-		hint := itemHint(it)
-		hintW := 0
-		if hint != "" {
-			hw := text.StringWidth(hint, mode)
-			if r.W > hw+labelColW+10 {
-				hintW = hw + 2
-				buf.DrawText(innerRight-hw, y, hw, hint, th.TextMuted, color.None, 0)
+			for ry := y; ry < y+drawH; ry++ {
+				buf.SetRune(r.X+1, ry, '▎', th.Accent, color.None, 0)
 			}
 		}
 
-		rowLimit := max(0, innerRight-hintW-(r.X+4))
-		if it.Description == "" {
-			buf.DrawTextTrunc(r.X+4, y, rowLimit, it.Label, fg, color.None, attr)
-			continue
+		// Right-aligned shortcut / folder hint reserved first (DESIGN.md §1.6).
+		if plan.hint != "" {
+			hw := text.StringWidth(plan.hint, mode)
+			buf.DrawText(innerRight-hw, y, hw, plan.hint, th.TextMuted, color.None, 0)
 		}
-		lw := min(labelColW, rowLimit)
-		buf.DrawTextTrunc(r.X+4, y, lw, it.Label, fg, color.None, attr)
-		descX := r.X + 4 + lw + 2
-		descW := innerRight - hintW - descX
-		if descW > 2 {
-			buf.DrawTextTrunc(descX, y, descW, it.Description, th.TextMuted, color.None, 0)
+
+		rowLimit := max(0, innerRight-plan.hintW-(r.X+4))
+		switch {
+		case len(plan.descLines) == 0:
+			for li, line := range plan.labelLines {
+				ry := y + li
+				if ry >= y+drawH {
+					break
+				}
+				lw := rowLimit
+				if li > 0 {
+					lw = max(0, innerRight-(r.X+4))
+				}
+				buf.DrawTextTrunc(r.X+4, ry, lw, line, fg, color.None, attr)
+			}
+		case plan.stacked:
+			curY := y
+			for li, line := range plan.labelLines {
+				if curY >= y+drawH {
+					break
+				}
+				lw := rowLimit
+				if li > 0 {
+					lw = max(0, innerRight-(r.X+4))
+				}
+				buf.DrawTextTrunc(r.X+4, curY, lw, line, fg, color.None, attr)
+				curY++
+			}
+			descX := r.X + 6
+			descW := max(0, innerRight-descX)
+			for _, dline := range plan.descLines {
+				if curY >= y+drawH {
+					break
+				}
+				buf.DrawTextTrunc(descX, curY, descW, dline, descFG, color.None, 0)
+				curY++
+			}
+		default:
+			lw := min(labelColW, rowLimit)
+			if len(plan.labelLines) > 0 {
+				buf.DrawTextTrunc(r.X+4, y, lw, plan.labelLines[0], fg, color.None, attr)
+			}
+			descX := r.X + 4 + lw + 2
+			descW := max(0, innerRight-plan.hintW-descX)
+			for di, dline := range plan.descLines {
+				ry := y + di
+				if ry >= y+drawH {
+					break
+				}
+				buf.DrawTextTrunc(descX, ry, descW, dline, descFG, color.None, 0)
+			}
 		}
-	}
-	if detailH > 0 {
-		ruleY := r.Bottom() - 3
-		buf.DrawHLine(r.X+1, ruleY, max(0, r.W-2), '─', th.Hairline, color.None)
-		buf.DrawTextTrunc(r.X+3, ruleY+1, max(0, r.W-5), detailText, th.TextSecondary, color.None, 0)
+		y += drawH
 	}
 }
 
@@ -959,26 +1087,11 @@ func (p *completionPopupEl) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 	if !ok || me.Kind != input.MousePress || me.Button != input.ButtonLeft {
 		return
 	}
-	r := ctx.CurrentTarget.ContentRect()
-	row := me.Y - r.Y
-	detailH := 0
-	if p.ac.selectedCompletionOverflows(r.W, text.WidthUnicode2027) != "" && r.H > 5 {
-		detailH = 2
-	}
-	vis := r.H
-	if r.H > 2 {
-		row--
-		vis = max(1, r.H-2-detailH)
-	}
-	if row < 0 || row >= vis {
-		return
-	}
-	start := 0
-	if p.ac.compSel >= vis {
-		start = p.ac.compSel - vis + 1
-	}
-	if idx := start + row; idx >= 0 && idx < len(p.ac.compItems) {
-		p.ac.applyCompletion(ctx, p.ac.compItems[idx], edit.ApplyTab)
-		ctx.StopPropagation()
+	for _, sp := range p.ac.compSpans {
+		if me.Y >= sp.startY && me.Y < sp.endY && sp.idx >= 0 && sp.idx < len(p.ac.compItems) {
+			p.ac.applyCompletion(ctx, p.ac.compItems[sp.idx], edit.ApplyTab)
+			ctx.StopPropagation()
+			return
+		}
 	}
 }
