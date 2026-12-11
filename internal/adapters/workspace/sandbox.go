@@ -281,17 +281,17 @@ func sensitiveReadDenyPaths(coboHome string) []string {
 	return uniquePaths(raw)
 }
 
-// gitReadConfigPaths returns user Git configuration paths that must be readable
-// (or return ENOENT rather than EPERM when absent) so git does not abort with
-// exit 128 under Seatbelt. Plaintext credentials (~/.git-credentials) are
-// strictly excluded via sensitiveReadDenyPaths.
+// gitReadConfigPaths returns system and user Git configuration paths that must
+// be readable (or return ENOENT rather than EPERM when absent) so Apple CLT,
+// Homebrew, MacPorts, and system git binaries do not abort with exit 128 under
+// Seatbelt. Plaintext credentials (~/.git-credentials) are strictly excluded
+// via sensitiveReadDenyPaths.
 func gitReadConfigPaths(coboHome string) (literals []string, subpaths []string) {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return nil, nil
-	}
 	protected := sensitiveReadDenyPaths(coboHome)
 	allowed := func(p string) bool {
+		if strings.TrimSpace(p) == "" {
+			return false
+		}
 		if pathIn(p, protected) {
 			return false
 		}
@@ -300,18 +300,52 @@ func gitReadConfigPaths(coboHome string) (literals []string, subpaths []string) 
 		}
 		return true
 	}
-	for _, p := range []string{
-		filepath.Join(home, ".gitconfig"),
-		filepath.Join(home, ".gitignore_global"),
-		filepath.Join(home, ".gitattributes"),
-	} {
+	sysCandidates := []string{
+		"/etc/gitconfig",
+		"/etc/gitattributes",
+		"/opt/homebrew/etc/gitconfig",
+		"/opt/homebrew/etc/gitattributes",
+		"/usr/local/etc/gitconfig",
+		"/usr/local/etc/gitattributes",
+		"/opt/local/etc/gitconfig",
+		"/opt/local/etc/gitattributes",
+	}
+	if prefix := strings.TrimSpace(os.Getenv("HOMEBREW_PREFIX")); prefix != "" && filepath.IsAbs(prefix) {
+		sysCandidates = append(sysCandidates,
+			filepath.Join(prefix, "etc", "gitconfig"),
+			filepath.Join(prefix, "etc", "gitattributes"),
+		)
+	}
+	for _, envKey := range []string{"GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL"} {
+		if p := strings.TrimSpace(os.Getenv(envKey)); p != "" && filepath.IsAbs(p) {
+			sysCandidates = append(sysCandidates, p)
+		}
+	}
+	for _, p := range sysCandidates {
 		if allowed(p) {
 			literals = append(literals, p)
 		}
 	}
-	cfgDir := filepath.Join(home, ".config", "git")
-	if allowed(cfgDir) {
-		subpaths = append(subpaths, cfgDir)
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		for _, p := range []string{
+			filepath.Join(home, ".gitconfig"),
+			filepath.Join(home, ".gitignore_global"),
+			filepath.Join(home, ".gitattributes"),
+		} {
+			if allowed(p) {
+				literals = append(literals, p)
+			}
+		}
+		cfgDir := filepath.Join(home, ".config", "git")
+		if allowed(cfgDir) {
+			subpaths = append(subpaths, cfgDir)
+		}
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" && filepath.IsAbs(xdg) {
+		xdgGit := filepath.Join(xdg, "git")
+		if allowed(xdgGit) {
+			subpaths = append(subpaths, xdgGit)
+		}
 	}
 	return uniquePaths(literals), uniquePaths(subpaths)
 }
@@ -341,7 +375,7 @@ var seatbeltRuntimePaths = []string{
 	"/System/Library", "/System/Cryptexes", "/System/Volumes/Preboot/Cryptexes/OS", "/Library/Apple", "/Library/Developer/CommandLineTools", "/Library/Frameworks",
 	"/Library/Preferences", "/private/var/db/timezone",
 	"/Applications/Xcode.app/Contents", "/private/var/select/sh", "/private/var/db/xcode_select_link",
-	"/etc/ssl", "/etc/hosts", "/etc/resolv.conf", "/etc/gitconfig", "/private/etc/localtime", "/etc/zshenv", "/etc/zshrc", "/etc/passwd", "/etc/group",
+	"/etc/ssl", "/etc/hosts", "/etc/resolv.conf", "/private/etc/localtime", "/etc/zshenv", "/etc/zshrc", "/etc/passwd", "/etc/group",
 }
 
 // SeatbeltPolicyWithOptions limits filesystem access while leaving unrelated

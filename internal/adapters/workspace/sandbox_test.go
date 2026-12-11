@@ -15,7 +15,8 @@ func TestSeatbeltPolicyGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(ro, "(deny file-write*)") || !strings.Contains(ro, ws) || !strings.Contains(ro, "(deny network*)") ||
-		!strings.Contains(ro, `(subpath "/private/tmp/cobo-ro")`) || strings.Contains(ro, `(subpath "/private/tmp")`) {
+		!strings.Contains(ro, `(subpath "/private/tmp/cobo-ro")`) || strings.Contains(ro, `(subpath "/private/tmp")`) ||
+		!strings.Contains(ro, `(literal "/opt/homebrew/etc/gitconfig")`) || !strings.Contains(ro, `(literal "/usr/local/etc/gitconfig")`) {
 		t.Fatalf("unexpected read-only policy:\n%s", ro)
 	}
 
