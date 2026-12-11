@@ -584,3 +584,43 @@ func TestZeroJumpAcrossFullMixedToolLifecycle(t *testing.T) {
 		t.Fatalf("TodoStrip non-zero after run.completed: %d", rows)
 	}
 }
+
+func TestInvalidToolStateNormalizesToFailedAndExcludesFromChangedFiles(t *testing.T) {
+	longErr := `arguments: json: unknown field "path". Provide exactly one of files (array of {path, hunks:[{old,new}]} or create/overwrite/delete/renameTo) or patch text (*** Begin Patch ... *** End Patch).`
+	snap := app.Snapshot{
+		Session: app.Session{ID: "s-invalid", Workspace: "/tmp/ws"},
+		Messages: []agent.Entry{
+			{Seq: 1, Message: agent.Message{Role: "user", Text: "Patch composer.go"}},
+			{Seq: 2, Message: agent.Message{Role: "assistant", Calls: []agent.Call{
+				{ID: "p1", Name: "apply_patch", Args: json.RawMessage(`{"path":"internal/tui/composer.go"}`)},
+			}}},
+			{Seq: 3, Message: agent.Message{Role: "tool", CallID: "p1", Text: longErr, Failed: true}},
+		},
+		Tools: []app.ToolRecord{{ID: "p1", Name: "apply_patch", State: "invalid"}},
+	}
+	st := NewSessionState(snap)
+	if changed := st.ChangedFilesFromHistory(); len(changed) != 0 {
+		t.Fatalf("invalid apply_patch must not count as changed file, got %+v", changed)
+	}
+
+	r := NewRoot(nil, Options{HomeDir: t.TempDir()})
+	defer r.Close()
+	r.SetSnapshot(snap)
+	h := testkit.New(116, 16, r, theme.Default(false), nil)
+	h.Render()
+
+	plain := h.PlainText()
+	if !strings.Contains(plain, "✕") || !strings.Contains(plain, "failed") || !strings.Contains(plain, `unknown field "path"`) {
+		t.Fatalf("expected invalid apply_patch to surface as failed error card:\n%s", plain)
+	}
+	// Expand card -> full error wraps completely.
+	for _, b := range r.Shell().Transcript().Blocks() {
+		if b.Kind == agentkit.BlockToolGroup {
+			r.Shell().Transcript().ToggleExpand(b.ID)
+		}
+	}
+	h.Render()
+	if !strings.Contains(h.PlainText(), "End Patch).") {
+		t.Fatalf("expected expanded invalid apply_patch error to wrap completely:\n%s", h.PlainText())
+	}
+}

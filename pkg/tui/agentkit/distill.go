@@ -86,7 +86,7 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 			continue
 		}
 		for _, c := range steps[i].Calls {
-			if c.State != "failed" {
+			if !isToolFailedState(c.State) {
 				continue
 			}
 			for j := i + 1; j < len(steps); j++ {
@@ -210,7 +210,7 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 			cc := c
 			target.ActiveCall = &cc
 		}
-		if c.State == "failed" {
+		if isToolFailedState(c.State) {
 			if recoveredCall[c.ID] {
 				target.RecoveredErrors++
 			} else {
@@ -333,7 +333,7 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 		for _, e := range earlier {
 			beat.Commands++
 			beat.TotalMs += e.call.DurationMs
-			if e.call.State == "failed" {
+			if isToolFailedState(e.call.State) {
 				if recoveredCall[e.call.ID] {
 					beat.RecoveredErrors++
 				} else {
@@ -371,7 +371,7 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 		// Enrich Outcome Echo + concise 1–3 line OutcomeLines on every settled call.
 		enriched := make([]ToolCall, len(step.Calls))
 		for i, c := range step.Calls {
-			if c.State == "completed" || c.State == "failed" {
+			if c.State == "completed" || isToolFailedState(c.State) {
 				info := c.ToCallInfo()
 				if c.Outcome == "" {
 					c.Outcome = reg.OutcomeEcho(info)
@@ -440,7 +440,7 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 			}
 
 			cat := reg.Lookup(c.Name).Category()
-			isUnresolvedFail := c.State == "failed" && !recoveredCall[c.ID]
+			isUnresolvedFail := isToolFailedState(c.State) && !recoveredCall[c.ID]
 			isReadOnly := cat == toolrender.CatRead || cat == toolrender.CatSearch || cat == toolrender.CatList
 
 			// 1. Typed read-only exploration (read / search / list) folds cleanly.
@@ -613,7 +613,7 @@ func tallyLiveOnly(target *WorkBeatSummary, c ToolCall, reg *toolrender.Registry
 	default:
 		target.Other++
 	}
-	if c.State == "failed" && recovered {
+	if isToolFailedState(c.State) && recovered {
 		target.RecoveredErrors++
 	}
 }

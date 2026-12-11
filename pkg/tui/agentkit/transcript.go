@@ -1079,14 +1079,14 @@ func (tr *transcriptRenderer) hasCollapsedOutcome(b Block) bool {
 	if strings.TrimSpace(c.Outcome) == "" {
 		return false
 	}
-	if c.State == "failed" {
+	if isToolFailedState(c.State) {
 		return true
 	}
 	return tr.tv.tools.Lookup(c.Name).Category() == toolrender.CatCommand
 }
 
 func (tr *transcriptRenderer) showOutcomeLine(_ Block, c ToolCall) bool {
-	if c.State == "failed" {
+	if isToolFailedState(c.State) {
 		return true
 	}
 	return tr.tv.tools.Lookup(c.Name).Category() == toolrender.CatCommand

@@ -328,14 +328,39 @@ func (f *Factory) List(ctx context.Context, p appmodel.Profile, key string) ([]s
 	return out, nil
 }
 func (m *model) Generate(ctx context.Context, instructions string, history []agent.Message, specs []agent.Spec, delta func(agent.Fragment)) (agent.Reply, error) {
+	var dsmlFilter *dsmlStreamFilter
+	streamDelta := delta
+	if len(specs) > 0 && delta != nil {
+		dsmlFilter = newDSMLStreamFilter(delta)
+		streamDelta = dsmlFilter.Push
+	}
+
+	var (
+		reply agent.Reply
+		err   error
+	)
 	switch m.p.Protocol {
 	case "anthropic":
-		return m.anthropic(ctx, instructions, history, specs, delta)
+		reply, err = m.anthropic(ctx, instructions, history, specs, streamDelta)
 	case "responses":
-		return m.responses(ctx, instructions, history, specs, delta)
+		reply, err = m.responses(ctx, instructions, history, specs, streamDelta)
 	default:
-		return m.chat(ctx, instructions, history, specs, delta)
+		reply, err = m.chat(ctx, instructions, history, specs, streamDelta)
 	}
+	if err != nil {
+		return reply, err
+	}
+	if len(specs) > 0 && len(reply.Calls) == 0 && strings.Contains(reply.Text, "DSML") {
+		if cleanText, recovered := recoverDSMLCalls(reply.Text, allowedToolSet(specs)); len(recovered) > 0 {
+			reply.Text = cleanText
+			reply.Calls = recovered
+			return reply, nil
+		}
+	}
+	if dsmlFilter != nil {
+		dsmlFilter.Flush()
+	}
+	return reply, nil
 }
 
 func stream(r io.Reader, receive func(string) error) error {

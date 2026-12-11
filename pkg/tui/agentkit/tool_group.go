@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	maxExpandedToolOutputLines = 12
+	maxExpandedToolOutputLines = 16
 	maxExpandedCmdLines        = 20
 )
 
@@ -332,16 +332,16 @@ func (tr *transcriptRenderer) measureToolGroup(b Block, g TapeGrid, ctx *ui.Meas
 			manualExp := tr.tv.expanded[b.ID]
 			rows := 1 // unified Plane header
 			hasReason := strings.TrimSpace(b.Reasoning) != ""
+			stageW := max(10, g.FrameW)
+			innerW := max(8, stageW-1-g.TextOff)
 			var outLines []string
 			if manualExp {
-				outLines, _ = expandedToolOutputLines(c, maxExpandedToolOutputLines)
+				outLines, _ = expandedWrappedToolOutputLines(c, innerW, maxExpandedToolOutputLines, ctx.WidthMode)
 			} else {
 				outLines, _ = tr.collapsedToolOutcomeLines(c)
 			}
 			info := c.ToCallInfo()
 			cmdLines, _, _ := tr.expandedToolCommandLines(b, c, info, g, ctx.Locale, ctx.WidthMode, ctx.Theme)
-			stageW := max(10, g.FrameW)
-			innerW := max(8, stageW-1-g.TextOff)
 
 			if hasReason {
 				rLines := wrapSimple(b.Reasoning, max(10, innerW), ctx.WidthMode)
@@ -405,7 +405,7 @@ func (tr *transcriptRenderer) paintToolGroup(b Block, r buffer.Rect, g TapeGrid,
 
 func (tr *transcriptRenderer) buildToolTelemetry(b Block, c ToolCall, info toolrender.CallInfo, loc i18n.Bundle, th theme.Theme) []telemetrySeg {
 	isRunning := c.State == "running" || c.State == "pending"
-	isFailed := c.State == "failed"
+	isFailed := isToolFailedState(c.State)
 	segs := make([]telemetrySeg, 0, 4)
 	if isFailed {
 		segs = append(segs, telemetrySeg{text: loc.T(i18n.KeyToolFailed), fg: th.Danger, attr: buffer.AttrBold})
@@ -436,7 +436,7 @@ func (tr *transcriptRenderer) paintSingleToolCall(
 	mode := buf.WidthMode()
 	info := c.ToCallInfo()
 	cat := tr.tv.tools.Lookup(c.Name).Category()
-	isFailed := c.State == "failed"
+	isFailed := isToolFailedState(c.State)
 	isReadOnly := cat == toolrender.CatRead || cat == toolrender.CatSearch || cat == toolrender.CatList
 	stageRight := stageX + stageW
 
@@ -502,10 +502,11 @@ func (tr *transcriptRenderer) paintSingleToolCall(
 	if tr.toolApertureOpen(b) {
 		manualExp := tr.tv.expanded[b.ID]
 		hasReason := strings.TrimSpace(b.Reasoning) != ""
+		innerW := max(8, stageRight-1-textX)
 		var outLines []string
 		var omitted int
 		if manualExp {
-			outLines, omitted = expandedToolOutputLines(c, maxExpandedToolOutputLines)
+			outLines, omitted = expandedWrappedToolOutputLines(c, innerW, maxExpandedToolOutputLines, mode)
 		} else {
 			outLines, omitted = tr.collapsedToolOutcomeLines(c)
 		}
@@ -534,7 +535,11 @@ func (tr *transcriptRenderer) paintSingleToolCall(
 		if rightUsed > 0 {
 			availW = max(4, availW-rightUsed-3)
 		}
-		paintSwissVerbTarget(buf, textX, r.Y, availW, verb, target, th.TextSecondary, th.TextPrimary, buffer.AttrBold, buffer.AttrBold, ctx.Locale, g.ProseW)
+		verbCol := th.TextSecondary
+		if isFailed {
+			verbCol = th.Danger
+		}
+		paintSwissVerbTarget(buf, textX, r.Y, availW, verb, target, verbCol, th.TextPrimary, buffer.AttrBold, buffer.AttrBold, ctx.Locale, g.ProseW)
 
 		// Recessed inspection body below header.
 		bodyH := max(0, r.H-2) // leave 1 trailing Canvas breathing row
@@ -544,12 +549,15 @@ func (tr *transcriptRenderer) paintSingleToolCall(
 		bodyY := r.Y + 1
 		bodyBottom := bodyY + bodyH
 		buf.FillRect(buffer.Rect{X: stageX, Y: bodyY, W: stageW, H: bodyH}, bodyBG)
+		bodyRail := th.Hairline
+		if isFailed {
+			bodyRail = th.Danger.WithAlpha(135)
+		}
 		for row := bodyY; row < bodyBottom; row++ {
-			buf.SetRune(stageX, row, '│', th.Hairline, color.None, 0)
+			buf.SetRune(stageX, row, '│', bodyRail, color.None, 0)
 		}
 
 		y := bodyY
-		innerW := max(8, stageRight-1-textX)
 
 		if hasReason && y < bodyBottom {
 			buf.DrawTextTrunc(textX, y, innerW, ctx.T(i18n.KeyReasoningOpen), th.TextMuted, color.None, buffer.AttrItalic)
@@ -627,7 +635,11 @@ func (tr *transcriptRenderer) paintSingleToolCall(
 					lineW = innerW - tw - 3
 				}
 			}
-			paintOutputRow(buf, textX, y, lineW, cleanInline(line), col, isFailed, th)
+			outText := line
+			if !manualExp {
+				outText = cleanInline(line)
+			}
+			paintOutputRow(buf, textX, y, lineW, outText, col, isFailed, th)
 			y++
 		}
 		return
@@ -810,7 +822,7 @@ func (tr *transcriptRenderer) paintMultiToolGroup(
 		if c.State == "running" || c.State == "pending" {
 			hasActive = true
 		}
-		if c.State == "failed" {
+		if isToolFailedState(c.State) {
 			anyFail = true
 		}
 	}
@@ -843,10 +855,10 @@ func (tr *transcriptRenderer) paintMultiToolGroup(
 		}
 		buf.DrawText(spineX, y, 2, conn, th.Rail, color.None, 0)
 		stGlyph, stCol := "✓", th.Success
-		switch c.State {
-		case "failed":
+		switch {
+		case isToolFailedState(c.State):
 			stGlyph, stCol = "✕", th.Danger
-		case "running", "pending":
+		case c.State == "running" || c.State == "pending":
 			stGlyph = "●"
 			if ctx.ReducedMotion() {
 				stCol = th.Accent
@@ -879,7 +891,7 @@ func (tr *transcriptRenderer) paintMultiToolGroup(
 			}
 		} else if strings.TrimSpace(c.Outcome) != "" && tr.showOutcomeLine(b, c) && y < r.Bottom() {
 			col := th.TextMuted
-			if c.State == "failed" {
+			if isToolFailedState(c.State) {
 				col = th.Danger
 			}
 			buf.SetRune(textX+2, y, '│', col, color.None, 0)
@@ -891,7 +903,7 @@ func (tr *transcriptRenderer) paintMultiToolGroup(
 
 func (tr *transcriptRenderer) collapsedToolOutcomeLines(c ToolCall) ([]string, int) {
 	cat := tr.tv.tools.Lookup(c.Name).Category()
-	if c.State != "failed" && cat != toolrender.CatCommand {
+	if !isToolFailedState(c.State) && cat != toolrender.CatCommand {
 		return nil, 0
 	}
 	if len(c.OutcomeLines) > 0 {
@@ -906,33 +918,42 @@ func (tr *transcriptRenderer) collapsedToolOutcomeLines(c ToolCall) ([]string, i
 	return nil, 0
 }
 
-func expandedToolOutputLines(c ToolCall, limit int) ([]string, int) {
+// expandedWrappedToolOutputLines extracts non-empty tool output/error lines and soft-wraps
+// each logical line to innerW so long single-line errors or log entries are fully readable
+// inside an expanded Aperture Inspection Plate without right-edge truncation.
+func expandedWrappedToolOutputLines(c ToolCall, innerW, limit int, mode text.WidthMode) ([]string, int) {
 	if limit <= 0 {
 		limit = maxExpandedToolOutputLines
 	}
+	wrapW := max(8, innerW)
 	raw := strings.ReplaceAll(strings.ReplaceAll(c.Result, "\r\n", "\n"), "\r", "\n")
-	var nonEmpty []string
+	var logical []string
 	for _, l := range strings.Split(raw, "\n") {
-		t := strings.TrimRight(l, " \t")
+		t := strings.TrimRight(strings.ReplaceAll(l, "\t", "  "), " ")
 		trim := strings.TrimSpace(t)
 		if trim == "" || strings.HasPrefix(trim, "@spill/") || strings.HasPrefix(trim, "[note] ") || strings.HasPrefix(trim, "[system] ") {
 			continue
 		}
-		nonEmpty = append(nonEmpty, t)
+		logical = append(logical, t)
 	}
-	if len(nonEmpty) == 0 {
+	if len(logical) == 0 {
 		if len(c.OutcomeLines) > 0 {
-			return c.OutcomeLines, c.OmittedLines
+			logical = c.OutcomeLines
+		} else if strings.TrimSpace(c.Outcome) != "" {
+			logical = []string{c.Outcome}
+		} else {
+			return nil, 0
 		}
-		if strings.TrimSpace(c.Outcome) != "" {
-			return []string{c.Outcome}, 0
-		}
-		return nil, 0
 	}
-	if len(nonEmpty) <= limit {
-		return nonEmpty, 0
+	visual := make([]string, 0, min(len(logical), limit+4))
+	for _, ln := range logical {
+		wrapped := wrapSimple(ln, wrapW, mode)
+		visual = append(visual, wrapped...)
 	}
-	return nonEmpty[:limit], len(nonEmpty) - limit
+	if len(visual) <= limit {
+		return visual, 0
+	}
+	return visual[:limit], len(visual) - limit
 }
 
 // splitFileLinePrefix splits grep/compiler style "path/to/file.go:123: rest" so the

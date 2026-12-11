@@ -95,13 +95,19 @@ type WorkbenchState struct {
 	Elapsed         time.Duration
 }
 
+// isToolFailedState classifies terminal tool failure statuses (including invalid args,
+// policy/user denial, and unknown crash recovery outcomes) uniformly as failed.
+func isToolFailedState(st string) bool {
+	return st == "failed" || st == "invalid" || st == "denied" || st == "unknown"
+}
+
 // ToCallInfo converts tc into a toolrender.CallInfo descriptor.
 func (tc ToolCall) ToCallInfo() toolrender.CallInfo {
 	return toolrender.CallInfo{
 		Name:       tc.Name,
 		Args:       tc.Args,
 		Result:     tc.Result,
-		Failed:     tc.State == "failed",
+		Failed:     isToolFailedState(tc.State),
 		DurationMs: tc.DurationMs,
 	}
 }

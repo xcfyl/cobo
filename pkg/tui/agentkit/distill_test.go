@@ -635,6 +635,64 @@ func TestExpandedToolCardRevealsFullWrappedHeredocAndLongCommand(t *testing.T) {
 	}
 }
 
+func TestInvalidAndDeniedToolsRenderFailedPolarityAndWrapLongErrorOnExpand(t *testing.T) {
+	reg := toolrender.NewDefaultRegistry()
+	longErr := `arguments: json: unknown field "path". Provide exactly one of files (array of {path, hunks:[{old,new}]} or create/overwrite/delete/renameTo) or patch text (*** Begin Patch ... *** End Patch).`
+
+	res := agentkit.DistillTurnSteps([]agentkit.RawStep{{
+		ID:  "s1",
+		Seq: 1,
+		Calls: []agentkit.ToolCall{{
+			ID:     "p_bad",
+			Name:   "apply_patch",
+			Args:   map[string]any{"path": "internal/tui/composer.go"},
+			Result: longErr,
+			State:  "invalid",
+		}},
+	}}, "", reg, false)
+	if len(res.Blocks) != 1 {
+		t.Fatalf("expected 1 failed tool block, got %+v", res.Blocks)
+	}
+
+	tv := agentkit.NewTranscriptView(reg)
+	tv.SetBlocks(res.Blocks)
+	th := theme.Builtins[0]
+	rt := ui.NewRuntime(tv.Node(), th)
+	defer rt.Close()
+	h := testkit.New(116, 14, rt, th, nil)
+	h.Render()
+
+	// Collapsed invalid call MUST render as coral Danger failed card (never green success or hidden error!).
+	collapsed := h.PlainText()
+	if !strings.Contains(collapsed, "✕") || !strings.Contains(collapsed, "failed") || !strings.Contains(collapsed, `unknown field "path"`) {
+		t.Fatalf("expected invalid tool call to show ✕, failed badge, and error summary:\n%s", collapsed)
+	}
+	for y, ln := range h.Lines() {
+		if strings.Contains(ln, "✕") {
+			x := len([]rune(ln[:strings.Index(ln, "✕")]))
+			if got := h.Cell(x, y).FG; got != th.Danger {
+				t.Fatalf("expected ✕ icon in Danger (%v), got %v", th.Danger, got)
+			}
+		}
+	}
+
+	// Expanding the card MUST wrap the entire 190-char error message with zero hidden tail truncation.
+	tv.ToggleExpand(res.Blocks[0].ID)
+	h.Render()
+	expanded := h.PlainText()
+	for _, want := range []string{
+		"✕",
+		"failed",
+		`arguments: json: unknown field "path".`,
+		"create/overwrite/delete/renameTo",
+		"End Patch).",
+	} {
+		if !strings.Contains(expanded, want) {
+			t.Fatalf("expanded failed card missing wrapped error fragment %q:\n%s", want, expanded)
+		}
+	}
+}
+
 func TestSyncBlocksPreservesPrefixScrollbackAnchorAndPreviewHighWater(t *testing.T) {
 	reg := toolrender.NewDefaultRegistry()
 	tv := agentkit.NewTranscriptView(reg)

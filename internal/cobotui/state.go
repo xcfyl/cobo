@@ -416,7 +416,7 @@ func (s *SessionState) ChangedFilesFromHistory() []ChangedFileStat {
 			continue
 		}
 		for _, c := range m.Calls {
-			if st, ok := toolState[c.ID]; ok && (st == "pending" || st == "running" || st == "failed" || st == "denied" || st == "cancelled") {
+			if st, ok := toolState[c.ID]; ok && (st == "pending" || st == "running" || st == "failed" || st == "invalid" || st == "denied" || st == "cancelled" || st == "not_started" || st == "unknown") {
 				continue
 			}
 			if res, ok := results[c.ID]; ok && res.Failed {

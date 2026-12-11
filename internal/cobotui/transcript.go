@@ -402,7 +402,14 @@ func projectBlocksWithBeat(
 					// prematurely render as completed and bounce back to running 1ms later.
 					st = "pending"
 				}
-				if st == "completed" && hasToolResult && res.Failed {
+				// Normalize terminal non-success tool states (argument validation "invalid",
+				// policy/user "denied", "unknown") and any failed tool result into "failed"
+				// so error cards always surface with coral Danger polarity and visible errors.
+				switch st {
+				case "invalid", "denied", "unknown":
+					st = "failed"
+				}
+				if st != "running" && st != "pending" && st != "cancelled" && st != "not_started" && hasToolResult && res.Failed {
 					st = "failed"
 				}
 				step.Calls = append(step.Calls, agentkit.ToolCall{

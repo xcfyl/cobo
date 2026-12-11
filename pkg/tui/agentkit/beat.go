@@ -203,7 +203,7 @@ func (tr *transcriptRenderer) measureWorkBeat(b Block, g TapeGrid, ctx *ui.Measu
 			rows += max(1, len(callLines))
 			if c.State == "running" || c.State == "pending" {
 				rows += tr.tv.livePreviewHeight(c)
-			} else if c.State == "failed" && strings.TrimSpace(c.Outcome) != "" {
+			} else if isToolFailedState(c.State) && strings.TrimSpace(c.Outcome) != "" {
 				rows++
 			}
 		}
@@ -358,10 +358,10 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 				break
 			}
 			stGlyph, stCol := "✓", th.Success
-			switch c.State {
-			case "failed":
+			switch {
+			case isToolFailedState(c.State):
 				stGlyph, stCol = "✕", th.Danger
-			case "running", "pending":
+			case c.State == "running" || c.State == "pending":
 				stGlyph = "●"
 				if ctx.ReducedMotion() {
 					stCol = th.Accent
@@ -410,7 +410,7 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 				y++
 			}
 
-			if c.State == "failed" && strings.TrimSpace(c.Outcome) != "" && y < bodyBottom {
+			if isToolFailedState(c.State) && strings.TrimSpace(c.Outcome) != "" && y < bodyBottom {
 				buf.SetRune(textX+2, y, '│', th.Danger, color.None, 0)
 				buf.DrawTextTrunc(textX+4, y, max(0, stageRight-1-(textX+4)), cleanInline(c.Outcome), th.Danger, color.None, 0)
 				y++
