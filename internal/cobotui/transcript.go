@@ -121,19 +121,12 @@ func (r *Root) syncTranscript(rebuild bool, now time.Time) {
 		r.lastToolPreviewVer = metaVer
 		stream.start = len(history)
 		stream.undo = projectUndoNoticesLoc(r.locale, r.state)
-		hasActiveInHist := hasActiveBlockInSlice(history, r.tools)
-		live := appendStreamingBlocks(blocks[:0], r.state, r.locale, len(history) > 0, hasActiveInHist, pulseElapsedMs, thoughtDurMs)
+		live := appendStreamingBlocks(blocks[:0], r.state, r.locale, len(history) > 0, pulseElapsedMs, thoughtDurMs)
 		history = append(history, live...)
-		r.shell.SetTranscript(append(history, stream.undo...))
+		r.shell.SyncTranscript(append(history, stream.undo...))
 		stream.count, stream.blocks, stream.partial, stream.pulseElapsed = len(live), blocks, partial, pulseElapsedMs
 	default:
-		existing := r.shell.Transcript().Blocks()
-		histSlice := existing
-		if stream.start >= 0 && stream.start <= len(existing) {
-			histSlice = existing[:stream.start]
-		}
-		hasActiveInHist := hasActiveBlockInSlice(histSlice, r.tools)
-		live := appendStreamingBlocks(blocks[:0], r.state, r.locale, stream.start > 0, hasActiveInHist, pulseElapsedMs, thoughtDurMs)
+		live := appendStreamingBlocks(blocks[:0], r.state, r.locale, stream.start > 0, pulseElapsedMs, thoughtDurMs)
 		if len(live) != stream.count {
 			if len(stream.undo) > 0 {
 				r.shell.ReplaceTranscriptTail(stream.start, slices.Concat(live, stream.undo)...)
@@ -180,41 +173,6 @@ func (r *Root) syncLiveToolPreview() {
 		r.shell.Transcript().UpdateBlock(r.liveToolIdx, b)
 		return
 	}
-}
-
-// hasActiveBlockInSlice reports whether a long-running streaming milestone (a live
-// shell command or active subagent batch) already owns the focal pulse ● in history.
-// Fast read-only exploration beats and file edits deliberately keep the tail ● Thinking…
-// pulse mounted so consecutive 5–15ms reads/searches never cause 2-line vertical bounce.
-func hasActiveBlockInSlice(blocks []agentkit.Block, reg *toolrender.Registry) bool {
-	if reg == nil {
-		reg = toolrender.NewDefaultRegistry()
-	}
-	for i := len(blocks) - 1; i >= 0; i-- {
-		b := blocks[i]
-		if b.Streaming {
-			return true
-		}
-		switch b.Kind {
-		case agentkit.BlockToolGroup:
-			for _, c := range b.Calls {
-				if c.State != "running" && c.State != "pending" {
-					continue
-				}
-				cat := reg.Lookup(c.Name).Category()
-				if cat == toolrender.CatCommand || len(c.Preview) > 0 {
-					return true
-				}
-			}
-		case agentkit.BlockSubagentTree:
-			for _, sa := range b.Subagents {
-				if sa.State == "running" {
-					return true
-				}
-			}
-		}
-	}
-	return false
 }
 
 // projectBlocks maps Cobo's hydrated SessionState into distilled Chronicle Tape
@@ -404,10 +362,24 @@ func projectBlocksWithBeat(
 					rawArgs = rec.EffectiveArgs
 				}
 				args := decodeArgs(rawArgs)
-				res := toolResults[c.ID]
+				res, hasToolResult := toolResults[c.ID]
 				if c.Name == "run_subagent" {
 					if sa, ok := subByCall[c.ID]; ok {
 						step.Subagents = append(step.Subagents, projectSubagent(sa))
+						continue
+					}
+					if !hasToolResult && runActive && pendingIsTail {
+						role, _ := args["role"].(string)
+						task, _ := args["task"].(string)
+						if strings.TrimSpace(task) == "" {
+							task, _ = args["prompt"].(string)
+						}
+						step.Subagents = append(step.Subagents, agentkit.SubagentInfo{
+							ID:      c.ID,
+							Role:    CleanText(role),
+							State:   "running",
+							Summary: CleanText(task),
+						})
 						continue
 					}
 				}
@@ -424,8 +396,13 @@ func projectBlocksWithBeat(
 					if len(rec.Preview) > 0 {
 						preview = previewTailLines(rec.Preview, 3)
 					}
+				} else if !hasToolResult && runActive && pendingIsTail {
+					// Assistant message.added arrives one SSE frame before tool.pending/tool.started:
+					// mark fresh in-flight calls "pending" immediately so edits/commands never
+					// prematurely render as completed and bounce back to running 1ms later.
+					st = "pending"
 				}
-				if st == "completed" && res.Failed {
+				if st == "completed" && hasToolResult && res.Failed {
 					st = "failed"
 				}
 				step.Calls = append(step.Calls, agentkit.ToolCall{
@@ -461,7 +438,6 @@ func appendStreamingBlocks(
 	s *SessionState,
 	loc i18n.Bundle,
 	hasHistory bool,
-	hasActiveInHistory bool,
 	pulseElapsedMs int64,
 	thoughtDurMs int64,
 ) []agentkit.Block {
@@ -473,19 +449,23 @@ func appendStreamingBlocks(
 		return blocks
 	}
 	partial := s.Snap.Partial
+	runID := partial.RunID
+	if runID == "" {
+		runID = ar.ID
+	}
 	// When assistant prose is streaming: show a quiet 1-line ◇ Thought anchor above it
 	// (if reasoning arrived) followed by the live streaming BlockAssistant — zero height jump.
 	if text := strings.TrimSpace(partial.Text); text != "" {
 		if reason := strings.TrimSpace(partial.Reasoning); reason != "" {
 			blocks = append(blocks, agentkit.Block{
-				ID:         "partial:thought:" + partial.RunID,
+				ID:         "partial:thought:" + runID,
 				Kind:       agentkit.BlockReasoning,
 				Text:       reason,
 				DurationMs: thoughtDurMs,
 			})
 		}
 		blocks = append(blocks, agentkit.Block{
-			ID:        "partial:text:" + partial.RunID,
+			ID:        "partial:text:" + runID,
 			Kind:      agentkit.BlockAssistant,
 			Text:      text,
 			Streaming: true,
@@ -493,10 +473,11 @@ func appendStreamingBlocks(
 		return blocks
 	}
 
-	// Single chronological stage: when a turn has history and no tool/subagent is
-	// already visibly active in the transcript, place one calm 1-line live pulse
-	// directly in flow below the latest step (eliminating any 20-line bottom void).
-	if !hasHistory || hasActiveInHistory {
+	// Persistent Monotonic Tail Heartbeat: keep ONE calm 2-row live pulse mounted at
+	// the transcript tail for the entire active run (across reads, edits, shell commands,
+	// and subagents alike) until prose begins streaming or the run settles — guaranteeing
+	// zero -2/+2 unmount/remount vertical bounce under any tool sequence.
+	if !hasHistory {
 		return blocks
 	}
 	// Avoid flashing a 1ms ghost "Thinking…" after a final prose-only assistant message
@@ -517,13 +498,13 @@ func appendStreamingBlocks(
 		title = loc.T(i18n.KeyRequestingToken)
 	}
 	blocks = append(blocks, agentkit.Block{
-		ID:         "partial:pulse:" + partial.RunID,
-		Kind:       agentkit.BlockReasoning,
-		Title:      title,
-		Text:       strings.TrimSpace(partial.Reasoning),
-		DurationMs: pulseElapsedMs,
-		Streaming:  true,
+		ID:        "partial:pulse:" + runID,
+		Kind:      agentkit.BlockReasoning,
+		Title:     title,
+		Text:      strings.TrimSpace(partial.Reasoning),
+		Streaming: true,
 	})
+	_ = pulseElapsedMs
 	return blocks
 }
 

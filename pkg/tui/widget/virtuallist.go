@@ -487,6 +487,47 @@ func (vl *VirtualList[T, K]) Truncate(length int) {
 	vl.notifyScroll()
 }
 
+// CaptureScrollAnchor snapshots the visible item key and intra-item row offset at the
+// top of the viewport when scrolled above the bottom. Pair with RestoreScrollAnchor
+// around structural prefix/suffix updates so scrollback never jumps under the reader.
+func (vl *VirtualList[T, K]) CaptureScrollAnchor() (key K, rowOff int, ok bool) {
+	if vl.keyFn == nil || len(vl.items) == 0 || vl.AtBottom() {
+		var zero K
+		return zero, 0, false
+	}
+	idx, itemTop := vl.heights.find(vl.scrollY)
+	if idx < 0 || idx >= len(vl.items) {
+		var zero K
+		return zero, 0, false
+	}
+	return vl.keyFn(vl.items[idx]), max(0, vl.scrollY-itemTop), true
+}
+
+// RestoreScrollAnchor re-locks scrollY onto the previously captured (key, rowOff)
+// in O(log N) after suffix folds or height mutations.
+func (vl *VirtualList[T, K]) RestoreScrollAnchor(key K, rowOff int) bool {
+	if vl.keyIndex == nil {
+		return false
+	}
+	idx, ok := vl.keyIndex[key]
+	if !ok || idx < 0 || idx >= len(vl.items) {
+		return false
+	}
+	vl.scrollY = vl.heights.prefixSum(idx) + max(0, rowOff)
+	vl.clampScroll()
+	if vl.tailSticky {
+		if vl.scrollY >= vl.maxScroll() {
+			vl.pinnedBottom = true
+			vl.unread = 0
+		} else {
+			vl.pinnedBottom = false
+		}
+	}
+	vl.node.MarkDirty(ui.DirtyPaint)
+	vl.notifyScroll()
+	return true
+}
+
 // Len returns the number of items in the list.
 func (vl *VirtualList[T, K]) Len() int { return len(vl.items) }
 

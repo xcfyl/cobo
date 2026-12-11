@@ -13,7 +13,10 @@ import (
 	"github.com/xcfyl/cobo/pkg/tui/widget"
 )
 
-const maxExpandedToolOutputLines = 12
+const (
+	maxExpandedToolOutputLines = 12
+	maxExpandedCmdLines        = 20
+)
 
 type telemetrySeg struct {
 	text  string
@@ -73,13 +76,12 @@ func paintSwissVerbTarget(
 	}
 }
 
-// paintRightTelemetry draws right-aligned tabular telemetry segments flush to rightEdge
-// and returns the total columns consumed (0 if space was insufficient).
-func paintRightTelemetry(buf *buffer.Buffer, minX, rightEdge, y int, segs []telemetrySeg, th theme.Theme) int {
+// measureRightTelemetryWidth returns the columns consumed by right-aligned telemetry
+// segments when they fit inside [minX, rightEdge), or 0 when space is insufficient.
+func measureRightTelemetryWidth(minX, rightEdge int, segs []telemetrySeg, mode text.WidthMode) int {
 	if len(segs) == 0 || rightEdge <= minX {
 		return 0
 	}
-	mode := buf.WidthMode()
 	totalW := 0
 	for i, s := range segs {
 		if i > 0 {
@@ -94,6 +96,16 @@ func paintRightTelemetry(buf *buffer.Buffer, minX, rightEdge, y int, segs []tele
 	if rightEdge-totalW < minX {
 		return 0
 	}
+	return totalW
+}
+
+// paintRightTelemetry draws right-aligned tabular telemetry segments flush to rightEdge
+// and returns the total columns consumed (0 if space was insufficient).
+func paintRightTelemetry(buf *buffer.Buffer, minX, rightEdge, y int, segs []telemetrySeg, th theme.Theme) int {
+	totalW := measureRightTelemetryWidth(minX, rightEdge, segs, buf.WidthMode())
+	if totalW == 0 {
+		return 0
+	}
 	cx := rightEdge - totalW
 	for i, s := range segs {
 		if i > 0 {
@@ -106,6 +118,114 @@ func paintRightTelemetry(buf *buffer.Buffer, minX, rightEdge, y int, segs []tele
 		cx += buf.DrawText(cx, y, rightEdge-cx, s.text, s.fg, color.None, s.attr)
 	}
 	return totalW
+}
+
+// toolHeaderTargetBudget computes the exact display column width available for the
+// target string in row 0 of a single-call tool plate (shared by Measure and Paint).
+func toolHeaderTargetBudget(verb string, segs []telemetrySeg, g TapeGrid, loc i18n.Bundle, mode text.WidthMode) int {
+	stageW := max(10, g.FrameW)
+	rightSpan := stageW - 1 - g.TextOff
+	rightUsed := measureRightTelemetryWidth(18, rightSpan, segs, mode)
+	availW := max(4, rightSpan)
+	if rightUsed > 0 {
+		availW = max(4, availW-rightUsed-3)
+	}
+	if verb == "" {
+		return availW
+	}
+	vw := text.StringWidth(verb, mode)
+	colW := swissVerbColumnWidth(loc, g.ProseW)
+	if colW < vw+1 {
+		colW = vw + 1
+	}
+	if colW+4 >= availW {
+		return max(0, availW-vw-1)
+	}
+	return max(0, availW-colW)
+}
+
+func rawShellCommand(c ToolCall, info toolrender.CallInfo, reg *toolrender.Registry) string {
+	var raw string
+	for _, k := range []string{"command", "cmd"} {
+		if s, ok := c.Args[k].(string); ok && strings.TrimSpace(s) != "" {
+			raw = s
+			break
+		}
+	}
+	if raw == "" {
+		raw = strings.TrimPrefix(reg.Describe(info), "$ ")
+	}
+	if strings.IndexByte(raw, '\r') >= 0 {
+		raw = strings.ReplaceAll(strings.ReplaceAll(raw, "\r\n", "\n"), "\r", "\n")
+	}
+	lines := strings.Split(raw, "\n")
+	start := 0
+	for start < len(lines) && strings.TrimSpace(lines[start]) == "" {
+		start++
+	}
+	end := len(lines)
+	for end > start && strings.TrimSpace(lines[end-1]) == "" {
+		end--
+	}
+	if start >= end {
+		return ""
+	}
+	cleaned := make([]string, 0, end-start)
+	for i := start; i < end; i++ {
+		ln := strings.ReplaceAll(lines[i], "\t", "  ")
+		cleaned = append(cleaned, strings.TrimRight(ln, " "))
+	}
+	if cwd, _ := c.Args["cwd"].(string); strings.TrimSpace(cwd) != "" && strings.TrimSpace(cwd) != "." {
+		cleaned[0] = "(" + strings.TrimSpace(cwd) + ") " + strings.TrimLeft(cleaned[0], " ")
+	}
+	return strings.Join(cleaned, "\n")
+}
+
+func wrapExpandedPayload(raw string, wrapW, maxLines int, mode text.WidthMode) ([]string, int) {
+	if raw == "" || wrapW <= 0 || maxLines <= 0 {
+		return nil, 0
+	}
+	wrapped := wrapSimple(raw, max(8, wrapW), mode)
+	if len(wrapped) <= maxLines {
+		return wrapped, 0
+	}
+	return wrapped[:maxLines], len(wrapped) - maxLines
+}
+
+func (tr *transcriptRenderer) expandedToolCommandLines(
+	b Block, c ToolCall, info toolrender.CallInfo, g TapeGrid, loc i18n.Bundle, mode text.WidthMode, th theme.Theme,
+) (lines []string, omitted int, isShell bool) {
+	if !tr.tv.expanded[b.ID] {
+		return nil, 0, false
+	}
+	if loc.ID == "" {
+		loc = tr.tv.tools.Locale()
+	}
+	if loc.ID == "" {
+		loc = i18n.EnUS
+	}
+	stageW := max(10, g.FrameW)
+	innerW := max(8, stageW-1-g.TextOff)
+	verb, target := tr.splitToolVerbTarget(c, info, loc)
+	segs := tr.buildToolTelemetry(b, c, info, loc, th)
+	targetBudget := toolHeaderTargetBudget(verb, segs, g, loc, mode)
+	truncated := text.StringWidth(target, mode) > targetBudget
+
+	cat := tr.tv.tools.Lookup(c.Name).Category()
+	if cat == toolrender.CatCommand {
+		_, hasDesc := tr.tv.tools.ShellHeadline(info)
+		raw := rawShellCommand(c, info, tr.tv.tools)
+		if raw != "" && (hasDesc || strings.Contains(raw, "\n") || truncated) {
+			lns, omit := wrapExpandedPayload(raw, max(8, innerW-2), maxExpandedCmdLines, mode)
+			return lns, omit, true
+		}
+		return nil, 0, false
+	}
+	if truncated && strings.TrimSpace(target) != "" {
+		lns, omit := wrapExpandedPayload(target, innerW, maxExpandedCmdLines, mode)
+		return lns, omit, false
+	}
+	return nil, 0, false
 }
 
 func (tr *transcriptRenderer) splitToolVerbTarget(c ToolCall, info toolrender.CallInfo, loc i18n.Bundle) (verb, target string) {
@@ -206,7 +326,7 @@ func (tr *transcriptRenderer) measureToolGroup(b Block, g TapeGrid, ctx *ui.Meas
 				lines := wrapSimple(b.Reasoning, max(10, g.ProseW-2), ctx.WidthMode)
 				extra = 1 + min(len(lines), tr.toolReasoningLimit()) + 1
 			}
-			return extra + 1 + min(len(c.Preview), 3) + 1
+			return extra + 1 + tr.tv.livePreviewHeight(c) + 1
 		}
 		if tr.toolApertureOpen(b) {
 			manualExp := tr.tv.expanded[b.ID]
@@ -219,18 +339,22 @@ func (tr *transcriptRenderer) measureToolGroup(b Block, g TapeGrid, ctx *ui.Meas
 				outLines, _ = tr.collapsedToolOutcomeLines(c)
 			}
 			info := c.ToCallInfo()
-			_, hasDesc := tr.tv.tools.ShellHeadline(info)
-			showRawCmd := manualExp && hasDesc
+			cmdLines, _, _ := tr.expandedToolCommandLines(b, c, info, g, ctx.Locale, ctx.WidthMode, ctx.Theme)
+			stageW := max(10, g.FrameW)
+			innerW := max(8, stageW-1-g.TextOff)
 
 			if hasReason {
-				rLines := wrapSimple(b.Reasoning, max(10, g.ProseW-2), ctx.WidthMode)
+				rLines := wrapSimple(b.Reasoning, max(10, innerW), ctx.WidthMode)
 				rows += 1 + min(len(rLines), tr.toolReasoningLimit()) // "Thinking" label + lines
-				if showRawCmd || len(outLines) > 0 {
-					rows++ // subtle hairline divider between Thinking and output
+				if len(cmdLines) > 0 || len(outLines) > 0 {
+					rows++ // subtle hairline divider between Thinking and command/output
 				}
 			}
-			if showRawCmd {
-				rows++
+			if len(cmdLines) > 0 {
+				rows += len(cmdLines)
+				if len(outLines) > 0 {
+					rows++ // subtle hairline divider between full command and output
+				}
 			}
 			rows += len(outLines)
 			return rows + 1 // +1 Canvas breathing row below plate
@@ -316,9 +440,12 @@ func (tr *transcriptRenderer) paintSingleToolCall(
 	isReadOnly := cat == toolrender.CatRead || cat == toolrender.CatSearch || cat == toolrender.CatList
 	stageRight := stageX + stageW
 
-	// 1. Live running tool: breathing ● + Swiss verb/target + recessed live stdout preview well.
-	//    Fast read-only / edit tools skip the transient bright flash and render directly
-	//    in calm resting form so 5–15ms SSD reads never strobe between bright ● and muted ◇.
+	// 1. Live running tool: calm steady accent indicator + Swiss verb/target + monotonic
+	//    recessed live stdout preview well.
+	//    - The persistent tail heartbeat below owns the SINGLE breathing ● pulse on screen
+	//      so running tools never double-pulse or unmount/remount the tail row.
+	//    - Silent commands (shownPrev == 0) stay on Canvas until stdout arrives, preventing
+	//      a 15ms Plane↔Canvas flash on fast silent shell commands (gofmt / mkdir / git add).
 	if isLiveStreamingTool(cat, c) {
 		y := r.Y
 		if tr.tv.showReasoning && strings.TrimSpace(b.Reasoning) != "" && y < r.Bottom() {
@@ -336,15 +463,11 @@ func (tr *transcriptRenderer) paintSingleToolCall(
 		if y >= r.Bottom() {
 			return
 		}
-		shownPrev := min(len(c.Preview), min(3, max(0, r.Bottom()-y-1)))
-		if cat == toolrender.CatCommand || shownPrev > 0 {
+		shownPrev := min(tr.tv.livePreviewHeight(c), max(0, r.Bottom()-y-1))
+		if shownPrev > 0 {
 			widget.DrawRailSurface(buf, buffer.Rect{X: stageX, Y: y, W: stageW, H: 1}, th.Plane, th.Accent)
 		}
-		dotCol := th.Accent
-		if !ctx.ReducedMotion() {
-			dotCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
-		}
-		buf.DrawText(spineX, y, 2, "● ", dotCol, color.None, 0)
+		buf.DrawText(spineX, y, 2, "▪ ", th.Accent, color.None, 0)
 		verb, target := tr.splitToolVerbTarget(c, info, ctx.Locale)
 		segs := tr.buildToolTelemetry(b, c, info, ctx.Locale, th)
 		rightUsed := paintRightTelemetry(buf, textX+18, stageRight-1, y, segs, th)
@@ -363,9 +486,11 @@ func (tr *transcriptRenderer) paintSingleToolCall(
 			buf.FillRect(buffer.Rect{X: stageX, Y: y, W: stageW, H: shownPrev}, bodyBG)
 			innerW := max(8, stageRight-1-textX)
 			for pi := range shownPrev {
-				line := c.Preview[pi]
 				buf.SetRune(stageX, y, '│', th.Accent.WithAlpha(155), color.None, 0)
-				buf.DrawTextTrunc(textX, y, innerW, cleanInline(line), previewLineColor(line, th), color.None, 0)
+				if pi < len(c.Preview) {
+					line := c.Preview[pi]
+					buf.DrawTextTrunc(textX, y, innerW, cleanInline(line), previewLineColor(line, th), color.None, 0)
+				}
 				y++
 			}
 		}
@@ -384,8 +509,7 @@ func (tr *transcriptRenderer) paintSingleToolCall(
 		} else {
 			outLines, omitted = tr.collapsedToolOutcomeLines(c)
 		}
-		_, hasDesc := tr.tv.tools.ShellHeadline(info)
-		showRawCmd := manualExp && hasDesc
+		cmdLines, cmdOmit, isShellCmd := tr.expandedToolCommandLines(b, c, info, g, ctx.Locale, mode, th)
 
 		railCol := th.Accent
 		if isFailed {
@@ -447,19 +571,41 @@ func (tr *transcriptRenderer) paintSingleToolCall(
 				buf.DrawTextTrunc(textX, y, lineW, rLines[li], th.TextSecondary, color.None, 0)
 				y++
 			}
-			if (showRawCmd || len(outLines) > 0) && y < bodyBottom {
+			if (len(cmdLines) > 0 || len(outLines) > 0) && y < bodyBottom {
 				buf.DrawHLine(textX, y, max(4, innerW), '─', th.Hairline, color.None)
 				y++
 			}
 		}
 
-		if showRawCmd && y < bodyBottom {
-			rawCmd := tr.tv.tools.Describe(info)
-			if rawCmd != "" && !strings.HasPrefix(rawCmd, "$ ") {
-				rawCmd = "$ " + rawCmd
+		if len(cmdLines) > 0 && y < bodyBottom {
+			for ci, cl := range cmdLines {
+				if y >= bodyBottom {
+					break
+				}
+				lineX := textX
+				lineW := innerW
+				if isShellCmd {
+					if ci == 0 {
+						buf.DrawText(textX, y, 2, "$ ", th.AccentSoft, color.None, 0)
+					}
+					lineX = textX + 2
+					lineW = max(4, innerW-2)
+				}
+				if ci == len(cmdLines)-1 && cmdOmit > 0 {
+					tag := formatMoreLinesShort(ctx.Locale, cmdOmit)
+					tw := text.StringWidth(tag, mode)
+					if tw+8 < lineW {
+						buf.DrawText(stageRight-1-tw, y, tw, tag, th.TextMuted, color.None, 0)
+						lineW -= tw + 2
+					}
+				}
+				buf.DrawTextTrunc(lineX, y, lineW, cl, th.TextSecondary, color.None, 0)
+				y++
 			}
-			buf.DrawTextTrunc(textX, y, innerW, rawCmd, th.TextMuted, color.None, 0)
-			y++
+			if len(outLines) > 0 && y < bodyBottom {
+				buf.DrawHLine(textX, y, max(4, innerW), '─', th.Hairline, color.None)
+				y++
+			}
 		}
 
 		for li, line := range outLines {

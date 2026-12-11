@@ -19,6 +19,7 @@ import (
 const (
 	maxBeatReasoningLines = 12
 	maxXRayReasoningLines = 64
+	maxBeatCmdWrapLines   = 4
 )
 
 // FormatWorkMetrics formats shared micro-counters (e.g. "read 3 · search 2").
@@ -144,6 +145,40 @@ func (tr *transcriptRenderer) beatExpanded(b Block) bool {
 	return tr.tv.showReasoning || tr.tv.expanded[b.ID] || b.Beat.HasUnresolvedError
 }
 
+func (tr *transcriptRenderer) beatCallLines(b Block, c ToolCall, g TapeGrid, loc i18n.Bundle, mode text.WidthMode) ([]string, int) {
+	if loc.ID == "" {
+		loc = tr.tv.tools.Locale()
+	}
+	if loc.ID == "" {
+		loc = i18n.EnUS
+	}
+	info := c.ToCallInfo()
+	desc := tr.describeCallCompact(c, info, loc)
+	stageW := max(10, g.FrameW)
+	rowSpan := max(4, stageW-1-(g.TextOff+2))
+	rightUsed := 0
+	if c.DurationMs > 0 {
+		rightUsed = measureRightTelemetryWidth(12, rowSpan, []telemetrySeg{{
+			text: toolrender.FormatDuration(c.DurationMs),
+		}}, mode)
+	}
+	rowW := rowSpan
+	if rightUsed > 0 {
+		rowW = max(4, rowW-rightUsed-2)
+	}
+	if b.Beat != nil && b.Beat.Kind == "commands" && tr.tv.expanded[b.ID] && text.StringWidth(desc, mode) > rowW {
+		raw := rawShellCommand(c, info, tr.tv.tools)
+		if raw != "" {
+			if !strings.HasPrefix(raw, "$ ") {
+				raw = "$ " + raw
+			}
+			return wrapExpandedPayload(raw, rowW, maxBeatCmdWrapLines, mode)
+		}
+		return wrapExpandedPayload(desc, rowW, maxBeatCmdWrapLines, mode)
+	}
+	return []string{desc}, 0
+}
+
 func (tr *transcriptRenderer) measureWorkBeat(b Block, g TapeGrid, ctx *ui.MeasureCtx) int {
 	if b.Beat == nil {
 		return 1
@@ -156,16 +191,18 @@ func (tr *transcriptRenderer) measureWorkBeat(b Block, g TapeGrid, ctx *ui.Measu
 		reasonLimit = maxXRayReasoningLines
 	}
 	rows := 1 // unified Plane header
-	reasonW := max(10, g.ProseW-2)
+	stageW := max(10, g.FrameW)
+	innerW := max(10, stageW-1-g.TextOff)
 	for _, st := range b.Beat.Steps {
 		if rs := strings.TrimSpace(st.Reasoning); rs != "" {
-			lines := wrapSimple(rs, reasonW, ctx.WidthMode)
+			lines := wrapSimple(rs, innerW, ctx.WidthMode)
 			rows += min(len(lines), reasonLimit)
 		}
 		for _, c := range st.Calls {
-			rows++
+			callLines, _ := tr.beatCallLines(b, c, g, ctx.Locale, ctx.WidthMode)
+			rows += max(1, len(callLines))
 			if c.State == "running" || c.State == "pending" {
-				rows += min(len(c.Preview), 3)
+				rows += tr.tv.livePreviewHeight(c)
 			} else if c.State == "failed" && strings.TrimSpace(c.Outcome) != "" {
 				rows++
 			}
@@ -334,8 +371,7 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 			}
 			buf.DrawText(textX, y, 2, stGlyph+" ", stCol, color.None, 0)
 
-			info := c.ToCallInfo()
-			desc := tr.describeCallCompact(c, info, ctx.Locale)
+			callLines, callOmit := tr.beatCallLines(b, c, g, ctx.Locale, mode)
 			descCol := th.TextSecondary
 			if c.State == "running" || c.State == "pending" {
 				descCol = th.TextPrimary
@@ -348,11 +384,31 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 				}}, th)
 			}
 			rowW := max(4, stageRight-1-(textX+2))
+			firstW := rowW
 			if rowRightUsed > 0 {
-				rowW = max(4, rowW-rowRightUsed-2)
+				firstW = max(4, rowW-rowRightUsed-2)
 			}
-			buf.DrawTextTrunc(textX+2, y, rowW, desc, descCol, color.None, 0)
-			y++
+			for ci, cl := range callLines {
+				if y >= bodyBottom {
+					break
+				}
+				lx := textX + 2
+				lw := firstW
+				if ci > 0 {
+					lx = textX + 4
+					lw = max(4, stageRight-1-lx)
+				}
+				if ci == len(callLines)-1 && callOmit > 0 {
+					tag := formatMoreLinesShort(ctx.Locale, callOmit)
+					tw := text.StringWidth(tag, mode)
+					if tw+8 < lw {
+						buf.DrawText(stageRight-1-tw, y, tw, tag, th.TextMuted, color.None, 0)
+						lw -= tw + 2
+					}
+				}
+				buf.DrawTextTrunc(lx, y, lw, cl, descCol, color.None, 0)
+				y++
+			}
 
 			if c.State == "failed" && strings.TrimSpace(c.Outcome) != "" && y < bodyBottom {
 				buf.SetRune(textX+2, y, '│', th.Danger, color.None, 0)

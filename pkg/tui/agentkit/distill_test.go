@@ -1,6 +1,7 @@
 package agentkit_test
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -542,5 +543,222 @@ func TestShellAndEditShareUnifiedStageXPlateAndCoralFailPolarity(t *testing.T) {
 	failX := len([]rune(lines[failRowY][:failIdx]))
 	if got := h.Cell(failX, failRowY).FG; got != th.Danger {
 		t.Fatalf("expected piped FAIL line to render in Danger (%v), got %v", th.Danger, got)
+	}
+}
+
+func TestExpandedToolCardRevealsFullWrappedHeredocAndLongCommand(t *testing.T) {
+	reg := toolrender.NewDefaultRegistry()
+	heredocCmd := strings.Join([]string{
+		"cat > internal/tui/zz_debug_test.go <<'EOF'",
+		"package tui",
+		"import (",
+		"\t\"fmt\"",
+		"\t\"testing\"",
+		")",
+		"func TestZZDebug(t *testing.T) {",
+		"\tfmt.Println(\"[A] after 1 up\")",
+		"}",
+		"EOF",
+		"go test -v -run TestZZDebug ./internal/tui/",
+	}, "\n")
+	longSingleLine := "go test -v -race -count=1 -run TestVeryLongVerificationNameAcrossMultiplePackages ./pkg/tui/agentkit/... ./pkg/tui/widget/... ./internal/cobotui/... 2>&1 | tail -40"
+	shortCmd := "go test ./pkg/tui/..."
+
+	tv := agentkit.NewTranscriptView(reg)
+	tv.SetBlocks([]agentkit.Block{
+		{ID: "cmd-heredoc", Kind: agentkit.BlockToolGroup, Calls: []agentkit.ToolCall{{
+			ID:           "c1",
+			Name:         "shell",
+			Args:         map[string]any{"command": heredocCmd},
+			Result:       "=== RUN   TestZZDebug\n[A] after 1 up\n--- PASS: TestZZDebug (0.00s)\nPASS\nok  \tgithub.com/dql/openagent/internal/tui\t0.517s\n",
+			OutcomeLines: []string{"1 package passed"},
+			State:        "completed",
+			DurationMs:   929,
+		}}},
+		{ID: "cmd-long", Kind: agentkit.BlockToolGroup, Calls: []agentkit.ToolCall{{
+			ID:           "c2",
+			Name:         "shell",
+			Args:         map[string]any{"command": longSingleLine},
+			Result:       "ok  pkg/tui/agentkit  0.42s\n",
+			OutcomeLines: []string{"1 package passed"},
+			State:        "completed",
+			DurationMs:   420,
+		}}},
+		{ID: "cmd-short", Kind: agentkit.BlockToolGroup, Calls: []agentkit.ToolCall{{
+			ID:           "c3",
+			Name:         "shell",
+			Args:         map[string]any{"command": shortCmd},
+			Result:       "ok  pkg/tui  0.11s\n",
+			OutcomeLines: []string{"1 package passed"},
+			State:        "completed",
+			DurationMs:   110,
+		}}},
+	})
+	th := theme.Builtins[0]
+	rt := ui.NewRuntime(tv.Node(), th)
+	defer rt.Close()
+	h := testkit.New(116, 40, rt, th, nil)
+	h.Render()
+
+	// Collapsed state keeps 1-line truncated headlines without dumping heredoc body.
+	collapsed := h.PlainText()
+	if strings.Contains(collapsed, "func TestZZDebug") || strings.Contains(collapsed, "./internal/cobotui/...") {
+		t.Fatalf("collapsed shell cards should stay single-line:\n%s", collapsed)
+	}
+
+	// Expand all 3 cards:
+	// 1. Heredoc card reveals full multi-line command + hairline + full test output.
+	// 2. Long single-line command wraps in full inside body (no hidden tail).
+	// 3. Short command that fits completely in row 0 does NOT duplicate "$ go test ./pkg/tui/...".
+	tv.ToggleExpand("cmd-heredoc")
+	tv.ToggleExpand("cmd-long")
+	tv.ToggleExpand("cmd-short")
+	h.Render()
+	expanded := h.PlainText()
+
+	for _, want := range []string{
+		"$ cat > internal/tui/zz_debug_test.go <<'EOF'",
+		"package tui",
+		`"fmt"`,
+		"func TestZZDebug(t *testing.T)",
+		"go test -v -run TestZZDebug ./internal/tui/",
+		"=== RUN   TestZZDebug",
+		"--- PASS: TestZZDebug",
+		"./internal/cobotui/... 2>&1 | tail -40",
+	} {
+		if !strings.Contains(expanded, want) {
+			t.Fatalf("expanded card missing full command/output fragment %q:\n%s", want, expanded)
+		}
+	}
+	if strings.Contains(expanded, "$ go test ./pkg/tui/...") {
+		t.Fatalf("short untruncated shell command should not duplicate itself inside body:\n%s", expanded)
+	}
+}
+
+func TestSyncBlocksPreservesPrefixScrollbackAnchorAndPreviewHighWater(t *testing.T) {
+	reg := toolrender.NewDefaultRegistry()
+	tv := agentkit.NewTranscriptView(reg)
+	rt := ui.NewRuntime(tv.Node(), theme.Builtins[0])
+	defer rt.Close()
+
+	// Build 40 history blocks so the viewport overflows cleanly.
+	var blocks []agentkit.Block
+	for i := range 40 {
+		blocks = append(blocks, agentkit.Block{
+			ID:   fmt.Sprintf("u:%d", i),
+			Kind: agentkit.BlockUserTurn,
+			Turn: i + 1,
+			Text: fmt.Sprintf("Turn %d message body", i+1),
+		})
+	}
+	tv.SetBlocks(blocks)
+	h := testkit.New(100, 20, rt, theme.Builtins[0], nil)
+	h.Render()
+
+	// 1. Exact no-op SyncBlocks must keep backing slice untouched.
+	firstPtr := &tv.Blocks()[0]
+	dup := append([]agentkit.Block(nil), blocks...)
+	tv.SyncBlocks(dup)
+	if &tv.Blocks()[0] != firstPtr {
+		t.Fatal("exact no-op SyncBlocks unexpectedly replaced backing slice")
+	}
+
+	// 2. Scroll up to inspect turn 25; fold turns 5..8 ABOVE the viewport -> visible rows must NOT jump!
+	tv.ScrollToBlock("u:25")
+	h.Render()
+	topBefore := strings.Join(h.Lines()[:3], "\n")
+	if !strings.Contains(topBefore, "Turn 26") {
+		t.Fatalf("expected u:25 (Turn 26) at top of viewport, got:\n%s", topBefore)
+	}
+	folded := append([]agentkit.Block(nil), blocks[:5]...)
+	folded = append(folded, agentkit.Block{ID: "folded:5-8", Kind: agentkit.BlockNotice, Text: "folded"})
+	folded = append(folded, blocks[9:]...)
+	tv.SyncBlocks(folded)
+	h.Render()
+	if topAfter := strings.Join(h.Lines()[:3], "\n"); topAfter != topBefore {
+		t.Fatalf("scrollback jumped after fold above viewport:\nbefore:\n%s\nafter:\n%s", topBefore, topAfter)
+	}
+
+	// 2b. Same-length key shift above viewport (e.g. 4th shell folds earlier commands keeping total len equal):
+	sameLenShift := append([]agentkit.Block(nil), folded[:4]...)
+	sameLenShift = append(sameLenShift, agentkit.Block{ID: "beat:cmds:4", Kind: agentkit.BlockNotice, Text: "2 earlier commands"})
+	sameLenShift = append(sameLenShift, folded[6:]...)
+	sameLenShift = append(sameLenShift, agentkit.Block{ID: "u:tail-extra", Kind: agentkit.BlockUserTurn, Turn: 41, Text: "Tail extra"})
+	if len(sameLenShift) != len(folded) {
+		t.Fatalf("expected same-length shift test setup, got %d vs %d", len(sameLenShift), len(folded))
+	}
+	tv.SyncBlocks(sameLenShift)
+	h.Render()
+	if topAfterShift := strings.Join(h.Lines()[:3], "\n"); topAfterShift != topBefore {
+		t.Fatalf("scrollback jumped after same-length key shift above viewport:\nbefore:\n%s\nafter:\n%s", topBefore, topAfterShift)
+	}
+	folded = sameLenShift
+
+	// 3. Monotonic live preview high-water: Preview length 1 -> 3 -> 1 while running must never shrink height!
+	tv.ScrollToBottom()
+	runBlock := func(prev []string, st string) agentkit.Block {
+		return agentkit.Block{
+			ID:   "cmd:live",
+			Kind: agentkit.BlockToolGroup,
+			Calls: []agentkit.ToolCall{{
+				ID:      "call-live",
+				Name:    "shell",
+				Args:    map[string]any{"command": "go test ./..."},
+				Preview: prev,
+				State:   st,
+			}},
+		}
+	}
+	withLive := append(append([]agentkit.Block(nil), folded...), runBlock([]string{"line 1"}, "running"))
+	tv.SyncBlocks(withLive)
+	h.Render()
+	h1 := tv.List().ItemHeight(tv.Len() - 1)
+
+	withLive[len(withLive)-1] = runBlock([]string{"line 1", "line 2", "line 3"}, "running")
+	tv.SyncBlocks(withLive)
+	h.Render()
+	h3 := tv.List().ItemHeight(tv.Len() - 1)
+	if h3 <= h1 {
+		t.Fatalf("expected height to grow with 3 preview lines: h1=%d h3=%d", h1, h3)
+	}
+
+	// Simulate carriage-return overwrite dropping preview back to 1 line mid-command.
+	withLive[len(withLive)-1] = runBlock([]string{"overwritten 1"}, "running")
+	tv.SyncBlocks(withLive)
+	h.Render()
+	hAfterOverwrite := tv.List().ItemHeight(tv.Len() - 1)
+	if hAfterOverwrite != h3 {
+		t.Fatalf("live preview well shrank mid-command (%d -> %d)", h3, hAfterOverwrite)
+	}
+}
+
+func BenchmarkSyncBlocks500(b *testing.B) {
+	reg := toolrender.NewDefaultRegistry()
+	tv := agentkit.NewTranscriptView(reg)
+	rt := ui.NewRuntime(tv.Node(), theme.Builtins[0])
+	defer rt.Close()
+
+	d := diffview.Compute("sample.go", "x := 1\n", "x := 2\n", false)
+	base := make([]agentkit.Block, 0, 500)
+	for i := range 125 {
+		base = append(base,
+			agentkit.Block{ID: fmt.Sprintf("u:%d", i), Kind: agentkit.BlockUserTurn, Turn: i + 1, Text: "Review module"},
+			agentkit.Block{ID: fmt.Sprintf("e:%d", i), Kind: agentkit.BlockToolGroup, Calls: []agentkit.ToolCall{{ID: fmt.Sprintf("r:%d", i), Name: "read_file", Args: map[string]any{"path": "sample.go"}, State: "completed", DurationMs: 6}}},
+			agentkit.Block{ID: fmt.Sprintf("d:%d", i), Kind: agentkit.BlockDiff, Diff: &d},
+			agentkit.Block{ID: fmt.Sprintf("a:%d", i), Kind: agentkit.BlockAssistant, Text: "Checked `sample.go` and verified invariants."},
+		)
+	}
+	base = append(base, agentkit.Block{ID: "partial:pulse:r1", Kind: agentkit.BlockReasoning, Title: "Thinking…", Streaming: true})
+	tv.SetBlocks(base)
+	h := testkit.New(120, 40, rt, theme.Builtins[0], nil)
+	h.Render()
+
+	next := make([]agentkit.Block, len(base))
+	copy(next, base)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; b.Loop(); i++ {
+		next[len(next)-2].Text = fmt.Sprintf("Updated summary #%d", i)
+		tv.SyncBlocks(next)
 	}
 }

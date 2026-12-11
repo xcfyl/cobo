@@ -1194,16 +1194,9 @@ func (st *SubagentTree) SetItems(items []SubagentInfo) {
 	st.node.MarkDirty(ui.DirtyLayout | ui.DirtyPaint)
 }
 
-func (st *SubagentTree) NeedsTick(_ time.Time) bool {
-	for _, it := range st.items {
-		if it.State == "running" {
-			return true
-		}
-	}
-	return false
-}
+func (st *SubagentTree) NeedsTick(_ time.Time) bool { return false }
 
-func (st *SubagentTree) Tick(_ time.Time) bool { return st.NeedsTick(time.Time{}) }
+func (st *SubagentTree) Tick(_ time.Time) bool { return false }
 
 func (st *SubagentTree) Measure(_ *ui.MeasureCtx, availW, _ int) (int, int) {
 	return availW, min(len(st.items), 8)
@@ -1275,7 +1268,7 @@ func paintSubagentPlate(buf *buffer.Buffer, stageX, y, stageW, h, spineOff, text
 		glyph, col := "✓ ", th.Success
 		switch it.State {
 		case "running":
-			glyph, col = "● ", widget.PulseColor(now, th.Accent, th.TextMuted)
+			glyph, col = "● ", th.Accent
 		case "failed":
 			glyph, col = "✕ ", th.Danger
 		case "cancelled":

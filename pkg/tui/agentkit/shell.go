@@ -134,7 +134,7 @@ func NewShell(cfg ShellConfig) *Shell {
 	sh.SetTranscript(nil)
 	if cfg.Blocks != nil {
 		sh.bodySlot.Effect(func(_ *ui.Node) func() {
-			sh.SetTranscript(cfg.Blocks.Get())
+			sh.SyncTranscript(cfg.Blocks.Get())
 			return nil
 		})
 	}
@@ -303,6 +303,14 @@ func (sh *Shell) Transcript() *TranscriptView { return sh.transcript }
 // SetTranscript replaces the full transcript and shows the welcome view when empty.
 func (sh *Shell) SetTranscript(blocks []Block) {
 	sh.transcript.SetBlocks(blocks)
+	sh.todos.SyncFallback()
+	sh.syncBody()
+}
+
+// SyncTranscript incrementally reconciles the transcript in O(changed log N) without
+// rebuilding unchanged prefix blocks, dropping hover state, or jumping scrollback.
+func (sh *Shell) SyncTranscript(blocks []Block) {
+	sh.transcript.SyncBlocks(blocks)
 	sh.todos.SyncFallback()
 	sh.syncBody()
 }

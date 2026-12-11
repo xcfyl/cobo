@@ -422,3 +422,165 @@ func TestExploreNeverStrobesOrBouncesVertically(t *testing.T) {
 		t.Fatalf("expected monotonic read 3 counter after completion, got %q", ln3)
 	}
 }
+
+func TestZeroJumpAcrossFullMixedToolLifecycle(t *testing.T) {
+	r := NewRoot(nil, Options{HomeDir: t.TempDir()})
+	defer r.Close()
+
+	th := theme.Default(false)
+	snap := app.Snapshot{
+		Session: app.Session{ID: "s-zerojump", Workspace: "/tmp/ws"},
+		Runs:    []app.Run{{ID: "r1", State: "running"}},
+		Messages: []agent.Entry{
+			{Seq: 1, Message: agent.Message{Role: "user", Text: "Audit, edit, test, and summarize"}},
+		},
+	}
+	r.SetSnapshot(snap)
+	h := testkit.New(120, 32, r, th, nil)
+	h.Render()
+
+	evID := int64(1)
+	nextEv := func(typ string, payload any) {
+		evID++
+		data, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.state.ApplyEvent(app.Event{ID: evID, RunID: "r1", Type: typ, Data: data})
+		h.Render()
+	}
+
+	assertPulseMounted := func(stage string) {
+		t.Helper()
+		blks := r.Shell().Transcript().Blocks()
+		if len(blks) == 0 {
+			t.Fatalf("%s: empty transcript", stage)
+		}
+		last := blks[len(blks)-1]
+		if last.ID != "partial:pulse:r1" || !last.Streaming {
+			t.Fatalf("%s: persistent tail heartbeat unmounted or mutated ID (got %+v)", stage, last)
+		}
+		if rows := r.Shell().Todos().Rows(); rows != 0 {
+			t.Fatalf("%s: TodoStrip unexpectedly popped %d fallback rows", stage, rows)
+		}
+	}
+
+	assertPulseMounted("initial run.started")
+
+	// 1. Two fast reads -> Explored row stays at constant Y with persistent tail pulse.
+	nextEv("message.added", agent.Entry{Seq: 2, Message: agent.Message{Role: "assistant", Calls: []agent.Call{
+		{ID: "rd1", Name: "read_file", Args: json.RawMessage(`{"path":"pkg/a.go"}`)},
+	}}})
+	assertPulseMounted("after read1 message.added (before tool.pending)")
+	nextEv("tool.started", app.ToolRecord{ID: "rd1", Name: "read_file", RunID: "r1", State: "running"})
+	nextEv("message.added", agent.Entry{Seq: 3, Message: agent.Message{Role: "tool", CallID: "rd1", Text: "package a"}})
+	nextEv("tool.finished", app.ToolRecord{ID: "rd1", Name: "read_file", RunID: "r1", State: "completed"})
+	assertPulseMounted("after read1 finished")
+
+	nextEv("message.added", agent.Entry{Seq: 4, Message: agent.Message{Role: "assistant", Calls: []agent.Call{
+		{ID: "rd2", Name: "read_file", Args: json.RawMessage(`{"path":"pkg/b.go"}`)},
+	}}})
+	assertPulseMounted("after read2 message.added")
+	nextEv("tool.started", app.ToolRecord{ID: "rd2", Name: "read_file", RunID: "r1", State: "running"})
+	nextEv("message.added", agent.Entry{Seq: 5, Message: agent.Message{Role: "tool", CallID: "rd2", Text: "package b"}})
+	nextEv("tool.finished", app.ToolRecord{ID: "rd2", Name: "read_file", RunID: "r1", State: "completed"})
+	assertPulseMounted("after read2 finished")
+
+	// 2. edit_file: message.added arrives BEFORE tool.pending/tool.started.
+	//    Must start as "pending" (2 rows) and NEVER prematurely flash a 10-row BlockDiff!
+	nextEv("message.added", agent.Entry{Seq: 6, Message: agent.Message{Role: "assistant", Calls: []agent.Call{
+		{ID: "ed1", Name: "edit_file", Args: json.RawMessage(`{"path":"pkg/a.go","old":"a := 1\n","new":"a := 2\nb := 3\nc := 4\n"}`)},
+	}}})
+	assertPulseMounted("after edit_file message.added")
+	for _, b := range r.Shell().Transcript().Blocks() {
+		if b.Kind == agentkit.BlockDiff {
+			t.Fatalf("edit_file prematurely flashed BlockDiff before tool execution started: %+v", b)
+		}
+	}
+	nextEv("tool.started", app.ToolRecord{ID: "ed1", Name: "edit_file", RunID: "r1", State: "running"})
+	assertPulseMounted("while edit_file running")
+	nextEv("message.added", agent.Entry{Seq: 7, Message: agent.Message{Role: "tool", CallID: "ed1", Text: "updated pkg/a.go"}})
+	nextEv("tool.finished", app.ToolRecord{ID: "ed1", Name: "edit_file", RunID: "r1", State: "completed"})
+	assertPulseMounted("after edit_file completed")
+	hasDiff := false
+	for _, b := range r.Shell().Transcript().Blocks() {
+		if b.Kind == agentkit.BlockDiff && b.Diff != nil && b.Diff.Path == "pkg/a.go" {
+			hasDiff = true
+		}
+	}
+	if !hasDiff {
+		t.Fatal("expected BlockDiff after edit_file completed")
+	}
+
+	// 3. Fast silent shell command (gofmt -w .):
+	//    - Persistent tail heartbeat MUST stay mounted (zero -2/+2 bounce!).
+	//    - Running silent shell MUST stay on Canvas (zero 15ms Plane↔Canvas flash!).
+	nextEv("message.added", agent.Entry{Seq: 8, Message: agent.Message{Role: "assistant", Calls: []agent.Call{
+		{ID: "sh1", Name: "shell", Args: json.RawMessage(`{"command":"gofmt -w pkg/a.go"}`)},
+	}}})
+	nextEv("tool.started", app.ToolRecord{ID: "sh1", Name: "shell", RunID: "r1", State: "running"})
+	assertPulseMounted("while silent shell running")
+	if strings.Contains(h.PlainText(), "┃") {
+		// Check specifically the gofmt row does NOT paint Plane rail before stdout arrives.
+		for _, ln := range h.Lines() {
+			if strings.Contains(ln, "gofmt -w pkg/a.go") && strings.Contains(ln, "┃") {
+				t.Fatalf("silent running shell flashed Plane rail before output arrived: %q", ln)
+			}
+		}
+	}
+	nextEv("message.added", agent.Entry{Seq: 9, Message: agent.Message{Role: "tool", CallID: "sh1", Text: ""}})
+	nextEv("tool.finished", app.ToolRecord{ID: "sh1", Name: "shell", RunID: "r1", State: "completed"})
+	assertPulseMounted("after silent shell finished")
+
+	// 4. Streaming shell command with live stdout preview:
+	//    - Tail pulse stays mounted throughout!
+	//    - Preview box grows monotonically even if stdout temporarily shrinks.
+	nextEv("message.added", agent.Entry{Seq: 10, Message: agent.Message{Role: "assistant", Calls: []agent.Call{
+		{ID: "sh2", Name: "shell", Args: json.RawMessage(`{"command":"go test ./pkg/..."}`)},
+	}}})
+	nextEv("tool.started", app.ToolRecord{ID: "sh2", Name: "shell", RunID: "r1", State: "running"})
+	assertPulseMounted("while streaming shell running")
+	nextEv("tool.output", app.ToolOutput{CallID: "sh2", Chunks: []agent.OutputChunk{{Stream: "stdout", Text: "=== RUN TestA\n=== RUN TestB\n=== RUN TestC\n"}}})
+	assertPulseMounted("while streaming shell outputting")
+	nextEv("message.added", agent.Entry{Seq: 11, Message: agent.Message{Role: "tool", CallID: "sh2", Text: "ok  pkg/a  0.12s\n"}})
+	nextEv("tool.finished", app.ToolRecord{ID: "sh2", Name: "shell", RunID: "r1", State: "completed"})
+	assertPulseMounted("after streaming shell finished")
+
+	// 5. Subagent call: mounts directly as BlockSubagentTree on message.added (zero morph jump)
+	//    and keeps persistent tail heartbeat mounted.
+	nextEv("message.added", agent.Entry{Seq: 12, Message: agent.Message{Role: "assistant", Calls: []agent.Call{
+		{ID: "sub1", Name: "run_subagent", Args: json.RawMessage(`{"role":"review","task":"Audit edge cases"}`)},
+	}}})
+	assertPulseMounted("after run_subagent message.added (before subagent.updated)")
+	hasSubTree := false
+	for _, b := range r.Shell().Transcript().Blocks() {
+		if b.Kind == agentkit.BlockSubagentTree {
+			hasSubTree = true
+		}
+	}
+	if !hasSubTree {
+		t.Fatalf("run_subagent morphed through BlockToolGroup instead of mounting BlockSubagentTree immediately: %+v", r.Shell().Transcript().Blocks())
+	}
+	nextEv("subagent.updated", app.SubagentEvent{ID: "sa-1", CallID: "sub1", Role: "review", Phase: "completed", Summary: "No issues found"})
+	nextEv("message.added", agent.Entry{Seq: 13, Message: agent.Message{Role: "tool", CallID: "sub1", Text: "No issues found"}})
+	nextEv("tool.finished", app.ToolRecord{ID: "sub1", Name: "run_subagent", RunID: "r1", State: "completed"})
+	assertPulseMounted("after subagent completed")
+
+	// 6. Final assistant prose streams -> commits BEFORE run.completed arrives:
+	//    - No ghost partial:pulse AND no 5ms TodoStrip fallback pop-in!
+	r.state.ApplyPartial(app.Partial{RunID: "r1", Revision: 1, Phase: "streaming", Text: "All checks passed."})
+	h.Render()
+	nextEv("message.added", agent.Entry{Seq: 14, Message: agent.Message{Role: "assistant", Text: "All checks passed."}})
+	if rows := r.Shell().Todos().Rows(); rows != 0 {
+		t.Fatalf("TodoStrip popped %d fallback rows between final prose commit and run.completed!", rows)
+	}
+	for _, b := range r.Shell().Transcript().Blocks() {
+		if b.Streaming {
+			t.Fatalf("unexpected ghost streaming block after final prose commit: %+v", b)
+		}
+	}
+	nextEv("run.completed", app.Run{ID: "r1", State: "completed"})
+	if rows := r.Shell().Todos().Rows(); rows != 0 {
+		t.Fatalf("TodoStrip non-zero after run.completed: %d", rows)
+	}
+}

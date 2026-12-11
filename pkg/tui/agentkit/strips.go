@@ -2,6 +2,7 @@ package agentkit
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -95,8 +96,16 @@ func (ts *TodoStrip) Workbench() WorkbenchState { return ts.wb }
 func (ts *TodoStrip) Node() *ui.Node { return ts.node }
 
 func (ts *TodoStrip) SetItems(items []TodoItem) {
+	if slices.Equal(ts.items, items) {
+		return
+	}
+	prevRows := ts.Rows()
 	ts.items = append(ts.items[:0], items...)
-	ts.node.MarkDirty(ui.DirtyLayout | ui.DirtyPaint)
+	if ts.Rows() != prevRows {
+		ts.node.MarkDirty(ui.DirtyLayout | ui.DirtyPaint)
+	} else if prevRows > 0 {
+		ts.node.MarkDirty(ui.DirtyPaint)
+	}
 }
 
 func (ts *TodoStrip) SetStatus(st RunStatus) {
@@ -449,8 +458,17 @@ func (qs *QueueStrip) WithdrawHitID(row int) uint32 {
 }
 
 func (qs *QueueStrip) SetItems(items []QueuedInput) {
+	if slices.Equal(qs.items, items) {
+		return
+	}
+	prevShown := min(len(qs.items), maxQueueVisible)
 	qs.items = append(qs.items[:0], items...)
-	qs.node.MarkDirty(ui.DirtyLayout | ui.DirtyPaint)
+	nextShown := min(len(qs.items), maxQueueVisible)
+	if nextShown != prevShown {
+		qs.node.MarkDirty(ui.DirtyLayout | ui.DirtyPaint)
+	} else if nextShown > 0 {
+		qs.node.MarkDirty(ui.DirtyPaint)
+	}
 }
 
 func (qs *QueueStrip) Measure(_ *ui.MeasureCtx, availW, _ int) (int, int) {

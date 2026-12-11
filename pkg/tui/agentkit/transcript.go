@@ -2,6 +2,8 @@ package agentkit
 
 import (
 	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -32,20 +34,21 @@ type diffCacheEntry struct {
 }
 
 type TranscriptView struct {
-	blocks        []Block
-	list          *widget.VirtualList[Block, string]
-	mdCache       *markdown.BlockCache
-	tools         *toolrender.Registry
-	expanded      map[string]bool
-	diffModes     map[string]widget.DiffMode
-	diffScrollX   map[string]int
-	diffCaches    map[string]diffCacheEntry
-	diffLayouts   map[string]widget.DiffCardLayout
-	custom        map[string]CustomBlockRenderer
-	showReasoning bool
-	splitDiff     bool
-	maxDiffLines  int
-	lastPulseStep int64
+	blocks           []Block
+	list             *widget.VirtualList[Block, string]
+	mdCache          *markdown.BlockCache
+	tools            *toolrender.Registry
+	expanded         map[string]bool
+	diffModes        map[string]widget.DiffMode
+	diffScrollX      map[string]int
+	diffCaches       map[string]diffCacheEntry
+	diffLayouts      map[string]widget.DiffCardLayout
+	previewHighWater map[string]int
+	custom           map[string]CustomBlockRenderer
+	showReasoning    bool
+	splitDiff        bool
+	maxDiffLines     int
+	lastPulseStep    int64
 
 	OnLoadToolLog     func(call ToolCall)
 	OnInspectSubagent func(sub SubagentInfo)
@@ -57,17 +60,18 @@ func NewTranscriptView(tools *toolrender.Registry) *TranscriptView {
 		tools = toolrender.NewDefaultRegistry()
 	}
 	tv := &TranscriptView{
-		mdCache:       markdown.NewBlockCache(512),
-		tools:         tools,
-		expanded:      make(map[string]bool, 32),
-		diffModes:     make(map[string]widget.DiffMode, 16),
-		diffScrollX:   make(map[string]int, 16),
-		diffCaches:    make(map[string]diffCacheEntry, 16),
-		diffLayouts:   make(map[string]widget.DiffCardLayout, 16),
-		custom:        make(map[string]CustomBlockRenderer),
-		splitDiff:     true,
-		maxDiffLines:  16,
-		lastPulseStep: -1,
+		mdCache:          markdown.NewBlockCache(512),
+		tools:            tools,
+		expanded:         make(map[string]bool, 32),
+		diffModes:        make(map[string]widget.DiffMode, 16),
+		diffScrollX:      make(map[string]int, 16),
+		diffCaches:       make(map[string]diffCacheEntry, 16),
+		diffLayouts:      make(map[string]widget.DiffCardLayout, 16),
+		previewHighWater: make(map[string]int, 4),
+		custom:           make(map[string]CustomBlockRenderer),
+		splitDiff:        true,
+		maxDiffLines:     16,
+		lastPulseStep:    -1,
 	}
 	tv.mdCache.SetOptions(markdown.RenderOptions{ShowLineNumbers: true})
 	tv.list = widget.NewVirtualList[Block, string](&transcriptRenderer{tv: tv})
@@ -103,29 +107,60 @@ func (tv *TranscriptView) isQuiet() bool {
 }
 
 // HasLiveBlock reports whether the transcript currently contains an actively
-// pulsing block (streaming pulse/prose, running tool, live exploration beat, or running subagent).
+// pulsing block (streaming tail heartbeat or streaming assistant prose).
+// Running shell commands and subagents use calm steady Accent indicators so
+// strictly ONE focal ● pulse breathes on screen at any time.
 func (tv *TranscriptView) HasLiveBlock() bool {
 	for i := len(tv.blocks) - 1; i >= 0; i-- {
-		b := tv.blocks[i]
-		if b.Streaming {
+		if tv.blocks[i].Streaming {
 			return true
-		}
-		switch b.Kind {
-		case BlockToolGroup:
-			for _, c := range b.Calls {
-				if isLiveStreamingTool(tv.tools.Lookup(c.Name).Category(), c) || len(c.Preview) > 0 && (c.State == "running" || c.State == "pending") {
-					return true
-				}
-			}
-		case BlockSubagentTree:
-			for _, sa := range b.Subagents {
-				if sa.State == "running" {
-					return true
-				}
-			}
 		}
 	}
 	return false
+}
+
+// livePreviewHeight returns a monotonically non-decreasing preview row height
+// (0..3) for an actively running tool call so carriage-return/progress updates
+// never shrink a live preview box 3->1->3 mid-execution.
+func (tv *TranscriptView) livePreviewHeight(c ToolCall) int {
+	cur := min(len(c.Preview), 3)
+	if c.ID == "" {
+		return cur
+	}
+	if tv.previewHighWater == nil {
+		tv.previewHighWater = make(map[string]int, 4)
+	}
+	if hw := tv.previewHighWater[c.ID]; cur > hw {
+		tv.previewHighWater[c.ID] = cur
+		return cur
+	} else {
+		return hw
+	}
+}
+
+func (tv *TranscriptView) prunePreviewHighWater(blocks []Block) {
+	if len(tv.previewHighWater) == 0 {
+		return
+	}
+	var active map[string]struct{}
+	for _, b := range blocks {
+		if b.Kind != BlockToolGroup {
+			continue
+		}
+		for _, c := range b.Calls {
+			if (c.State == "running" || c.State == "pending") && c.ID != "" {
+				if active == nil {
+					active = make(map[string]struct{}, 2)
+				}
+				active[c.ID] = struct{}{}
+			}
+		}
+	}
+	for id := range tv.previewHighWater {
+		if _, ok := active[id]; !ok {
+			delete(tv.previewHighWater, id)
+		}
+	}
 }
 
 // Node returns the underlying retained ui.Node.
@@ -244,8 +279,252 @@ func (tv *TranscriptView) IsExpanded(blockID string) bool { return tv.expanded[b
 
 // SetBlocks replaces the full block slice (also syncs tool registry locale lazily on paint).
 func (tv *TranscriptView) SetBlocks(blocks []Block) {
+	if len(blocks) == 0 {
+		clear(tv.previewHighWater)
+	} else {
+		tv.prunePreviewHighWater(blocks)
+	}
 	tv.blocks = append(tv.blocks[:0], blocks...)
 	tv.list.SetItems(tv.blocks, func(b Block) string { return b.ID })
+}
+
+// SyncBlocks reconciles the transcript against next in O(changed log N) by skipping
+// the unchanged prefix, applying sparse in-place updates when length matches, appending
+// tail additions directly, and locking the reader's visible scrollback anchor around
+// structural folds — eliminating full SetItems rebuilds, hover drops, and scroll jumps.
+func (tv *TranscriptView) SyncBlocks(next []Block) {
+	tv.prunePreviewHighWater(next)
+	oldLen := len(tv.blocks)
+	newLen := len(next)
+	if oldLen == 0 || newLen == 0 {
+		tv.SetBlocks(next)
+		return
+	}
+
+	// 1. Skip longest identical prefix with zero re-measure or dirty work.
+	p := 0
+	limit := min(oldLen, newLen)
+	for p < limit && blockEqual(tv.blocks[p], next[p]) {
+		p++
+	}
+	if p == oldLen && p == newLen {
+		return // exact no-op
+	}
+
+	// 2. Pure tail append fast path: O(k log N), preserves scrollback & unread tally.
+	if p == oldLen && newLen > oldLen {
+		tv.AppendBlock(next[p:]...)
+		return
+	}
+
+	// 3. Same-length sparse in-place update: O(changed log N), preserves hover & anchor.
+	if oldLen == newLen {
+		anchorKey, anchorOff, anchored := tv.list.CaptureScrollAnchor()
+		keyShifted := false
+		for i := p; i < newLen; i++ {
+			if !blockEqual(tv.blocks[i], next[i]) {
+				if tv.blocks[i].ID != next[i].ID {
+					keyShifted = true
+				}
+				tv.UpdateBlock(i, next[i])
+			}
+		}
+		if anchored && keyShifted {
+			tv.list.RestoreScrollAnchor(anchorKey, anchorOff)
+		}
+		return
+	}
+
+	// 4. General suffix reconciliation with viewport scrollback anchor lock.
+	anchorKey, anchorOff, anchored := tv.list.CaptureScrollAnchor()
+	common := min(oldLen, newLen)
+	for i := p; i < common; i++ {
+		if !blockEqual(tv.blocks[i], next[i]) {
+			tv.UpdateBlock(i, next[i])
+		}
+	}
+	if newLen < oldLen {
+		clear(tv.blocks[newLen:])
+		tv.blocks = tv.blocks[:newLen]
+		tv.list.Truncate(newLen)
+	} else if newLen > oldLen {
+		tv.AppendBlock(next[oldLen:]...)
+	}
+	if anchored {
+		tv.list.RestoreScrollAnchor(anchorKey, anchorOff)
+	}
+}
+
+func blockEqual(a, b Block) bool {
+	if a.ID != b.ID || a.Kind != b.Kind || a.CustomKind != b.CustomKind ||
+		a.Turn != b.Turn || a.Badge != b.Badge || a.Title != b.Title ||
+		a.Text != b.Text || a.Reasoning != b.Reasoning ||
+		a.DurationMs != b.DurationMs || a.Streaming != b.Streaming ||
+		a.Tone != b.Tone {
+		return false
+	}
+	if !toolCallsEqual(a.Calls, b.Calls) {
+		return false
+	}
+	if !workBeatEqual(a.Beat, b.Beat) {
+		return false
+	}
+	if !diffEqual(a.Diff, b.Diff) {
+		return false
+	}
+	if !slices.Equal(a.Subagents, b.Subagents) {
+		return false
+	}
+	if a.Data == nil && b.Data == nil {
+		return true
+	}
+	if a.Data == nil || b.Data == nil {
+		return false
+	}
+	return reflect.DeepEqual(a.Data, b.Data)
+}
+
+func toolCallsEqual(a, b []ToolCall) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !toolCallEqual(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func toolCallEqual(a, b ToolCall) bool {
+	if a.ID != b.ID || a.Name != b.Name || a.State != b.State ||
+		a.DurationMs != b.DurationMs || a.Result != b.Result ||
+		a.Outcome != b.Outcome || a.OmittedLines != b.OmittedLines ||
+		a.SpillRef != b.SpillRef {
+		return false
+	}
+	if !slices.Equal(a.OutcomeLines, b.OutcomeLines) || !slices.Equal(a.Preview, b.Preview) {
+		return false
+	}
+	return argsMapEqual(a.Args, b.Args)
+}
+
+func argsMapEqual(a, b map[string]any) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	for k, av := range a {
+		bv, ok := b[k]
+		if !ok || !anyArgEqual(av, bv) {
+			return false
+		}
+	}
+	return true
+}
+
+func anyArgEqual(a, b any) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	switch x := a.(type) {
+	case string:
+		y, ok := b.(string)
+		return ok && x == y
+	case bool:
+		y, ok := b.(bool)
+		return ok && x == y
+	case float64:
+		y, ok := b.(float64)
+		return ok && x == y
+	case int:
+		y, ok := b.(int)
+		return ok && x == y
+	case int64:
+		y, ok := b.(int64)
+		return ok && x == y
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !anyArgEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		y, ok := b.(map[string]any)
+		return ok && argsMapEqual(x, y)
+	default:
+		return reflect.DeepEqual(a, b)
+	}
+}
+
+func workBeatEqual(a, b *WorkBeatSummary) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if a.Kind != b.Kind || a.Title != b.Title ||
+		a.Reads != b.Reads || a.Searches != b.Searches || a.Lists != b.Lists ||
+		a.Commands != b.Commands || a.Edits != b.Edits || a.Subagents != b.Subagents ||
+		a.Other != b.Other || a.RecoveredErrors != b.RecoveredErrors ||
+		a.HasUnresolvedError != b.HasUnresolvedError || a.TotalMs != b.TotalMs {
+		return false
+	}
+	if (a.ActiveCall == nil) != (b.ActiveCall == nil) {
+		return false
+	}
+	if a.ActiveCall != nil && !toolCallEqual(*a.ActiveCall, *b.ActiveCall) {
+		return false
+	}
+	if !slices.Equal(a.SampleFiles, b.SampleFiles) || len(a.Steps) != len(b.Steps) {
+		return false
+	}
+	for i := range a.Steps {
+		if a.Steps[i].Reasoning != b.Steps[i].Reasoning ||
+			a.Steps[i].DurationMs != b.Steps[i].DurationMs ||
+			!toolCallsEqual(a.Steps[i].Calls, b.Steps[i].Calls) {
+			return false
+		}
+	}
+	return true
+}
+
+func diffEqual(a, b *diffview.Diff) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if a.Path != b.Path || a.Added != b.Added || a.Removed != b.Removed || len(a.Hunks) != len(b.Hunks) {
+		return false
+	}
+	for i := range a.Hunks {
+		ha, hb := a.Hunks[i], b.Hunks[i]
+		if ha.Header != hb.Header || len(ha.Lines) != len(hb.Lines) {
+			return false
+		}
+		for j := range ha.Lines {
+			la, lb := ha.Lines[j], hb.Lines[j]
+			if la.Kind != lb.Kind || la.Text != lb.Text ||
+				la.OldLine != lb.OldLine || la.NewLine != lb.NewLine ||
+				la.Changed != lb.Changed || !slices.Equal(la.Spans, lb.Spans) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // AppendBlock appends one or more new blocks preserving TailSticky anchor lock.

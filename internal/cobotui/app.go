@@ -314,6 +314,13 @@ func NewRoot(client *Client, opts Options) *Root {
 		},
 	})
 	r.shell.Transcript().SetSplitDiff(splitDiff)
+	// Once any transcript block exists, Cobo manages the persistent in-flow tail
+	// heartbeat directly inside TranscriptView; suppressing TodoStrip's fallback
+	// pulse prevents any transient 0->2->0 height jump between final prose commit
+	// and run.completed while keeping the Welcome-screen fallback pulse intact.
+	r.shell.Todos().SetSuppressFallback(func() bool {
+		return r.shell.Transcript().Len() > 0 || r.shell.Transcript().HasLiveBlock()
+	})
 
 	r.composer = r.shell.Composer()
 	r.composer.Prompt = "❯ "
