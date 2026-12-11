@@ -121,12 +121,24 @@ const (
 	KeyXRayOffToast        Key = "xray.off_toast"
 	KeyThought             Key = "agent.thought"
 	KeyThoughtDur          Key = "agent.thought_dur"
+	KeyTagThinking         Key = "agent.tag_thinking"
 	KeyMoreLines           Key = "tool.more_lines"
+	KeyMoreLinesShort      Key = "tool.more_lines_short"
+	KeyMoreLineShort       Key = "tool.more_line_short"
+	KeyVerbShell           Key = "verb.shell"
+	KeyVerbEdit            Key = "verb.edit"
+	KeyVerbCreate          Key = "verb.create"
+	KeyVerbRead            Key = "verb.read"
+	KeyVerbSearch          Key = "verb.search"
+	KeyVerbList            Key = "verb.list"
+	KeyVerbTool            Key = "verb.tool"
 	KeyEarlierCmds         Key = "beat.earlier_cmds"
 	KeyCreatedLines        Key = "tool.created_lines"
 	KeyLangTitle           Key = "lang.title"
 	KeyLangHints           Key = "lang.hints"
 	KeyLangCurrent         Key = "lang.current"
+	KeyDiffSplit           Key = "diff.split"
+	KeyDiffUnified         Key = "diff.unified"
 )
 
 // Lookup resolves a short or full locale identifier ("en", "en-US", "zh", "zh-CN")
@@ -346,12 +358,24 @@ var EnUS = Bundle{
 		KeyXRayOffToast:        "Collapsed to clean timeline",
 		KeyThought:             "Thought",
 		KeyThoughtDur:          "Thought · {dur}",
-		KeyMoreLines:           "… +{n} more lines",
+		KeyTagThinking:         "thinking",
+		KeyMoreLines:           "+{n} lines",
+		KeyMoreLinesShort:      "+{n} lines",
+		KeyMoreLineShort:       "+1 line",
+		KeyVerbShell:           "Shell",
+		KeyVerbEdit:            "Edit",
+		KeyVerbCreate:          "Create",
+		KeyVerbRead:            "Read",
+		KeyVerbSearch:          "Search",
+		KeyVerbList:            "List",
+		KeyVerbTool:            "Tool",
 		KeyEarlierCmds:         "{n} earlier commands",
 		KeyCreatedLines:        "Created {path} · +{n} lines",
 		KeyLangTitle:           "Language",
 		KeyLangHints:           "↑↓ select · Enter apply · Esc close",
 		KeyLangCurrent:         "● current",
+		KeyDiffSplit:           "split",
+		KeyDiffUnified:         "unified",
 	},
 }
 
@@ -469,11 +493,23 @@ var ZhCN = Bundle{
 		KeyXRayOffToast:        "已收拢为精简视图",
 		KeyThought:             "思考",
 		KeyThoughtDur:          "思考 · {dur}",
-		KeyMoreLines:           "… 其余 {n} 行",
+		KeyTagThinking:         "思考",
+		KeyMoreLines:           "+{n} 行",
+		KeyMoreLinesShort:      "+{n} 行",
+		KeyMoreLineShort:       "+1 行",
+		KeyVerbShell:           "命令",
+		KeyVerbEdit:            "修改",
+		KeyVerbCreate:          "新建",
+		KeyVerbRead:            "读取",
+		KeyVerbSearch:          "搜索",
+		KeyVerbList:            "列表",
+		KeyVerbTool:            "工具",
 		KeyEarlierCmds:         "{n} 条前置命令",
 		KeyCreatedLines:        "新建 {path} · +{n} 行",
 		KeyLangTitle:           "选择语言",
 		KeyLangHints:           "↑↓ 选择 · Enter 应用 · Esc 关闭",
 		KeyLangCurrent:         "● 当前",
+		KeyDiffSplit:           "双栏",
+		KeyDiffUnified:         "统一",
 	},
 }

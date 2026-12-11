@@ -38,11 +38,11 @@ This charter codifies the visual grammar, spatial geometry, material elevation, 
 
 Layout proportions come from a single source of truth (`agentkit.ComputeTapeGrid`):
 
-| Viewport Width | Stage Behavior | Diff Breakout | Margins |
+| Viewport Width | Stage Behavior | Diff Card Geometry | Margins |
 |---|---|---|---|
-| **Narrow** (`< 64` cols) | Full-bleed compact stage | Unified inline diff | `PadX = 1`, `SpineOff = 0`, `TextOff = 2` |
-| **Standard** (`64–120` cols) | Full width minus crisp side margins | Split diff when `>= 60` inner cols | `PadX = 3`, `SpineOff = 3`, `TextOff = 6` |
-| **Wide** (`> 120` cols) | **Centered editorial gallery stage** (`max 114` cols) for TopBar, Welcome, Prose, Timeline, and Composer Dock | **Breakout centered split diff** (up to `144` cols) | Symmetrical horizontal breathing margins |
+| **Narrow** (`< 64` cols) | Full-bleed compact stage | Unified inline diff + horizontal pan | `PadX = 1`, `SpineOff = 0`, `TextOff = 2` |
+| **Standard** (`64–108` cols) | Full width minus crisp side margins | Adaptive Auto Unified/Split (`102`-col flush) + horizontal pan | `PadX = 3`, `SpineOff = 3`, `TextOff = 5` |
+| **Wide** (`> 108` cols) | **Centered Swiss editorial stage** (`max 102` cols) for TopBar, Welcome, Prose, Timeline, Diff Card, Toasts, and Composer Dock | **Strictly flush `102`-col Swiss silhouette** (zero horizontal belly bulge; Scheme A auto Unified for long lines, auto Split for short lines, 1-click mode pill + sticky-gutter horizontal swipe) | Symmetrical horizontal breathing margins |
 
 Every top-level band (`TopBar`, `WelcomeView`, `TranscriptView`, `ComposerDock`, `StatusFooter`, `ApprovalDock`, `QuestionWizard`, `Toast`) reads its horizontal anchors from `StageGrid` so left and right edges stay locked into one crisp architectural column.
 
@@ -55,9 +55,9 @@ Themes define four quiet luminance surfaces plus one disciplined signal accent:
 - `Canvas` — Deepest stage behind the reading flow (`color.None` in transparent glass mode)
 - `Recess` — Subtle recessed well for morphed docks (`ApprovalDock`, `QuestionWizard`)
 - `Plane` — Elevated anchor surface for user turn bands, frameless code wells, and the Composer Cockpit
-- `Float` — Elevated surface for floating modals, popovers, and toasts
+- `Float` — Distinctly lifted surface for floating modals, popovers, semantic notices, and toasts (enforced minimum luminance lift above `Plane` in `theme_test.go` so floating chrome never melts into underlying `Plane` cards)
 - `BrandTop → BrandMid → BrandDeep` — 3-stop vertical brand gradient reserved for the Welcome geometric wordmark and editorial response anchors
-- `Accent` / `Warning` / `Danger` / `Success` — Reserved strictly for focus rails, active agency, shell/steer mode cues, approvals, and semantic diffs
+- `Accent` / `Info` / `Success` / `Warning` / `Danger` — Dedicated 4-signal semantic palette (`Info` never collides with `Success`) reserved strictly for focus rails, active agency, notifications, approvals, and semantic diffs
 
 All built-in themes are enforced by `pkg/tui/theme/theme_test.go` for WCAG contrast floors, surface luminance separation, and complete 3-stop brand gradients.
 
@@ -72,7 +72,8 @@ All built-in themes are enforced by `pkg/tui/theme/theme_test.go` for WCAG contr
   - `SelectList`: precision 1/4-width `▎` active indicator bar on tinted `Selected` plane, clean separated palette swatches (`● ● ●` / framed pill without row-to-row dark collisions), and CJK-safe column alignment.
   - `DrawBrandMark` / `MeasureBrandMark`: 3-row architectural half-block (`▀▄█`) geometric wordmark rendered with the theme's 3-stop vertical gradient (`BrandTop → BrandMid → BrandDeep`) for any short ASCII brand name.
   - `DrawFineMeter`: optical hairline meter (`━` over `─`).
-  - `VirtualList`: Fenwick-tree virtualized list with zero-idle-tick auto-fade `'▕'` overlay scrollbar and `ScrollProgress()`.
+  - `DiffCard` & `DiffView` (`pkg/tui/widget/diffcard.go`, `devviews.go`, backed by `pkg/tui/diffview`): reusable two-tone architectural diff component shared across inline transcripts, approval previews, `/diff` inspector, and gallery — featuring anti-confetti word-diff suppression on rewritten prose/comments, Scheme A content-adaptive Unified/Split selection with 1-click header mode pill, and 60fps sticky-gutter horizontal panning (`MouseWheelLeft/Right`, `Shift+Wheel`, `←/→`) with `◂ / ▸` chevrons and Vernier pan bar.
+  - `VirtualList`: Fenwick-tree virtualized list with zero-idle-tick auto-fade `'▕'` overlay scrollbar, `ScrollProgress()`, coordinate-aware `VirtualItemClickAtHandler`, and `VirtualItemHorizontalWheelHandler`.
 - **`pkg/tui/agentkit`** — Coding-agent orchestration built purely on `widget` primitives: `StageGrid` (`ComputeTapeGrid`), `Shell` with unified morphing docks (`ComposerCockpit` + `OpticalFooter` / `ApprovalDock` / `QuestionWizard`), `WelcomeView`, `TranscriptView`, and `CompletionPopover`.
 - **Application layer (e.g. `internal/cobotui`)** — Domain wiring, daemon client, localized copy, and session overlays consuming `pkg/tui` contracts without leaking raw IDs or hardcoded coordinates.
 
@@ -89,7 +90,7 @@ All built-in themes are enforced by `pkg/tui/theme/theme_test.go` for WCAG contr
 - Footer hints sit inside an interior 1-row recessed footer band (`PaintDialogFooter`) above the intact `╰───╯` bottom rule using two-tone keycap typography (bright keys + muted action labels) — never chopping holes into the bottom border.
 - Search inputs inside modals sit in a subtly recessed well (`Recess`) with a crisp `▎` left bar; list selection rows use a precision `▎` indicator bar rather than coarse `>` arrows; theme swatches render as cleanly spaced color tokens rather than colliding solid black columns.
 - Every overlay that accepts text input implements `scene.CursorOwner` backed by `edit.Buffer` so OS CJK IME candidate windows anchor accurately to the hardware cursor.
-- Toasts render at `y = 2` aligned to the stage right edge, never overlapping the `TopBar` header or divider.
+- Toasts render at `y = 1` flush to the `102`-col editorial right edge with feathered drop shadow (`DrawDropShadow`), semantically tinted `Float` surface glaze, distinct per-tone icons (`◇` Info / `✓` OK / `▲` Warn / `✕` Error), and keyed in-place replacement (`ShowToastKey`) so async workflows (`reload`, `probe`, `oauth`, `preflight`) transition cleanly inside a single bar instead of stacking duplicates.
 
 ---
 
@@ -130,18 +131,26 @@ A terminal interface must **never flicker under any condition** — not during h
    - **Zero-Jump 1-Line Live Pulse**: While the agent is busy and no tool is visibly running in the transcript, a single fixed-height `1`-row heartbeat sits directly in flow at the tail of the timeline (`● Thinking…` / `● Compacting context…` / `● Retrying (attempt N)…` — falling back above the Composer only on an empty Welcome screen). Underlying protocol states (`requesting` and `thinking`) merge into one human state (`Thinking…`) with hysteresis — **never exposing API jargon (`Waiting for first token`) or flickering raw CoT fragments (`│ Let`)**.
    - **Persistent Drawers Only**: Multi-row recessed bottom docks are reserved strictly for persistent/interruptive surfaces: **Todo checklist**, **Approval card**, and **Question wizard**.
 
-2. **Evidence-Proportional Choreography & Original Geometric Spine**
-   - **Signature Geometric Spine** (strictly single-cell Unicode geometry, zero generic tree triangles): `┃` User Turn card · `◇` / `◈` Thought anchor & Exploration group · `▪` / `▫` Action milestone (edit, shell command, subagent) · `✕` Unresolved failure · `●` Active pulse · `◆` Assistant prose.
-   - **Thinking (Light Epistemic Presence, Zero Layout Shift)**: Never hidden completely and never dumped raw into the live stream. Settled reasoning renders as a whisper-quiet, clickable 1-line anchor (`◇ Thought · 2.4s` or `◇ Thought`) right before the action/prose it drove; clicking it unfolds that single thought in place, and `Ctrl+R` toggles full-session expansion.
-   - **Read-Only Exploration (`read_file`, `grep`, `glob`, `list_dir`) — Concrete Single, Clue-Rich Group**:
-     - A single read/search/list renders concretely on 1 line (`◇ Read diff.go · 120 lines`) — never anonymized to bare counters.
-     - 2+ consecutive read-only calls fold into 1 **object-rich** summary naming concrete targets (`◇ Explored 3 files, 1 search · diff.go, term.go, scene.go · 42ms`), clickable to expand into a clean tree.
-   - **Shell Commands (`shell`) — Standalone with Short Echo**:
-     - Never buried inside a vague "Worked" black box. Each command renders as its own milestone line (preferring the model's explicit `description`, falling back to cleaned `$ cmd`).
-     - While running: in-place 3-line rolling output preview rail.
-     - When settled: collapses to 1–3 lines of factual `⎿` output echo + `+N more lines` click-to-expand indicator; unresolved failures stay open with red `✕`.
-     - Anti-flood guard: if a single stretch runs >3 consecutive successful intermediate shell commands with no prose/edit between them, earlier commands compact into one expandable summary while keeping the latest 2 visible.
-   - **Code Mutations (`edit_file`, `write_file`)**: Always first-class visible evidence — wide Split Diff with automatic narrow Unified Diff fallback; `write_file` renders a compact syntax-highlighted creation preview (`+N lines`).
+2. **Swiss Telemetry Grid & Unified Aperture Plate (Explicit Fold/Group Contract)**
+   - **Original Cobo Visual Language (Zero Borrowed `⎿` Log Chrome)**:
+     - Every transcript work item locks onto a 3-column Swiss architectural grid aligned to `ComputeTapeGrid` (`SpineOff=3, TextOff=5, MaxEditorialFrameW=102`):
+       1. **Left Semantic Verb Column** (fixed optical width: 10 cols EN `Explored` / `Shell` / `Read` / `Search` / `Edit`, 6 cols ZH `勘察` / `命令` / `读取` / `搜索` / `修改`)
+       2. **Center Object Column** (concrete filenames, cleaned commands, intent descriptions)
+       3. **Right Tabular Telemetry Column** (flush-right to `FrameW`: plain-word `thinking` / `思考` signifier whenever the step carries attached reasoning, metrics/diff stats `+N -M`, and duration `38ms`)
+     - **Single Physical Object Model (Compact Line ↔ Aperture Inspection Plate)**:
+       - Clicking ANY expandable block (`Thought`, `Explored`, `Shell`, `Read`, `Diff Card`) opens ONE cohesive two-tone inspection plate (`Plane` header with `┃` rail + `Recess` interior with `│` rail) — cleanly separating italic `Thinking` rationale (if attached) from raw `$ cmd` / output / diff via a subtle inset hairline (`─`). Never spawns two competing `◈` headers.
+   - **Explicit, Unambiguous Fold & Grouping Rules**:
+     - **Thinking**:
+       - Live thinking (no active tool, no prose yet): 1 calm in-flow pulse `● Thinking…` (+1 Canvas breathing row above Composer; zero raw CoT leaks).
+       - Before Assistant Prose: independent 1-line `◇ Thought` (with right-aligned duration when ≥ 0.5s), clickable in-place.
+       - Before Tool / Exploration / Diff: tucked inside the step to eliminate `thought → tool` alternation fatigue, **explicitly marked with `thinking` / `思考` in the right telemetry column**; clicking that single step opens its Aperture Plate with its rationale intact, and `Ctrl+R` toggles full-session expansion.
+     - **Typed Read-Only Exploration (`read_file`, `grep`, `glob`, `list_files`, `git_diff`, `web_search`, `web_fetch`, `lsp`)**:
+       - 1 consecutive call → standalone 1-line `◇ Read <path>`.
+       - ≥ 2 consecutive calls → 1 clue-rich `◇ Explored <top 2 targets>` row with right-aligned `read X · search Y · 17ms` (also stays 1 line while running for zero height chatter).
+     - **Shell Commands (`shell` / `bash` / `run_command`)**:
+       - 1–3 consecutive non-failing commands → each stands alone (preferring model `description`, otherwise stripping leading `cd <dir> &&` / `cd <dir>;`). While running: 3-line live recessed preview; settled: 1–3 line recessed Telemetry Well (`Recess` + `│` rail) with right-aligned `+N lines` overflow on the last row.
+       - ≥ 4 consecutive non-failing commands → earlier `N - 2` fold into `◇ Shell  N earlier commands`, always keeping the latest 2 (and any running command) visible.
+     - **Edits, Creations & Unresolved Failures**: Never folded into exploration; `edit_file` / `write_file` render via the shared `widget.DiffCard` strictly flush to the `102`-col Swiss silhouette (Scheme A: auto Unified when changed lines exceed a split half-pane so 95% of code reads completely untruncated, auto Split for short lines, clickable `unified`/`split` header pill, sticky-gutter horizontal panning via trackpad swipe or `Shift+Wheel`, anti-confetti word-diff guard, 16 rows default, click body expands to 80 rows + `Thinking` rationale); unresolved failures stay open with red `✕`.
 
 3. **International-First Bilingual Craft (`en` Default ↔ `zh` Live Switch)**
    - Default locale is clean, idiomatic English (`en-US`); users switch live between English and Simplified Chinese (`zh-CN`) via `/lang` or Command Palette (`Ctrl+P`), persisted in user preferences (`tui_prefs.json`) and overridable via `COBO_LANG`.

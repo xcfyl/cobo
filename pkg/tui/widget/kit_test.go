@@ -284,3 +284,74 @@ func TestBrandMarkAndAutoFadeScrollbar(t *testing.T) {
 		t.Fatalf("expected slender '▕' scrollbar thumb while scrolled:\n%s", th.PlainText())
 	}
 }
+
+func TestDiffCardAdaptiveModeToggleAndHorizontalPan(t *testing.T) {
+	// Long lines (>44 cols) auto-select Unified inside a 102-col Swiss frame (Scheme A).
+	longOld := "    // InputSummary is the first-arg visible in the tool header before backfill.\n    InputSummary string\n"
+	longNew := "    // InputSummary seeds the tool header's Input slot and supports ultra_long_identifier_for_horizontal_panning_TAIL.\n    InputSummary string\n"
+	dLong := diffview.Compute("internal/tui/model.go", longOld, longNew, false)
+
+	dc := widget.NewDiffCard(dLong)
+	rt := ui.NewRuntime(widget.VStack(dc.Node()), theme.Builtins[0])
+	rt.SetLocale(i18n.EnUS)
+	h := testkit.New(102, 12, rt, theme.Builtins[0], nil)
+	h.Render()
+	plain := h.PlainText()
+	if !strings.Contains(plain, "Edit") || !strings.Contains(plain, "internal/tui/model.go") {
+		t.Fatalf("expected DiffCard header with Edit + path:\n%s", plain)
+	}
+	if !strings.Contains(plain, " unified ") {
+		t.Fatalf("expected long-line DiffCard in Auto mode to pick unified chip:\n%s", plain)
+	}
+	if !strings.Contains(plain, "▸") {
+		t.Fatalf("expected overflowing line to show crisp right chevron ▸:\n%s", plain)
+	}
+
+	// Horizontal trackpad swipe pans right, reveals TAIL, shows reset pill and Vernier bar.
+	for range 4 {
+		h.App.Dispatch(input.MouseEvent{Kind: input.MouseWheelRight, X: 20, Y: 2}, h.Now)
+	}
+	h.Render()
+	if dc.ScrollX() == 0 {
+		t.Fatal("expected horizontal wheel swipe to advance DiffCard ScrollX")
+	}
+	panned := h.PlainText()
+	if !strings.Contains(panned, "TAIL") || !strings.Contains(panned, "◂") {
+		t.Fatalf("expected panned DiffCard to reveal TAIL and ◂ indicator:\n%s", panned)
+	}
+
+	// Clicking the header " unified " pill flips into Split mode and resets pan cleanly.
+	headerLine := h.Lines()[0]
+	pillX := strings.Index(headerLine, " unified ")
+	if pillX < 0 {
+		t.Fatalf("could not locate unified toggle pill in header %q", headerLine)
+	}
+	h.Click(pillX+2, 0)
+	if dc.Mode() != widget.DiffModeSplit || !strings.Contains(h.Lines()[0], " split ") {
+		t.Fatalf("expected clicking unified pill to toggle DiffModeSplit, mode=%v hdr=%q", dc.Mode(), h.Lines()[0])
+	}
+
+	// Short lines (<=40 cols) auto-select Split side-by-side inside a 102-col frame.
+	shortDiff := diffview.Compute("calc.go", "return a - b\n", "return a + b\n", false)
+	dcShort := widget.NewDiffCard(shortDiff)
+	rtShort := ui.NewRuntime(widget.VStack(dcShort.Node()), theme.Builtins[0])
+	rtShort.SetLocale(i18n.EnUS)
+	hShort := testkit.New(102, 8, rtShort, theme.Builtins[0], nil)
+	hShort.Render()
+	if !strings.Contains(hShort.PlainText(), " split ") {
+		t.Fatalf("expected short-line DiffCard in Auto mode to pick split:\n%s", hShort.PlainText())
+	}
+
+	// DiffView horizontal panning via Shift+wheel and ResetPan.
+	dv := widget.NewDiffView(dLong, true)
+	rtDV := ui.NewRuntime(dv.Node(), theme.Builtins[0])
+	hDV := testkit.New(90, 6, rtDV, theme.Builtins[0], nil)
+	hDV.Render()
+	hDV.App.Dispatch(input.MouseEvent{Kind: input.MouseWheelDown, Mod: input.ModShift, X: 10, Y: 1}, hDV.Now)
+	if dv.ScrollX() == 0 {
+		t.Fatal("expected Shift+wheel on DiffView to pan horizontally")
+	}
+	if !dv.ResetPan() || dv.ScrollX() != 0 {
+		t.Fatalf("expected ResetPan to snap ScrollX back to 0, got %d", dv.ScrollX())
+	}
+}

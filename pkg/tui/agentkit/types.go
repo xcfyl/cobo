@@ -254,9 +254,10 @@ func DefaultToolRegistry(loc ...i18n.Bundle) *toolrender.Registry {
 //
 // Responsive proportions (DESIGN.md §2):
 //   - Narrow (< 64 cols): compact full-bleed stage (PadX=1, SpineOff=0, TextOff=2).
-//   - Standard (64..120 cols): full width with crisp 3-col margins.
-//   - Wide (> 120 cols): centered editorial stage (max FrameW=114) with symmetrical
-//     margins, while split diffs break out symmetrically up to 144 cols when screenW >= 134.
+//   - Standard (64..108 cols): full width with crisp 3-col margins.
+//   - Wide (> 108 cols): centered Swiss editorial stage (max FrameW=102) with symmetrical
+//     margins — including inline Diff Cards so the entire timeline preserves a razor-straight
+//     vertical silhouette (wide lines pan horizontally inside the card with sticky gutters).
 type TapeGrid struct {
 	PadX     int
 	SpineOff int
@@ -269,11 +270,9 @@ type TapeGrid struct {
 }
 
 const (
-	// MaxEditorialFrameW caps the centered reading/composer column on wide terminals
+	// MaxEditorialFrameW caps the centered reading/composer/diff column on wide terminals
 	// for optimal editorial reading measure and calm symmetrical side margins.
 	MaxEditorialFrameW = 102
-	// MaxBreakoutDiffW caps centered split-diff breakout width on wide terminals.
-	MaxBreakoutDiffW = 136
 )
 
 // ComputeTapeGrid computes responsive Hybrid Gallery Stage alignment guides for screenW.
@@ -305,21 +304,14 @@ func ComputeTapeGrid(screenW int) TapeGrid {
 	}
 	proseW := max(12, frameW-textOff)
 
-	diffX := padX
-	diffW := frameW
-	if screenW >= 134 {
-		diffW = min(screenW-8, MaxBreakoutDiffW)
-		diffX = (screenW - diffW) / 2
-	}
-
 	return TapeGrid{
 		PadX:     padX,
 		SpineOff: spineOff,
 		TextOff:  textOff,
 		FrameW:   frameW,
 		ProseW:   proseW,
-		DiffX:    diffX,
-		DiffW:    diffW,
+		DiffX:    padX,
+		DiffW:    frameW,
 		ScrollX:  max(0, screenW-1),
 	}
 }

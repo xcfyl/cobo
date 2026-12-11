@@ -164,6 +164,7 @@ func LoadBase16(r io.Reader) (Theme, error) {
 		BrandTop:      b[0xC],
 		BrandMid:      b[0xD],
 		BrandDeep:     b[0xE],
+		Info:          b[0xC],
 		Success:       b[0xB],
 		Warning:       b[0xA],
 		Danger:        b[0x8],

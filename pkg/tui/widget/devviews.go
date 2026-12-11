@@ -295,14 +295,19 @@ func (cv *CodeView) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 }
 
 // DiffView renders a structured Myers/Patience syntax-tinted diff in unified or
-// side-by-side split mode with hunk navigation (NextHunk / PrevHunk, keys 'n'/'p', 's' toggle).
+// side-by-side split mode with hunk navigation (NextHunk / PrevHunk, keys 'n'/'p', 's' toggle)
+// and smooth sticky-gutter horizontal panning (trackpad swipe, Shift+wheel, ←/→, h/l, 0).
 type DiffView struct {
 	diff        diffview.Diff
+	cache       *DiffCache
 	split       bool
 	unifiedRows []diffview.UnifiedRow
 	splitRows   []diffview.SplitRow
 	hunkRows    []int
 	scrollY     int
+	scrollX     int
+	maxScrollX  int
+	lastW       int
 	node        *ui.Node
 }
 
@@ -320,10 +325,13 @@ func (dv *DiffView) Node() *ui.Node { return dv.node }
 // SetDiff replaces the displayed diff and refreshes cached rows and hunk indices.
 func (dv *DiffView) SetDiff(d diffview.Diff) {
 	dv.diff = d
-	dv.unifiedRows, _ = d.UnifiedRows(0)
-	dv.splitRows = d.SplitRows()
+	dv.cache = NewDiffCache(d, text.WidthUnicode2027)
+	dv.unifiedRows = dv.cache.UnifiedRows
+	dv.splitRows = dv.cache.SplitRows
 	dv.rebuildHunks()
 	dv.scrollY = 0
+	dv.scrollX = 0
+	dv.maxScrollX = 0
 	dv.node.MarkDirty(ui.DirtyLayout | ui.DirtyPaint)
 }
 
@@ -333,6 +341,7 @@ func (dv *DiffView) SetSplit(split bool) {
 		return
 	}
 	dv.split = split
+	dv.scrollX = 0
 	dv.rebuildHunks()
 	dv.node.MarkDirty(ui.DirtyLayout | ui.DirtyPaint)
 }
@@ -342,6 +351,47 @@ func (dv *DiffView) IsSplit() bool { return dv.split }
 
 // ScrollOffset returns the first visible diff row index.
 func (dv *DiffView) ScrollOffset() int { return dv.scrollY }
+
+// ScrollX returns the current horizontal pan offset in columns.
+func (dv *DiffView) ScrollX() int { return dv.scrollX }
+
+// MaxScrollX returns the maximum horizontal pan offset for the most recent viewport width.
+func (dv *DiffView) MaxScrollX() int { return dv.maxScrollX }
+
+// PanBy shifts horizontal scroll by delta columns, clamped cleanly to content bounds.
+func (dv *DiffView) PanBy(delta int) bool {
+	if dv.cache == nil {
+		return false
+	}
+	w := dv.lastW
+	if w <= 0 {
+		w = dv.node.ContentRect().W
+	}
+	if w > 0 {
+		useSplit := dv.split && w >= 60 && !dv.cache.PureCreate
+		_, dv.maxScrollX = ClampDiffScrollX(dv.diff, dv.cache, useSplit, w, dv.scrollX, dv.cache.widthMode)
+	}
+	if dv.maxScrollX <= 0 {
+		return false
+	}
+	next := max(0, min(dv.maxScrollX, dv.scrollX+delta))
+	if next == dv.scrollX {
+		return false
+	}
+	dv.scrollX = next
+	dv.node.MarkDirty(ui.DirtyPaint)
+	return true
+}
+
+// ResetPan resets horizontal scroll back to column 0.
+func (dv *DiffView) ResetPan() bool {
+	if dv.scrollX == 0 {
+		return false
+	}
+	dv.scrollX = 0
+	dv.node.MarkDirty(ui.DirtyPaint)
+	return true
+}
 
 // NextHunk jumps to the next diff hunk header below the current scroll offset.
 func (dv *DiffView) NextHunk() bool {
@@ -390,7 +440,16 @@ func (dv *DiffView) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	if r.Empty() {
 		return
 	}
-	useSplit := dv.split && r.W >= 60
+	wm := ctx.Buf.WidthMode()
+	if dv.cache == nil || dv.cache.widthMode != wm {
+		dv.cache = NewDiffCache(dv.diff, wm)
+		dv.unifiedRows = dv.cache.UnifiedRows
+		dv.splitRows = dv.cache.SplitRows
+	}
+	dv.lastW = r.W
+	useSplit := dv.split && r.W >= 60 && !dv.cache.PureCreate
+	dv.scrollX, dv.maxScrollX = ClampDiffScrollX(dv.diff, dv.cache, useSplit, r.W, dv.scrollX, wm)
+
 	total := len(dv.unifiedRows)
 	if useSplit {
 		total = len(dv.splitRows)
@@ -401,9 +460,9 @@ func (dv *DiffView) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	}
 	for i := 0; i < r.H && dv.scrollY+i < total; i++ {
 		if useSplit {
-			diffview.PaintSplitRow(ctx.Buf, r.X, r.Y+i, r.W, dv.splitRows[dv.scrollY+i], ctx.Theme)
+			diffview.PaintSplitRowAt(ctx.Buf, r.X, r.Y+i, r.W, dv.splitRows[dv.scrollY+i], ctx.Theme, dv.scrollX)
 		} else {
-			diffview.PaintUnifiedRow(ctx.Buf, r.X, r.Y+i, r.W, dv.unifiedRows[dv.scrollY+i], ctx.Theme)
+			diffview.PaintUnifiedRowAt(ctx.Buf, r.X, r.Y+i, r.W, dv.unifiedRows[dv.scrollY+i], ctx.Theme, dv.scrollX)
 		}
 	}
 }
@@ -412,11 +471,32 @@ func (dv *DiffView) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 	maxOff := max(0, dv.totalRows()-dv.node.ContentRect().H)
 	switch e := ev.(type) {
 	case ui.MouseEvent:
-		if e.Kind == input.MouseWheelUp {
+		switch e.Kind {
+		case input.MouseWheelLeft:
+			if dv.PanBy(-6) {
+				ctx.StopPropagation()
+			}
+		case input.MouseWheelRight:
+			if dv.PanBy(6) {
+				ctx.StopPropagation()
+			}
+		case input.MouseWheelUp:
+			if e.Mod&input.ModShift != 0 {
+				if dv.PanBy(-6) {
+					ctx.StopPropagation()
+				}
+				return
+			}
 			dv.scrollY = max(0, dv.scrollY-3)
 			dv.node.MarkDirty(ui.DirtyPaint)
 			ctx.StopPropagation()
-		} else if e.Kind == input.MouseWheelDown {
+		case input.MouseWheelDown:
+			if e.Mod&input.ModShift != 0 {
+				if dv.PanBy(6) {
+					ctx.StopPropagation()
+				}
+				return
+			}
 			dv.scrollY = min(maxOff, dv.scrollY+3)
 			dv.node.MarkDirty(ui.DirtyPaint)
 			ctx.StopPropagation()
@@ -433,10 +513,30 @@ func (dv *DiffView) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 			case "p", "[":
 				dv.PrevHunk()
 				ctx.StopPropagation()
+			case "h":
+				if dv.PanBy(-4) {
+					ctx.StopPropagation()
+				}
+			case "l":
+				if dv.PanBy(4) {
+					ctx.StopPropagation()
+				}
+			case "0":
+				if dv.ResetPan() {
+					ctx.StopPropagation()
+				}
 			}
 			return
 		}
 		switch e.Code {
+		case input.KeyLeft:
+			if dv.PanBy(-4) {
+				ctx.StopPropagation()
+			}
+		case input.KeyRight:
+			if dv.PanBy(4) {
+				ctx.StopPropagation()
+			}
 		case input.KeyDown:
 			dv.scrollY = min(maxOff, dv.scrollY+1)
 			dv.node.MarkDirty(ui.DirtyPaint)

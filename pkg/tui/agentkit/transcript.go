@@ -26,12 +26,21 @@ type CustomBlockRenderer interface {
 // TranscriptView renders a virtualized, incrementally updated conversation timeline
 // backed by a Fenwick-tree VirtualList. Streaming updates call UpdateTail in O(log N)
 // without rebuilding earlier blocks or allocating per-row paint closures.
+type diffCacheEntry struct {
+	src   *diffview.Diff
+	cache *widget.DiffCache
+}
+
 type TranscriptView struct {
 	blocks        []Block
 	list          *widget.VirtualList[Block, string]
 	mdCache       *markdown.BlockCache
 	tools         *toolrender.Registry
 	expanded      map[string]bool
+	diffModes     map[string]widget.DiffMode
+	diffScrollX   map[string]int
+	diffCaches    map[string]diffCacheEntry
+	diffLayouts   map[string]widget.DiffCardLayout
 	custom        map[string]CustomBlockRenderer
 	showReasoning bool
 	splitDiff     bool
@@ -51,6 +60,10 @@ func NewTranscriptView(tools *toolrender.Registry) *TranscriptView {
 		mdCache:       markdown.NewBlockCache(512),
 		tools:         tools,
 		expanded:      make(map[string]bool, 32),
+		diffModes:     make(map[string]widget.DiffMode, 16),
+		diffScrollX:   make(map[string]int, 16),
+		diffCaches:    make(map[string]diffCacheEntry, 16),
+		diffLayouts:   make(map[string]widget.DiffCardLayout, 16),
 		custom:        make(map[string]CustomBlockRenderer),
 		splitDiff:     true,
 		maxDiffLines:  16,
@@ -192,13 +205,38 @@ func (tv *TranscriptView) SetExpanded(blockID string, on bool) {
 	}
 }
 
-// SetSplitDiff toggles side-by-side vs unified inline diff blocks.
+// SetSplitDiff sets whether inline diff blocks use adaptive Auto mode (true:
+// short lines Split, long lines Unified + 1-click toggle) or Unified-only default (false).
 func (tv *TranscriptView) SetSplitDiff(on bool) {
 	if tv.splitDiff == on {
 		return
 	}
 	tv.splitDiff = on
+	clear(tv.diffModes)
+	clear(tv.diffScrollX)
 	tv.SetBlocks(tv.blocks)
+}
+
+func (tv *TranscriptView) diffModeFor(id string) widget.DiffMode {
+	if m, ok := tv.diffModes[id]; ok {
+		return m
+	}
+	if !tv.splitDiff {
+		return widget.DiffModeUnified
+	}
+	return widget.DiffModeAuto
+}
+
+func (tv *TranscriptView) diffCacheFor(id string, d *diffview.Diff, wm text.WidthMode) *widget.DiffCache {
+	if d == nil {
+		return nil
+	}
+	if ent, ok := tv.diffCaches[id]; ok && ent.src == d && ent.cache != nil {
+		return ent.cache
+	}
+	c := widget.NewDiffCache(*d, wm)
+	tv.diffCaches[id] = diffCacheEntry{src: d, cache: c}
+	return c
 }
 
 // ToggleExpand flips expand/collapse state for a block ID in O(log N).
@@ -367,7 +405,7 @@ func (tr *transcriptRenderer) Measure(b Block, width int, ctx *ui.MeasureCtx) in
 		exp := (tr.tv.showReasoning || tr.tv.expanded[b.ID]) && strings.TrimSpace(b.Text) != ""
 		if !exp {
 			// Streaming tail pulse keeps +1 Canvas breathing row so it never touches the Composer;
-			// settled ◇ Thought stays 1 tight optical eyebrow directly bonded to ◇/◆ prose below.
+			// settled ◇ Thought stays 1 tight optical eyebrow directly bonded to prose below.
 			if b.Streaming {
 				return 2
 			}
@@ -375,11 +413,7 @@ func (tr *transcriptRenderer) Measure(b Block, width int, ctx *ui.MeasureCtx) in
 		}
 		lines := wrapSimple(b.Text, max(10, g.ProseW-2), ctx.WidthMode)
 		shown := min(len(lines), maxXRayReasoningLines)
-		extra := 0
-		if len(lines) > shown {
-			extra = 1
-		}
-		return 1 + shown + extra + 1
+		return 1 + shown + 1
 	case BlockWorkBeat:
 		return tr.measureWorkBeat(b, g, ctx)
 	case BlockToolGroup:
@@ -388,29 +422,8 @@ func (tr *transcriptRenderer) Measure(b Block, width int, ctx *ui.MeasureCtx) in
 		if b.Diff == nil {
 			return 1
 		}
-		reasonExtra := 0
-		if tr.tv.showReasoning && strings.TrimSpace(b.Reasoning) != "" {
-			lines := wrapSimple(b.Reasoning, max(10, g.ProseW-2), ctx.WidthMode)
-			reasonExtra = 1 + min(len(lines), maxXRayReasoningLines) + 1
-		}
-		limit := tr.tv.maxDiffLines
-		if tr.tv.expanded[b.ID] {
-			limit = 80
-		}
-		if tr.tv.splitDiff && g.DiffW >= 64 && !isPureCreateDiff(b.Diff) {
-			rows := b.Diff.SplitRows()
-			n := min(len(rows), limit)
-			if len(rows) > n {
-				n++
-			}
-			return reasonExtra + 1 + max(1, n) + 1
-		}
-		rows, omitted := b.Diff.UnifiedRows(limit)
-		extra := 0
-		if omitted > 0 {
-			extra = 1
-		}
-		return reasonExtra + 1 + max(1, len(rows)) + extra + 1
+		props := tr.diffCardProps(b, g, ctx.WidthMode, tr.tv.tools.Locale())
+		return widget.MeasureDiffCard(props, max(16, g.DiffW), ctx.WidthMode) + 1
 	case BlockSubagentTree:
 		return max(1, min(len(b.Subagents), 8)) + 1
 	case BlockNotice:
@@ -505,10 +518,21 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 
 	case BlockReasoning:
 		exp := (tr.tv.showReasoning || tr.tv.expanded[b.ID]) && strings.TrimSpace(b.Text) != ""
+		stageX := r.X + g.PadX
+		stageW := max(10, g.FrameW)
+		stageRight := stageX + stageW
+		spineX := stageX + g.SpineOff
+		textX := stageX + g.TextOff
+
+		if exp {
+			widget.DrawRailSurface(buf, buffer.Rect{X: stageX, Y: r.Y, W: stageW, H: 1}, th.Plane, th.Accent.WithAlpha(185))
+		}
 		caret := "◇ "
 		caretCol := th.TextMuted
 		labelCol := th.TextMuted
+		var labelAttr buffer.Attr
 		var summary string
+		var durStr string
 		if b.Streaming {
 			caret = "● "
 			if ctx.ReducedMotion() {
@@ -524,30 +548,60 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 			if exp {
 				caret = "◈ "
 				caretCol = th.Accent
-				labelCol = th.TextSecondary
+				labelCol = th.TextPrimary
+				labelAttr = buffer.AttrBold
 			}
 			summary = strings.TrimSpace(b.Title)
 			if summary == "" {
-				if b.DurationMs >= 500 {
-					summary = ctx.T(i18n.KeyThoughtDur, "dur", toolrender.FormatDuration(b.DurationMs))
-				} else {
-					summary = ctx.T(i18n.KeyThought)
-				}
+				summary = ctx.T(i18n.KeyThought)
+			}
+			if b.DurationMs >= 500 {
+				durStr = toolrender.FormatDuration(b.DurationMs)
 			}
 		}
-		buf.DrawText(r.X+g.PadX+g.SpineOff, r.Y, 2, caret, caretCol, color.None, 0)
-		// Never leak raw CoT fragments onto the collapsed 1-line anchor; click or Ctrl+R unfolds in-place.
-		buf.DrawTextTrunc(r.X+g.PadX+g.TextOff, r.Y, g.ProseW, summary, labelCol, color.None, 0)
+		buf.DrawText(spineX, r.Y, 2, caret, caretCol, color.None, 0)
+		rightUsed := 0
+		if durStr != "" {
+			rightUsed = paintRightTelemetry(buf, textX+12, stageRight-1, r.Y, []telemetrySeg{{
+				text: durStr,
+				fg:   th.TextMuted,
+			}}, th)
+		}
+		availW := max(4, stageRight-1-textX)
+		if rightUsed > 0 {
+			availW = max(4, availW-rightUsed-2)
+		}
+		buf.DrawTextTrunc(textX, r.Y, availW, summary, labelCol, color.None, labelAttr)
+
 		if exp {
-			lines := wrapSimple(b.Text, max(10, g.ProseW-2), mode)
-			shown := min(len(lines), maxXRayReasoningLines)
-			for i := 0; i < shown && i+1 < r.H; i++ {
-				buf.SetRune(r.X+g.PadX+g.TextOff, r.Y+1+i, '│', th.Rail, color.None, 0)
-				buf.DrawTextTrunc(r.X+g.PadX+g.TextOff+2, r.Y+1+i, max(0, g.ProseW-2), lines[i], th.TextSecondary, color.None, 0)
+			bodyH := max(0, r.H-2)
+			if bodyH <= 0 {
+				return
 			}
-			if len(lines) > shown && shown+1 < r.H {
-				buf.SetRune(r.X+g.PadX+g.TextOff, r.Y+1+shown, '│', th.Rail, color.None, 0)
-				buf.DrawTextTrunc(r.X+g.PadX+g.TextOff+2, r.Y+1+shown, max(0, g.ProseW-2), ctx.T(i18n.KeyMoreLines, "n", len(lines)-shown), th.TextMuted, color.None, 0)
+			bodyY := r.Y + 1
+			bodyBG := th.Recess
+			if bodyBG.IsNone() {
+				bodyBG = th.Plane
+			}
+			buf.FillRect(buffer.Rect{X: stageX, Y: bodyY, W: stageW, H: bodyH}, bodyBG)
+			for i := range bodyH {
+				buf.SetRune(stageX, bodyY+i, '│', th.Hairline, color.None, 0)
+			}
+			innerW := max(10, stageRight-1-textX)
+			lines := wrapSimple(b.Text, innerW, mode)
+			shown := min(len(lines), min(maxXRayReasoningLines, bodyH))
+			rOmit := max(0, len(lines)-shown)
+			for i := range shown {
+				lineW := innerW
+				if i == shown-1 && rOmit > 0 {
+					tag := formatMoreLinesShort(ctx.Locale, rOmit)
+					tw := text.StringWidth(tag, mode)
+					if tw+10 < innerW {
+						buf.DrawText(stageRight-1-tw, bodyY+i, tw, tag, th.TextMuted, color.None, 0)
+						lineW = innerW - tw - 2
+					}
+				}
+				buf.DrawTextTrunc(textX, bodyY+i, lineW, lines[i], th.TextSecondary, color.None, 0)
 			}
 		}
 
@@ -561,124 +615,13 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 		if b.Diff == nil {
 			return
 		}
-		baseY := r.Y
-		if tr.tv.showReasoning && strings.TrimSpace(b.Reasoning) != "" && baseY < r.Bottom() {
-			buf.DrawText(r.X+g.PadX+g.SpineOff, baseY, 2, "◈ ", th.TextMuted, color.None, 0)
-			buf.DrawTextTrunc(r.X+g.PadX+g.TextOff, baseY, g.ProseW, ctx.T(i18n.KeyReasoningOpen), th.TextMuted, color.None, 0)
-			lines := wrapSimple(b.Reasoning, max(10, g.ProseW-2), mode)
-			shown := min(len(lines), maxXRayReasoningLines)
-			for i := 0; i < shown && baseY+1+i < r.Bottom(); i++ {
-				buf.SetRune(r.X+g.PadX+g.TextOff, baseY+1+i, '│', th.Rail, color.None, 0)
-				buf.DrawTextTrunc(r.X+g.PadX+g.TextOff+2, baseY+1+i, max(0, g.ProseW-2), lines[i], th.TextSecondary, color.None, 0)
-			}
-			baseY += 1 + shown + 1
-		}
-		if baseY >= r.Bottom() {
-			return
-		}
-
-		// Unified architectural Diff Card:
-		//   Header strip (th.Plane + left ┃ AccentSoft rail): ▪ Edit path  ...  +N -M · 22ms
-		//   Body surface (th.Recess + left │ Hairline rail): Split Diff (wide) or Unified Diff (create/narrow)
 		dx := r.X + g.DiffX
 		dw := max(16, g.DiffW)
-		pureCreate := isPureCreateDiff(b.Diff)
-		railCol := th.AccentSoft
-		if pureCreate {
-			railCol = th.Success
-		}
-		if railCol.IsNone() {
-			railCol = th.Accent
-		}
-
-		// Compute body row count first so we paint one cohesive recessed plate.
-		limit := tr.tv.maxDiffLines
-		if tr.tv.expanded[b.ID] {
-			limit = 80
-		}
-		useSplit := tr.tv.splitDiff && dw >= 64 && !pureCreate
-		var splitRows []diffview.SplitRow
-		var uniRows []diffview.UnifiedRow
-		var shownRows, omittedRows int
-		if useSplit {
-			splitRows = b.Diff.SplitRows()
-			shownRows = min(len(splitRows), limit)
-			omittedRows = max(0, len(splitRows)-shownRows)
-		} else {
-			uniRows, omittedRows = b.Diff.UnifiedRows(limit)
-			shownRows = len(uniRows)
-		}
-		bodyRows := max(1, shownRows)
-		if omittedRows > 0 {
-			bodyRows++
-		}
-		bodyH := min(bodyRows, max(0, r.Bottom()-baseY-1))
-
-		// Paint header bar on th.Plane with crisp left ┃ rail.
-		widget.DrawRailSurface(buf, buffer.Rect{X: dx, Y: baseY, W: dw, H: 1}, th.Plane, railCol)
-		// Build right-aligned telemetry cluster: +N -M · 22ms.
-		addStr := fmt.Sprintf("+%d", b.Diff.Added)
-		delStr := ""
-		if b.Diff.Removed > 0 {
-			delStr = fmt.Sprintf(" -%d", b.Diff.Removed)
-		}
-		durStr := ""
-		if b.DurationMs > 0 {
-			durStr = " · " + toolrender.FormatDuration(b.DurationMs)
-		}
-		rightW := len(addStr) + len(delStr) + len(durStr)
-		rx := dx + dw - 1 - rightW
-		labelX := dx + 2
-		labelMax := max(4, rx-labelX-2)
-
-		// Header left: ▪ + clean localized verb/path (never duplicating path or stats!).
-		buf.DrawText(labelX, baseY, 2, "▪ ", railCol, color.None, 0)
-		titleX := labelX + 2
-		titleMax := max(4, labelMax-2)
-		titleText := b.Diff.Path
-		if len(b.Calls) == 1 {
-			if desc := tr.tv.tools.Describe(b.Calls[0].ToCallInfo()); desc != "" {
-				titleText = desc
-			}
-		}
-		buf.DrawTextTrunc(titleX, baseY, titleMax, titleText, th.TextPrimary, color.None, buffer.AttrBold)
-		if rx > titleX+6 {
-			sx := rx
-			sx += buf.DrawText(sx, baseY, max(0, dx+dw-1-sx), addStr, th.Success, color.None, buffer.AttrBold)
-			if delStr != "" {
-				sx += buf.DrawText(sx, baseY, max(0, dx+dw-1-sx), delStr, th.Danger, color.None, buffer.AttrBold)
-			}
-			if durStr != "" {
-				buf.DrawText(sx, baseY, max(0, dx+dw-1-sx), durStr, th.TextMuted, color.None, 0)
-			}
-		}
-
-		// Paint recessed body plate + subtle left hairline rail + inset diff rows.
-		if bodyH > 0 {
-			bodyY := baseY + 1
-			bodyBG := th.Recess
-			if bodyBG.IsNone() {
-				bodyBG = th.Plane
-			}
-			buf.FillRect(buffer.Rect{X: dx, Y: bodyY, W: dw, H: bodyH}, bodyBG)
-			for i := range bodyH {
-				buf.SetRune(dx, bodyY+i, '│', th.Hairline, color.None, 0)
-			}
-			innerX := dx + 2
-			innerW := max(10, dw-3)
-			if useSplit {
-				for i := 0; i < shownRows && i < bodyH; i++ {
-					diffview.PaintSplitRow(buf, innerX, bodyY+i, innerW, splitRows[i], th)
-				}
-			} else {
-				for i := 0; i < shownRows && i < bodyH; i++ {
-					diffview.PaintUnifiedRow(buf, innerX, bodyY+i, innerW, uniRows[i], th)
-				}
-			}
-			if omittedRows > 0 && shownRows < bodyH {
-				buf.DrawTextTrunc(innerX, bodyY+shownRows, innerW, ctx.T(i18n.KeyMoreLines, "n", omittedRows), th.TextMuted, color.None, 0)
-			}
-		}
+		cardH := max(1, r.H-1) // keep 1 trailing Canvas breathing row
+		props := tr.diffCardProps(b, g, mode, ctx.Locale)
+		lay := widget.PaintDiffCard(buf, buffer.Rect{X: dx, Y: r.Y, W: dw, H: cardH}, props, th, ctx.Locale)
+		tr.tv.diffLayouts[b.ID] = lay
+		tr.tv.diffScrollX[b.ID] = lay.ScrollX
 
 	case BlockSubagentTree:
 		paintSubagentLines(buf, r.X+g.PadX+g.SpineOff, r.Y, max(12, g.FrameW-g.SpineOff), r.H, b.Subagents, th, ctx.Now)
@@ -718,11 +661,18 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 		textW := max(8, stageX+stageW-2-textX)
 		lines := wrapSimple(b.Text, textW, mode)
 		cardH := min(max(1, len(lines)), r.H)
-		base := th.Plane
+		base := th.Float
+		if base.IsNone() {
+			base = th.Plane
+		}
 		if base.IsNone() {
 			base = th.Canvas
 		}
-		tintBG := col.WithAlpha(18).Over(base)
+		var tintAlpha uint8 = 36
+		if th.Light {
+			tintAlpha = 26
+		}
+		tintBG := col.WithAlpha(tintAlpha).Over(base)
 		widget.DrawRailSurface(buf, buffer.Rect{X: stageX, Y: r.Y, W: stageW, H: cardH}, tintBG, col)
 		buf.DrawText(spineX, r.Y, 2, noticeIcon(b.Tone), col, color.None, buffer.AttrBold)
 		for i := 0; i < cardH && i < len(lines); i++ {
@@ -743,6 +693,85 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 			cr.Paint(b, buffer.Rect{X: r.X + g.PadX, Y: r.Y, W: g.FrameW, H: r.H}, ctx)
 		}
 	}
+}
+
+func (tr *transcriptRenderer) diffCardProps(b Block, g TapeGrid, wm text.WidthMode, loc i18n.Bundle) widget.DiffCardProps {
+	dw := max(16, g.DiffW)
+	var rLines []string
+	var rOmit int
+	hasThinking := strings.TrimSpace(b.Reasoning) != ""
+	if hasThinking && (tr.tv.showReasoning || tr.tv.expanded[b.ID]) {
+		wrapped := wrapSimple(b.Reasoning, max(10, dw-4), wm)
+		shown := min(len(wrapped), tr.toolReasoningLimit())
+		rLines = wrapped[:shown]
+		rOmit = max(0, len(wrapped)-shown)
+	}
+	limit := tr.tv.maxDiffLines
+	if tr.tv.expanded[b.ID] {
+		limit = 80
+	}
+	dur := ""
+	if b.DurationMs > 0 {
+		dur = toolrender.FormatDuration(b.DurationMs)
+	}
+	return widget.DiffCardProps{
+		Diff:          *b.Diff,
+		Cache:         tr.tv.diffCacheFor(b.ID, b.Diff, wm),
+		Mode:          tr.tv.diffModeFor(b.ID),
+		ScrollX:       tr.tv.diffScrollX[b.ID],
+		MaxLines:      limit,
+		SpineOff:      g.SpineOff,
+		TextOff:       g.TextOff,
+		VerbColWidth:  swissVerbColumnWidth(loc, g.ProseW),
+		Duration:      dur,
+		HasThinking:   hasThinking,
+		ThinkingLines: rLines,
+		ThinkingOmit:  rOmit,
+		ShowModePill:  true,
+	}
+}
+
+func (tr *transcriptRenderer) OnClickAt(b Block, idx int, x, y int, _ uint32, ctx *ui.EventCtx) bool {
+	if b.Kind != BlockDiff || b.Diff == nil {
+		return false
+	}
+	lay, ok := tr.tv.diffLayouts[b.ID]
+	if !ok {
+		return false
+	}
+	if !lay.ModeToggleRect.Empty() && lay.ModeToggleRect.Contains(x, y) {
+		tr.tv.diffModes[b.ID] = widget.NextDiffMode(lay.UseSplit)
+		tr.tv.diffScrollX[b.ID] = 0
+		tr.tv.list.UpdateItem(idx, b)
+		ctx.MarkHandled()
+		return true
+	}
+	if !lay.ResetPanRect.Empty() && lay.ResetPanRect.Contains(x, y) {
+		tr.tv.diffScrollX[b.ID] = 0
+		tr.tv.list.UpdateItem(idx, b)
+		ctx.MarkHandled()
+		return true
+	}
+	return false
+}
+
+func (tr *transcriptRenderer) OnHorizontalWheel(b Block, idx int, delta int, ctx *ui.EventCtx) bool {
+	if b.Kind != BlockDiff || b.Diff == nil {
+		return false
+	}
+	lay, ok := tr.tv.diffLayouts[b.ID]
+	if !ok || lay.MaxScrollX <= 0 {
+		return false
+	}
+	cur := tr.tv.diffScrollX[b.ID]
+	next := max(0, min(lay.MaxScrollX, cur+delta))
+	if next == cur {
+		return true // absorb swipe at boundary so vertical transcript never jitters
+	}
+	tr.tv.diffScrollX[b.ID] = next
+	tr.tv.list.UpdateItem(idx, b)
+	ctx.MarkHandled()
+	return true
 }
 
 func (tr *transcriptRenderer) OnClick(b Block, idx int, _ uint32, ctx *ui.EventCtx) {

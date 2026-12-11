@@ -34,6 +34,9 @@ type ApprovalDock struct {
 	note        *edit.Buffer
 	selected    int
 	optStartY   int
+	diffCache   *widget.DiffCache
+	diffScrollX int
+	diffMaxX    int
 	mountedAt   time.Time
 	gracePeriod time.Duration
 	lastCursor  render.CursorSpec
@@ -255,16 +258,20 @@ func (ad *ApprovalDock) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 		y++
 	}
 
-	// Optional inline compact unified diff when vertical space allows.
+	// Optional inline compact unified diff with sticky-gutter horizontal panning.
 	if ad.req.Diff != nil {
 		diffRoom := min(6, contentBot-y-needForOpts)
 		if diffRoom > 0 {
+			if ad.diffCache == nil {
+				ad.diffCache = widget.NewDiffCache(*ad.req.Diff, mode)
+			}
+			ad.diffScrollX, ad.diffMaxX = widget.ClampDiffScrollX(*ad.req.Diff, ad.diffCache, false, textW, ad.diffScrollX, mode)
 			rows, _ := ad.req.Diff.UnifiedRows(diffRoom)
 			for _, dr := range rows {
 				if y+needForOpts >= contentBot {
 					break
 				}
-				diffview.PaintUnifiedRow(buf, textX, y, textW, dr, th)
+				diffview.PaintUnifiedRowAt(buf, textX, y, textW, dr, th, ad.diffScrollX)
 				y++
 			}
 		}
@@ -333,14 +340,33 @@ func (ad *ApprovalDock) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 			ctx.StopPropagation()
 		}
 	case ui.MouseEvent:
-		if e.Kind == input.MousePress && e.Button == input.ButtonLeft {
-			idx := e.Y - ad.optStartY
-			choices := ad.choices(ad.loc)
-			if idx >= 0 && idx < len(choices) {
-				ad.selected = idx
-				ad.node.MarkDirty(ui.DirtyPaint)
-				ad.decide(choices[idx].kind)
+		switch e.Kind {
+		case input.MouseWheelLeft:
+			if ad.panDiff(-6) {
 				ctx.StopPropagation()
+			}
+		case input.MouseWheelRight:
+			if ad.panDiff(6) {
+				ctx.StopPropagation()
+			}
+		case input.MouseWheelUp:
+			if e.Mod&input.ModShift != 0 && ad.panDiff(-6) {
+				ctx.StopPropagation()
+			}
+		case input.MouseWheelDown:
+			if e.Mod&input.ModShift != 0 && ad.panDiff(6) {
+				ctx.StopPropagation()
+			}
+		case input.MousePress:
+			if e.Button == input.ButtonLeft {
+				idx := e.Y - ad.optStartY
+				choices := ad.choices(ad.loc)
+				if idx >= 0 && idx < len(choices) {
+					ad.selected = idx
+					ad.node.MarkDirty(ui.DirtyPaint)
+					ad.decide(choices[idx].kind)
+					ctx.StopPropagation()
+				}
 			}
 		}
 	case ui.KeyEvent:
@@ -351,11 +377,32 @@ func (ad *ApprovalDock) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 	}
 }
 
+func (ad *ApprovalDock) panDiff(delta int) bool {
+	if ad.req.Diff == nil || ad.diffMaxX <= 0 {
+		return false
+	}
+	next := max(0, min(ad.diffMaxX, ad.diffScrollX+delta))
+	if next == ad.diffScrollX {
+		return false
+	}
+	ad.diffScrollX = next
+	ad.node.MarkDirty(ui.DirtyPaint)
+	return true
+}
+
 func (ad *ApprovalDock) handleKey(ctx *ui.EventCtx, ke input.KeyEvent) bool {
 	choices := ad.choices(ad.loc)
 	n := len(choices)
 	denyIdx := ad.denyIndex()
 	switch ke.Code {
+	case input.KeyLeft:
+		if ad.note.Empty() && ad.panDiff(-4) {
+			return true
+		}
+	case input.KeyRight:
+		if ad.note.Empty() && ad.panDiff(4) {
+			return true
+		}
 	case input.KeyEscape:
 		ad.decide(DecisionDeny)
 		return true

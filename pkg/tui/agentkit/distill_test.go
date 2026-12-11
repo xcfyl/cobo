@@ -402,14 +402,19 @@ func TestDistillNeverEmitsEmptyGhostBeatsAndPreservesCausalOrder(t *testing.T) {
 	defer rt.Close()
 	h := testkit.New(110, 26, rt, theme.Builtins[0], nil)
 	clean := h.PlainText()
-	if !strings.Contains(clean, "◇ Thought · 1.5s") {
-		t.Fatalf("expected whisper-quiet ◇ Thought · 1.5s anchor:\n%s", clean)
+	if !strings.Contains(clean, "◇ Thought") || !strings.Contains(clean, "1.5s") {
+		t.Fatalf("expected whisper-quiet ◇ Thought anchor with right-aligned 1.5s:\n%s", clean)
 	}
 	if strings.Contains(clean, "First plan the steps") || strings.Contains(clean, "Run unit tests now.") {
 		t.Fatalf("collapsed timeline must never leak raw CoT text:\n%s", clean)
 	}
-	if !strings.Contains(clean, "Read pkg/calc/calc.go") || !strings.Contains(clean, "3 earlier commands") || !strings.Contains(clean, "Run all unit tests") {
-		t.Fatalf("expected concrete read, anti-flood beat, and standalone command:\n%s", clean)
+	if !strings.Contains(clean, "Read") || !strings.Contains(clean, "pkg/calc/calc.go") ||
+		!strings.Contains(clean, "3 earlier commands") || !strings.Contains(clean, "Run all unit tests") ||
+		!strings.Contains(clean, "thinking · 110ms") {
+		t.Fatalf("expected Swiss verb/target alignment, thinking signifier, anti-flood beat, and standalone command:\n%s", clean)
+	}
+	if strings.Contains(clean, "⎿") {
+		t.Fatalf("Chronicle Tape must use Cobo's own Telemetry Well rather than Claude's ⎿:\n%s", clean)
 	}
 
 	// Clicking ONLY the thought block expands ONLY that block in-place (not cmd5's reasoning).
@@ -453,7 +458,7 @@ func TestLiveExplorationBeatStaysSingleLineWithZeroHeightJump(t *testing.T) {
 	h := testkit.New(100, 12, rt, theme.Builtins[0], nil)
 	liveH := tv.List().ItemHeight(0)
 	liveText := h.PlainText()
-	if !strings.Contains(liveText, "● Exploring · Read pkg/tui/term/term.go") {
+	if !strings.Contains(liveText, "● Exploring") || !strings.Contains(liveText, "pkg/tui/term/term.go") || !strings.Contains(liveText, "list 1") {
 		t.Fatalf("expected calm 1-line in-place live exploration pulse:\n%s", liveText)
 	}
 
@@ -467,7 +472,7 @@ func TestLiveExplorationBeatStaysSingleLineWithZeroHeightJump(t *testing.T) {
 	if liveH != settledH {
 		t.Fatalf("expected zero height jump from live (%d) to settled (%d) exploration beat", liveH, settledH)
 	}
-	if !strings.Contains(h.PlainText(), "◇ Explored term.go") {
-		t.Fatalf("expected settled clue-rich exploration line:\n%s", h.PlainText())
+	if settled := h.PlainText(); !strings.Contains(settled, "◇ Explored") || !strings.Contains(settled, "term.go") {
+		t.Fatalf("expected settled clue-rich exploration line:\n%s", settled)
 	}
 }

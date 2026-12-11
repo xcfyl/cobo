@@ -167,18 +167,21 @@ func (fd *formDialog) Paint(ctx *scene.Context, screen buffer.Rect) {
 	}
 }
 
-// diffInspectorOverlay renders multi-file git/edit diffs with Split/Unified toggle
-// and scrollbar tucked cleanly on box.Right()-1 so code ellipsis never overlaps.
+// diffInspectorOverlay renders multi-file git/edit diffs using pkg/tui's shared DiffCache
+// & sticky-gutter horizontal pan engine with Split/Unified toggle and Vernier indicator.
 type diffInspectorOverlay struct {
-	diffs   []diffview.Diff
-	active  int
-	split   bool
-	loading bool
-	errMsg  string
-	scroll  *widget.ScrollBox
-	tabs    *widget.Tabs
-	hitID   uint32
-	onSplit func(split bool)
+	diffs    []diffview.Diff
+	caches   []*widget.DiffCache
+	active   int
+	split    bool
+	scrollX  int
+	maxPanX  int
+	loading  bool
+	errMsg   string
+	scroll   *widget.ScrollBox
+	tabs     *widget.Tabs
+	hitID    uint32
+	onSplit  func(split bool)
 }
 
 func newDiffInspectorOverlay(alloc *scene.HitAlloc, loc i18n.Bundle, diffs []diffview.Diff, active int, split bool, onSplit func(bool)) *diffInspectorOverlay {
@@ -200,6 +203,9 @@ func newDiffInspectorOverlay(alloc *scene.HitAlloc, loc i18n.Bundle, diffs []dif
 
 func (do *diffInspectorOverlay) setDiffs(diffs []diffview.Diff, active int) {
 	do.diffs = diffs
+	do.caches = make([]*widget.DiffCache, len(diffs))
+	do.scrollX = 0
+	do.maxPanX = 0
 	if len(diffs) == 0 {
 		do.active = 0
 		do.tabs.Labels = nil
@@ -219,10 +225,28 @@ func (do *diffInspectorOverlay) setDiffs(diffs []diffview.Diff, active int) {
 	do.scroll.ScrollOff = 0
 }
 
+func (do *diffInspectorOverlay) panBy(delta int) bool {
+	if do.maxPanX <= 0 {
+		return false
+	}
+	next := max(0, min(do.maxPanX, do.scrollX+delta))
+	if next == do.scrollX {
+		return false
+	}
+	do.scrollX = next
+	return true
+}
+
 func (do *diffInspectorOverlay) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
 	switch ev.Code {
 	case input.KeyEscape:
 		ctx.PopOverlay(false)
+		return true
+	case input.KeyLeft:
+		do.panBy(-6)
+		return true
+	case input.KeyRight:
+		do.panBy(6)
 		return true
 	case input.KeyUp:
 		do.scroll.ScrollBy(-1)
@@ -241,27 +265,61 @@ func (do *diffInspectorOverlay) HandleKey(ctx *scene.Context, ev input.KeyEvent)
 			do.active = (do.active + 1) % len(do.diffs)
 			do.tabs.Active = do.active
 			do.scroll.ScrollOff = 0
+			do.scrollX = 0
 		}
 		return true
 	case input.KeyText:
-		if ev.Mod == 0 && ev.Text == "s" {
-			do.split = !do.split
-			if do.onSplit != nil {
-				do.onSplit(do.split)
+		if ev.Mod == 0 {
+			switch ev.Text {
+			case "s":
+				do.split = !do.split
+				do.scrollX = 0
+				if do.onSplit != nil {
+					do.onSplit(do.split)
+				}
+				return true
+			case "h":
+				do.panBy(-6)
+				return true
+			case "l":
+				do.panBy(6)
+				return true
+			case "0":
+				do.scrollX = 0
+				return true
 			}
-			return true
 		}
 	}
 	return true
 }
 
 func (do *diffInspectorOverlay) HandleMouse(ctx *scene.Context, ev input.MouseEvent, hitID uint32) bool {
-	if ev.Kind == input.MousePress && ev.Button == input.ButtonLeft && len(do.tabs.Labels) > 0 {
-		if hitID >= do.tabs.HitBase && hitID < do.tabs.HitBase+uint32(len(do.tabs.Labels)) {
-			do.active = int(hitID - do.tabs.HitBase)
-			do.tabs.Active = do.active
-			do.scroll.ScrollOff = 0
+	switch ev.Kind {
+	case input.MouseWheelLeft:
+		if do.panBy(-6) {
 			return true
+		}
+	case input.MouseWheelRight:
+		if do.panBy(6) {
+			return true
+		}
+	case input.MouseWheelUp:
+		if ev.Mod&input.ModShift != 0 {
+			return do.panBy(-6)
+		}
+	case input.MouseWheelDown:
+		if ev.Mod&input.ModShift != 0 {
+			return do.panBy(6)
+		}
+	case input.MousePress:
+		if ev.Button == input.ButtonLeft && len(do.tabs.Labels) > 0 {
+			if hitID >= do.tabs.HitBase && hitID < do.tabs.HitBase+uint32(len(do.tabs.Labels)) {
+				do.active = int(hitID - do.tabs.HitBase)
+				do.tabs.Active = do.active
+				do.scroll.ScrollOff = 0
+				do.scrollX = 0
+				return true
+			}
 		}
 	}
 	return do.scroll.HandleMouse(ctx, ev, hitID)
@@ -299,9 +357,20 @@ func (do *diffInspectorOverlay) Paint(ctx *scene.Context, screen buffer.Rect) {
 	}
 
 	cur := do.diffs[do.active]
+	if do.caches[do.active] == nil {
+		do.caches[do.active] = widget.NewDiffCache(cur, b.WidthMode())
+	}
+	cache := do.caches[do.active]
+	body := buffer.Rect{X: box.X + 2, Y: box.Y + 4, W: max(0, box.W-4), H: max(1, box.H-6)}
+	useSplit := do.split && body.W >= 78 && !cache.PureCreate
+	do.scrollX, do.maxPanX = widget.ClampDiffScrollX(cur, cache, useSplit, body.W, do.scrollX, b.WidthMode())
+
 	modeTag := trLoc(loc, "s: unified ○", "s: 统一 ○")
-	if do.split && box.W >= 84 {
+	if useSplit {
 		modeTag = trLoc(loc, "s: split ●", "s: 双栏 ●")
+	}
+	if do.scrollX > 0 {
+		modeTag = fmt.Sprintf("◂ +%d · %s", do.scrollX, modeTag)
 	}
 	hdr := fmt.Sprintf("Diff (%d/%d) · %s  +%d -%d", do.active+1, len(do.diffs), CleanText(cur.Path), cur.Added, cur.Removed)
 	mw := text.StringWidth(modeTag, b.WidthMode())
@@ -310,33 +379,32 @@ func (do *diffInspectorOverlay) Paint(ctx *scene.Context, screen buffer.Rect) {
 	b.DrawText(box.Right()-mw-3, box.Y+1, mw, modeTag, t.Accent, color.None, 0)
 
 	do.tabs.Paint(ctx, buffer.Rect{X: box.X + 2, Y: box.Y + 2, W: max(0, box.W-4), H: 2})
-	body := buffer.Rect{X: box.X + 2, Y: box.Y + 4, W: max(0, box.W-4), H: max(1, box.H-6)}
 
+	panX := do.scrollX
 	var rows []widget.ScrollRow
-	if do.split && body.W >= 78 {
-		for _, sr := range cur.SplitRows() {
+	if useSplit {
+		for _, sr := range cache.SplitRows {
 			srow := sr
 			rows = append(rows, widget.ScrollRow{
 				Paint: func(c *scene.Context, x, y, rw int) {
-					diffview.PaintSplitRow(c.Buf, x, y, rw, srow, t)
+					diffview.PaintSplitRowAt(c.Buf, x, y, rw, srow, t, panX)
 				},
 			})
 		}
 	} else {
-		urows, _ := cur.UnifiedRows(0)
-		for _, ur := range urows {
+		for _, ur := range cache.UnifiedRows {
 			urow := ur
 			rows = append(rows, widget.ScrollRow{
 				Paint: func(c *scene.Context, x, y, rw int) {
-					diffview.PaintUnifiedRow(c.Buf, x, y, rw, urow, t)
+					diffview.PaintUnifiedRowAt(c.Buf, x, y, rw, urow, t, panX)
 				},
 			})
 		}
 	}
-	// Keep scrollbar tucked on outer dialog edge so code truncation ellipsis stays clean.
+	// Keep scrollbar tucked on outer dialog edge so code chevron stays clean.
 	do.scroll.BarX = box.Right() - 2
 	do.scroll.PaintRows(ctx, body, rows)
-	widget.PaintDialogFooterText(ctx, box, trLoc(loc, "Tab files · s split/unified · ↑↓ scroll · Esc close", "Tab 切换文件 · s 双栏/统一 · ↑↓ 滚动 · Esc 关闭"))
+	widget.PaintDialogFooterText(ctx, box, trLoc(loc, "Tab files · s split/unified · ←→ pan · ↑↓ scroll · Esc close", "Tab 切换文件 · s 双栏/统一 · ←→ 横移 · ↑↓ 滚动 · Esc 关闭"))
 }
 
 // textViewerOverlay displays scrollable ANSI-cleaned text (tool logs, !shell output).

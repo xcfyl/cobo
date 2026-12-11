@@ -227,3 +227,54 @@ func TestDEC2031ThemeChangeEventRouting(t *testing.T) {
 		t.Fatalf("unexpected theme callbacks: cb=%v root=%v", cb, root.got)
 	}
 }
+
+func TestShowToastKeyReplacesInPlaceAndDistinctTones(t *testing.T) {
+	mt := term.NewMemory(120, 12, term.Capabilities{TrueColor: true})
+	root := &stubRoot{label: "stage"}
+	app, err := NewApp(mt, root, theme.Builtins[0], nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(100, 0)
+	ctx := app.makeCtx(now)
+
+	// Simulate /reload issuing "Reloading..." then "Reloaded..." milliseconds later.
+	ctx.ShowToastKey("reload", "Reloading config, skills, extensions, and roles…", ToastInfo)
+	ctx.Now = now.Add(5 * time.Millisecond)
+	ctx.ShowToastKey("reload", "Reloaded: 0 skills · 0 ext · 0 roles · 0 MCP", ToastOK)
+	if len(app.toasts) != 1 {
+		t.Fatalf("expected keyed reload toast to replace in-place, got %d toasts: %#v", len(app.toasts), app.toasts)
+	}
+	if app.toasts[0].tone != ToastOK || !strings.Contains(app.toasts[0].text, "Reloaded:") {
+		t.Fatalf("unexpected replaced toast: %#v", app.toasts[0])
+	}
+
+	// Plain ShowToast deduplicates identical messages in-place.
+	ctx.ShowToast("Copied output", ToastOK)
+	ctx.ShowToast("Copied output", ToastOK)
+	if len(app.toasts) != 2 {
+		t.Fatalf("expected duplicate plain toast to coalesce, got %d toasts", len(app.toasts))
+	}
+
+	// Distinct semantic bar colors for Info vs OK across all builtin themes.
+	for _, th := range theme.Builtins {
+		infoBar, infoIcon := toastStyle(ToastInfo, th)
+		okBar, okIcon := toastStyle(ToastOK, th)
+		if infoBar == okBar {
+			t.Errorf("theme %q ToastInfo bar collides with ToastOK (%v)", th.ID, infoBar)
+		}
+		if infoIcon == okIcon {
+			t.Errorf("theme %q ToastInfo icon collides with ToastOK (%q)", th.ID, infoIcon)
+		}
+	}
+
+	// Render frame to ensure shadow + tinted surface paint cleanly without panic.
+	if _, err := app.StepFrame(ctx.Now, true); err != nil {
+		t.Fatal(err)
+	}
+	buf := app.Buffer()
+	screen := buf.ExtractText(buf.Bounds(), buffer.Point{X: 0, Y: 0}, buffer.Point{X: buf.Width() - 1, Y: buf.Height() - 1})
+	if !strings.Contains(screen, "✓ Reloaded:") {
+		t.Fatalf("expected rendered toast with ✓ icon, got:\n%s", screen)
+	}
+}

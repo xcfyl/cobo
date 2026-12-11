@@ -24,12 +24,12 @@ func (r *Root) execReload(ctx *scene.Context) {
 		ws = r.state.Snap.Session.Workspace
 		sid = r.state.Snap.Session.ID
 	}
-	ctx.ShowToast(r.tr("Reloading config, skills, extensions, and roles…", "正在热重载配置、Skills、扩展与角色…"), scene.ToastInfo)
+	ctx.ShowToastKey("reload", r.tr("Reloading config, skills, extensions, and roles…", "正在热重载配置、Skills、扩展与角色…"), scene.ToastInfo)
 	go func() {
 		res, err := r.client.Reload(r.appCtx, ws, sid)
 		ctx.Post(func(c *scene.Context) {
 			if err != nil {
-				c.ShowToast(r.tr("Reload failed: ", "热重载失败：")+err.Error(), scene.ToastError)
+				c.ShowToastKey("reload", r.tr("Reload failed: ", "热重载失败：")+err.Error(), scene.ToastError)
 				return
 			}
 			go r.refreshSessionMeta(r.appCtx, c, sid, ws)
@@ -37,7 +37,7 @@ func (r *Root) execReload(ctx *scene.Context) {
 				fmt.Sprintf("Reloaded: %d skills · %d ext · %d roles · %d MCP", res.Skills, res.Extensions, res.CustomAgents, res.MCPServers),
 				fmt.Sprintf("已热重载：%d skills · %d ext · %d roles · %d MCP", res.Skills, res.Extensions, res.CustomAgents, res.MCPServers),
 			)
-			c.ShowToast(msg, scene.ToastOK)
+			c.ShowToastKey("reload", msg, scene.ToastOK)
 		})
 	}()
 }
@@ -50,23 +50,23 @@ func (r *Root) openTriggers(ctx *scene.Context, arg string) {
 	fields := strings.Fields(strings.TrimSpace(arg))
 	if len(fields) >= 2 && fields[0] == "run" {
 		id := fields[1]
-		ctx.ShowToast(r.tr("Running zero-token preflight check…", "正在执行零 token 预检…"), scene.ToastInfo)
+		ctx.ShowToastKey("preflight", r.tr("Running zero-token preflight check…", "正在执行零 token 预检…"), scene.ToastInfo)
 		go func() {
 			res, err := r.client.RunTriggerNow(r.appCtx, id)
 			ctx.Post(func(c *scene.Context) {
 				if err != nil {
-					c.ShowToast(r.tr("Preflight failed: ", "执行失败：")+err.Error(), scene.ToastError)
+					c.ShowToastKey("preflight", r.tr("Preflight failed: ", "执行失败：")+err.Error(), scene.ToastError)
 					return
 				}
 				switch res.Status {
 				case "skipped":
-					c.ShowToast(r.tr("No change detected — skipped (0 tokens)", "预检无变化，已跳过（0 token）"), scene.ToastInfo)
+					c.ShowToastKey("preflight", r.tr("No change detected — skipped (0 tokens)", "预检无变化，已跳过（0 token）"), scene.ToastInfo)
 				case "fired":
-					c.ShowToast(r.tr("Preflight matched — started run "+res.RunID, "预检命中，已启动 Run "+res.RunID), scene.ToastOK)
+					c.ShowToastKey("preflight", r.tr("Preflight matched — started run "+res.RunID, "预检命中，已启动 Run "+res.RunID), scene.ToastOK)
 				case "budget_blocked":
-					c.ShowToast(r.tr("Daily budget reached — trigger skipped", "已达每日费用上限，跳过触发"), scene.ToastWarn)
+					c.ShowToastKey("preflight", r.tr("Daily budget reached — trigger skipped", "已达每日费用上限，跳过触发"), scene.ToastWarn)
 				default:
-					c.ShowToast(r.tr("Preflight error: ", "预检异常：")+CleanText(res.Error), scene.ToastError)
+					c.ShowToastKey("preflight", r.tr("Preflight error: ", "预检异常：")+CleanText(res.Error), scene.ToastError)
 				}
 			})
 		}()
@@ -218,30 +218,30 @@ func (r *Root) openMCP(ctx *scene.Context) {
 			c.ShowToast(r.tr("Browser OAuth is only supported for remote HTTP MCP servers", "仅远程 HTTP MCP 服务支持浏览器 OAuth 登录"), scene.ToastInfo)
 			return
 		}
-		c.ShowToast(r.tr("Starting OAuth sign-in for "+s.Name+"…", "正在启动 "+s.Name+" OAuth 登录…"), scene.ToastInfo)
+		c.ShowToastKey("oauth", r.tr("Starting OAuth sign-in for "+s.Name+"…", "正在启动 "+s.Name+" OAuth 登录…"), scene.ToastInfo)
 		go func() {
 			sctx, cancel := context.WithTimeout(r.appCtx, 20*time.Second)
 			started, err := r.client.StartMCPOAuth(sctx, ws, sid, s.Name)
 			cancel()
 			if err != nil {
-				c.Post(func(uc *scene.Context) { uc.ShowToast(r.tr("OAuth start failed: ", "OAuth 启动失败：")+err.Error(), scene.ToastError) })
+				c.Post(func(uc *scene.Context) { uc.ShowToastKey("oauth", r.tr("OAuth start failed: ", "OAuth 启动失败：")+err.Error(), scene.ToastError) })
 				return
 			}
 			_ = launchBrowser(started.AuthURL)
-			c.Post(func(uc *scene.Context) { uc.ShowToast(r.tr("Finish "+s.Name+" authorization in browser…", "请在浏览器完成 "+s.Name+" 授权…"), scene.ToastInfo) })
+			c.Post(func(uc *scene.Context) { uc.ShowToastKey("oauth", r.tr("Finish "+s.Name+" authorization in browser…", "请在浏览器完成 "+s.Name+" 授权…"), scene.ToastInfo) })
 			wctx, wcancel := context.WithTimeout(r.appCtx, 3*time.Minute)
 			st, werr := r.client.WaitMCPOAuth(wctx, s.Name, started.State)
 			wcancel()
 			c.Post(func(uc *scene.Context) {
 				if werr != nil {
-					uc.ShowToast(r.tr("OAuth wait failed: ", "OAuth 等待失败：")+werr.Error(), scene.ToastError)
+					uc.ShowToastKey("oauth", r.tr("OAuth wait failed: ", "OAuth 等待失败：")+werr.Error(), scene.ToastError)
 					return
 				}
 				if st.Status != "completed" {
-					uc.ShowToast(r.tr("OAuth incomplete: ", "OAuth 未完成：")+st.Error, scene.ToastError)
+					uc.ShowToastKey("oauth", r.tr("OAuth incomplete: ", "OAuth 未完成：")+st.Error, scene.ToastError)
 					return
 				}
-				uc.ShowToast(r.tr("Completed OAuth sign-in for "+s.Name, "已完成 "+s.Name+" OAuth 授权"), scene.ToastInfo)
+				uc.ShowToastKey("oauth", r.tr("Completed OAuth sign-in for "+s.Name, "已完成 "+s.Name+" OAuth 授权"), scene.ToastOK)
 				reload(true)
 			})
 		}()
@@ -258,7 +258,7 @@ func (r *Root) openMCP(ctx *scene.Context) {
 				return true
 			}
 			if ev.Text == "r" {
-				c.ShowToast(r.tr("Checking MCP health…", "正在检查 MCP 健康状态…"), scene.ToastInfo)
+				c.ShowToastKey("mcp-health", r.tr("Checking MCP health…", "正在检查 MCP 健康状态…"), scene.ToastInfo)
 				reload(true)
 				return true
 			}

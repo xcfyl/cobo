@@ -53,11 +53,18 @@ func toneTintBG(t Tone, th theme.Theme) color.RGBA {
 	if t == ToneNeutral {
 		return th.Plane
 	}
-	base := th.Plane
+	base := th.Float
+	if base.IsNone() {
+		base = th.Plane
+	}
 	if base.IsNone() {
 		base = th.Canvas
 	}
-	return toneColor(t, th).WithAlpha(20).Over(base)
+	var alpha uint8 = 34
+	if th.Light {
+		alpha = 26
+	}
+	return toneColor(t, th).WithAlpha(alpha).Over(base)
 }
 
 // Layout container helpers forwarding directly to pkg/tui/ui.

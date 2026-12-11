@@ -80,11 +80,21 @@ func TestBuiltinDesignContracts(t *testing.T) {
 				t.Errorf("dark theme %q luminance planes not strictly ascending: Canvas=%.4f Recess=%.4f Plane=%.4f Float=%.4f",
 					th.ID, lc, lr, lp, lf)
 			}
+			// Float must visibly step above Plane so floating toasts/popovers never melt into cards.
+			if lf-lp < 0.008 {
+				t.Errorf("dark theme %q Plane->Float lift too faint (%.4f < 0.008)", th.ID, lf-lp)
+			}
 		} else {
 			if !(lf > lc && lp < lc && lr < lc) {
 				t.Errorf("light theme %q luminance planes malformed: Canvas=%.4f Recess=%.4f Plane=%.4f Float=%.4f",
 					th.ID, lc, lr, lp, lf)
 			}
+			if lf-lp < 0.10 {
+				t.Errorf("light theme %q Plane->Float lift too faint (%.4f < 0.10)", th.ID, lf-lp)
+			}
+		}
+		if th.InfoColor() == th.Success {
+			t.Errorf("theme %q InfoColor collides with Success (%v)", th.ID, th.Success)
 		}
 	}
 }

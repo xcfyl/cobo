@@ -273,12 +273,16 @@ func Render(cells []uint32) int {
 	).Gap(1)
 }
 
-func buildDiff(_ i18n.Bundle) *ui.Node {
-	oldCode := "func Swap(a, b int) (int, int) {\n\treturn a, b\n}\n"
-	newCode := "func Swap[T any](a, b T) (T, T) {\n\treturn b, a\n}\n"
-	dv := widget.NewDiffView(diffview.Compute("swap.go", oldCode, newCode, false), true)
+func buildDiff(loc i18n.Bundle) *ui.Node {
+	oldCode := "func Swap(a, b int) (int, int) {\n\t// Swap two integers in place.\n\treturn a, b\n}\n"
+	newCode := "func Swap[T any](a, b T) (T, T) {\n\t// Generic swap supporting arbitrary comparable or value types cleanly across call sites.\n\treturn b, a\n}\n"
+	d := diffview.Compute("swap.go", oldCode, newCode, false)
+	dc := widget.NewDiffCard(d).SetLocale(loc)
+	dv := widget.NewDiffView(d, true)
 	return widget.VStack(
-		widget.Text("Patience + Bidirectional Myers Diff with Syntax Tinting (s: split, n/p: hunk)").Bold().Node(),
+		widget.Text("DiffCard (Auto Unified/Split · click mode pill · swipe/←→ pan)").Bold().Node(),
+		dc.Node(),
+		widget.Text("DiffView (s: split/unified · n/p: hunk · ←→/swipe: sticky-gutter pan)").Bold().Node(),
 		dv.Node().Flex(1),
 	).Gap(1)
 }

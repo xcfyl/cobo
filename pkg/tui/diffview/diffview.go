@@ -53,6 +53,89 @@ type Diff struct {
 	Hunks   []Hunk
 }
 
+// IsPureCreate reports whether d represents a newly created file with no removals
+// or context lines (best presented in unified mode without an empty left pane).
+func (d Diff) IsPureCreate() bool {
+	if d.Removed > 0 || d.Added == 0 {
+		return false
+	}
+	for _, h := range d.Hunks {
+		for _, ln := range h.Lines {
+			if ln.Kind != LineAdd {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// GutterWidth returns the display column width of the widest line number in d.
+func (d Diff) GutterWidth() int {
+	maxNo := 1
+	for _, h := range d.Hunks {
+		for _, ln := range h.Lines {
+			if ln.OldLine > maxNo {
+				maxNo = ln.OldLine
+			}
+			if ln.NewLine > maxNo {
+				maxNo = ln.NewLine
+			}
+		}
+	}
+	return len(strconv.Itoa(maxNo))
+}
+
+// MaxLineWidth returns the maximum display column width (tabs expanded to 2 cols)
+// across all lines in d, enabling exact horizontal scroll bounds.
+func (d Diff) MaxLineWidth(mode text.WidthMode) int {
+	best := 0
+	for _, h := range d.Hunks {
+		for _, ln := range h.Lines {
+			if w := lineDisplayWidth(ln.Text, mode); w > best {
+				best = w
+			}
+		}
+	}
+	return best
+}
+
+// MaxChangedLineWidth returns the maximum display column width across added and
+// deleted lines in d, guiding adaptive Unified vs Split layout selection.
+func (d Diff) MaxChangedLineWidth(mode text.WidthMode) int {
+	best := 0
+	for _, h := range d.Hunks {
+		for _, ln := range h.Lines {
+			if ln.Kind == LineContext {
+				continue
+			}
+			if w := lineDisplayWidth(ln.Text, mode); w > best {
+				best = w
+			}
+		}
+	}
+	return best
+}
+
+func lineDisplayWidth(s string, mode text.WidthMode) int {
+	if s == "" {
+		return 0
+	}
+	// Fast ASCII zero-alloc path.
+	w := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return text.StringWidth(expandTabs(s), mode)
+		}
+		if c == '\t' {
+			w += 2
+		} else if c >= 0x20 && c != 0x7f {
+			w++
+		}
+	}
+	return w
+}
+
 const maxInlineDiffGraphemes = 4096
 
 // Compute builds a structured Patience+Myers diff between oldText and newText with 2 lines
@@ -226,6 +309,35 @@ func isWordRune(r rune) bool {
 	return !unicode.Is(unicode.Han, r) && !unicode.Is(unicode.Hiragana, r) && !unicode.Is(unicode.Katakana, r)
 }
 
+// leadNoiseEnd returns the grapheme index right past leading indentation and
+// common comment prefixes ("//", "/*", "#", "*") so boilerplate prefixes do not
+// inflate similarity on completely rewritten lines.
+func leadNoiseEnd(gs []string) int {
+	i := 0
+	for i < len(gs) && (gs[i] == " " || gs[i] == "\t") {
+		i++
+	}
+	if i+1 < len(gs) && gs[i] == "/" && (gs[i+1] == "/" || gs[i+1] == "*") {
+		i += 2
+	} else if i < len(gs) && (gs[i] == "#" || gs[i] == "*") {
+		i++
+	}
+	for i < len(gs) && (gs[i] == " " || gs[i] == "\t") {
+		i++
+	}
+	return i
+}
+
+func spanGraphemeSum(spans []Span) int {
+	total := 0
+	for _, sp := range spans {
+		if sp.End > sp.Start {
+			total += sp.End - sp.Start
+		}
+	}
+	return total
+}
+
 func diffGraphemeSpans(a, b string) (spansA, spansB []Span, changedA, changedB Span) {
 	ga := text.Graphemes(a)
 	gb := text.Graphemes(b)
@@ -244,9 +356,14 @@ func diffGraphemeSpans(a, b string) (spansA, spansB []Span, changedA, changedB S
 		return nil, nil, Span{}, Span{}
 	}
 
+	noiseA := leadNoiseEnd(ga)
+	noiseB := leadNoiseEnd(gb)
+	bodyPrefix := max(0, prefix-min(noiseA, noiseB))
+	bodyMax := max(len(ga)-noiseA, len(gb)-noiseB)
+
 	// Single-sided insertion/deletion or very long lines use exact prefix/suffix span.
 	if len(midA) == 0 || len(midB) == 0 || len(ga)+len(gb) > maxInlineDiffGraphemes {
-		if prefix == 0 && suffix == 0 {
+		if bodyPrefix == 0 && suffix == 0 {
 			return nil, nil, Span{}, Span{}
 		}
 		if len(midA) > 0 {
@@ -265,7 +382,7 @@ func diffGraphemeSpans(a, b string) (spansA, spansB []Span, changedA, changedB S
 	toksA := tokenizeGraphemes(midA, prefix)
 	toksB := tokenizeGraphemes(midB, prefix)
 	if len(toksA) <= 1 && len(toksB) <= 1 {
-		if prefix == 0 && suffix == 0 {
+		if bodyPrefix == 0 && suffix == 0 {
 			return nil, nil, Span{}, Span{}
 		}
 		sa := Span{Start: prefix, End: len(ga) - suffix}
@@ -305,10 +422,12 @@ func diffGraphemeSpans(a, b string) (spansA, spansB []Span, changedA, changedB S
 		}
 	}
 
-	// Suppress noisy full-line highlighting when lines share almost nothing.
-	shared := prefix + suffix + matchedMid
-	maxLen := max(len(ga), len(gb))
-	if prefix == 0 && suffix == 0 && (matchedNonWS == 0 || shared*3 < maxLen) {
+	// Suppress noisy full-line highlighting when meaningful line bodies share too little.
+	bodyShared := bodyPrefix + suffix + matchedMid
+	if bodyMax > 0 && bodyShared*3 < bodyMax {
+		return nil, nil, Span{}, Span{}
+	}
+	if bodyPrefix == 0 && suffix == 0 && matchedNonWS == 0 {
 		return nil, nil, Span{}, Span{}
 	}
 
@@ -357,6 +476,23 @@ func diffGraphemeSpans(a, b string) (spansA, spansB []Span, changedA, changedB S
 		}
 		if bStart >= 0 && bEnd > bStart {
 			spansB = appendSpan(spansB, Span{Start: bStart, End: bEnd})
+		}
+	}
+
+	// Anti-confetti guard: suppress fragmented checkerboard highlights on rewritten
+	// prose/comments (>3 islands, >42% of meaningful body highlighted across multiple
+	// islands, or >65% of a long line rewritten into a giant highlight slab).
+	if len(spansA) > 3 || len(spansB) > 3 {
+		return nil, nil, Span{}, Span{}
+	}
+	if bodyMax > 0 {
+		changedMax := max(spanGraphemeSum(spansA), spanGraphemeSum(spansB))
+		if len(spansA) > 1 || len(spansB) > 1 {
+			if changedMax*100 > bodyMax*42 {
+				return nil, nil, Span{}, Span{}
+			}
+		} else if bodyMax > 12 && changedMax*100 > bodyMax*65 {
+			return nil, nil, Span{}, Span{}
 		}
 	}
 
@@ -578,12 +714,22 @@ func FindHunkRows(rows []UnifiedRow) []int {
 // PaintUnifiedRow draws one unified diff row with optional syntax highlighting and
 // multi-span intra-line change highlights directly into b.
 func PaintUnifiedRow(b *buffer.Buffer, x, y, w int, row UnifiedRow, th theme.Theme) {
+	PaintUnifiedRowAt(b, x, y, w, row, th, 0)
+}
+
+// PaintUnifiedRowAt draws one unified diff row with a fixed sticky line-number gutter
+// and horizontally panned code viewport at column offset scrollX (>= 0). It reports
+// whether content overflows to the left or right of the visible code column.
+func PaintUnifiedRowAt(b *buffer.Buffer, x, y, w int, row UnifiedRow, th theme.Theme, scrollX int) (overflowLeft, overflowRight bool) {
 	if w <= 0 {
-		return
+		return false, false
+	}
+	if scrollX < 0 {
+		scrollX = 0
 	}
 	if row.Sep {
 		b.DrawText(x, y, w, "···", th.TextMuted, color.None, 0)
-		return
+		return false, false
 	}
 	ln := row.Line
 	no := ln.NewLine
@@ -595,7 +741,7 @@ func PaintUnifiedRow(b *buffer.Buffer, x, y, w int, row UnifiedRow, th theme.The
 	bx := x + row.Gutter + 1
 	bw := max(0, w-row.Gutter-1)
 	if bw == 0 {
-		return
+		return false, false
 	}
 
 	var toks []syntax.Token
@@ -605,21 +751,46 @@ func PaintUnifiedRow(b *buffer.Buffer, x, y, w int, row UnifiedRow, th theme.The
 	spans := lineSpans(ln)
 	textW := max(0, bw-2)
 
+	var baseFG, rowBG, hiBG color.RGBA
+	context := false
 	switch ln.Kind {
 	case LineAdd:
-		b.FillRect(buffer.Rect{X: bx, Y: y, W: bw, H: 1}, th.DiffAddBG)
-		b.DrawText(bx, y, 2, "+ ", th.DiffAddFG, color.None, 0)
-		hiBG := th.DiffAddFG.WithAlpha(70).Over(th.DiffAddBG)
-		paintHighlightedLine(b, bx+2, y, textW, ln.Text, toks, spans, th.DiffAddFG, th.DiffAddBG, hiBG, th, false)
+		rowBG = th.DiffAddBG
+		baseFG = th.DiffAddFG
+		hiBG = th.DiffAddFG.WithAlpha(70).Over(th.DiffAddBG)
+		b.FillRect(buffer.Rect{X: bx, Y: y, W: bw, H: 1}, rowBG)
+		b.DrawText(bx, y, 2, "+ ", baseFG, color.None, 0)
 	case LineDel:
-		b.FillRect(buffer.Rect{X: bx, Y: y, W: bw, H: 1}, th.DiffDelBG)
-		b.DrawText(bx, y, 2, "- ", th.DiffDelFG, color.None, 0)
-		hiBG := th.DiffDelFG.WithAlpha(70).Over(th.DiffDelBG)
-		paintHighlightedLine(b, bx+2, y, textW, ln.Text, toks, spans, th.DiffDelFG, th.DiffDelBG, hiBG, th, false)
+		rowBG = th.DiffDelBG
+		baseFG = th.DiffDelFG
+		hiBG = th.DiffDelFG.WithAlpha(70).Over(th.DiffDelBG)
+		b.FillRect(buffer.Rect{X: bx, Y: y, W: bw, H: 1}, rowBG)
+		b.DrawText(bx, y, 2, "- ", baseFG, color.None, 0)
 	default:
+		context = true
+		baseFG = th.TextSecondary
 		b.DrawText(bx, y, 2, "  ", th.TextMuted, color.None, 0)
-		paintHighlightedLine(b, bx+2, y, textW, ln.Text, toks, nil, th.TextSecondary, color.None, color.None, th, true)
 	}
+
+	codeX := bx + 2
+	codeW := textW
+	effectiveScrollX := scrollX
+	if scrollX > 0 && textW >= 2 && lineDisplayWidth(ln.Text, b.WidthMode()) > 0 {
+		overflowLeft = true
+		b.SetRune(codeX, y, '◂', th.AccentSoft, color.None, 0)
+		codeX++
+		codeW--
+		effectiveScrollX = scrollX + 1
+	}
+	_, overflowRight = paintHighlightedLineAt(b, codeX, y, codeW, ln.Text, toks, spans, baseFG, rowBG, hiBG, th, context, effectiveScrollX)
+	if overflowRight && textW >= 1 {
+		chevFG := th.TextMuted
+		if scrollX > 0 {
+			chevFG = th.AccentSoft
+		}
+		b.SetRune(bx+2+textW-1, y, '▸', chevFG, color.None, 0)
+	}
+	return overflowLeft, overflowRight
 }
 
 // SplitRow pairs a left (old) and right (new) line for wide side-by-side diff viewing.
@@ -735,14 +906,21 @@ func FindSplitHunkRows(rows []SplitRow) []int {
 
 // PaintSplitRow draws a side-by-side diff row separated by a quiet center hairline.
 func PaintSplitRow(b *buffer.Buffer, x, y, w int, row SplitRow, th theme.Theme) {
+	PaintSplitRowAt(b, x, y, w, row, th, 0)
+}
+
+// PaintSplitRowAt draws a side-by-side diff row whose left and right code panes pan
+// horizontally in lockstep by scrollX columns while both line-number gutters stay sticky.
+func PaintSplitRowAt(b *buffer.Buffer, x, y, w int, row SplitRow, th theme.Theme, scrollX int) (overflowLeft, overflowRight bool) {
 	if w < 12 {
-		return
+		return false, false
 	}
 	if row.Sep {
 		b.DrawText(x, y, w, "···", th.TextMuted, color.None, 0)
-		return
+		return false, false
 	}
 	half := (w - 3) / 2
+	var lLeft, lRight, rLeft, rRight bool
 	if row.Left != nil {
 		// Left pane always represents the OLD file, so context and deleted lines
 		// must both display monotonic OldLine numbers (never NewLine!).
@@ -750,22 +928,23 @@ func PaintSplitRow(b *buffer.Buffer, x, y, w int, row SplitRow, th theme.Theme) 
 		if leftLine.OldLine > 0 {
 			leftLine.NewLine = leftLine.OldLine
 		}
-		PaintUnifiedRow(b, x, y, half, UnifiedRow{
+		lLeft, lRight = PaintUnifiedRowAt(b, x, y, half, UnifiedRow{
 			Line:     leftLine,
 			Gutter:   row.Gutter,
 			Lang:     row.Lang,
 			lexState: row.leftState,
-		}, th)
+		}, th, scrollX)
 	}
 	b.SetRune(x+half+1, y, '│', th.Hairline, color.None, 0)
 	if row.Right != nil {
-		PaintUnifiedRow(b, x+half+3, y, max(0, w-half-3), UnifiedRow{
+		rLeft, rRight = PaintUnifiedRowAt(b, x+half+3, y, max(0, w-half-3), UnifiedRow{
 			Line:     *row.Right,
 			Gutter:   row.Gutter,
 			Lang:     row.Lang,
 			lexState: row.rightState,
-		}, th)
+		}, th, scrollX)
 	}
+	return lLeft || rLeft, lRight || rRight
 }
 
 func resolveHighlighter(lang string) syntax.Highlighter {
@@ -798,7 +977,7 @@ func tokenFG(kind syntax.Kind, baseFG, rowBG color.RGBA, th theme.Theme, context
 	return synFG.Lerp(baseFG, 0.22)
 }
 
-func paintHighlightedLine(
+func paintHighlightedLineAt(
 	b *buffer.Buffer,
 	x, y, maxW int,
 	raw string,
@@ -807,34 +986,28 @@ func paintHighlightedLine(
 	baseFG, rowBG, hiBG color.RGBA,
 	th theme.Theme,
 	context bool,
-) {
+	scrollX int,
+) (overflowLeft, overflowRight bool) {
 	if maxW <= 0 || raw == "" {
-		return
+		return false, false
 	}
-	if len(toks) == 0 && len(spans) == 0 {
-		b.DrawTextTrunc(x, y, maxW, expandTabs(raw), baseFG, color.None, 0)
-		return
+	mode := b.WidthMode()
+	totalW := lineDisplayWidth(raw, mode)
+	if scrollX > 0 && totalW > 0 {
+		overflowLeft = true
+	}
+	drawLimit := maxW
+	if totalW > scrollX+maxW {
+		overflowRight = true
+		drawLimit = max(0, maxW-1) // reserve rightmost cell for crisp ▸ chevron
+	}
+	if drawLimit <= 0 || scrollX >= totalW {
+		return overflowLeft, overflowRight
 	}
 
-	mode := b.WidthMode()
 	gs := text.Graphemes(raw)
 	if len(gs) == 0 {
-		return
-	}
-
-	used := 0
-	drawRun := func(seg string, fg, bg color.RGBA, attr buffer.Attr) bool {
-		rem := maxW - used
-		if seg == "" || rem <= 0 {
-			return rem > 0
-		}
-		seg = expandTabs(seg)
-		if text.StringWidth(seg, mode) > rem {
-			used += b.DrawTextTrunc(x+used, y, rem, seg, fg, bg, attr)
-			return false
-		}
-		used += b.DrawText(x+used, y, rem, seg, fg, bg, attr)
-		return used < maxW
+		return overflowLeft, overflowRight
 	}
 
 	tokIdx := 0
@@ -845,10 +1018,28 @@ func paintHighlightedLine(
 	spanIdx := 0
 
 	byteOff := 0
-	runStart := 0
+	col := 0
+	used := 0
+	runW := 0
+	var runBuf strings.Builder
 	var runFG, runBG color.RGBA
 	var runAttr buffer.Attr
 	hasRun := false
+
+	flushRun := func() {
+		if !hasRun || runBuf.Len() == 0 {
+			runBuf.Reset()
+			runW = 0
+			return
+		}
+		rem := drawLimit - used
+		if rem > 0 {
+			used += b.DrawText(x+used, y, rem, runBuf.String(), runFG, runBG, runAttr)
+		}
+		runBuf.Reset()
+		runW = 0
+		hasRun = false
+	}
 
 	for gi, g := range gs {
 		for tokIdx < len(toks) && byteOff >= tokEnd {
@@ -867,6 +1058,44 @@ func paintHighlightedLine(
 		}
 		inSpan := spanIdx < len(spans) && gi >= spans[spanIdx].Start
 
+		seg := g
+		gw := 0
+		if g == "\t" {
+			seg = "  "
+			gw = 2
+		} else {
+			gw = text.StringWidth(g, mode)
+		}
+		byteOff += len(g)
+
+		if gw == 0 {
+			continue
+		}
+		nextCol := col + gw
+		// Entirely left of viewport.
+		if nextCol <= scrollX {
+			col = nextCol
+			continue
+		}
+		// Partially clipped on the left boundary (wide CJK or 2-col tab straddling scrollX).
+		if col < scrollX {
+			pad := nextCol - scrollX
+			if used+pad > drawLimit {
+				break
+			}
+			for range pad {
+				b.SetRune(x+used, y, ' ', baseFG, color.None, 0)
+				used++
+			}
+			col = nextCol
+			continue
+		}
+		// Beyond right drawLimit.
+		if used+runW+gw > drawLimit {
+			flushRun()
+			break
+		}
+
 		fg := baseFG
 		if len(toks) > 0 {
 			fg = tokenFG(kind, baseFG, rowBG, th, context)
@@ -878,22 +1107,19 @@ func paintHighlightedLine(
 			attr = buffer.AttrBold
 		}
 
+		if hasRun && (fg != runFG || bg != runBG || attr != runAttr) {
+			flushRun()
+		}
 		if !hasRun {
-			runStart = byteOff
 			runFG, runBG, runAttr = fg, bg, attr
 			hasRun = true
-		} else if fg != runFG || bg != runBG || attr != runAttr {
-			if !drawRun(raw[runStart:byteOff], runFG, runBG, runAttr) {
-				return
-			}
-			runStart = byteOff
-			runFG, runBG, runAttr = fg, bg, attr
 		}
-		byteOff += len(g)
+		runBuf.WriteString(seg)
+		runW += gw
+		col = nextCol
 	}
-	if hasRun && runStart < len(raw) {
-		drawRun(raw[runStart:], runFG, runBG, runAttr)
-	}
+	flushRun()
+	return overflowLeft, overflowRight
 }
 
 func expandTabs(s string) string {

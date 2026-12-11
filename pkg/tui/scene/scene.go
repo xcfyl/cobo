@@ -64,6 +64,7 @@ const (
 )
 
 type toastEntry struct {
+	key      string
 	text     string
 	tone     ToastTone
 	born     time.Time
@@ -232,8 +233,16 @@ func (c *Context) Notify(title, body string) {
 	term.WriteNotification(c.app.backend, title, body, c.Caps)
 }
 
-// ShowToast displays a non-blocking top-right toast with smooth fade-in/out.
+// ShowToast displays a non-blocking top-right toast, refreshing in-place if an
+// identical message is already active so burst triggers never stack duplicates.
 func (c *Context) ShowToast(msg string, tone ToastTone) {
+	c.ShowToastKey("", msg, tone)
+}
+
+// ShowToastKey displays or updates a keyed top-right toast in-place. Async workflows
+// (e.g. "reload", "probe", "oauth") pass a stable key so "Reloading…" smoothly
+// transitions into "Reloaded: …" inside one single card instead of stacking two bars.
+func (c *Context) ShowToastKey(key, msg string, tone ToastTone) {
 	if c.app == nil || msg == "" {
 		return
 	}
@@ -241,11 +250,28 @@ func (c *Context) ShowToast(msg string, tone ToastTone) {
 	if now.IsZero() {
 		now = time.Now()
 	}
+	expires := now.Add(3200 * time.Millisecond)
+	for i := range c.app.toasts {
+		ts := &c.app.toasts[i]
+		if !now.Before(ts.expires) {
+			continue
+		}
+		if (key != "" && ts.key == key) || (key == "" && ts.key == "" && ts.text == msg) {
+			ts.text = msg
+			ts.tone = tone
+			ts.born = now
+			ts.expires = expires
+			ts.lastFade = -1
+			c.app.dirty = true
+			return
+		}
+	}
 	c.app.toasts = append(c.app.toasts, toastEntry{
+		key:      key,
 		text:     msg,
 		tone:     tone,
 		born:     now,
-		expires:  now.Add(3200 * time.Millisecond),
+		expires:  expires,
 		lastFade: -1,
 	})
 	if len(c.app.toasts) > 3 {
@@ -747,11 +773,16 @@ func (a *App) paintToasts(screen buffer.Rect, now time.Time) {
 	}
 	t := a.curTheme
 	y := 1
+	// Align top-right toasts to the 102-col editorial Swiss stage right edge.
 	stageRight := screen.Right() - 3
-	if screen.W > 120 {
-		stageRight = screen.Right() - (screen.W-114)/2
+	if screen.W > 108 {
+		stageRight = screen.Right() - (screen.W-102)/2
 	} else if screen.W < 64 {
 		stageRight = screen.Right() - 1
+	}
+	shadowCol := t.Shadow
+	if t.Light && !shadowCol.IsNone() {
+		shadowCol = shadowCol.ScaleAlpha(0.50)
 	}
 	for i := range a.toasts {
 		ts := &a.toasts[i]
@@ -760,27 +791,46 @@ func (a *App) paintToasts(screen buffer.Rect, now time.Time) {
 		}
 		fade := toastFade(*ts, now)
 		ts.lastFade = fade
-		tw := min(screen.W-4, text.StringWidth(ts.text, a.buf.WidthMode())+5)
-		if tw <= 4 {
+		bar, icon := toastStyle(ts.tone, t)
+		// Layout: "┃ <icon> <text> " -> 1 rail + 1 space + 1 icon + 1 space + text + 1 right pad = textW + 5.
+		tw := min(screen.W-4, text.StringWidth(ts.text, a.buf.WidthMode())+6)
+		if tw <= 6 {
 			continue
 		}
 		tx := max(1, stageRight-tw)
 		r := buffer.Rect{X: tx, Y: y, W: tw, H: 1}
-		bar := t.Accent
-		switch ts.tone {
-		case ToastOK:
-			bar = t.Success
-		case ToastWarn:
-			bar = t.Warning
-		case ToastError:
-			bar = t.Danger
+		baseBG := t.Float
+		if baseBG.IsNone() {
+			baseBG = t.Plane
 		}
+		var tintAlpha uint8 = 36
+		if t.Light {
+			tintAlpha = 24
+		}
+		bg := bar.WithAlpha(tintAlpha).Over(baseBG)
 		a.buf.PushOpacity(fade)
-		a.buf.FillRect(r, t.Float)
-		a.buf.SetRune(r.X, r.Y, '▎', bar, color.None, 0)
-		a.buf.DrawTextTrunc(r.X+2, r.Y, tw-3, ts.text, t.TextPrimary, color.None, 0)
+		if !shadowCol.IsNone() {
+			a.buf.DrawDropShadow(r, shadowCol)
+		}
+		a.buf.FillRect(r, bg)
+		a.buf.SetRune(r.X, r.Y, '┃', bar, color.None, 0)
+		a.buf.DrawText(r.X+2, r.Y, 2, icon, bar, color.None, buffer.AttrBold)
+		a.buf.DrawTextTrunc(r.X+4, r.Y, tw-5, ts.text, t.TextPrimary, color.None, 0)
 		a.buf.PopOpacity()
 		y += 2
+	}
+}
+
+func toastStyle(tone ToastTone, t theme.Theme) (color.RGBA, string) {
+	switch tone {
+	case ToastOK:
+		return t.Success, "✓ "
+	case ToastWarn:
+		return t.Warning, "▲ "
+	case ToastError:
+		return t.Danger, "✕ "
+	default:
+		return t.InfoColor(), "◇ "
 	}
 }
 

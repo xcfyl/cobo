@@ -168,6 +168,18 @@ type VirtualItemRenderer[T any] interface {
 	OnClick(item T, idx int, subHit uint32, ctx *ui.EventCtx)
 }
 
+// VirtualItemClickAtHandler is optionally implemented by a VirtualItemRenderer to handle
+// coordinate-aware clicks (e.g. inline header toggle pills) before falling back to OnClick.
+type VirtualItemClickAtHandler[T any] interface {
+	OnClickAt(item T, idx int, x, y int, subHit uint32, ctx *ui.EventCtx) bool
+}
+
+// VirtualItemHorizontalWheelHandler is optionally implemented by a VirtualItemRenderer to
+// handle horizontal trackpad swipes or Shift+wheel panning inside an item (e.g. DiffCard).
+type VirtualItemHorizontalWheelHandler[T any] interface {
+	OnHorizontalWheel(item T, idx int, delta int, ctx *ui.EventCtx) bool
+}
+
 type vlistVisSlot struct {
 	idx  int
 	rect buffer.Rect
@@ -1016,10 +1028,40 @@ func (vl *VirtualList[T, K]) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 		}
 	case ui.MouseEvent:
 		switch e.Kind {
+		case input.MouseWheelLeft:
+			if h, ok := vl.renderer.(VirtualItemHorizontalWheelHandler[T]); ok {
+				if idx, hit := vl.indexForHit(ctx.SubHit, e.Y); hit && h.OnHorizontalWheel(vl.items[idx], idx, -6, ctx) {
+					ctx.StopPropagation()
+					return
+				}
+			}
+		case input.MouseWheelRight:
+			if h, ok := vl.renderer.(VirtualItemHorizontalWheelHandler[T]); ok {
+				if idx, hit := vl.indexForHit(ctx.SubHit, e.Y); hit && h.OnHorizontalWheel(vl.items[idx], idx, 6, ctx) {
+					ctx.StopPropagation()
+					return
+				}
+			}
 		case input.MouseWheelUp:
+			if e.Mod&input.ModShift != 0 {
+				if h, ok := vl.renderer.(VirtualItemHorizontalWheelHandler[T]); ok {
+					if idx, hit := vl.indexForHit(ctx.SubHit, e.Y); hit && h.OnHorizontalWheel(vl.items[idx], idx, -6, ctx) {
+						ctx.StopPropagation()
+						return
+					}
+				}
+			}
 			vl.ScrollBy(-vl.wheelStep(ctx.Now, -1))
 			ctx.StopPropagation()
 		case input.MouseWheelDown:
+			if e.Mod&input.ModShift != 0 {
+				if h, ok := vl.renderer.(VirtualItemHorizontalWheelHandler[T]); ok {
+					if idx, hit := vl.indexForHit(ctx.SubHit, e.Y); hit && h.OnHorizontalWheel(vl.items[idx], idx, 6, ctx) {
+						ctx.StopPropagation()
+						return
+					}
+				}
+			}
 			vl.ScrollBy(vl.wheelStep(ctx.Now, 1))
 			ctx.StopPropagation()
 		case input.MouseMove:
@@ -1067,7 +1109,9 @@ func (vl *VirtualList[T, K]) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 					vl.Select(idx)
 				}
 				if vl.renderer != nil {
-					vl.renderer.OnClick(vl.items[idx], idx, ctx.SubHit, ctx)
+					if ch, ok := vl.renderer.(VirtualItemClickAtHandler[T]); !ok || !ch.OnClickAt(vl.items[idx], idx, e.X, e.Y, ctx.SubHit, ctx) {
+						vl.renderer.OnClick(vl.items[idx], idx, ctx.SubHit, ctx)
+					}
 				}
 				ctx.MarkHandled()
 			}
@@ -1114,7 +1158,9 @@ func (vl *VirtualList[T, K]) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 						vl.Select(idx)
 					}
 					if vl.renderer != nil {
-						vl.renderer.OnClick(vl.items[idx], idx, subHit, ctx)
+						if ch, ok := vl.renderer.(VirtualItemClickAtHandler[T]); !ok || !ch.OnClickAt(vl.items[idx], idx, start.X, start.Y, subHit, ctx) {
+							vl.renderer.OnClick(vl.items[idx], idx, subHit, ctx)
+						}
 					}
 					ctx.MarkHandled()
 				}

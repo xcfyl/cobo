@@ -470,6 +470,93 @@ func TestPaintSplitRowMonotonicOldAndNewLineNumbers(t *testing.T) {
 	}
 }
 
+func TestAntiConfettiGuardSuppressesRewrittenCommentsButKeepsSurgicalEdits(t *testing.T) {
+	// Exact rewritten comment case: shares leading indent + "//" + stray stop-words.
+	oldComment := strings.Join([]string{
+		"    // InputSummary is the first-arg visible in the tool header.",
+		`    // (e.g. "HelloWorld.java" for a Write call). Pulled from`,
+		"    // JSON input by the upstream sink — the TUI never parses",
+		"    InputSummary string",
+	}, "\n") + "\n"
+	newComment := strings.Join([]string{
+		"    // InputSummary seeds the tool header's Input slot. The",
+		"    // leaves it empty today — the input JSON hasn't streamed",
+		"    // at tool_use start — so the header is backfilled later",
+		"    // ToolSummaryMsg. Kept on the type so callers (and tests)",
+		"    // already know a label can still seed it directly.",
+		"    InputSummary string",
+	}, "\n") + "\n"
+
+	d := Compute("internal/tui/model.go", oldComment, newComment, false)
+	for _, h := range d.Hunks {
+		for _, ln := range h.Lines {
+			if ln.Kind == LineContext {
+				continue
+			}
+			if len(ln.Spans) > 0 {
+				t.Fatalf("expected rewritten comment line %q to suppress confetti spans, got %+v", ln.Text, ln.Spans)
+			}
+		}
+	}
+
+	// Surgical edit on indented code MUST still highlight precisely.
+	surg := Compute("internal/tui/model_test.go",
+		"\tassert.Equal(t, \"internal/tui/model.go\", parts[0].Input)\n",
+		"\tassert.Equal(t, \"internal/tui/model.go\", parts[1].Input)\n", false)
+	if len(surg.Hunks[0].Lines[0].Spans) != 1 || len(surg.Hunks[0].Lines[1].Spans) != 1 {
+		t.Fatalf("expected surgical index edit to retain 1 precise span, got del=%+v add=%+v",
+			surg.Hunks[0].Lines[0].Spans, surg.Hunks[0].Lines[1].Spans)
+	}
+}
+
+func TestStickyGutterHorizontalScrollAndChevrons(t *testing.T) {
+	longLine := "    return fmt.Sprintf(\"prefix_%s_middle_%d_suffix_TAIL_END\", a, b)"
+	d := Compute("pan.go", "    return old\n", longLine+"\n", false)
+	if d.MaxChangedLineWidth(text.WidthUnicode2027) < 65 {
+		t.Fatalf("expected MaxChangedLineWidth >= 65, got %d", d.MaxChangedLineWidth(text.WidthUnicode2027))
+	}
+
+	urows, _ := d.UnifiedRows(0)
+	var addRow UnifiedRow
+	for _, ur := range urows {
+		if ur.Line.Kind == LineAdd {
+			addRow = ur
+			break
+		}
+	}
+
+	pool := text.NewGraphemePool()
+	th := theme.Default(false)
+
+	// At scrollX=0 inside 32-col width: gutter "1 + ", right overflow ▸, no left ◂.
+	buf0 := buffer.New(32, 1, pool)
+	oL0, oR0 := PaintUnifiedRowAt(buf0, 0, 0, 32, addRow, th, 0)
+	if oL0 || !oR0 {
+		t.Fatalf("expected scrollX=0 overflowLeft=false overflowRight=true, got %v %v", oL0, oR0)
+	}
+	line0 := buf0.PlainLines()[0]
+	if !strings.HasPrefix(line0, "1 + ") || !strings.HasSuffix(strings.TrimRight(line0, " "), "▸") {
+		t.Fatalf("expected sticky gutter + right chevron at scrollX=0, got %q", line0)
+	}
+
+	// At scrollX=40: sticky gutter stays "1 +◂", tail "TAIL_END" becomes visible, no right ▸.
+	buf40 := buffer.New(36, 1, pool)
+	oL40, oR40 := PaintUnifiedRowAt(buf40, 0, 0, 36, addRow, th, 40)
+	if !oL40 || oR40 {
+		t.Fatalf("expected scrollX=40 overflowLeft=true overflowRight=false, got %v %v", oL40, oR40)
+	}
+	line40 := buf40.PlainLines()[0]
+	if !strings.HasPrefix(line40, "1 + ◂") || !strings.Contains(line40, "TAIL_END") {
+		t.Fatalf("expected sticky gutter with ◂ and revealed TAIL_END, got %q", line40)
+	}
+
+	// Wide CJK straddling scrollX boundary does not panic or corrupt columns.
+	cjk := Compute("cjk.go", "a\n", "// 中文注释测试边界对齐OK\n", false)
+	crows, _ := cjk.UnifiedRows(0)
+	cbuf := buffer.New(20, 1, pool)
+	PaintUnifiedRowAt(cbuf, 0, 0, 20, crows[1], th, 4) // splits a 2-col CJK glyph
+}
+
 func BenchmarkDiff10KLines(b *testing.B) {
 	oldUnique, newUnique := make10KLineFixture(10_000, 210, false)
 	oldRepeat, newRepeat := make10KLineFixture(10_000, 150, true)

@@ -37,12 +37,13 @@ type Theme struct {
 	TextMuted     color.RGBA
 	TextInverse   color.RGBA
 
-	// Single hero accent + restrained semantic pulse colors.
+	// Single hero accent + restrained 4-signal semantic palette.
 	Accent     color.RGBA
 	AccentSoft color.RGBA
 	BrandTop   color.RGBA
 	BrandMid   color.RGBA
 	BrandDeep  color.RGBA
+	Info       color.RGBA
 	Success    color.RGBA
 	Warning    color.RGBA
 	Danger     color.RGBA
@@ -57,6 +58,18 @@ type Theme struct {
 	SynNum    color.RGBA
 	SynType   color.RGBA
 	SynCom    color.RGBA
+}
+
+// InfoColor returns the theme's dedicated cool Info signal color, falling back
+// cleanly for custom themes that omit Info.
+func (t Theme) InfoColor() color.RGBA {
+	if !t.Info.IsNone() {
+		return t.Info
+	}
+	if !t.SynType.IsNone() && t.SynType != t.Success {
+		return t.SynType
+	}
+	return t.Accent
 }
 
 // WithTransparent returns a copy whose base Canvas becomes terminal-transparent
@@ -82,17 +95,17 @@ var Builtins = []Theme{
 		Name:          "Phosphor Moss",
 		Description:   "Default dark · deep phosphor green-black + emerald",
 		Canvas:        hex("#090c0a"),
-		Recess:        hex("#0c110e"),
-		Plane:         hex("#111814"),
-		Float:         hex("#141e18"),
-		Input:         hex("#0d1310"),
-		Hover:         hex("#18241d"),
+		Recess:        hex("#0d120f"),
+		Plane:         hex("#121915"),
+		Float:         hex("#1b2821"),
+		Input:         hex("#0e1511"),
+		Hover:         hex("#213028"),
 		Selected:      hex("#172e22"),
 		Selection:     hex("#4ade9a36"),
 		Scrim:         hex("#040605a8"),
-		Shadow:        hex("#02040398"),
-		Hairline:      hex("#1f2b24"),
-		Rail:          hex("#2e4035"),
+		Shadow:        hex("#020403b0"),
+		Hairline:      hex("#233329"),
+		Rail:          hex("#33483c"),
 		FocusBar:      hex("#4ade9a"),
 		TextPrimary:   hex("#e2eae4"),
 		TextSecondary: hex("#94a69a"),
@@ -103,6 +116,7 @@ var Builtins = []Theme{
 		BrandTop:      hex("#86efbe"),
 		BrandMid:      hex("#4ade9a"),
 		BrandDeep:     hex("#2eb87a"),
+		Info:          hex("#7cc4fa"),
 		Success:       hex("#4ade9a"),
 		Warning:       hex("#dfc06b"),
 		Danger:        hex("#e07b79"),
@@ -122,15 +136,15 @@ var Builtins = []Theme{
 		Description:   "Default light · architectural warm draft paper + copper ink",
 		Light:         true,
 		Canvas:        hex("#f4f1ea"),
-		Recess:        hex("#ece8df"),
-		Plane:         hex("#e9e4d9"),
-		Float:         hex("#faf8f3"),
+		Recess:        hex("#ebe6dc"),
+		Plane:         hex("#e6e0d3"),
+		Float:         hex("#fdfbf7"),
 		Input:         hex("#efebe2"),
-		Hover:         hex("#e2dcd0"),
+		Hover:         hex("#ded7c8"),
 		Selected:      hex("#e6dccb"),
 		Selection:     hex("#b453092b"),
 		Scrim:         hex("#2a251e59"),
-		Shadow:        hex("#2a251e33"),
+		Shadow:        hex("#2a251e40"),
 		Hairline:      hex("#d4cec1"),
 		Rail:          hex("#b8b0a0"),
 		FocusBar:      hex("#b45309"),
@@ -143,6 +157,7 @@ var Builtins = []Theme{
 		BrandTop:      hex("#c2610c"),
 		BrandMid:      hex("#b45309"),
 		BrandDeep:     hex("#92400e"),
+		Info:          hex("#1d6473"),
 		Success:       hex("#1f7a4c"),
 		Warning:       hex("#a16207"),
 		Danger:        hex("#b4342d"),
@@ -161,17 +176,17 @@ var Builtins = []Theme{
 		Name:          "Graphite Amber",
 		Description:   "Pure neutral graphite + warm Leica amber",
 		Canvas:        hex("#0c0c0e"),
-		Recess:        hex("#101013"),
-		Plane:         hex("#141418"),
-		Float:         hex("#19191f"),
+		Recess:        hex("#101014"),
+		Plane:         hex("#15151a"),
+		Float:         hex("#21212a"),
 		Input:         hex("#111115"),
-		Hover:         hex("#1e1e25"),
+		Hover:         hex("#272732"),
 		Selected:      hex("#29231a"),
 		Selection:     hex("#e5a95c38"),
 		Scrim:         hex("#050507a6"),
-		Shadow:        hex("#02020396"),
-		Hairline:      hex("#24242a"),
-		Rail:          hex("#34343e"),
+		Shadow:        hex("#020203b0"),
+		Hairline:      hex("#282832"),
+		Rail:          hex("#393947"),
 		FocusBar:      hex("#e5a95c"),
 		TextPrimary:   hex("#e6e4df"),
 		TextSecondary: hex("#a4a199"),
@@ -182,6 +197,7 @@ var Builtins = []Theme{
 		BrandTop:      hex("#f1c98d"),
 		BrandMid:      hex("#e5a95c"),
 		BrandDeep:     hex("#c78b3e"),
+		Info:          hex("#82c4d6"),
 		Success:       hex("#7ec495"),
 		Warning:       hex("#e5b25c"),
 		Danger:        hex("#e07a72"),
@@ -200,17 +216,17 @@ var Builtins = []Theme{
 		Name:          "Titanium Mono",
 		Description:   "High-contrast charcoal + minimal silver titanium teal",
 		Canvas:        hex("#0b0c0e"),
-		Recess:        hex("#0f1114"),
-		Plane:         hex("#14161a"),
-		Float:         hex("#191c22"),
+		Recess:        hex("#0f1115"),
+		Plane:         hex("#14171c"),
+		Float:         hex("#20252f"),
 		Input:         hex("#101216"),
-		Hover:         hex("#1e222a"),
+		Hover:         hex("#262c38"),
 		Selected:      hex("#1a292b"),
 		Selection:     hex("#7dd3c836"),
 		Scrim:         hex("#050608a6"),
-		Shadow:        hex("#02030496"),
-		Hairline:      hex("#22262e"),
-		Rail:          hex("#333944"),
+		Shadow:        hex("#020304b0"),
+		Hairline:      hex("#272d38"),
+		Rail:          hex("#38404f"),
 		FocusBar:      hex("#7dd3c8"),
 		TextPrimary:   hex("#eceef2"),
 		TextSecondary: hex("#9ca3af"),
@@ -221,6 +237,7 @@ var Builtins = []Theme{
 		BrandTop:      hex("#a7e6de"),
 		BrandMid:      hex("#7dd3c8"),
 		BrandDeep:     hex("#55b2a6"),
+		Info:          hex("#8cb4f5"),
 		Success:       hex("#7fd1a3"),
 		Warning:       hex("#e3bd74"),
 		Danger:        hex("#e38484"),
@@ -240,16 +257,16 @@ var Builtins = []Theme{
 		Description:   "Warm charcoal ash + matte burnished copper",
 		Canvas:        hex("#101010"),
 		Recess:        hex("#151413"),
-		Plane:         hex("#1a1917"),
-		Float:         hex("#211f1c"),
+		Plane:         hex("#1b1917"),
+		Float:         hex("#282420"),
 		Input:         hex("#161513"),
-		Hover:         hex("#262320"),
+		Hover:         hex("#2f2a25"),
 		Selected:      hex("#2e2620"),
 		Selection:     hex("#e5a97c38"),
 		Scrim:         hex("#060605a6"),
-		Shadow:        hex("#02020296"),
-		Hairline:      hex("#292623"),
-		Rail:          hex("#3d3833"),
+		Shadow:        hex("#020202b0"),
+		Hairline:      hex("#302c28"),
+		Rail:          hex("#443e38"),
 		FocusBar:      hex("#e5a97c"),
 		TextPrimary:   hex("#ebe7e1"),
 		TextSecondary: hex("#a59e95"),
@@ -260,6 +277,7 @@ var Builtins = []Theme{
 		BrandTop:      hex("#f2c5a2"),
 		BrandMid:      hex("#e5a97c"),
 		BrandDeep:     hex("#c98a63"),
+		Info:          hex("#8cc4c9"),
 		Success:       hex("#8ac7a4"),
 		Warning:       hex("#e8be72"),
 		Danger:        hex("#e68383"),
@@ -278,17 +296,17 @@ var Builtins = []Theme{
 		Name:          "Obsidian Lens",
 		Description:   "Dusk deep slate + soft mist steel blue",
 		Canvas:        hex("#0c0f14"),
-		Recess:        hex("#10141b"),
-		Plane:         hex("#141a23"),
-		Float:         hex("#1a222e"),
+		Recess:        hex("#10141c"),
+		Plane:         hex("#151b25"),
+		Float:         hex("#202a3a"),
 		Input:         hex("#11161e"),
-		Hover:         hex("#1f2836"),
+		Hover:         hex("#263244"),
 		Selected:      hex("#1d2b3c"),
 		Selection:     hex("#7eaed936"),
 		Scrim:         hex("#06080ca6"),
-		Shadow:        hex("#03040796"),
-		Hairline:      hex("#212a38"),
-		Rail:          hex("#313e52"),
+		Shadow:        hex("#030407b0"),
+		Hairline:      hex("#273244"),
+		Rail:          hex("#374760"),
 		FocusBar:      hex("#7eaed9"),
 		TextPrimary:   hex("#e3e8f0"),
 		TextSecondary: hex("#94a0b2"),
@@ -299,6 +317,7 @@ var Builtins = []Theme{
 		BrandTop:      hex("#a8cce8"),
 		BrandMid:      hex("#7eaed9"),
 		BrandDeep:     hex("#638db8"),
+		Info:          hex("#7eaed9"),
 		Success:       hex("#7ec9a1"),
 		Warning:       hex("#e5be74"),
 		Danger:        hex("#e38888"),

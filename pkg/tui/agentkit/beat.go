@@ -14,14 +14,14 @@ import (
 )
 
 // maxCollapsedReasoningLines caps per-step reasoning inside an individually expanded
-// WorkBeat so clicking one beat never blows the viewport off-screen. Global X-Ray
-// mode (TranscriptView.ShowReasoning == true) shows up to maxXRayReasoningLines.
+// Aperture Plate so clicking one step never blows the viewport off-screen. Global
+// Ctrl+R mode (TranscriptView.ShowReasoning == true) shows up to maxXRayReasoningLines.
 const (
 	maxBeatReasoningLines = 12
 	maxXRayReasoningLines = 64
 )
 
-// FormatWorkMetrics formats shared hot/cool micro-counters (e.g. "read 3 · search 2").
+// FormatWorkMetrics formats shared micro-counters (e.g. "read 3 · search 2").
 func FormatWorkMetrics(loc i18n.Bundle, reads, searches, lists, cmds, edits, recovered int) string {
 	if loc.ID == "" {
 		loc = i18n.EnUS
@@ -48,8 +48,7 @@ func FormatWorkMetrics(loc i18n.Bundle, reads, searches, lists, cmds, edits, rec
 	return strings.Join(parts, " · ")
 }
 
-// FormatBeatHeader formats the honest, clue-rich headline + right-budgeted meta suffix
-// for a BlockWorkBeat (read-only exploration chapter or anti-flood earlier commands).
+// FormatBeatHeader formats the honest, clue-rich headline + meta suffix for a BlockWorkBeat.
 func FormatBeatHeader(loc i18n.Bundle, beat *WorkBeatSummary) (main, meta string) {
 	if beat == nil {
 		return "", ""
@@ -143,10 +142,18 @@ func (tr *transcriptRenderer) beatHasRunning(beat *WorkBeatSummary) bool {
 	return false
 }
 
-// beatExpanded reports whether a WorkBeat renders its full ├─/└─ step tree.
-// Notably, live read-only exploration beats stay 1 calm line (● Exploring · <active>)
-// unless manually clicked or in Ctrl+R X-Ray mode, avoiding vertical height chatter
-// during fast multi-read sequences.
+func beatHasReasoning(beat *WorkBeatSummary) bool {
+	if beat == nil {
+		return false
+	}
+	for _, st := range beat.Steps {
+		if strings.TrimSpace(st.Reasoning) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func (tr *transcriptRenderer) beatExpanded(b Block) bool {
 	if b.Beat == nil {
 		return false
@@ -159,22 +166,18 @@ func (tr *transcriptRenderer) measureWorkBeat(b Block, g TapeGrid, ctx *ui.Measu
 		return 1
 	}
 	if !tr.beatExpanded(b) {
-		return 2 // 1 calm chronicle beat row (live or settled) + 1 Canvas breathing row
+		return 2 // 1 Swiss telemetry row (live or settled) + 1 Canvas breathing row
 	}
 	reasonLimit := maxBeatReasoningLines
 	if tr.tv.showReasoning {
 		reasonLimit = maxXRayReasoningLines
 	}
-	rows := 1 // header
-	reasonW := max(10, g.ProseW-4)
+	rows := 1 // unified Plane header
+	reasonW := max(10, g.ProseW-2)
 	for _, st := range b.Beat.Steps {
 		if rs := strings.TrimSpace(st.Reasoning); rs != "" {
 			lines := wrapSimple(rs, reasonW, ctx.WidthMode)
-			if len(lines) > reasonLimit {
-				rows += reasonLimit + 1 // +1 fold notice
-			} else {
-				rows += len(lines)
-			}
+			rows += min(len(lines), reasonLimit)
 		}
 		for _, c := range st.Calls {
 			rows++
@@ -199,38 +202,19 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 	exp := tr.beatExpanded(b)
 	running := tr.beatHasRunning(beat)
 
-	// Chronicle Tape geometric spine:
-	//   ● (actively running in-place) / ◇ (settled chapter) / ◈ (expanded) / ✕ (error)
-	caret := "◇ "
-	caretCol := th.TextMuted
-	if exp {
-		caret = "◈ "
-		caretCol = th.Accent
-	}
-	if running {
-		caret = "● "
-		if ctx.ReducedMotion() {
-			caretCol = th.Accent
-		} else {
-			caretCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
-		}
-	}
-	if beat.HasUnresolvedError {
-		caret = "✕ "
-		caretCol = th.Danger
-	}
-	buf.DrawText(r.X+g.PadX+g.SpineOff, r.Y, 2, caret, caretCol, color.None, 0)
+	stageX := r.X + g.PadX
+	stageW := max(10, g.FrameW)
+	stageRight := stageX + stageW
+	spineX := stageX + g.SpineOff
+	textX := stageX + g.TextOff
 
-	textX := r.X + g.PadX + g.TextOff
-	var mainSum, metaSum string
+	// Build left verb + target and right-aligned Swiss telemetry segments.
+	var verb, target string
+	var segs []telemetrySeg
+
 	if running && !exp && beat.ActiveCall != nil {
-		// Calm 1-line live exploration header: "Exploring · Read term.go · read 2 · search 1"
-		activeDesc := tr.describeCallCompact(*beat.ActiveCall, beat.ActiveCall.ToCallInfo(), ctx.Locale)
-		mainSum = ctx.T(i18n.KeyWorkbenchExploring)
-		if activeDesc != "" {
-			mainSum += " · " + activeDesc
-		}
-		// Count completed sibling calls so progress is felt without height chatter.
+		verb = ctx.T(i18n.KeyWorkbenchExploring)
+		target = tr.describeCallCompact(*beat.ActiveCall, beat.ActiveCall.ToCallInfo(), ctx.Locale)
 		doneReads, doneSearches, doneLists := beat.Reads, beat.Searches, beat.Lists
 		switch tr.tv.tools.Lookup(beat.ActiveCall.Name).Category() {
 		case toolrender.CatRead:
@@ -240,101 +224,141 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 		case toolrender.CatList:
 			doneLists = max(0, doneLists-1)
 		}
-		metaSum = FormatWorkMetrics(ctx.Locale, doneReads, doneSearches, doneLists, 0, 0, beat.RecoveredErrors)
+		if m := FormatWorkMetrics(ctx.Locale, doneReads, doneSearches, doneLists, 0, 0, beat.RecoveredErrors); m != "" {
+			segs = append(segs, telemetrySeg{text: m, fg: th.TextMuted})
+		}
+	} else if beat.Kind == "commands" {
+		verb = ctx.T(i18n.KeyVerbShell)
+		target = ctx.T(i18n.KeyEarlierCmds, "n", max(1, beat.Commands))
+		if beat.HasUnresolvedError {
+			segs = append(segs, telemetrySeg{text: ctx.T(i18n.KeyToolFailed), fg: th.Danger, attr: buffer.AttrBold})
+		}
+		if beat.RecoveredErrors > 0 {
+			segs = append(segs, telemetrySeg{text: ctx.T(i18n.KeyBeatRecovered, "n", beat.RecoveredErrors), fg: th.TextMuted})
+		}
+		if beatHasReasoning(beat) {
+			segs = append(segs, telemetrySeg{text: ctx.T(i18n.KeyTagThinking), fg: th.TextMuted})
+		}
+		if beat.TotalMs > 0 {
+			segs = append(segs, telemetrySeg{text: toolrender.FormatDuration(beat.TotalMs), fg: th.TextMuted})
+		}
 	} else {
-		mainSum, metaSum = FormatBeatHeader(ctx.Locale, beat)
-	}
-
-	failTag := ""
-	if beat.HasUnresolvedError {
-		failTag = ctx.T(i18n.KeyToolFailed)
-	}
-	var suffixParts []string
-	if failTag != "" {
-		suffixParts = append(suffixParts, failTag)
-	}
-	if metaSum != "" {
-		suffixParts = append(suffixParts, metaSum)
-	}
-	headerCol := th.TextMuted
-	if running {
-		headerCol = th.TextPrimary
-	} else if exp {
-		headerCol = th.TextSecondary
-	}
-	if len(suffixParts) == 0 {
-		buf.DrawTextTrunc(textX, r.Y, g.ProseW, mainSum, headerCol, color.None, 0)
-	} else {
-		tail := " · " + strings.Join(suffixParts, " · ")
-		tw := text.StringWidth(tail, mode)
-		if tw+10 < g.ProseW {
-			drawn := buf.DrawTextTrunc(textX, r.Y, g.ProseW-tw, mainSum, headerCol, color.None, 0)
-			mx := textX + drawn
-			mx += buf.DrawText(mx, r.Y, max(0, textX+g.ProseW-mx), " · ", th.TextMuted, color.None, 0)
-			if failTag != "" {
-				mx += buf.DrawText(mx, r.Y, max(0, textX+g.ProseW-mx), failTag, th.Danger, color.None, buffer.AttrBold)
-				if metaSum != "" {
-					mx += buf.DrawText(mx, r.Y, max(0, textX+g.ProseW-mx), " · ", th.TextMuted, color.None, 0)
-				}
+		verb = ctx.T(i18n.KeyBeatExplore)
+		if strings.TrimSpace(beat.Title) != "" {
+			target = strings.TrimSpace(beat.Title)
+		} else if len(beat.SampleFiles) > 0 {
+			files := beat.SampleFiles
+			if len(files) > 2 {
+				files = files[:2]
 			}
-			if metaSum != "" {
-				buf.DrawTextTrunc(mx, r.Y, max(0, textX+g.ProseW-mx), metaSum, th.TextMuted, color.None, 0)
-			}
-		} else {
-			buf.DrawTextTrunc(textX, r.Y, g.ProseW, mainSum+tail, headerCol, color.None, 0)
+			target = strings.Join(files, ", ")
+		}
+		if beat.HasUnresolvedError {
+			segs = append(segs, telemetrySeg{text: ctx.T(i18n.KeyToolFailed), fg: th.Danger, attr: buffer.AttrBold})
+		}
+		if beatHasReasoning(beat) {
+			segs = append(segs, telemetrySeg{text: ctx.T(i18n.KeyTagThinking), fg: th.TextMuted})
+		}
+		if m := FormatWorkMetrics(ctx.Locale, beat.Reads, beat.Searches, beat.Lists, beat.Commands, beat.Edits, beat.RecoveredErrors); m != "" {
+			segs = append(segs, telemetrySeg{text: m, fg: th.TextMuted})
+		}
+		if beat.TotalMs > 0 {
+			segs = append(segs, telemetrySeg{text: toolrender.FormatDuration(beat.TotalMs), fg: th.TextMuted})
 		}
 	}
 
+	if exp {
+		railCol := th.Accent
+		if beat.HasUnresolvedError {
+			railCol = th.Danger
+		}
+		widget.DrawRailSurface(buf, buffer.Rect{X: stageX, Y: r.Y, W: stageW, H: 1}, th.Plane, railCol)
+	}
+
+	caret := "◇ "
+	caretCol := th.TextMuted
+	verbCol, targetCol := th.TextMuted, th.TextSecondary
+	var verbAttr, targetAttr buffer.Attr
+	if exp {
+		caret, caretCol = "◈ ", th.Accent
+		verbCol, targetCol = th.TextSecondary, th.TextPrimary
+		verbAttr, targetAttr = buffer.AttrBold, buffer.AttrBold
+	}
+	if running {
+		caret = "● "
+		if ctx.ReducedMotion() {
+			caretCol = th.Accent
+		} else {
+			caretCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
+		}
+		verbCol, targetCol = th.AccentSoft, th.TextPrimary
+	}
+	if beat.HasUnresolvedError {
+		caret, caretCol = "✕ ", th.Danger
+		verbCol = th.Danger
+	}
+	buf.DrawText(spineX, r.Y, 2, caret, caretCol, color.None, 0)
+
+	rightUsed := paintRightTelemetry(buf, textX+18, stageRight-1, r.Y, segs, th)
+	availW := max(4, stageRight-1-textX)
+	if rightUsed > 0 {
+		availW = max(4, availW-rightUsed-2)
+	}
+	paintSwissVerbTarget(buf, textX, r.Y, availW, verb, target, verbCol, targetCol, verbAttr, targetAttr, ctx.Locale, g.ProseW)
+
 	if !exp {
 		return
+	}
+
+	// Unified recessed Aperture Plate body below Plane header.
+	bodyH := max(0, r.H-2)
+	if bodyH <= 0 {
+		return
+	}
+	bodyY := r.Y + 1
+	bodyBottom := bodyY + bodyH
+	bodyBG := th.Recess
+	if bodyBG.IsNone() {
+		bodyBG = th.Plane
+	}
+	buf.FillRect(buffer.Rect{X: stageX, Y: bodyY, W: stageW, H: bodyH}, bodyBG)
+	for row := bodyY; row < bodyBottom; row++ {
+		buf.SetRune(stageX, row, '│', th.Hairline, color.None, 0)
 	}
 
 	reasonLimit := maxBeatReasoningLines
 	if tr.tv.showReasoning {
 		reasonLimit = maxXRayReasoningLines
 	}
-	reasonW := max(10, g.ProseW-4)
-	y := r.Y + 1
-
-	totalItems := 0
-	for _, st := range beat.Steps {
-		if strings.TrimSpace(st.Reasoning) != "" {
-			totalItems++
-		}
-		totalItems += len(st.Calls)
-	}
-	seen := 0
+	innerW := max(10, stageRight-1-textX)
+	y := bodyY
 
 	for _, st := range beat.Steps {
-		if y >= r.Bottom() {
+		if y >= bodyBottom {
 			break
 		}
 		if rs := strings.TrimSpace(st.Reasoning); rs != "" {
-			seen++
-			lines := wrapSimple(rs, reasonW, mode)
+			lines := wrapSimple(rs, innerW, mode)
 			shown := min(len(lines), reasonLimit)
-			for li := 0; li < shown && y < r.Bottom(); li++ {
-				buf.SetRune(r.X+g.PadX+g.SpineOff, y, '│', th.Rail, color.None, 0)
-				buf.DrawTextTrunc(textX, y, g.ProseW, lines[li], th.TextMuted, color.None, buffer.AttrItalic)
-				y++
-			}
-			if len(lines) > shown && y < r.Bottom() {
-				buf.SetRune(r.X+g.PadX+g.SpineOff, y, '│', th.Rail, color.None, 0)
-				more := ctx.T(i18n.KeyBeatExpandMore, "n", len(lines)-shown)
-				buf.DrawTextTrunc(textX, y, g.ProseW, more, th.TextMuted, color.None, 0)
+			rOmit := max(0, len(lines)-shown)
+			for li := 0; li < shown && y < bodyBottom; li++ {
+				lineW := innerW
+				if li == shown-1 && rOmit > 0 {
+					tag := formatMoreLinesShort(ctx.Locale, rOmit)
+					tw := text.StringWidth(tag, mode)
+					if tw+10 < innerW {
+						buf.DrawText(stageRight-1-tw, y, tw, tag, th.TextMuted, color.None, 0)
+						lineW = innerW - tw - 2
+					}
+				}
+				buf.DrawTextTrunc(textX, y, lineW, lines[li], th.TextMuted, color.None, buffer.AttrItalic)
 				y++
 			}
 		}
 		for _, c := range st.Calls {
-			if y >= r.Bottom() {
+			if y >= bodyBottom {
 				break
 			}
-			seen++
-			conn := "├ "
-			if seen == totalItems {
-				conn = "└ "
-			}
-			buf.DrawText(r.X+g.PadX+g.SpineOff, y, 2, conn, th.Rail, color.None, 0)
 			stGlyph, stCol := "✓", th.Success
 			switch c.State {
 			case "failed":
@@ -351,28 +375,27 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 
 			info := c.ToCallInfo()
 			desc := tr.describeCallCompact(c, info, ctx.Locale)
-			rowW := max(0, g.ProseW-2)
 			descCol := th.TextSecondary
 			if c.State == "running" || c.State == "pending" {
 				descCol = th.TextPrimary
 			}
+			rowRightUsed := 0
 			if c.DurationMs > 0 {
-				tail := " · " + toolrender.FormatDuration(c.DurationMs)
-				tw := text.StringWidth(tail, mode)
-				if tw+10 < rowW {
-					drawn := buf.DrawTextTrunc(textX+2, y, rowW-tw, desc, descCol, color.None, 0)
-					buf.DrawTextTrunc(textX+2+drawn, y, rowW-drawn, tail, th.TextMuted, color.None, 0)
-				} else {
-					buf.DrawTextTrunc(textX+2, y, rowW, desc+tail, descCol, color.None, 0)
-				}
-			} else {
-				buf.DrawTextTrunc(textX+2, y, rowW, desc, descCol, color.None, 0)
+				rowRightUsed = paintRightTelemetry(buf, textX+14, stageRight-1, y, []telemetrySeg{{
+					text: toolrender.FormatDuration(c.DurationMs),
+					fg:   th.TextMuted,
+				}}, th)
 			}
+			rowW := max(4, stageRight-1-(textX+2))
+			if rowRightUsed > 0 {
+				rowW = max(4, rowW-rowRightUsed-2)
+			}
+			buf.DrawTextTrunc(textX+2, y, rowW, desc, descCol, color.None, 0)
 			y++
 
-			if c.State == "failed" && strings.TrimSpace(c.Outcome) != "" && y < r.Bottom() {
-				buf.DrawText(textX+2, y, 3, "⎿  ", th.Danger, color.None, 0)
-				buf.DrawTextTrunc(textX+5, y, max(0, g.ProseW-5), cleanInline(c.Outcome), th.Danger, color.None, 0)
+			if c.State == "failed" && strings.TrimSpace(c.Outcome) != "" && y < bodyBottom {
+				buf.SetRune(textX+2, y, '│', th.Danger, color.None, 0)
+				buf.DrawTextTrunc(textX+4, y, max(0, stageRight-1-(textX+4)), cleanInline(c.Outcome), th.Danger, color.None, 0)
 				y++
 			}
 		}

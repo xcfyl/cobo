@@ -267,8 +267,73 @@ func TestHybridGalleryStageGrid(t *testing.T) {
 	if wide.FrameW != agentkit.MaxEditorialFrameW || wide.PadX != (156-agentkit.MaxEditorialFrameW)/2 {
 		t.Fatalf("expected centered editorial stage at 156 cols, got %+v", wide)
 	}
-	if wide.DiffW <= wide.FrameW || wide.DiffX >= wide.PadX {
-		t.Fatalf("expected symmetrical split-diff breakout wider than editorial stage at 156 cols, got %+v", wide)
+	if wide.DiffW != wide.FrameW || wide.DiffX != wide.PadX {
+		t.Fatalf("expected inline diff strictly flush with 102-col Swiss silhouette (zero belly bulge), got %+v", wide)
+	}
+}
+
+func TestTranscriptDiffCardPanAndModePill(t *testing.T) {
+	longOld := "    // InputSummary is the first-arg visible in the tool header before backfill.\n    InputSummary string\n"
+	longNew := "    // InputSummary seeds the tool header's Input slot and carries a long suffix PAN_TARGET_TAIL_OK.\n    InputSummary string\n"
+	d := diffview.Compute("internal/tui/model.go", longOld, longNew, false)
+
+	tv := agentkit.NewTranscriptView(nil)
+	tv.SetBlocks([]agentkit.Block{
+		{ID: "u1", Kind: agentkit.BlockUserTurn, Turn: 1, Text: "Update comment"},
+		{ID: "d1", Kind: agentkit.BlockDiff, Diff: &d, Reasoning: "Align comment with backfill flow.", DurationMs: 22},
+	})
+	rt := ui.NewRuntime(tv.Node(), theme.Builtins[0])
+	rt.SetLocale(i18n.EnUS)
+	h := testkit.New(138, 16, rt, theme.Builtins[0], nil)
+	h.Render()
+
+	lines := h.Lines()
+	// 1. Strict 102-col Swiss alignment: Diff card left rail aligns with UserTurn left rail!
+	turnRailX, diffRailX := -1, -1
+	diffHdrY := -1
+	for y, ln := range lines {
+		if strings.Contains(ln, "Update comment") || strings.Contains(ln, "01") {
+			if idx := strings.Index(ln, "┃"); idx >= 0 && turnRailX < 0 {
+				turnRailX = len([]rune(ln[:idx]))
+			}
+		}
+		if strings.Contains(ln, "internal/tui/model.go") {
+			if idx := strings.Index(ln, "┃"); idx >= 0 {
+				diffRailX = len([]rune(ln[:idx]))
+				diffHdrY = y
+			}
+		}
+	}
+	if turnRailX < 0 || diffRailX < 0 || turnRailX != diffRailX {
+		t.Fatalf("expected Diff Card rail (%d) flush with UserTurn rail (%d):\n%s", diffRailX, turnRailX, h.PlainText())
+	}
+	if diffHdrY < 0 || !strings.Contains(lines[diffHdrY], " unified ") || !strings.Contains(lines[diffHdrY], "thinking") {
+		t.Fatalf("expected long-line Diff Card header with unified pill and thinking tag, got %q", lines[diffHdrY])
+	}
+
+	// 2. Horizontal trackpad swipe pans inside BlockDiff without disturbing vertical scroll.
+	for range 4 {
+		h.App.Dispatch(input.MouseEvent{Kind: input.MouseWheelRight, X: diffRailX + 12, Y: diffHdrY + 2}, h.Now)
+	}
+	h.Render()
+	if !strings.Contains(h.PlainText(), "PAN_TARGET_TAIL_OK") || !strings.Contains(h.PlainText(), "◂") {
+		t.Fatalf("expected horizontal wheel swipe on BlockDiff to reveal PAN_TARGET_TAIL_OK:\n%s", h.PlainText())
+	}
+
+	// 3. Clicking the " unified " pill switches mode to " split " WITHOUT expanding Thinking rationale.
+	hdrRunes := []rune(h.Lines()[diffHdrY])
+	pillCol := strings.Index(h.Lines()[diffHdrY], " unified ")
+	if pillCol < 0 {
+		t.Fatalf("missing unified pill in header: %q", h.Lines()[diffHdrY])
+	}
+	pillX := len([]rune(h.Lines()[diffHdrY][:pillCol])) + 2
+	_ = hdrRunes
+	h.Click(pillX, diffHdrY)
+	if !strings.Contains(h.Lines()[diffHdrY], " split ") {
+		t.Fatalf("expected clicking unified pill to flip BlockDiff to split, got %q", h.Lines()[diffHdrY])
+	}
+	if tv.IsExpanded("d1") {
+		t.Fatal("clicking mode pill must NOT accidentally expand/collapse the Diff Card")
 	}
 }
 

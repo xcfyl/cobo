@@ -351,16 +351,17 @@ func (r *Root) openProviderForm(ctx *scene.Context, existing *app.Profile, prese
 				prof, key := buildProfile(fm.Values())
 				fm.Working = true
 				fm.Error = ""
-				c.ShowToast(r.tr("Probing provider connectivity…", "正在探测提供商连通性…"), scene.ToastInfo)
+				c.ShowToastKey("probe", r.tr("Probing provider connectivity…", "正在探测提供商连通性…"), scene.ToastInfo)
 				go func() {
 					probe, err := r.client.ProbeProfile(r.appCtx, prof, key, false)
 					c.Post(func(uc *scene.Context) {
 						fm.Working = false
 						if err != nil {
 							fm.Error = err.Error()
+							uc.ShowToastKey("probe", r.tr("Probe failed: ", "探测失败：")+CleanText(err.Error()), scene.ToastError)
 							return
 						}
-						uc.ShowToast(fmt.Sprintf("%s · text:%v stream:%v tools:%v", r.tr("Probe OK", "探测完成"), probe.Text, probe.Streaming, probe.Tools), scene.ToastOK)
+						uc.ShowToastKey("probe", fmt.Sprintf("%s · text:%v stream:%v tools:%v", r.tr("Probe OK", "探测完成"), probe.Text, probe.Streaming, probe.Tools), scene.ToastOK)
 					})
 				}()
 				return true

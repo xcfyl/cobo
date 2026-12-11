@@ -173,6 +173,13 @@ func (c *EventCtx) ShowToast(msg string, tone scene.ToastTone) {
 	}
 }
 
+// ShowToastKey displays or updates a keyed floating toast in-place.
+func (c *EventCtx) ShowToastKey(key, msg string, tone scene.ToastTone) {
+	if c.sceneCtx != nil {
+		c.sceneCtx.ShowToastKey(key, msg, tone)
+	}
+}
+
 // SetTheme swaps the active theme on both the Runtime and host scene.App,
 // forcing a full repaint so every retained subtree reflects the new palette.
 func (c *EventCtx) SetTheme(th theme.Theme) {
