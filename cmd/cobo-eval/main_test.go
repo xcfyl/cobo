@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"cobo.local/agent/internal/eval"
+	"github.com/xcfyl/cobo/internal/eval"
 )
 
 func TestEvalCLIRunListAndCompareGate(t *testing.T) {

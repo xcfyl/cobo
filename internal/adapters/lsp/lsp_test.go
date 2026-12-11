@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"cobo.local/agent/internal/adapters/workspace"
+	"github.com/xcfyl/cobo/internal/adapters/workspace"
 )
 
 type mockLogEntry struct {

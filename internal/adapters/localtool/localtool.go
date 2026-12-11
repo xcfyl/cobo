@@ -15,17 +15,17 @@ import (
 	"sync/atomic"
 	"time"
 
-	"cobo.local/agent/internal/adapters/extension"
-	"cobo.local/agent/internal/adapters/lsp"
-	"cobo.local/agent/internal/adapters/mcpclient"
-	"cobo.local/agent/internal/adapters/memory"
-	"cobo.local/agent/internal/adapters/skill"
-	"cobo.local/agent/internal/adapters/web"
-	"cobo.local/agent/internal/adapters/workspace"
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/app"
-	"cobo.local/agent/internal/app/model"
-	"cobo.local/agent/internal/app/run"
+	"github.com/xcfyl/cobo/internal/adapters/extension"
+	"github.com/xcfyl/cobo/internal/adapters/lsp"
+	"github.com/xcfyl/cobo/internal/adapters/mcpclient"
+	"github.com/xcfyl/cobo/internal/adapters/memory"
+	"github.com/xcfyl/cobo/internal/adapters/skill"
+	"github.com/xcfyl/cobo/internal/adapters/web"
+	"github.com/xcfyl/cobo/internal/adapters/workspace"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/app"
+	"github.com/xcfyl/cobo/internal/app/model"
+	"github.com/xcfyl/cobo/internal/app/run"
 )
 
 const deferredMCPThreshold = 20

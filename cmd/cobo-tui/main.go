@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/app"
-	"cobo.local/agent/internal/cobotui"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/app"
+	"github.com/xcfyl/cobo/internal/cobotui"
 	"github.com/xcfyl/cobo/pkg/tui"
 	"github.com/xcfyl/cobo/pkg/tui/gallery"
 	"github.com/xcfyl/cobo/pkg/tui/input"
@@ -38,7 +38,7 @@ func buildDemoSnapshot(mode, lang string) app.Snapshot {
 			Session: app.Session{
 				ID:        "demo_welcome",
 				Title:     "cobo",
-				Workspace: "/Users/dql/cobo",
+				Workspace: "/workspace/cobo",
 				Mode:      "workspace-write",
 			},
 			Runs: []app.Run{{ID: "r0", Model: "deepseek-flash", State: "completed"}},
@@ -50,7 +50,7 @@ func buildDemoSnapshot(mode, lang string) app.Snapshot {
 			Session: app.Session{
 				ID:        "demo_think",
 				Title:     "cobo",
-				Workspace: "/Users/dql/cobo",
+				Workspace: "/workspace/cobo",
 				Mode:      "workspace-write",
 			},
 			Messages: []agent.Entry{
@@ -88,7 +88,7 @@ func buildDemoSnapshot(mode, lang string) app.Snapshot {
 		Session: app.Session{
 			ID:        "demo_1",
 			Title:     "cobo",
-			Workspace: "/Users/dql/cobo",
+			Workspace: "/workspace/cobo",
 			Mode:      "workspace-write",
 		},
 		Undo: []app.UndoCheckpoint{

@@ -9,7 +9,7 @@ import (
 	"time"
 	"unicode"
 
-	"cobo.local/agent/internal/agent"
+	"github.com/xcfyl/cobo/internal/agent"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 

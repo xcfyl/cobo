@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"cobo.local/agent/internal/agent"
+	"github.com/xcfyl/cobo/internal/agent"
 )
 
 func TestSuggestedRuleAndMatchesRule(t *testing.T) {

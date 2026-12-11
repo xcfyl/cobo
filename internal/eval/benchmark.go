@@ -15,13 +15,13 @@ import (
 	"sync"
 	"time"
 
-	"cobo.local/agent/internal/adapters/localtool"
-	"cobo.local/agent/internal/adapters/provider"
-	"cobo.local/agent/internal/adapters/workspace"
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/agent/agenttest"
-	"cobo.local/agent/internal/app"
-	"cobo.local/agent/internal/app/model"
+	"github.com/xcfyl/cobo/internal/adapters/localtool"
+	"github.com/xcfyl/cobo/internal/adapters/provider"
+	"github.com/xcfyl/cobo/internal/adapters/workspace"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/agent/agenttest"
+	"github.com/xcfyl/cobo/internal/app"
+	"github.com/xcfyl/cobo/internal/app/model"
 )
 
 type VerifySpec struct {

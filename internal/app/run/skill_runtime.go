@@ -11,8 +11,8 @@ import (
 	"sync"
 	"unicode"
 
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/app/model"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/app/model"
 )
 
 var slashSkillNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)

@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"strings"
 
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/app/model"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/app/model"
 )
 
 // collectReadPaths extracts workspace-relative paths previously read, edited,

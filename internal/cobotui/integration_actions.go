@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"cobo.local/agent/internal/app"
+	"github.com/xcfyl/cobo/internal/app"
 	"github.com/xcfyl/cobo/pkg/tui/input"
 	"github.com/xcfyl/cobo/pkg/tui/scene"
 	"github.com/xcfyl/cobo/pkg/tui/widget"
@@ -101,7 +101,7 @@ func (r *Root) openTriggers(ctx *scene.Context, arg string) {
 					desc += " · last: " + tr.LastStatus
 				}
 				if tr.PreflightCmd != "" {
-					desc += " · preflight: " + singleLineSnippet(CleanText(tr.PreflightCmd), 32)
+					desc += " · preflight: " + singleLineSnippet(CleanText(tr.PreflightCmd), 160)
 				}
 				rows = append(rows, widget.ListItem{
 					ID:          tr.ID,

@@ -430,3 +430,49 @@ func TestScrollBoxAnchorsViewportOnStreamAndShowsJumpPill(t *testing.T) {
 		t.Fatalf("expected jump pill click to snap to bottom, off=%d unread=%d", sb.ScrollOff, sb.UnreadRows())
 	}
 }
+
+func TestCommandPaletteFitsWideAndShowsDetailStripWhenNarrow(t *testing.T) {
+	alloc := scene.NewHitAlloc()
+	actions := []widget.PaletteAction{
+		{ID: "/mode", Name: "Execution mode (/mode)", Description: "Choose read-only, workspace-write, or full-access", Shortcut: "Ctrl+X m"},
+		{ID: "toggle_reasoning", Name: "Toggle thinking & details", Description: "Expand or fold all thinking chains and exploration steps", Shortcut: "Ctrl+R"},
+	}
+	cp := widget.NewCommandPalette(alloc, actions)
+	cp.Locale = i18n.EnUS
+
+	// 1) Wide screen (120 cols): expands up to 102 cols so full descriptions render with zero ellipsis!
+	bWide := buffer.New(120, 24, text.NewGraphemePool())
+	ctxWide := &scene.Context{Buf: bWide, Theme: theme.Default(false), Width: 120, Height: 24}
+	cp.Paint(ctxWide, buffer.Rect{W: 120, H: 24})
+	wideOut := bWide.ExtractText(bWide.Bounds(), buffer.Point{}, buffer.Point{X: 119, Y: 23})
+	if !strings.Contains(wideOut, "full-access") || !strings.Contains(wideOut, "exploration steps") {
+		t.Fatalf("wide CommandPalette should show full descriptions without truncation:\n%s", wideOut)
+	}
+
+	// 2) Narrow screen (72 cols): row truncates cleanly, AND automatic DetailStrip reveals full text!
+	bNarrow := buffer.New(72, 24, text.NewGraphemePool())
+	ctxNarrow := &scene.Context{Buf: bNarrow, Theme: theme.Default(false), Width: 72, Height: 24}
+	cp.Paint(ctxNarrow, buffer.Rect{W: 72, H: 24})
+	narrowOut := bNarrow.ExtractText(bNarrow.Bounds(), buffer.Point{}, buffer.Point{X: 71, Y: 23})
+	if !strings.Contains(narrowOut, "full-access") {
+		t.Fatalf("narrow CommandPalette DetailStrip must reveal complete selected description:\n%s", narrowOut)
+	}
+}
+
+func TestFormScrollsLongTextInputsAndWrapsLongErrors(t *testing.T) {
+	fm := widget.NewForm("Provider Setup", []*widget.FormField{
+		{Name: "url", Label: "Base URL", Kind: widget.FieldText, Value: "https://api.example-enterprise-gateway.internal/v1/chat/completions"},
+	})
+	fm.Subtitle = "Enter the full OpenAI-compatible base endpoint URL and API credentials below."
+	fm.Error = "connection failed: dial tcp 192.0.2.10:443: connect: connection refused while probing provider endpoint"
+	b := buffer.New(56, 12, text.NewGraphemePool())
+	ctx := &scene.Context{Buf: b, Theme: theme.Default(false), Width: 56, Height: 12}
+	fm.Paint(ctx, buffer.Rect{W: 56, H: 12})
+	out := b.ExtractText(b.Bounds(), buffer.Point{}, buffer.Point{X: 55, Y: 11})
+	if !strings.Contains(out, "completions") {
+		t.Fatalf("Form cursor-following input should show end of long URL:\n%s", out)
+	}
+	if !strings.Contains(out, "probing provider endpoint") {
+		t.Fatalf("Form should wrap long error message across multiple lines:\n%s", out)
+	}
+}

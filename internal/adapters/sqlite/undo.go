@@ -1,7 +1,7 @@
 package sqlite
 
 import (
-	"cobo.local/agent/internal/app"
+	"github.com/xcfyl/cobo/internal/app"
 	"database/sql"
 	"errors"
 )

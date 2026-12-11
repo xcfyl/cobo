@@ -5,8 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"cobo.local/agent/internal/adapters/workspace"
-	"cobo.local/agent/internal/app"
+	"github.com/xcfyl/cobo/internal/adapters/workspace"
+	"github.com/xcfyl/cobo/internal/app"
 )
 
 func TestPreflightHonorsExecutionMode(t *testing.T) {

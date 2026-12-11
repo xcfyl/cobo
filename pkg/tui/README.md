@@ -2,6 +2,18 @@
 
 A standalone, **pure-Go (`CGO_ENABLED=0`)** retained-mode terminal UI engine and reusable **Coding Agent UI Kit**.
 
+[![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](go.mod)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Design Charter](https://img.shields.io/badge/Design-Chronicle%20Tape-4ade9a)](DESIGN.md)
+
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/cobo-gallery-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../../docs/assets/cobo-gallery-light.svg">
+  <img alt="pkg/tui Standalone Component Gallery — Dark & Light" src="../../docs/assets/cobo-gallery-dark.svg" width="100%">
+</picture>
+</div>
+
 - **Zero CGO / zero FFI** — only 3 external dependencies (`rivo/uniseg`, `golang.org/x/sys`, `golang.org/x/term`), cross-compiles cleanly to macOS, Linux, and Windows (ConPTY).
 - **Sub-microsecond diffing** — Struct-of-Arrays (SoA) framebuffer, zero-GC ref-counted `GraphemePool` & `LinkPool`, 64-bit row `Damage` bitsets, O(1) `RenderSwap` double buffering, stack-allocated shortest SGR/cursor/`REP` optimizer, and CSI 2026 synchronized output.
 - **Retained `Node` tree + fine-grained `Signal[T]`** — glitch-free SolidJS-style reactivity without VDOM churn, automatic subscription disposal on `Unmount`, O(1) `HitGrid → NodeID` routing, DOM-grade Capture/Target/Bubble events with pointer capture, `FocusScope` trapping & IME cursor restoration, and Floating UI-style collision-aware `Popover` portals.

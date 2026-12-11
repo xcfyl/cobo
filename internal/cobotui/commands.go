@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"cobo.local/agent/internal/app"
+	"github.com/xcfyl/cobo/internal/app"
 	"github.com/xcfyl/cobo/pkg/tui/edit"
 	"github.com/xcfyl/cobo/pkg/tui/i18n"
 )

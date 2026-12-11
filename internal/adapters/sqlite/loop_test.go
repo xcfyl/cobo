@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/app"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/app"
 )
 
 func openTestStore(t *testing.T) (*Store, string, string) {

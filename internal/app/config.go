@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"cobo.local/agent/internal/config"
+	"github.com/xcfyl/cobo/internal/config"
 )
 
 type ConfigResolved = config.Resolved

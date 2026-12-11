@@ -10,7 +10,7 @@ import (
 	"strings"
 	"syscall"
 
-	"cobo.local/agent/internal/agent"
+	"github.com/xcfyl/cobo/internal/agent"
 )
 
 const (

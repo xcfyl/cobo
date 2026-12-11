@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"cobo.local/agent/internal/protocolgen"
+	"github.com/xcfyl/cobo/internal/protocolgen"
 )
 
 // TestProtocolSchemaAndGeneratedTypesInSync verifies that protocol/openapi.json

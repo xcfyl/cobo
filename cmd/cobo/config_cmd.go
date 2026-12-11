@@ -11,7 +11,7 @@ import (
 	"sort"
 	"strings"
 
-	"cobo.local/agent/internal/config"
+	"github.com/xcfyl/cobo/internal/config"
 )
 
 func runConfig(args []string, stdout, stderr io.Writer) int {

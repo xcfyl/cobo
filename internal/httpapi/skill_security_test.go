@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"cobo.local/agent/internal/app"
+	"github.com/xcfyl/cobo/internal/app"
 )
 
 func extractToolMessages(raw []byte) []string {

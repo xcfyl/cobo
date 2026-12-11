@@ -64,9 +64,9 @@ jobs:
             echo "Building ${GOOS}/${GOARCH}..."
             GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags "$LDFLAGS" -o "${STAGE}/cobo" ./cmd/cobo
             GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags "$LDFLAGS" -o "${STAGE}/cobod" ./cmd/cobod
-            cp README.md "${STAGE}/README.md"
+            cp README.md LICENSE "${STAGE}/"
             TARBALL="cobo_${VER}_${GOOS}_${GOARCH}.tar.gz"
-            tar -C "$STAGE" -czf "dist/${TARBALL}" cobo cobod README.md
+            tar -C "$STAGE" -czf "dist/${TARBALL}" cobo cobod README.md LICENSE
             rm -rf "$STAGE"
           done
 
@@ -93,6 +93,7 @@ jobs:
           class Cobo < Formula
             desc "Local-first personal & software engineering AI agent with a zero-flicker pure-Go TUI"
             homepage "https://github.com/${REPO}"
+            license "MIT"
             version "${VER}"
 
             on_macos do

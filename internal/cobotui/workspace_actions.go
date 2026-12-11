@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/app"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/app"
 	"github.com/xcfyl/cobo/pkg/tui/diffview"
 	"github.com/xcfyl/cobo/pkg/tui/input"
 	"github.com/xcfyl/cobo/pkg/tui/scene"
@@ -371,7 +371,7 @@ func (r *Root) openUndo(ctx *scene.Context) {
 						userTurns = append(userTurns, userTurnInfo{
 							seq:    m.Seq,
 							turn:   len(userTurns) + 1,
-							prompt: singleLineSnippet(CleanText(m.Text), 42),
+							prompt: singleLineSnippet(CleanText(m.Text), 220),
 						})
 					}
 				}

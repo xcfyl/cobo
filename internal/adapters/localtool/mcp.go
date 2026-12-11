@@ -8,10 +8,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"cobo.local/agent/internal/adapters/mcpclient"
-	"cobo.local/agent/internal/adapters/workspace"
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/app"
+	"github.com/xcfyl/cobo/internal/adapters/mcpclient"
+	"github.com/xcfyl/cobo/internal/adapters/workspace"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/app"
 )
 
 func (f Factory) mcpTokenStore() *mcpclient.TokenStore {

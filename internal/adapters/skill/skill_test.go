@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"cobo.local/agent/internal/agent"
+	"github.com/xcfyl/cobo/internal/agent"
 )
 
 func TestCrossEcosystemSymlinkFrontmatterAndManage(t *testing.T) {

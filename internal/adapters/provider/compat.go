@@ -6,7 +6,7 @@ import (
 	"strings"
 	"sync"
 
-	appmodel "cobo.local/agent/internal/app/model"
+	appmodel "github.com/xcfyl/cobo/internal/app/model"
 )
 
 // ResolvedCompat holds concrete wire-dialect flags resolved from:

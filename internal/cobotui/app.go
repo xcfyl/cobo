@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"cobo.local/agent/internal/app"
+	"github.com/xcfyl/cobo/internal/app"
 	"github.com/xcfyl/cobo/pkg/tui/agentkit"
 	"github.com/xcfyl/cobo/pkg/tui/buffer"
 	"github.com/xcfyl/cobo/pkg/tui/edit"

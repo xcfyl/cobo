@@ -792,13 +792,33 @@ func (a *App) paintToasts(screen buffer.Rect, now time.Time) {
 		fade := toastFade(*ts, now)
 		ts.lastFade = fade
 		bar, icon := toastStyle(ts.tone, t)
-		// Layout: "┃ <icon> <text> " -> 1 rail + 1 space + 1 icon + 1 space + text + 1 right pad = textW + 5.
-		tw := min(screen.W-4, text.StringWidth(ts.text, a.buf.WidthMode())+6)
-		if tw <= 6 {
+		// Wrap long toast notifications up to 3 lines inside one elevated card so error
+		// messages never slice off their root cause (DESIGN.md Law 7).
+		maxToastW := min(74, max(16, screen.W-4))
+		innerMax := max(8, maxToastW-5)
+		wrapped := text.Wrap(ts.text, innerMax, a.buf.WidthMode())
+		if len(wrapped) == 0 {
+			continue
+		}
+		if len(wrapped) > 3 {
+			wrapped = wrapped[:3]
+			wrapped[2].Text = text.Truncate(wrapped[2].Text, innerMax, "…", a.buf.WidthMode())
+			wrapped[2].Width = text.StringWidth(wrapped[2].Text, a.buf.WidthMode())
+		}
+		maxLineW := 0
+		for _, wl := range wrapped {
+			if wl.Width > maxLineW {
+				maxLineW = wl.Width
+			}
+		}
+		// Layout: "┃ <icon> <text> " -> 1 rail + 1 space + 2 icon + text + 1 right pad = maxLineW + 5.
+		tw := min(maxToastW, maxLineW+6)
+		th := len(wrapped)
+		if tw <= 6 || y+th > screen.H-1 {
 			continue
 		}
 		tx := max(1, stageRight-tw)
-		r := buffer.Rect{X: tx, Y: y, W: tw, H: 1}
+		r := buffer.Rect{X: tx, Y: y, W: tw, H: th}
 		baseBG := t.Float
 		if baseBG.IsNone() {
 			baseBG = t.Plane
@@ -813,11 +833,15 @@ func (a *App) paintToasts(screen buffer.Rect, now time.Time) {
 			a.buf.DrawDropShadow(r, shadowCol)
 		}
 		a.buf.FillRect(r, bg)
-		a.buf.SetRune(r.X, r.Y, '┃', bar, color.None, 0)
-		a.buf.DrawText(r.X+2, r.Y, 2, icon, bar, color.None, buffer.AttrBold)
-		a.buf.DrawTextTrunc(r.X+4, r.Y, tw-5, ts.text, t.TextPrimary, color.None, 0)
+		for row := 0; row < th; row++ {
+			a.buf.SetRune(r.X, r.Y+row, '┃', bar, color.None, 0)
+			if row == 0 {
+				a.buf.DrawText(r.X+2, r.Y, 2, icon, bar, color.None, buffer.AttrBold)
+			}
+			a.buf.DrawTextTrunc(r.X+4, r.Y+row, tw-5, wrapped[row].Text, t.TextPrimary, color.None, 0)
+		}
 		a.buf.PopOpacity()
-		y += 2
+		y += th + 1
 	}
 }
 

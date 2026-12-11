@@ -19,10 +19,10 @@ import (
 	"syscall"
 	"time"
 
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/app"
-	"cobo.local/agent/internal/cobotui"
-	"cobo.local/agent/internal/config"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/app"
+	"github.com/xcfyl/cobo/internal/cobotui"
+	"github.com/xcfyl/cobo/internal/config"
 )
 
 // Build metadata injected at release time via -ldflags.

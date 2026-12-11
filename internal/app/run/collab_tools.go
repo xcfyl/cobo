@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"strings"
 
-	"cobo.local/agent/internal/agent"
+	"github.com/xcfyl/cobo/internal/agent"
 )
 
 type todoTool struct {

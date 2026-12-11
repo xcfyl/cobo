@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"cobo.local/agent/internal/agent"
-	appmodel "cobo.local/agent/internal/app/model"
+	"github.com/xcfyl/cobo/internal/agent"
+	appmodel "github.com/xcfyl/cobo/internal/app/model"
 )
 
 func TestFactoryTransportConfigAndStreamIdleTimeout(t *testing.T) {

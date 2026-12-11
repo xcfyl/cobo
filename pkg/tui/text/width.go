@@ -128,6 +128,173 @@ func slicePrefix(s string, budget int, mode WidthMode) string {
 	return b.String()
 }
 
+// WindowedText describes a single-line horizontal viewport over an editable string
+// that keeps the cursor visible and indicates left/right clipping with subtle cues.
+type WindowedText struct {
+	Text         string
+	CursorX      int
+	ClippedLeft  bool
+	ClippedRight bool
+}
+
+// VisibleWindow extracts a grapheme-safe horizontal slice of s that fits within
+// maxCols display columns while guaranteeing that cursorCol (the display width of
+// text preceding the cursor) stays visible inside [0, maxCols-1].
+func VisibleWindow(s string, cursorCol, maxCols int, mode WidthMode) WindowedText {
+	if maxCols <= 0 {
+		return WindowedText{}
+	}
+	type gspan struct {
+		s     string
+		start int
+		w     int
+	}
+	var spans []gspan
+	totalW := 0
+	rem := s
+	state := -1
+	for len(rem) > 0 {
+		var cluster string
+		cluster, rem, _, state = uniseg.FirstGraphemeClusterInString(rem, state)
+		w := MeasureGrapheme(cluster, mode).Width
+		spans = append(spans, gspan{s: cluster, start: totalW, w: w})
+		totalW += w
+	}
+	if cursorCol < 0 {
+		cursorCol = 0
+	}
+	if cursorCol > totalW {
+		cursorCol = totalW
+	}
+	if totalW < maxCols || (totalW == maxCols && cursorCol < maxCols) {
+		return WindowedText{Text: s, CursorX: cursorCol}
+	}
+	if maxCols <= 2 {
+		// Degenerate ultra-narrow well: show at most maxCols ending at cursor.
+		var b strings.Builder
+		used := 0
+		for _, sp := range spans {
+			if sp.start+sp.w <= cursorCol && cursorCol-sp.start > maxCols {
+				continue
+			}
+			if used+sp.w > maxCols {
+				break
+			}
+			b.WriteString(sp.s)
+			used += sp.w
+		}
+		return WindowedText{
+			Text:         b.String(),
+			CursorX:      min(maxCols-1, used),
+			ClippedLeft:  cursorCol >= maxCols,
+			ClippedRight: totalW > maxCols,
+		}
+	}
+
+	// Case 1: cursor fits before the right cue without scrolling left.
+	if cursorCol < maxCols-1 {
+		budget := maxCols - 1
+		var b strings.Builder
+		used := 0
+		for _, sp := range spans {
+			if used+sp.w > budget {
+				break
+			}
+			b.WriteString(sp.s)
+			used += sp.w
+		}
+		b.WriteRune('›')
+		return WindowedText{
+			Text:         b.String(),
+			CursorX:      min(used, cursorCol),
+			ClippedLeft:  false,
+			ClippedRight: true,
+		}
+	}
+
+	// Case 2: scrolled left — check if suffix to end fits without right cue.
+	suffixBudget := maxCols - 1 // col 0 reserved for '‹'
+	if cursorCol == totalW {
+		suffixBudget = maxCols - 2 // also keep final col free for trailing cursor
+	}
+	if suffixBudget > 0 {
+		startIdx := len(spans)
+		used := 0
+		for i := len(spans) - 1; i >= 0; i-- {
+			if used+spans[i].w > suffixBudget {
+				break
+			}
+			used += spans[i].w
+			startIdx = i
+		}
+		startCol := totalW
+		if startIdx < len(spans) {
+			startCol = spans[startIdx].start
+		}
+		if startCol <= cursorCol {
+			var b strings.Builder
+			b.WriteRune('‹')
+			for i := startIdx; i < len(spans); i++ {
+				b.WriteString(spans[i].s)
+			}
+			return WindowedText{
+				Text:         b.String(),
+				CursorX:      min(maxCols-1, 1+(cursorCol-startCol)),
+				ClippedLeft:  startIdx > 0,
+				ClippedRight: false,
+			}
+		}
+	}
+
+	// Case 3: clipped on both left ('‹') and right ('›').
+	innerBudget := maxCols - 2
+	// Locate the first span starting at or after cursorCol so the cursor stays visible inside innerBudget.
+	curIdx := len(spans)
+	for i, sp := range spans {
+		if sp.start >= cursorCol {
+			curIdx = i
+			break
+		}
+	}
+	// Anchor backwards from curIdx so we show as much context before the cursor as fits,
+	// leaving room for the cluster under the cursor (if any).
+	reserveCur := 0
+	if curIdx < len(spans) && spans[curIdx].w <= innerBudget {
+		reserveCur = spans[curIdx].w
+	}
+	leftBudget := max(0, innerBudget-reserveCur)
+	startIdx := curIdx
+	leftUsed := 0
+	for i := curIdx - 1; i >= 0; i-- {
+		if leftUsed+spans[i].w > leftBudget {
+			break
+		}
+		leftUsed += spans[i].w
+		startIdx = i
+	}
+	var b strings.Builder
+	b.WriteRune('‹')
+	used := 0
+	for i := startIdx; i < len(spans); i++ {
+		if used+spans[i].w > innerBudget {
+			break
+		}
+		b.WriteString(spans[i].s)
+		used += spans[i].w
+	}
+	b.WriteRune('›')
+	startCol := cursorCol
+	if startIdx < len(spans) {
+		startCol = spans[startIdx].start
+	}
+	return WindowedText{
+		Text:         b.String(),
+		CursorX:      min(maxCols-2, max(1, 1+(cursorCol-startCol))),
+		ClippedLeft:  startIdx > 0,
+		ClippedRight: true,
+	}
+}
+
 // WrappedLine describes a single display row after wrapping a paragraph.
 // Wrapped is true when the line broke automatically due to width (not '\n'),
 // allowing pane selection copy to rejoin logical lines seamlessly.

@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"strings"
 
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/app"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/app"
 	"github.com/xcfyl/cobo/pkg/tui/buffer"
 	"github.com/xcfyl/cobo/pkg/tui/color"
 	"github.com/xcfyl/cobo/pkg/tui/diffview"
@@ -77,41 +77,75 @@ func (d *listDialog) OnClose(ctx *scene.Context, cancelled bool) {
 func (d *listDialog) Paint(ctx *scene.Context, screen buffer.Rect) {
 	t := ctx.Theme
 	b := ctx.Buf
-	w := min(78, max(38, screen.W-6))
+	mode := b.WidthMode()
+	idealW, _ := d.list.IdealWidth(mode)
+	maxW := min(102, max(38, screen.W-6))
+	w := min(maxW, max(min(74, maxW), idealW+4))
+	if d.subtitle != "" {
+		subW := text.StringWidth(d.subtitle, mode) + 6
+		w = min(maxW, max(w, subW))
+	}
+
+	origLabelW := d.list.LabelWidth
+	if origLabelW > 0 {
+		d.list.LabelWidth = min(origLabelW, max(14, (w-16)*42/100))
+		defer func() { d.list.LabelWidth = origLabelW }()
+	}
+
+	var subLines []text.WrappedLine
+	if d.subtitle != "" {
+		subLines = text.Wrap(d.subtitle, max(12, w-6), mode)
+		if len(subLines) > 2 {
+			subLines = subLines[:2]
+		}
+	}
+	lblClip, descClip, selIt := d.list.SelectedOverflow(max(0, w-2), mode)
+	detailLines := widget.DetailStripLines(w, selIt, lblClip, descClip, 3, mode)
+	detailH := 0
+	if len(detailLines) > 0 {
+		detailH = 1 + len(detailLines)
+	}
+
 	extra := 5
 	if d.footer != "" {
 		extra = 6
 	}
-	wantH := min(max(8, len(d.list.Items)+extra), max(8, screen.H-4))
-	if d.subtitle != "" {
-		wantH = min(wantH+1, max(8, screen.H-4))
+	maxH := max(8, screen.H-4)
+	wantH := min(max(8, len(d.list.Items)+extra+len(subLines)+detailH), maxH)
+	if detailH > 0 && wantH-extra-len(subLines)-detailH < 1 {
+		detailLines = nil
+		detailH = 0
 	}
 	box := layout.Center(screen, w, wantH)
 	widget.PaintDialogFrame(ctx, box, d.hitID, t.Accent)
 
 	rightHdr := d.list.Locale.T(i18n.KeyEscClose)
-	visRows := max(1, wantH-extra)
+	visRows := max(1, wantH-extra-len(subLines)-detailH)
 	if len(d.list.Items) > 0 && len(d.list.Items) > visRows {
 		sel := max(0, min(len(d.list.Items)-1, d.list.Selected))
 		rightHdr = fmt.Sprintf("%d/%d · %s", sel+1, len(d.list.Items), rightHdr)
 	}
-	rw := text.StringWidth(rightHdr, b.WidthMode())
+	rw := text.StringWidth(rightHdr, mode)
 	b.DrawText(box.X+3, box.Y+1, 2, "◆ ", t.Accent, color.None, 0)
 	b.DrawTextTrunc(box.X+5, box.Y+1, max(0, box.W-rw-9), d.title, t.TextPrimary, color.None, buffer.AttrBold)
 	b.DrawText(box.Right()-rw-3, box.Y+1, rw, rightHdr, t.TextMuted, color.None, 0)
 	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
 
 	ly := box.Y + 3
-	if d.subtitle != "" {
-		b.DrawTextTrunc(box.X+3, ly, max(0, box.W-6), d.subtitle, t.TextMuted, color.None, 0)
+	for _, sl := range subLines {
+		b.DrawTextTrunc(box.X+3, ly, max(0, box.W-6), sl.Text, t.TextMuted, color.None, 0)
 		ly++
 	}
 	bottomPad := 1
 	if d.footer != "" {
 		bottomPad = 2
 	}
-	listR := buffer.Rect{X: box.X + 1, Y: ly, W: max(0, box.W-2), H: max(1, box.Bottom()-bottomPad-ly)}
+	listH := max(1, box.Bottom()-bottomPad-detailH-ly)
+	listR := buffer.Rect{X: box.X + 1, Y: ly, W: max(0, box.W-2), H: listH}
 	d.list.Paint(ctx, listR)
+	if detailH > 0 {
+		widget.PaintDetailStrip(ctx, box, listR.Bottom(), detailLines)
+	}
 	if d.footer != "" {
 		widget.PaintDialogFooterText(ctx, box, d.footer)
 	}
@@ -146,8 +180,16 @@ func (fd *formDialog) Paint(ctx *scene.Context, screen buffer.Rect) {
 	}
 	t := ctx.Theme
 	b := ctx.Buf
-	w := min(70, max(40, screen.W-6))
-	h := min(len(fd.form.Fields)+9, max(11, screen.H-4))
+	w := min(92, max(44, screen.W-6))
+	subLines := 0
+	if fd.form != nil && fd.form.Subtitle != "" {
+		subLines = min(2, len(text.Wrap(fd.form.Subtitle, max(12, w-6), b.WidthMode())))
+	}
+	errLines := 0
+	if fd.form != nil && fd.form.Error != "" {
+		errLines = min(3, len(text.Wrap("✕ "+fd.form.Error, max(12, w-6), b.WidthMode())))
+	}
+	h := min(len(fd.form.Fields)+8+subLines+errLines, max(11, screen.H-4))
 	box := layout.Center(screen, w, h)
 	widget.PaintDialogFrame(ctx, box, fd.hitID, t.Accent)
 	escLbl := fd.form.Locale.T(i18n.KeyEscClose)
@@ -615,9 +657,21 @@ func (fd *findDialog) Paint(ctx *scene.Context, screen buffer.Rect) {
 	t := ctx.Theme
 	b := ctx.Buf
 	mode := b.WidthMode()
-	w := min(84, max(42, screen.W-6))
+	idealW, _ := fd.list.IdealWidth(mode)
+	maxW := min(102, max(42, screen.W-6))
+	w := min(maxW, max(min(80, maxW), idealW+4))
+	lblClip, descClip, selIt := fd.list.SelectedOverflow(max(0, w-2), mode)
+	detailLines := widget.DetailStripLines(w, selIt, lblClip, descClip, 3, mode)
+	detailH := 0
+	if len(detailLines) > 0 {
+		detailH = 1 + len(detailLines)
+	}
 	vis := max(1, min(len(fd.list.Items), 10))
-	h := min(vis+5, max(7, screen.H-4))
+	h := min(vis+5+detailH, max(7, screen.H-4))
+	if detailH > 0 && h-5-detailH < 1 {
+		detailLines = nil
+		detailH = 0
+	}
 	box := layout.Center(screen, w, h)
 	widget.PaintDialogFrame(ctx, box, fd.hitID, t.Accent)
 
@@ -629,21 +683,28 @@ func (fd *findDialog) Paint(ctx *scene.Context, screen buffer.Rect) {
 	b.FillRect(well, t.Recess)
 	b.SetRune(well.X, well.Y, '▎', t.Accent, color.None, 0)
 	q := fd.query.Text()
+	curOffset := 0
 	if q == "" {
 		b.DrawTextTrunc(well.X+2, well.Y, qMax, trLoc(loc, "Search messages and tool outputs…", "输入关键词搜索对话与工具输出…"), t.TextMuted, color.None, 0)
 	} else {
-		b.DrawTextTrunc(well.X+2, well.Y, qMax, q, t.TextPrimary, color.None, 0)
+		beforeW := text.StringWidth(fd.query.Slice(0, fd.query.Cursor()), mode)
+		win := text.VisibleWindow(q, beforeW, qMax, mode)
+		b.DrawText(well.X+2, well.Y, qMax, win.Text, t.TextPrimary, color.None, 0)
+		curOffset = win.CursorX
 	}
 	b.DrawText(well.Right()-rw-1, well.Y, rw, rightTag, t.TextMuted, color.None, 0)
 	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
 
-	listR := buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: max(1, box.H-5)}
+	listH := max(1, box.H-5-detailH)
+	listR := buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: listH}
 	fd.list.Paint(ctx, listR)
+	if detailH > 0 {
+		widget.PaintDetailStrip(ctx, box, listR.Bottom(), detailLines)
+	}
 	widget.PaintDialogFooterText(ctx, box, trLoc(loc, "↑↓ select · Enter jump · ^U clear · Esc close", "↑↓ 选择 · Enter 跳转 · ^U 清空 · Esc 关闭"))
 
-	beforeW := text.StringWidth(fd.query.Slice(0, fd.query.Cursor()), mode)
 	fd.lastCursor = render.CursorSpec{
-		X:       well.X + 2 + min(qMax, beforeW),
+		X:       well.X + 2 + curOffset,
 		Y:       well.Y,
 		Visible: true,
 		Style:   render.CursorBar,
@@ -756,8 +817,8 @@ func (so *subagentsOverlay) syncList() {
 		}
 		items[i] = widget.ListItem{
 			ID:          a.ID,
-			Label:       fmt.Sprintf("[%s] %s", role, subagentPhaseZH(a.Phase)),
-			Description: singleLineSnippet(desc, 42),
+			Label:       fmt.Sprintf("[%s] %s", role, subagentPhaseLoc(so.list.Locale, a.Phase)),
+			Description: singleLineSnippet(desc, 220),
 			Tag:         CleanText(a.Model),
 			Data:        a,
 		}
@@ -916,13 +977,24 @@ func (so *subagentsOverlay) Paint(ctx *scene.Context, screen buffer.Rect) {
 	loc := so.list.Locale
 	if so.detailID == "" {
 		so.syncList()
+		mode := b.WidthMode()
 		escLbl := loc.T(i18n.KeyEscClose)
-		escW := text.StringWidth(escLbl, b.WidthMode())
+		escW := text.StringWidth(escLbl, mode)
 		b.DrawText(box.X+3, box.Y+1, 2, "◆ ", t.Accent, color.None, 0)
 		b.DrawTextTrunc(box.X+5, box.Y+1, max(0, box.W-escW-9), trLoc(loc, "Subagents", "子 Agent 列表"), t.TextPrimary, color.None, buffer.AttrBold)
 		b.DrawText(box.Right()-escW-3, box.Y+1, escW, escLbl, t.TextMuted, color.None, 0)
 		b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
-		so.list.Paint(ctx, buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: max(1, box.H-5)})
+		lblClip, descClip, selIt := so.list.SelectedOverflow(max(0, box.W-2), mode)
+		detailLines := widget.DetailStripLines(box.W, selIt, lblClip, descClip, 3, mode)
+		detailH := 0
+		if len(detailLines) > 0 && box.H-5-(1+len(detailLines)) >= 1 {
+			detailH = 1 + len(detailLines)
+		}
+		listR := buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: max(1, box.H-5-detailH)}
+		so.list.Paint(ctx, listR)
+		if detailH > 0 {
+			widget.PaintDetailStrip(ctx, box, listR.Bottom(), detailLines)
+		}
 		widget.PaintDialogFooterText(ctx, box, trLoc(loc, "↑↓ select · Enter inspect · Esc close", "↑↓ 选择 · Enter 钻取会话 · Esc 关闭"))
 		return
 	}
@@ -962,7 +1034,12 @@ func (so *subagentsOverlay) Paint(ctx *scene.Context, screen buffer.Rect) {
 		return
 	}
 	if so.detailErr != "" {
-		b.DrawTextTrunc(body.X, body.Y, body.W, "✕ "+so.detailErr, t.Danger, color.None, 0)
+		for i, wl := range text.Wrap("✕ "+so.detailErr, max(12, body.W), b.WidthMode()) {
+			if i >= body.H {
+				break
+			}
+			b.DrawTextTrunc(body.X, body.Y+i, body.W, wl.Text, t.Danger, color.None, 0)
+		}
 		return
 	}
 

@@ -13,12 +13,12 @@ import (
 	"strings"
 	"time"
 
-	"cobo.local/agent/internal/adapters/credentials"
-	"cobo.local/agent/internal/adapters/sqlite"
-	"cobo.local/agent/internal/app"
-	"cobo.local/agent/internal/app/model"
-	"cobo.local/agent/internal/config"
-	"cobo.local/agent/internal/eval"
+	"github.com/xcfyl/cobo/internal/adapters/credentials"
+	"github.com/xcfyl/cobo/internal/adapters/sqlite"
+	"github.com/xcfyl/cobo/internal/app"
+	"github.com/xcfyl/cobo/internal/app/model"
+	"github.com/xcfyl/cobo/internal/config"
+	"github.com/xcfyl/cobo/internal/eval"
 )
 
 func main() {

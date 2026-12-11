@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"cobo.local/agent/internal/app"
+	"github.com/xcfyl/cobo/internal/app"
 )
 
 func TestSubagentInputsStayInChildAndResumeAfterRestart(t *testing.T) {

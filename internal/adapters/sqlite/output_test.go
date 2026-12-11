@@ -9,8 +9,8 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/app"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/app"
 )
 
 func TestMigrateRetainsHistoryAndReopensCommandOutput(t *testing.T) {

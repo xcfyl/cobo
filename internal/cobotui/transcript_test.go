@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/app"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/app"
 	"github.com/xcfyl/cobo/pkg/tui/agentkit"
 	"github.com/xcfyl/cobo/pkg/tui/testkit"
 	"github.com/xcfyl/cobo/pkg/tui/theme"
@@ -92,11 +92,11 @@ func TestToolOutputStreamsThroughWorkbenchWithoutRebuildingTranscript(t *testing
 	r := NewRoot(nil, Options{HomeDir: t.TempDir()})
 	defer r.Close()
 	snap := app.Snapshot{
-		Session: app.Session{ID: "s1", Workspace: "/Users/dql/cobo", Mode: "workspace-write"},
+		Session: app.Session{ID: "s1", Workspace: "/workspace/cobo", Mode: "workspace-write"},
 		Messages: []agent.Entry{
 			{Seq: 1, Message: agent.Message{Role: "user", Text: "跑一下全部测试"}},
 			{Seq: 2, Message: agent.Message{Role: "assistant", Calls: []agent.Call{
-				{ID: "c_run", Name: "shell", Args: json.RawMessage(`{"command":"cd /Users/dql/cobo && go test ./pkg/tui/... 2>&1 | tail -40"}`)},
+				{ID: "c_run", Name: "shell", Args: json.RawMessage(`{"command":"cd /workspace/cobo && go test ./pkg/tui/... 2>&1 | tail -40"}`)},
 			}}},
 		},
 		Tools: []app.ToolRecord{
@@ -202,7 +202,7 @@ func BenchmarkLiveDamagedPartialAndWorkbench2000Turns(b *testing.B) {
 	buildRoot := func() (*Root, *testkit.Harness) {
 		r := NewRoot(nil, Options{})
 		snapshot := app.Snapshot{
-			Session: app.Session{ID: "bench", Workspace: "/Users/dql/cobo", Mode: "workspace-write"},
+			Session: app.Session{ID: "bench", Workspace: "/workspace/cobo", Mode: "workspace-write"},
 			Runs:    []app.Run{{ID: "live", State: "running"}},
 		}
 		args := json.RawMessage(`{"path":"sample.go"}`)
@@ -218,7 +218,7 @@ func BenchmarkLiveDamagedPartialAndWorkbench2000Turns(b *testing.B) {
 		snapshot.Messages = append(snapshot.Messages, agent.Entry{
 			Seq: 7000,
 			Message: agent.Message{Role: "assistant", Calls: []agent.Call{
-				{ID: "live-shell", Name: "shell", Args: json.RawMessage(`{"command":"cd /Users/dql/cobo && go test ./pkg/tui/..."}`)},
+				{ID: "live-shell", Name: "shell", Args: json.RawMessage(`{"command":"cd /workspace/cobo && go test ./pkg/tui/..."}`)},
 			}},
 		})
 		snapshot.Tools = append(snapshot.Tools, app.ToolRecord{ID: "live-shell", Name: "shell", RunID: "live", State: "running"})

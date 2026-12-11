@@ -15,15 +15,15 @@ import (
 	"syscall"
 	"time"
 
-	"cobo.local/agent/internal/adapters/credentials"
-	"cobo.local/agent/internal/adapters/localtool"
-	"cobo.local/agent/internal/adapters/mcpclient"
-	"cobo.local/agent/internal/adapters/provider"
-	"cobo.local/agent/internal/adapters/sqlite"
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/app"
-	"cobo.local/agent/internal/config"
-	"cobo.local/agent/internal/httpapi"
+	"github.com/xcfyl/cobo/internal/adapters/credentials"
+	"github.com/xcfyl/cobo/internal/adapters/localtool"
+	"github.com/xcfyl/cobo/internal/adapters/mcpclient"
+	"github.com/xcfyl/cobo/internal/adapters/provider"
+	"github.com/xcfyl/cobo/internal/adapters/sqlite"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/app"
+	"github.com/xcfyl/cobo/internal/config"
+	"github.com/xcfyl/cobo/internal/httpapi"
 )
 
 // Build metadata injected at release time via -ldflags.

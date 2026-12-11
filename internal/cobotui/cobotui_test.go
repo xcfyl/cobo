@@ -14,8 +14,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/app"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/app"
 	"github.com/xcfyl/cobo/pkg/tui/input"
 	"github.com/xcfyl/cobo/pkg/tui/testkit"
 	"github.com/xcfyl/cobo/pkg/tui/theme"
@@ -397,13 +397,13 @@ func TestHeadlessRootApprovalCardAndLeaderPrefs(t *testing.T) {
 
 func TestSinglePulseSuppressesDuplicateRunningRow(t *testing.T) {
 	snap := app.Snapshot{
-		Session: app.Session{ID: "s_run", Title: "dql", Workspace: "/Users/dql", Mode: "workspace-write"},
+		Session: app.Session{ID: "s_run", Title: "dev", Workspace: "/Users/dev", Mode: "workspace-write"},
 		Messages: []agent.Entry{
 			{Seq: 1, Message: agent.Message{Role: "user", Text: "查看一下当前目录？"}},
 			{Seq: 2, Message: agent.Message{
 				Role: "assistant",
 				Calls: []agent.Call{
-					{ID: "c1", Name: "shell", Args: json.RawMessage(`{"command":"ls -la /Users/dql"}`)},
+					{ID: "c1", Name: "shell", Args: json.RawMessage(`{"command":"ls -la /Users/dev"}`)},
 				},
 			}},
 		},
@@ -415,7 +415,7 @@ func TestSinglePulseSuppressesDuplicateRunningRow(t *testing.T) {
 	root.SetSnapshot(snap)
 	h := testkit.New(110, 22, root, theme.Default(false), BuildKeymap())
 	plain := h.PlainText()
-	if !strings.Contains(plain, "ls -la /Users/dql") {
+	if !strings.Contains(plain, "ls -la /Users/dev") {
 		t.Fatalf("expected active command row:\n%s", plain)
 	}
 	if strings.Contains(plain, "执行中") || strings.Contains(plain, "思考中") || strings.Contains(plain, "running") {

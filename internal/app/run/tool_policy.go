@@ -5,7 +5,7 @@ import (
 	"context"
 	"encoding/json"
 
-	"cobo.local/agent/internal/agent"
+	"github.com/xcfyl/cobo/internal/agent"
 )
 
 func (s *Service) beforeHook(sessionID, runID, mode string, policy ToolPolicy, hooks LifecycleHooks) agent.BeforeToolCall {

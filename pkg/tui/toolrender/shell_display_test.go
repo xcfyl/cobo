@@ -14,7 +14,7 @@ func TestShellHeadlinePrefersDescriptionAndTrimsLeadingCd(t *testing.T) {
 	lbl, hasDesc := reg.ShellHeadline(CallInfo{
 		Name: "shell",
 		Args: map[string]any{
-			"command":     "cd /Users/dql/cobo && go test -race ./pkg/tui/...",
+			"command":     "cd /workspace/cobo && go test -race ./pkg/tui/...",
 			"description": "运行 TUI 竞态测试",
 		},
 	})
@@ -26,7 +26,7 @@ func TestShellHeadlinePrefersDescriptionAndTrimsLeadingCd(t *testing.T) {
 	lbl2, hasDesc2 := reg.ShellHeadline(CallInfo{
 		Name: "shell",
 		Args: map[string]any{
-			"command": "cd /Users/dql/cobo && go test -race ./pkg/tui/render",
+			"command": "cd /workspace/cobo && go test -race ./pkg/tui/render",
 		},
 	})
 	if hasDesc2 || lbl2 != "$ go test -race ./pkg/tui/render" {
@@ -35,7 +35,7 @@ func TestShellHeadlinePrefersDescriptionAndTrimsLeadingCd(t *testing.T) {
 	lbl3, hasDesc3 := reg.ShellHeadline(CallInfo{
 		Name: "shell",
 		Args: map[string]any{
-			"command": "cd /Users/dql/Try/openagent; go test ./internal/cli/ -count=1",
+			"command": "cd /workspace/demo; go test ./internal/cli/ -count=1",
 		},
 	})
 	if hasDesc3 || lbl3 != "$ go test ./internal/cli/ -count=1" {
@@ -81,8 +81,8 @@ func TestOutcomeEchoFromActualOutput(t *testing.T) {
 
 	failCall := CallInfo{
 		Name:   "shell",
-		Args:   map[string]any{"command": "ls /Users/dql"},
-		Result: "ls: /Users/dql: Operation not permitted\n",
+		Args:   map[string]any{"command": "ls /Users/dev"},
+		Result: "ls: /Users/dev: Operation not permitted\n",
 		Failed: true,
 	}
 	if echo := reg.OutcomeEcho(failCall); !strings.Contains(echo, "Operation not permitted") {

@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"cobo.local/agent/internal/config"
+	"github.com/xcfyl/cobo/internal/config"
 )
 
 func TestLocalConfigChangesWorkspaceFingerprint(t *testing.T) {

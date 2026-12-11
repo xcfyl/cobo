@@ -377,6 +377,55 @@ func TestApprovalDockTabStaysFocused(t *testing.T) {
 	}
 }
 
+func TestOverflowWrappingAcrossApprovalQuestionAndExpandedTodo(t *testing.T) {
+	// 1) ApprovalDock wraps long shell commands so users never approve a truncated command.
+	longCmd := "Run command · $ git diff --stat HEAD~3 && go test -race -count=1 ./internal/adapters/workspace/... ./pkg/tui/... --verify-flag=final-tail-token"
+	ad := agentkit.NewApprovalDock(agentkit.ApprovalRequest{
+		ID:       "a_long",
+		ToolName: "shell",
+		Headline: longCmd,
+		Detail:   "Reason: shell commands touching external verification harnesses require explicit user confirmation before executing.",
+	}, i18n.EnUS, nil)
+	rtAd := ui.NewRuntime(ui.VStack(ui.Spacer(), ad.Node()), theme.Builtins[0])
+	hAd := testkit.New(84, 24, rtAd, theme.Builtins[0], nil)
+	hAd.Render()
+	if out := hAd.PlainText(); !strings.Contains(out, "final-tail-token") || !strings.Contains(out, "before executing.") {
+		t.Fatalf("ApprovalDock truncated long command or detail:\n%s", out)
+	}
+
+	// 2) QuestionWizard wraps long questions and long options in full.
+	qw := agentkit.NewQuestionWizard(agentkit.QuestionSet{
+		ID: "q_long",
+		Items: []agentkit.QuestionItem{{
+			Question: "Which execution strategy should we apply when migrating the workspace module path and updating the external Homebrew formula?",
+			Options: []string{
+				"(Recommended) Migrate go.mod to github.com/xcfyl/cobo and keep standalone pkg/tui purity checks green",
+				"Keep cobo.local/agent temporarily and defer public go install support until v0.2.0 milestone",
+			},
+			AllowCustom: true,
+		}},
+	}, nil, nil)
+	rtQw := ui.NewRuntime(ui.VStack(ui.Spacer(), qw.Node()), theme.Builtins[0])
+	hQw := testkit.New(76, 24, rtQw, theme.Builtins[0], nil)
+	hQw.Render()
+	if out := hQw.PlainText(); !strings.Contains(out, "Homebrew") || !strings.Contains(out, "formula?") || !strings.Contains(out, "purity checks green") || !strings.Contains(out, "v0.2.0 milestone") {
+		t.Fatalf("QuestionWizard truncated long question or option:\n%s", out)
+	}
+
+	// 3) Expanded TodoStrip wraps long CJK tasks cleanly with hanging indent.
+	ts := agentkit.NewTodoStrip()
+	ts.SetItems([]agentkit.TodoItem{
+		{ID: "1", Status: "in_progress", Content: "重构终端所有弹窗与卡片的长文本溢出架构，确保在窄屏与宽屏下都能完整阅读关键内容而不被静默截断"},
+	})
+	ts.SetExpanded(true)
+	rtTs := ui.NewRuntime(ui.VStack(ui.Spacer(), ts.Node()), theme.Builtins[0])
+	hTs := testkit.New(72, 16, rtTs, theme.Builtins[0], nil)
+	hTs.Render()
+	if out := hTs.PlainText(); !strings.Contains(out, "不被静默截断") {
+		t.Fatalf("expanded TodoStrip truncated long task text:\n%s", out)
+	}
+}
+
 func BenchmarkStreaming500Turns(b *testing.B) {
 	tv := agentkit.NewTranscriptView(agentkit.DefaultToolRegistry(i18n.EnUS))
 	blocks := make([]agentkit.Block, 0, 1001)

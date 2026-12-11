@@ -7,9 +7,9 @@ import (
 	"slices"
 	"strings"
 
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/app"
-	"cobo.local/agent/internal/app/run"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/app"
+	"github.com/xcfyl/cobo/internal/app/run"
 )
 
 const subagentHistoryMigration = `

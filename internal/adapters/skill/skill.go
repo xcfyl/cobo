@@ -16,7 +16,7 @@ import (
 	"sync"
 	"syscall"
 
-	"cobo.local/agent/internal/agent"
+	"github.com/xcfyl/cobo/internal/agent"
 	"gopkg.in/yaml.v3"
 )
 

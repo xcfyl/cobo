@@ -11,9 +11,9 @@ import (
 	"strings"
 	"sync"
 
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/app"
-	"cobo.local/agent/internal/config"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/app"
+	"github.com/xcfyl/cobo/internal/config"
 	_ "modernc.org/sqlite"
 )
 

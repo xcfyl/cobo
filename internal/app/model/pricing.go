@@ -3,8 +3,8 @@ package model
 import (
 	"strings"
 
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/config"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/config"
 )
 
 // Price defines per-million-token USD pricing for a model.

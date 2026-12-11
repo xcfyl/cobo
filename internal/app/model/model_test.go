@@ -5,8 +5,8 @@ import (
 	"math"
 	"testing"
 
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/config"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/config"
 )
 
 type readCountingCredentials struct{ reads int }

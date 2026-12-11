@@ -18,8 +18,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"cobo.local/agent/internal/app"
-	"cobo.local/agent/internal/config"
+	"github.com/xcfyl/cobo/internal/app"
+	"github.com/xcfyl/cobo/internal/config"
 	"github.com/xcfyl/cobo/pkg/tui/text"
 )
 

@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"cobo.local/agent/internal/agent"
+	"github.com/xcfyl/cobo/internal/agent"
 )
 
 func TestHistoryReadDoesNotBlockAnotherSessionProgress(t *testing.T) {

@@ -3,8 +3,8 @@ package sqlite
 import (
 	"testing"
 
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/app"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/app"
 )
 
 func TestSubagentHistoryMigrationPreservesLegacyStatuses(t *testing.T) {

@@ -145,14 +145,57 @@ func (ad *ApprovalDock) decide(kind DecisionKind) {
 	}
 }
 
-func (ad *ApprovalDock) diffRowBudget(availH int) int {
+func dockInnerTextWidth(availW int) int {
+	if availW <= 0 {
+		availW = 80
+	}
+	g := ComputeTapeGrid(availW)
+	w := max(12, g.FrameW)
+	spineX := max(2, g.SpineOff)
+	textX := max(spineX+2, g.TextOff)
+	insetRight := w - 2
+	if insetRight <= textX+4 {
+		textX = 4
+		insetRight = w - 1
+	}
+	return max(8, insetRight-textX)
+}
+
+func wrapCapped(s string, width, maxLines int, mode text.WidthMode) []string {
+	clean := cleanInline(s)
+	if clean == "" || width <= 0 || maxLines <= 0 {
+		return nil
+	}
+	wl := text.Wrap(clean, width, mode)
+	if len(wl) == 0 {
+		return nil
+	}
+	out := make([]string, 0, min(len(wl), maxLines))
+	for i := 0; i < len(wl) && i < maxLines; i++ {
+		line := wl[i].Text
+		if i == maxLines-1 && len(wl) > maxLines {
+			line = text.Truncate(line, width, "…", mode)
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+func (ad *ApprovalDock) headlineText() string {
+	if ad.req.Headline != "" {
+		return ad.req.Headline
+	}
+	return ad.req.ToolName
+}
+
+func (ad *ApprovalDock) diffRowBudget(availW, availH int, mode text.WidthMode) int {
 	if ad.req.Diff == nil {
 		return 0
 	}
-	base := 5 + len(ad.choices(ad.loc)) // topPad + header + hairline + choices + botPad + footer
-	if ad.req.Detail != "" {
-		base++
-	}
+	textW := dockInnerTextWidth(availW)
+	hdrRows := max(1, len(wrapCapped(ad.headlineText(), textW, 3, mode)))
+	detailRows := len(wrapCapped(ad.req.Detail, textW, 4, mode))
+	base := 4 + hdrRows + detailRows + len(ad.choices(ad.loc)) // topPad + hdr + detail + hairline + choices + botPad + footer
 	if availH <= base {
 		return 0
 	}
@@ -160,12 +203,16 @@ func (ad *ApprovalDock) diffRowBudget(availH int) int {
 	return len(rows)
 }
 
-func (ad *ApprovalDock) Measure(_ *ui.MeasureCtx, availW, availH int) (int, int) {
-	h := 5 + len(ad.choices(ad.loc)) // topPad + header + hairline + choices + botPad + footer
-	if ad.req.Detail != "" {
-		h++
+func (ad *ApprovalDock) Measure(ctx *ui.MeasureCtx, availW, availH int) (int, int) {
+	mode := text.WidthUnicode2027
+	if ctx != nil {
+		mode = ctx.WidthMode
 	}
-	h += ad.diffRowBudget(availH)
+	textW := dockInnerTextWidth(availW)
+	hdrRows := max(1, len(wrapCapped(ad.headlineText(), textW, 3, mode)))
+	detailRows := len(wrapCapped(ad.req.Detail, textW, 4, mode))
+	h := 4 + hdrRows + detailRows + len(ad.choices(ad.loc)) // topPad + hdr + detail + hairline + choices + botPad + footer
+	h += ad.diffRowBudget(availW, availH, mode)
 	if availH > 0 {
 		h = min(h, availH)
 	}
@@ -225,7 +272,8 @@ func (ad *ApprovalDock) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	y := r.Y + padY
 	contentBot := dockBox.Bottom() - padY
 
-	// Header row: ◇ + bold localized headline on Chronicle axes, quiet approval badge right-aligned.
+	// Header rows: ◇ + bold localized headline wrapped up to 3 lines so long shell commands
+	// are never hidden before approval, with quiet approval badge right-aligned on row 0.
 	if y < contentBot {
 		buf.SetRune(spineX, y, '◇', accent, color.None, buffer.AttrBold)
 		badge := " ◇ " + ctx.T(i18n.KeyApprovalTitle)
@@ -239,17 +287,41 @@ func (ad *ApprovalDock) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 			hdrMax = textW - bw - 2
 			buf.DrawText(insetRight-bw, y, bw, badge, accent, th.Recess, buffer.AttrBold)
 		}
-		hdr := ad.req.Headline
-		if hdr == "" {
-			hdr = ad.req.ToolName
+		hdrRaw := cleanInline(ad.headlineText())
+		hdrLines := wrapCapped(hdrRaw, hdrMax, 1, mode)
+		if text.StringWidth(hdrRaw, mode) > hdrMax && y+1+needForOpts < contentBot {
+			// Multi-line headline: paint badge on top row if it collides, wrap full text across up to 3 lines.
+			firstRow := text.Wrap(hdrRaw, hdrMax, mode)
+			if len(firstRow) > 0 {
+				buf.DrawTextTrunc(textX, y, hdrMax, firstRow[0].Text, th.TextPrimary, color.None, buffer.AttrBold)
+				y++
+				rest := strings.TrimSpace(strings.TrimPrefix(hdrRaw, firstRow[0].Text))
+				for _, cl := range wrapCapped(rest, textW, 2, mode) {
+					if y+needForOpts >= contentBot {
+						break
+					}
+					buf.DrawTextTrunc(textX, y, textW, cl, th.TextPrimary, color.None, buffer.AttrBold)
+					y++
+				}
+			} else {
+				y++
+			}
+		} else {
+			if len(hdrLines) > 0 {
+				buf.DrawTextTrunc(textX, y, hdrMax, hdrLines[0], th.TextPrimary, color.None, buffer.AttrBold)
+			}
+			y++
 		}
-		buf.DrawTextTrunc(textX, y, hdrMax, cleanInline(hdr), th.TextPrimary, color.None, buffer.AttrBold)
-		y++
 	}
 
-	if ad.req.Detail != "" && y+needForOpts < contentBot {
-		buf.DrawTextTrunc(textX, y, textW, cleanInline(ad.req.Detail), th.TextMuted, color.None, 0)
-		y++
+	if ad.req.Detail != "" {
+		for _, dl := range wrapCapped(ad.req.Detail, textW, 4, mode) {
+			if y+needForOpts >= contentBot {
+				break
+			}
+			buf.DrawTextTrunc(textX, y, textW, dl, th.TextMuted, color.None, 0)
+			y++
+		}
 	}
 
 	// Quiet inset hairline separating header/detail from preview & options.
@@ -305,19 +377,27 @@ func (ad *ApprovalDock) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 		buf.DrawText(textX, y, 2, numStr, numCol, color.None, numAttr)
 		lblX := textX + 3
 		lblW := max(4, insetRight-lblX)
-		lbl := ch.label
 		if i == denyIdx && !ad.note.Empty() {
-			lbl = ctx.T(i18n.KeyDeny) + ": " + ad.note.Text()
-		}
-		buf.DrawTextTrunc(lblX, y, lblW, lbl, lblCol, color.None, lblAttr)
-		if i == denyIdx && isSel && ctx.Focused && !ad.note.Empty() {
-			cx := lblX + text.StringWidth(lbl, mode)
-			ad.lastCursor = render.CursorSpec{
-				X:       min(insetRight-1, cx),
-				Y:       y,
-				Visible: true,
-				Style:   render.CursorBar,
+			prefix := ctx.T(i18n.KeyDeny) + ": "
+			pw := text.StringWidth(prefix, mode)
+			buf.DrawTextTrunc(lblX, y, lblW, prefix, lblCol, color.None, lblAttr)
+			noteW := max(0, lblW-pw)
+			if noteW > 0 {
+				rawNote := ad.note.Text()
+				curCol := text.StringWidth(ad.note.Slice(0, ad.note.Cursor()), mode)
+				win := text.VisibleWindow(rawNote, curCol, noteW, mode)
+				buf.DrawText(lblX+pw, y, noteW, win.Text, lblCol, color.None, lblAttr)
+				if isSel && ctx.Focused {
+					ad.lastCursor = render.CursorSpec{
+						X:       lblX + pw + win.CursorX,
+						Y:       y,
+						Visible: true,
+						Style:   render.CursorBar,
+					}
+				}
 			}
+		} else {
+			buf.DrawTextTrunc(lblX, y, lblW, ch.label, lblCol, color.None, lblAttr)
 		}
 		y++
 	}
@@ -474,6 +554,12 @@ type answerState struct {
 // select, multi-select ("; " joined), automatic recommended-option focus,
 // scrollable compact viewports with ↑/↓ edge cues, quick digits 1-9, Tab/Shift+Tab
 // navigation, direct custom text typing, mouse clicks, and a confirmation summary tab.
+type optRowSpan struct {
+	idx    int
+	startY int
+	endY   int
+}
+
 type QuestionWizard struct {
 	set         QuestionSet
 	answers     []answerState
@@ -482,6 +568,7 @@ type QuestionWizard struct {
 	tabY        int
 	tabSpans    [][2]int // [startX, endX) per tab
 	optStartY   int
+	optRows     []optRowSpan
 	customY     int
 	mountedAt   time.Time
 	gracePeriod time.Duration
@@ -668,16 +755,58 @@ func (qw *QuestionWizard) Answers() []string {
 	return out
 }
 
-func (qw *QuestionWizard) Measure(_ *ui.MeasureCtx, availW, availH int) (int, int) {
+func questionOptionLines(raw string, width, maxLines int, mode text.WidthMode) ([]string, string) {
+	mainLbl, recBadge := i18n.SplitRecommendedOption(raw)
+	tag := ""
+	if recBadge != "" {
+		tag = " (" + recBadge + ")"
+	}
+	full := cleanInline(mainLbl)
+	if tag != "" {
+		full += tag
+	}
+	lines := wrapCapped(full, max(4, width), maxLines, mode)
+	if len(lines) == 0 {
+		lines = []string{""}
+	}
+	return lines, tag
+}
+
+func (qw *QuestionWizard) Measure(ctx *ui.MeasureCtx, availW, availH int) (int, int) {
 	if len(qw.set.Items) == 0 {
 		return availW, 4
 	}
+	mode := text.WidthUnicode2027
+	if ctx != nil {
+		mode = ctx.WidthMode
+	}
+	textW := dockInnerTextWidth(availW)
+	hdrRows := 1
 	var bodyRows int
 	if qw.onSummary() {
 		bodyRows = max(1, len(qw.set.Items))
 	} else {
 		q := qw.set.Items[qw.step]
-		bodyRows = min(5, len(q.Options))
+		hdrLines := wrapCapped(q.Question, textW, 3, mode)
+		hdrRows = max(1, len(hdrLines))
+		if qw.isMulti() && (len(hdrLines) > 1 || text.StringWidth(cleanInline(q.Question), mode)+qw.totalTabs()*6 > textW) {
+			hdrRows++ // dedicated quiet stepper row above wrapped question
+		}
+		a := qw.answers[qw.step]
+		optW := max(8, textW-5)
+		shown := min(5, len(q.Options))
+		for i := 0; i < shown; i++ {
+			idx := a.scroll + i
+			if idx >= len(q.Options) {
+				idx = i
+			}
+			maxL := 2
+			if idx == a.cursor {
+				maxL = 3
+			}
+			ol, _ := questionOptionLines(q.Options[idx], optW, maxL, mode)
+			bodyRows += len(ol)
+		}
 		if q.AllowCustom {
 			if bodyRows > 0 {
 				bodyRows += 2 // 1 breathing gap + 1 recessed custom input well
@@ -689,7 +818,7 @@ func (qw *QuestionWizard) Measure(_ *ui.MeasureCtx, availW, availH int) (int, in
 			bodyRows = 1
 		}
 	}
-	want := 1 + 1 + 1 + bodyRows + 1 + 1 // topPad + header + hairline + body + botPad + footer
+	want := 1 + hdrRows + 1 + bodyRows + 1 + 1 // topPad + header + hairline + body + botPad + footer
 	if availH > 0 {
 		want = min(want, availH)
 	}
@@ -701,6 +830,7 @@ func (qw *QuestionWizard) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	qw.tabSpans = qw.tabSpans[:0]
 	qw.tabY = -1
 	qw.optStartY = r.Bottom()
+	qw.optRows = qw.optRows[:0]
 	qw.customY = -1
 	if qw.mountedAt.IsZero() {
 		if !ctx.Now.IsZero() {
@@ -808,7 +938,7 @@ func (qw *QuestionWizard) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 		}
 	}
 
-	// Header row: ◆ + bold question/summary title on Chronicle axes, Swiss stepper right-aligned.
+	// Header rows: ◆ + bold wrapped question/summary title (up to 3 lines) on Chronicle axes.
 	headerTitle := ctx.T(i18n.KeySummaryTab)
 	if !qw.onSummary() {
 		headerTitle = cleanInline(qw.set.Items[qw.step].Question)
@@ -816,7 +946,7 @@ func (qw *QuestionWizard) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	titleW := text.StringWidth(headerTitle, mode)
 	if y < contentBot {
 		if len(steps) > 0 && stepperW < textW && titleW+stepperW+4 > textW && y+2 < contentBot {
-			// Long question: give the stepper its own quiet row right-aligned above the title.
+			// Long question: give the stepper its own quiet row right-aligned above the wrapped title.
 			paintStepper(y, insetRight-stepperW)
 			y++
 		}
@@ -826,8 +956,22 @@ func (qw *QuestionWizard) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 			hdrMax = textW - stepperW - 3
 			paintStepper(y, insetRight-stepperW)
 		}
-		buf.DrawTextTrunc(textX, y, hdrMax, headerTitle, th.TextPrimary, color.None, buffer.AttrBold)
-		y++
+		hdrLines := wrapCapped(headerTitle, hdrMax, 3, mode)
+		if len(hdrLines) == 0 {
+			y++
+		} else {
+			for i, hl := range hdrLines {
+				if y >= contentBot {
+					break
+				}
+				wCap := textW
+				if i == 0 {
+					wCap = hdrMax
+				}
+				buf.DrawTextTrunc(textX, y, wCap, hl, th.TextPrimary, color.None, buffer.AttrBold)
+				y++
+			}
+		}
 	}
 
 	// Subtle inset hairline separating header from body.
@@ -871,34 +1015,65 @@ func (qw *QuestionWizard) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 			}
 		}
 		optN := len(q.Options)
-		optVis := max(0, availBody-customReserve-customGap)
-		if optN > 0 && optVis == 0 {
-			optVis = 1
+		optRowsBudget := max(1, availBody-customReserve-customGap)
+		lblX := textX + 3
+		// Estimate how many options fit inside optRowsBudget so scroll tracks wrapped heights cleanly.
+		fitCount := 0
+		usedRows := 0
+		for idx := a.scroll; idx < optN; idx++ {
+			maxL := 2
+			if a.cursor == idx {
+				maxL = 3
+			}
+			ol, _ := questionOptionLines(q.Options[idx], max(4, insetRight-lblX-2), maxL, mode)
+			need := len(ol)
+			if fitCount > 0 && usedRows+need > optRowsBudget {
+				break
+			}
+			usedRows += need
+			fitCount++
 		}
-		qw.lastVis = max(1, optVis)
-		qw.ensureVisible(qw.step, optVis)
+		if optN > 0 && fitCount == 0 {
+			fitCount = 1
+		}
+		qw.lastVis = max(1, fitCount)
+		qw.ensureVisible(qw.step, qw.lastVis)
 		qw.optStartY = y
 
-		for slot := 0; slot < optVis && a.scroll+slot < optN && y < contentBot-customReserve; slot++ {
-			idx := a.scroll + slot
+		paintedOpts := 0
+		for idx := a.scroll; idx < optN && y < contentBot-customReserve; idx++ {
 			isCur := a.cursor == idx
+			rowRight := insetRight
+			hasUp := paintedOpts == 0 && a.scroll > 0
+			hasDown := idx < optN-1 && y+1 >= contentBot-customReserve
+			if hasUp || hasDown {
+				rowRight -= 2
+			}
+			lblMax := max(4, rowRight-lblX)
+			maxL := 2
 			if isCur {
-				buf.FillRect(buffer.Rect{X: hlX, Y: y, W: hlW, H: 1}, th.Selected)
+				maxL = 3
+			}
+			remRows := max(1, (contentBot-customReserve)-y)
+			optLines, recTag := questionOptionLines(q.Options[idx], lblMax, min(maxL, remRows), mode)
+			if paintedOpts > 0 && y+len(optLines) > contentBot-customReserve {
+				// Signal more options below on the previous row's right margin.
+				buf.DrawText(insetRight-1, y-1, 1, "↓", th.TextMuted, color.None, 0)
+				break
+			}
+
+			startY := y
+			if isCur {
+				buf.FillRect(buffer.Rect{X: hlX, Y: y, W: hlW, H: len(optLines)}, th.Selected)
 				buf.SetRune(spineX, y, '❯', th.Accent, color.None, buffer.AttrBold)
 			} else if !q.MultiSelect && a.chosen == idx {
 				buf.SetRune(spineX, y, '●', th.Success, color.None, 0)
 			}
-
-			rowRight := insetRight
-			if slot == 0 && a.scroll > 0 {
+			if hasUp {
 				buf.DrawText(insetRight-1, y, 1, "↑", th.TextMuted, color.None, 0)
-				rowRight -= 2
-			} else if slot == optVis-1 && a.scroll+optVis < optN {
-				buf.DrawText(insetRight-1, y, 1, "↓", th.TextMuted, color.None, 0)
-				rowRight -= 2
 			}
 
-			// Index / checkbox prefix at textX, label cleanly offset by 3 cols.
+			// Index / checkbox prefix at textX, label cleanly wrapped at lblX.
 			if q.MultiSelect {
 				if a.selected[idx] {
 					buf.DrawText(textX, y, 2, "✓ ", th.Success, color.None, buffer.AttrBold)
@@ -915,31 +1090,34 @@ func (qw *QuestionWizard) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 				buf.DrawText(textX, y, 2, fmt.Sprintf("%d", idx+1), numCol, color.None, numAttr)
 			}
 
-			lblX := textX + 3
-			lblMax := max(4, rowRight-lblX)
-			mainLbl, recBadge := i18n.SplitRecommendedOption(q.Options[idx])
 			lblCol := th.TextSecondary
 			var lblAttr buffer.Attr
 			if isCur {
 				lblCol = th.TextPrimary
 				lblAttr = buffer.AttrBold
 			}
-			if recBadge != "" {
-				tag := " (" + recBadge + ")"
-				tw := text.StringWidth(tag, mode)
-				if tw+8 < lblMax {
-					drawn := buf.DrawTextTrunc(lblX, y, lblMax-tw, mainLbl, lblCol, color.None, lblAttr)
-					buf.DrawText(lblX+drawn, y, tw, tag, th.AccentSoft, color.None, 0)
+			for li, ol := range optLines {
+				if recTag != "" && li == len(optLines)-1 && strings.HasSuffix(ol, recTag) {
+					mainPart := strings.TrimSuffix(ol, recTag)
+					mw := text.StringWidth(mainPart, mode)
+					tw := text.StringWidth(recTag, mode)
+					buf.DrawTextTrunc(lblX, y, max(0, lblMax-tw), mainPart, lblCol, color.None, lblAttr)
+					if lblX+mw+tw <= rowRight {
+						buf.DrawText(lblX+mw, y, tw, recTag, th.AccentSoft, color.None, 0)
+					}
 				} else {
-					buf.DrawTextTrunc(lblX, y, lblMax, q.Options[idx], lblCol, color.None, lblAttr)
+					buf.DrawTextTrunc(lblX, y, lblMax, ol, lblCol, color.None, lblAttr)
 				}
-			} else {
-				buf.DrawTextTrunc(lblX, y, lblMax, mainLbl, lblCol, color.None, lblAttr)
+				y++
 			}
-			y++
+			qw.optRows = append(qw.optRows, optRowSpan{idx: idx, startY: startY, endY: y})
+			paintedOpts++
+			if idx < optN-1 && y >= contentBot-customReserve {
+				buf.DrawText(insetRight-1, y-1, 1, "↓", th.TextMuted, color.None, 0)
+			}
 		}
 
-		// Dedicated recessed inline input well for custom answers.
+		// Dedicated recessed inline input well for custom answers with cursor-following scroll.
 		if q.AllowCustom && y < contentBot {
 			if customGap > 0 && y+1 < contentBot {
 				y++
@@ -957,14 +1135,17 @@ func (qw *QuestionWizard) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 				iconCol = th.Accent
 			}
 			buf.DrawText(spineX, y, 2, "✎ ", iconCol, color.None, 0)
+			curOffset := 0
 			if txt == "" {
 				buf.DrawTextTrunc(textX, y, textW, ctx.T(i18n.KeyCustomOption), th.TextMuted, color.None, 0)
 			} else {
-				buf.DrawTextTrunc(textX, y, textW, txt, th.TextPrimary, color.None, 0)
+				curCol := text.StringWidth(a.custom.Slice(0, a.custom.Cursor()), mode)
+				win := text.VisibleWindow(txt, curCol, textW, mode)
+				buf.DrawText(textX, y, textW, win.Text, th.TextPrimary, color.None, 0)
+				curOffset = win.CursorX
 			}
 			if isCur && ctx.Focused {
-				cx := textX + text.StringWidth(txt, mode)
-				qw.lastCursor = render.CursorSpec{X: min(insetRight-1, cx), Y: y, Visible: true, Style: render.CursorBar}
+				qw.lastCursor = render.CursorSpec{X: textX + curOffset, Y: y, Visible: true, Style: render.CursorBar}
 			}
 		}
 	}
@@ -1023,19 +1204,18 @@ func (qw *QuestionWizard) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 				ctx.StopPropagation()
 				return
 			}
-			slot := e.Y - qw.optStartY
-			if slot >= 0 && slot < qw.lastVis {
-				a := &qw.answers[qw.step]
-				idx := a.scroll + slot
-				if idx >= 0 && idx < len(q.Options) {
-					a.cursor = idx
+			for _, sp := range qw.optRows {
+				if e.Y >= sp.startY && e.Y < sp.endY && sp.idx >= 0 && sp.idx < len(q.Options) {
+					a := &qw.answers[qw.step]
+					a.cursor = sp.idx
 					if q.MultiSelect {
-						a.selected[idx] = !a.selected[idx]
+						a.selected[sp.idx] = !a.selected[sp.idx]
 					} else {
-						a.chosen = idx
+						a.chosen = sp.idx
 					}
-					qw.node.MarkDirty(ui.DirtyPaint)
+					qw.node.MarkDirty(ui.DirtyLayout | ui.DirtyPaint)
 					ctx.StopPropagation()
+					break
 				}
 			}
 		}

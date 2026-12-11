@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"cobo.local/agent/internal/adapters/workspace"
-	"cobo.local/agent/internal/agent"
+	"github.com/xcfyl/cobo/internal/adapters/workspace"
+	"github.com/xcfyl/cobo/internal/agent"
 )
 
 func TestProjectExtensionAndHookHonorSandbox(t *testing.T) {

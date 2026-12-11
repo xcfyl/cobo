@@ -134,8 +134,8 @@ func TestDistillTurnStepsKeepsUnresolvedFailureOpen(t *testing.T) {
 			Calls: []agentkit.ToolCall{{
 				ID:     "c1",
 				Name:   "shell",
-				Args:   map[string]any{"command": `ls /Users/dql`},
-				Result: "ls: /Users/dql: Operation not permitted",
+				Args:   map[string]any{"command": `ls /Users/dev`},
+				Result: "ls: /Users/dev: Operation not permitted",
 				State:  "failed",
 			}},
 		},
@@ -497,7 +497,7 @@ func TestShellAndEditShareUnifiedStageXPlateAndCoralFailPolarity(t *testing.T) {
 			{
 				ID: "c1", Name: "shell",
 				Args:         map[string]any{"command": "go test ./internal/tui/ -count=1 2>&1 | tail -30"},
-				OutcomeLines: []string{"FAIL\tgithub.com/dql/openagent/internal/tui\t0.463s", "FAIL"},
+				OutcomeLines: []string{"FAIL\texample.com/app/internal/tui\t0.463s", "FAIL"},
 				OmittedLines: 27,
 				State:        "completed",
 				DurationMs:   1100,
@@ -570,7 +570,7 @@ func TestExpandedToolCardRevealsFullWrappedHeredocAndLongCommand(t *testing.T) {
 			ID:           "c1",
 			Name:         "shell",
 			Args:         map[string]any{"command": heredocCmd},
-			Result:       "=== RUN   TestZZDebug\n[A] after 1 up\n--- PASS: TestZZDebug (0.00s)\nPASS\nok  \tgithub.com/dql/openagent/internal/tui\t0.517s\n",
+			Result:       "=== RUN   TestZZDebug\n[A] after 1 up\n--- PASS: TestZZDebug (0.00s)\nPASS\nok  \texample.com/app/internal/tui\t0.517s\n",
 			OutcomeLines: []string{"1 package passed"},
 			State:        "completed",
 			DurationMs:   929,

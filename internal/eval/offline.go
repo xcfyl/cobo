@@ -14,10 +14,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"cobo.local/agent/internal/adapters/workspace"
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/agent/agenttest"
-	"cobo.local/agent/internal/app/run"
+	"github.com/xcfyl/cobo/internal/adapters/workspace"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/agent/agenttest"
+	"github.com/xcfyl/cobo/internal/app/run"
 )
 
 type OfflineCase struct {

@@ -14,12 +14,12 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"cobo.local/agent/internal/adapters/localtool"
-	"cobo.local/agent/internal/adapters/provider"
-	"cobo.local/agent/internal/adapters/sqlite"
-	"cobo.local/agent/internal/app"
-	"cobo.local/agent/internal/cobotui"
-	"cobo.local/agent/internal/httpapi"
+	"github.com/xcfyl/cobo/internal/adapters/localtool"
+	"github.com/xcfyl/cobo/internal/adapters/provider"
+	"github.com/xcfyl/cobo/internal/adapters/sqlite"
+	"github.com/xcfyl/cobo/internal/app"
+	"github.com/xcfyl/cobo/internal/cobotui"
+	"github.com/xcfyl/cobo/internal/httpapi"
 )
 
 type memCreds struct{}

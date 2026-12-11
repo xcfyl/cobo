@@ -8,7 +8,7 @@ import (
 	"strings"
 	"sync"
 
-	"cobo.local/agent/internal/agent"
+	"github.com/xcfyl/cobo/internal/agent"
 )
 
 var ErrCrash = errors.New("simulated recorder crash")

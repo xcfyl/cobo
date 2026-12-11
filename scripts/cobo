@@ -17,7 +17,7 @@ project="$(CDPATH= cd "$(dirname "$entry")/.." && pwd -P)"
 
 cli="$project/build/cobo"
 if [ ! -x "$cli" ]; then
-  printf 'Cobo 尚未构建。请先运行 make -C "%s" build。\n' "$project" >&2
+  printf 'Cobo has not been built yet. Run: make -C "%s" build\n' "$project" >&2
   exit 1
 fi
 

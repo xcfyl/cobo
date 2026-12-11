@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/agent/agenttest"
-	"cobo.local/agent/internal/app"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/agent/agenttest"
+	"github.com/xcfyl/cobo/internal/app"
 )
 
 // TraceEvent records timings and redacted outcomes without printing prompts,

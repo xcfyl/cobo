@@ -10,7 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"cobo.local/agent/internal/app"
+	"github.com/xcfyl/cobo/internal/app"
 )
 
 func TestEventStreamWaitsForChangesAndReplaysBeforePartial(t *testing.T) {

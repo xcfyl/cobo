@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"cobo.local/agent/internal/adapters/sqlite"
-	"cobo.local/agent/internal/adapters/workspace"
-	"cobo.local/agent/internal/app"
+	"github.com/xcfyl/cobo/internal/adapters/sqlite"
+	"github.com/xcfyl/cobo/internal/adapters/workspace"
+	"github.com/xcfyl/cobo/internal/app"
 )
 
 type pausedRestore struct {

@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"cobo.local/agent/internal/protocolgen"
+	"github.com/xcfyl/cobo/internal/protocolgen"
 )
 
 func main() {

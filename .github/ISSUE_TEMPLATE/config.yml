@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability
+    url: https://github.com/xcfyl/cobo/security/advisories/new
+    about: Please report security issues privately via GitHub Security Advisories.
+  - name: Questions & Discussions
+    url: https://github.com/xcfyl/cobo/discussions
+    about: Ask questions, share themes/skills, or discuss ideas in GitHub Discussions.

@@ -15,7 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"cobo.local/agent/internal/agent"
+	"github.com/xcfyl/cobo/internal/agent"
 )
 
 const (

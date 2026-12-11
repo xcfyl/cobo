@@ -11,9 +11,9 @@ import (
 	"sync"
 	"time"
 
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/app/model"
-	"cobo.local/agent/internal/config"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/app/model"
+	"github.com/xcfyl/cobo/internal/config"
 )
 
 var ErrConflict = errors.New("a run is already active in this session")

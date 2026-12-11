@@ -5,7 +5,7 @@ import (
 	"slices"
 	"testing"
 
-	"cobo.local/agent/internal/agent"
+	"github.com/xcfyl/cobo/internal/agent"
 )
 
 func TestClassifyShellCommand(t *testing.T) {

@@ -6,10 +6,10 @@ import (
 	"errors"
 	"os"
 
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/app"
-	"cobo.local/agent/internal/app/model"
-	"cobo.local/agent/internal/app/run"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/app"
+	"github.com/xcfyl/cobo/internal/app/model"
+	"github.com/xcfyl/cobo/internal/app/run"
 )
 
 const loopMigration = `

@@ -182,7 +182,7 @@ func TestTuiPackagesHaveNoInternalImportsOrBrandEnvLeaks(t *testing.T) {
 			return err
 		}
 		src := string(raw)
-		if strings.Contains(src, "cobo.local/agent/internal/") {
+		if strings.Contains(src, "github.com/xcfyl/cobo/internal/") {
 			t.Errorf("%s imports internal/ package, breaking standalone pkg/tui boundary", path)
 		}
 		if strings.Contains(src, "COBO_") {
@@ -276,5 +276,25 @@ func TestShowToastKeyReplacesInPlaceAndDistinctTones(t *testing.T) {
 	screen := buf.ExtractText(buf.Bounds(), buffer.Point{X: 0, Y: 0}, buffer.Point{X: buf.Width() - 1, Y: buf.Height() - 1})
 	if !strings.Contains(screen, "✓ Reloaded:") {
 		t.Fatalf("expected rendered toast with ✓ icon, got:\n%s", screen)
+	}
+}
+
+func TestLongToastWrapsAcrossMultipleLines(t *testing.T) {
+	mt := term.NewMemory(80, 14, term.Capabilities{TrueColor: true})
+	root := &stubRoot{label: "stage"}
+	app, err := NewApp(mt, root, theme.Builtins[0], nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(200, 0)
+	ctx := app.makeCtx(now)
+	ctx.ShowToast("Failed to connect to MCP server: dial tcp 127.0.0.1:9222: connection refused (check /mcp health)", ToastError)
+	if _, err := app.StepFrame(now, true); err != nil {
+		t.Fatal(err)
+	}
+	buf := app.Buffer()
+	screen := buf.ExtractText(buf.Bounds(), buffer.Point{}, buffer.Point{X: buf.Width() - 1, Y: buf.Height() - 1})
+	if !strings.Contains(screen, "✕ Failed to connect") || !strings.Contains(screen, "check /mcp health)") {
+		t.Fatalf("expected long toast to wrap across multiple lines without slicing off the tail:\n%s", screen)
 	}
 }

@@ -154,6 +154,66 @@ func PaintDialogFooterText(ctx *scene.Context, box buffer.Rect, line string) {
 	PaintDialogFooter(ctx, box, hints)
 }
 
+// DetailStripLines wraps the full untruncated text of a highlighted SelectList
+// item whenever its Label or Description overflows its single-line row budget.
+// Returns nil when the row already fits without truncation.
+func DetailStripLines(boxW int, it ListItem, labelClipped, descClipped bool, maxLines int, mode text.WidthMode) []string {
+	if !labelClipped && !descClipped {
+		return nil
+	}
+	if maxLines <= 0 {
+		maxLines = 2
+	}
+	var payload string
+	switch {
+	case labelClipped && it.Description != "":
+		payload = strings.TrimSpace(it.Label) + " — " + strings.TrimSpace(it.Description)
+	case labelClipped:
+		payload = strings.TrimSpace(it.Label)
+	default:
+		payload = strings.TrimSpace(it.Description)
+	}
+	if payload == "" {
+		return nil
+	}
+	innerW := max(12, boxW-6)
+	wrapped := text.Wrap(payload, innerW, mode)
+	if len(wrapped) == 0 {
+		return nil
+	}
+	out := make([]string, 0, min(len(wrapped), maxLines))
+	for i := 0; i < len(wrapped) && i < maxLines; i++ {
+		line := wrapped[i].Text
+		if i == maxLines-1 && len(wrapped) > maxLines {
+			line = text.Truncate(line, innerW, "…", mode)
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+// PaintDetailStrip renders a hairline-separated full-text preview strip at topY
+// inside box, returning the total number of rows painted (1 hairline + len(lines)).
+func PaintDetailStrip(ctx *scene.Context, box buffer.Rect, topY int, lines []string) int {
+	if len(lines) == 0 || topY >= box.Bottom()-2 {
+		return 0
+	}
+	t := ctx.Theme
+	b := ctx.Buf
+	innerW := max(0, box.W-6)
+	b.DrawHLine(box.X+2, topY, max(0, box.W-4), '─', t.Hairline, color.None)
+	painted := 1
+	for i, line := range lines {
+		y := topY + 1 + i
+		if y >= box.Bottom()-2 {
+			break
+		}
+		b.DrawTextTrunc(box.X+3, y, innerW, line, t.TextSecondary, color.None, 0)
+		painted++
+	}
+	return painted
+}
+
 // PaletteAction defines one searchable action inside CommandPalette.
 type PaletteAction struct {
 	ID          string
@@ -325,10 +385,26 @@ func (cp *CommandPalette) Paint(ctx *scene.Context, screen buffer.Rect) {
 	t := ctx.Theme
 	b := ctx.Buf
 	mode := b.WidthMode()
-	w := min(84, max(40, screen.W-6))
+	idealW, idealLblW := cp.list.IdealWidth(mode)
+	maxModalW := min(102, max(40, screen.W-6))
+	w := min(maxModalW, max(min(72, maxModalW), idealW+4))
+	cp.list.Locale = cp.Locale
+	cp.list.EmptyText = cp.Locale.T(i18n.KeyPaletteEmpty)
+	cp.list.LabelWidth = min(idealLblW, max(16, (w-20)*38/100))
+
+	lblClip, descClip, selIt := cp.list.SelectedOverflow(max(0, w-2), mode)
+	detailLines := DetailStripLines(w, selIt, lblClip, descClip, 2, mode)
+	detailH := 0
+	if len(detailLines) > 0 {
+		detailH = 1 + len(detailLines)
+	}
 	visItems := max(1, min(len(cp.list.Items), 10))
-	// Layout: top-bezel + recessed-search + hairline + list(visItems) + footer-tray + bottom-bezel.
-	h := min(visItems+5, max(7, screen.H-4))
+	// Layout: top-bezel + recessed-search + hairline + list(visItems) + optional detail + footer-tray + bottom-bezel.
+	h := min(visItems+5+detailH, max(7, screen.H-4))
+	if detailH > 0 && h-5-detailH < 1 {
+		detailLines = nil
+		detailH = 0
+	}
 	box := layout.Center(screen, w, h)
 	PaintDialogFrame(ctx, box, cp.modalHit, t.Accent)
 
@@ -340,11 +416,12 @@ func (cp *CommandPalette) Paint(ctx *scene.Context, screen buffer.Rect) {
 	rtW := text.StringWidth(rightTag, mode)
 	qMax := max(4, box.W-rtW-10)
 
-	// Subtly recessed search well with precision left ▎ accent bar.
+	// Subtly recessed search well with precision left ▎ accent bar and cursor-following scroll.
 	well := buffer.Rect{X: box.X + 2, Y: box.Y + 1, W: max(0, box.W-4), H: 1}
 	b.FillRect(well, t.Recess)
 	b.SetRune(well.X, well.Y, '▎', t.Accent, color.None, 0)
 	q := cp.query.Text()
+	curOffset := 0
 	if q == "" {
 		ph := cp.Placeholder
 		if ph == "" {
@@ -352,21 +429,24 @@ func (cp *CommandPalette) Paint(ctx *scene.Context, screen buffer.Rect) {
 		}
 		b.DrawTextTrunc(well.X+2, well.Y, qMax, ph, t.TextMuted, color.None, 0)
 	} else {
-		b.DrawTextTrunc(well.X+2, well.Y, qMax, q, t.TextPrimary, color.None, 0)
+		beforeW := text.StringWidth(cp.query.Slice(0, cp.query.Cursor()), mode)
+		win := text.VisibleWindow(q, beforeW, qMax, mode)
+		b.DrawText(well.X+2, well.Y, qMax, win.Text, t.TextPrimary, color.None, 0)
+		curOffset = win.CursorX
 	}
 	b.DrawText(well.Right()-rtW-1, well.Y, rtW, rightTag, t.TextMuted, color.None, 0)
 	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
 
-	cp.list.Locale = cp.Locale
-	cp.list.EmptyText = cp.Locale.T(i18n.KeyPaletteEmpty)
-	cp.list.LabelWidth = min(28, max(16, (box.W-18)*40/100))
-	listR := buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: max(1, box.H-5)}
+	listH := max(1, box.H-5-detailH)
+	listR := buffer.Rect{X: box.X + 1, Y: box.Y + 3, W: max(0, box.W-2), H: listH}
 	cp.list.Paint(ctx, listR)
+	if detailH > 0 {
+		PaintDetailStrip(ctx, box, listR.Bottom(), detailLines)
+	}
 	PaintDialogFooterText(ctx, box, cp.Locale.T(i18n.KeyPaletteHints))
 
-	beforeW := text.StringWidth(cp.query.Slice(0, cp.query.Cursor()), mode)
 	cp.lastCursor = render.CursorSpec{
-		X:       well.X + 2 + min(qMax, beforeW),
+		X:       well.X + 2 + curOffset,
 		Y:       well.Y,
 		Visible: true,
 		Style:   render.CursorBar,
@@ -533,12 +613,15 @@ func (tp *ThemePicker) Paint(ctx *scene.Context, screen buffer.Rect) {
 	PaintDialogFooterText(ctx, box, tp.Locale.T(i18n.KeyThemeHints))
 }
 
-// HelpModal shows a clean 2-column floating shortcut reference with live mouse toggle.
+// HelpModal shows an adaptive 1- or 2-column floating shortcut reference with
+// dynamic width sizing, vertical scrolling on compact screens, and live mouse toggle.
 type HelpModal struct {
 	Title    string
 	Left     []Hint
 	Right    []Hint
 	Locale   i18n.Bundle
+	scroll   int
+	maxScr   int
 	modalHit uint32
 }
 
@@ -547,7 +630,34 @@ func NewHelpModal(alloc *scene.HitAlloc, title string, left, right []Hint) *Help
 }
 
 func (hm *HelpModal) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
-	if ev.Code == input.KeyEscape || ev.Code == input.KeyEnter || (ev.Code == input.KeyText && ev.Text == "?") {
+	switch ev.Code {
+	case input.KeyEscape, input.KeyEnter:
+		ctx.PopOverlay(false)
+		return true
+	case input.KeyUp:
+		if hm.scroll > 0 {
+			hm.scroll--
+		}
+		return true
+	case input.KeyDown:
+		if hm.scroll < hm.maxScr {
+			hm.scroll++
+		}
+		return true
+	case input.KeyPageUp:
+		hm.scroll = max(0, hm.scroll-6)
+		return true
+	case input.KeyPageDown:
+		hm.scroll = min(hm.maxScr, hm.scroll+6)
+		return true
+	case input.KeyHome:
+		hm.scroll = 0
+		return true
+	case input.KeyEnd:
+		hm.scroll = hm.maxScr
+		return true
+	}
+	if ev.Code == input.KeyText && ev.Text == "?" {
 		ctx.PopOverlay(false)
 		return true
 	}
@@ -564,9 +674,22 @@ func (hm *HelpModal) HandleKey(ctx *scene.Context, ev input.KeyEvent) bool {
 }
 
 func (hm *HelpModal) HandleMouse(ctx *scene.Context, ev input.MouseEvent, _ uint32) bool {
-	if ev.Kind == input.MousePress && ev.Button == input.ButtonLeft {
-		ctx.PopOverlay(false)
-		return true
+	switch ev.Kind {
+	case input.MouseWheelUp:
+		if hm.scroll > 0 {
+			hm.scroll--
+			return true
+		}
+	case input.MouseWheelDown:
+		if hm.scroll < hm.maxScr {
+			hm.scroll++
+			return true
+		}
+	case input.MousePress:
+		if ev.Button == input.ButtonLeft {
+			ctx.PopOverlay(false)
+			return true
+		}
 	}
 	return false
 }
@@ -577,12 +700,31 @@ func (hm *HelpModal) Paint(ctx *scene.Context, screen buffer.Rect) {
 	t := ctx.Theme
 	b := ctx.Buf
 	mode := b.WidthMode()
-	twoCol := screen.W >= 82
+	colNeed := func(items []Hint) (keyW, totalW int) {
+		keyW = 8
+		maxDesc := 0
+		for _, p := range items {
+			if pw := text.StringWidth(p.Key, mode) + 2; pw > keyW {
+				keyW = pw
+			}
+			if dw := text.StringWidth(p.Desc, mode); dw > maxDesc {
+				maxDesc = dw
+			}
+		}
+		return keyW, keyW + maxDesc
+	}
+	lKeyNeed, lColNeed := colNeed(hm.Left)
+	rKeyNeed, rColNeed := colNeed(hm.Right)
+	w := min(102, max(40, screen.W-6))
+	// Use two columns only when both columns fit cleanly without clipping descriptions.
+	twoCol := len(hm.Left) > 0 && len(hm.Right) > 0 && (w-8) >= lColNeed+rColNeed+2
+	if !twoCol && len(hm.Left) > 0 && len(hm.Right) > 0 && screen.W >= 96 && (w-8) >= (lColNeed+rColNeed)*88/100 {
+		twoCol = true
+	}
 	rows := max(len(hm.Left), len(hm.Right))
 	if !twoCol {
 		rows = len(hm.Left) + len(hm.Right)
 	}
-	w := min(96, max(40, screen.W-6))
 	h := min(rows+7, max(9, screen.H-4))
 	box := layout.Center(screen, w, h)
 	PaintDialogFrame(ctx, box, hm.modalHit, t.Accent)
@@ -598,43 +740,46 @@ func (hm *HelpModal) Paint(ctx *scene.Context, screen buffer.Rect) {
 	b.DrawText(box.Right()-escW-3, box.Y+1, escW, escLabel, t.TextMuted, color.None, 0)
 	b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
 
-	// Measure per-column key widths dynamically so shortcut names never truncate (DESIGN.md §1.6).
-	colKeyW := func(items []Hint, colW int) int {
-		kw := 8
-		for _, p := range items {
-			if pw := text.StringWidth(p.Key, mode) + 2; pw > kw {
-				kw = pw
-			}
-		}
-		return min(kw, max(10, colW*46/100))
-	}
 	drawPair := func(x, y, maxW, keyW int, p Hint) {
 		b.DrawTextTrunc(x, y, keyW, p.Key, t.AccentSoft, color.None, 0)
 		b.DrawTextTrunc(x+keyW, y, max(0, maxW-keyW), p.Desc, t.TextSecondary, color.None, 0)
 	}
 
 	bodyH := max(1, box.H-7)
+	hm.maxScr = max(0, rows-bodyH)
+	if hm.scroll > hm.maxScr {
+		hm.scroll = hm.maxScr
+	}
 	if twoCol {
 		avail := box.W - 8
-		leftW := avail * 44 / 100
+		leftW := avail * lColNeed / max(1, lColNeed+rColNeed)
+		leftW = max(min(lColNeed, avail/2), min(leftW, avail-16))
 		rightW := avail - leftW
-		lKeyW := colKeyW(hm.Left, leftW)
-		rKeyW := colKeyW(hm.Right, rightW)
-		for i := 0; i < rows && i < bodyH; i++ {
+		lKeyW := min(lKeyNeed, max(10, leftW*48/100))
+		rKeyW := min(rKeyNeed, max(10, rightW*48/100))
+		for i := 0; i < bodyH && hm.scroll+i < rows; i++ {
+			idx := hm.scroll + i
 			y := box.Y + 3 + i
-			if i < len(hm.Left) {
-				drawPair(box.X+3, y, leftW, lKeyW, hm.Left[i])
+			if idx < len(hm.Left) {
+				drawPair(box.X+3, y, leftW, lKeyW, hm.Left[idx])
 			}
-			if i < len(hm.Right) {
-				drawPair(box.X+5+leftW, y, rightW, rKeyW, hm.Right[i])
+			if idx < len(hm.Right) {
+				drawPair(box.X+5+leftW, y, rightW, rKeyW, hm.Right[idx])
 			}
 		}
 	} else {
 		all := append(append([]Hint(nil), hm.Left...), hm.Right...)
-		kw := colKeyW(all, box.W-6)
-		for i := 0; i < len(all) && i < bodyH; i++ {
-			drawPair(box.X+3, box.Y+3+i, box.W-6, kw, all[i])
+		kw, _ := colNeed(all)
+		kw = min(kw, max(10, (box.W-6)*44/100))
+		for i := 0; i < bodyH && hm.scroll+i < len(all); i++ {
+			drawPair(box.X+3, box.Y+3+i, box.W-6, kw, all[hm.scroll+i])
 		}
+	}
+	if hm.scroll > 0 {
+		b.DrawText(box.Right()-3, box.Y+3, 1, "↑", t.TextMuted, color.None, 0)
+	}
+	if hm.scroll < hm.maxScr {
+		b.DrawText(box.Right()-3, box.Y+2+bodyH, 1, "↓", t.TextMuted, color.None, 0)
 	}
 
 	// Dedicated recessed footer tray for mouse-capture toggle status.
@@ -860,8 +1005,14 @@ func (fm *Form) Paint(ctx *scene.Context, r buffer.Rect) {
 
 	y := r.Y
 	if fm.Subtitle != "" && y < r.Bottom() {
-		b.DrawTextTrunc(r.X+2, y, max(0, r.W-2), fm.Subtitle, t.TextMuted, color.None, 0)
-		y += 2
+		subLines := text.Wrap(fm.Subtitle, max(12, r.W-2), mode)
+		for i := 0; i < len(subLines) && i < 2 && y < r.Bottom(); i++ {
+			b.DrawTextTrunc(r.X+2, y, max(0, r.W-2), subLines[i].Text, t.TextMuted, color.None, 0)
+			y++
+		}
+		if y < r.Bottom() {
+			y++
+		}
 	}
 	for i, f := range fm.Fields {
 		if y >= r.Bottom() {
@@ -902,11 +1053,16 @@ func (fm *Form) Paint(ctx *scene.Context, r buffer.Rect) {
 					ph = f.Placeholder
 				}
 				b.DrawTextTrunc(vx, y, valW, ph, t.TextMuted, color.None, 0)
+				if active {
+					fm.lastCursor = render.CursorSpec{X: vx, Y: y, Visible: true, Style: render.CursorBar}
+				}
 			} else {
-				b.DrawTextTrunc(vx, y, valW, masked, t.TextPrimary, color.None, 0)
-			}
-			if active {
-				fm.lastCursor = render.CursorSpec{X: vx + min(valW-1, f.buf.Cursor()), Y: y, Visible: true, Style: render.CursorBar}
+				curCol := len(text.Graphemes(f.buf.Slice(0, f.buf.Cursor())))
+				win := text.VisibleWindow(masked, curCol, valW, mode)
+				b.DrawText(vx, y, valW, win.Text, t.TextPrimary, color.None, 0)
+				if active {
+					fm.lastCursor = render.CursorSpec{X: vx + win.CursorX, Y: y, Visible: true, Style: render.CursorBar}
+				}
 			}
 		default:
 			raw := f.buf.Text()
@@ -920,18 +1076,25 @@ func (fm *Form) Paint(ctx *scene.Context, r buffer.Rect) {
 				if ph != "" {
 					b.DrawTextTrunc(vx, y, valW, ph, t.TextMuted, color.None, 0)
 				}
+				if active {
+					fm.lastCursor = render.CursorSpec{X: vx, Y: y, Visible: true, Style: render.CursorBar}
+				}
 			} else {
-				b.DrawTextTrunc(vx, y, valW, raw, t.TextPrimary, color.None, 0)
-			}
-			if active {
-				bw := text.StringWidth(f.buf.Slice(0, f.buf.Cursor()), mode)
-				fm.lastCursor = render.CursorSpec{X: vx + min(valW-1, bw), Y: y, Visible: true, Style: render.CursorBar}
+				curCol := text.StringWidth(f.buf.Slice(0, f.buf.Cursor()), mode)
+				win := text.VisibleWindow(raw, curCol, valW, mode)
+				b.DrawText(vx, y, valW, win.Text, t.TextPrimary, color.None, 0)
+				if active {
+					fm.lastCursor = render.CursorSpec{X: vx + win.CursorX, Y: y, Visible: true, Style: render.CursorBar}
+				}
 			}
 		}
 		y++
 	}
 	if fm.Error != "" && y+1 < r.Bottom() {
-		b.DrawTextTrunc(r.X+2, y+1, max(0, r.W-2), "✕ "+fm.Error, t.Danger, color.None, 0)
+		errLines := text.Wrap("✕ "+fm.Error, max(12, r.W-2), mode)
+		for i := 0; i < len(errLines) && i < 3 && y+1+i < r.Bottom(); i++ {
+			b.DrawTextTrunc(r.X+2, y+1+i, max(0, r.W-2), errLines[i].Text, t.Danger, color.None, 0)
+		}
 	}
 }
 

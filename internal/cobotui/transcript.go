@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"cobo.local/agent/internal/adapters/workspace"
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/app"
+	"github.com/xcfyl/cobo/internal/adapters/workspace"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/app"
 	"github.com/xcfyl/cobo/pkg/tui/agentkit"
 	"github.com/xcfyl/cobo/pkg/tui/diffview"
 	"github.com/xcfyl/cobo/pkg/tui/i18n"
@@ -781,9 +781,9 @@ func projectApprovalLoc(loc i18n.Bundle, reg *toolrender.Registry, appr *app.App
 	if p, _ := args["path"].(string); strings.TrimSpace(p) != "" {
 		target = p
 	} else if cmd, _ := args["command"].(string); strings.TrimSpace(cmd) != "" {
-		target = "$ " + singleLineSnippet(CleanText(cmd), 72)
+		target = "$ " + singleLineSnippet(CleanText(cmd), 260)
 	} else if u, _ := args["url"].(string); strings.TrimSpace(u) != "" {
-		target = singleLineSnippet(CleanText(u), 72)
+		target = singleLineSnippet(CleanText(u), 220)
 	}
 	headline := actionTitle
 	if target != "" && !strings.Contains(headline, target) {

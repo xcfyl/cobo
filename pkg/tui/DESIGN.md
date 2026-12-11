@@ -6,15 +6,15 @@ This charter codifies the visual grammar, spatial geometry, material elevation, 
 
 ---
 
-## 1. The Six Iron Laws
+## 1. The Seven Iron Laws
 
-1. **Surface Elevation Over Wireframes (明度平面律)**
+1. **Surface Elevation Over Wireframes**
    Never wrap regions in four-sided ASCII cages (`┌──┐`). Separate surfaces through micro-stepped luminance planes (`Canvas → Recess → Plane → Float`) paired with a single left semantic rail (`┃` or `▎`) that signals focus, state, or intent.
 
-2. **Single Focal Pulse (一屏一光点律)**
+2. **Single Focal Pulse**
    At most one element on screen animates rhythmically at a time (typically the active tool `●` or status LED). Never pulse labels, titles, or multiple simultaneous indicators; typography remains steady so live agency stands out effortlessly.
 
-3. **Single-Axis Vertical Spine (单轴秩序律)**
+3. **Single-Axis Vertical Spine**
    Every block in the conversation stage aligns along one shared geometric spine (`StageGrid`), using cohesive single-cell geometric marks (never generic tree triangles `▸`/`▾`):
    - `┃` `01` — User turn anchor (elevated `Plane` band + bold primary text)
    - `◇` / `◈` — Subtle thought anchor (`◇ Thought · 2.4s`) & collapsed/expanded exploration groups
@@ -23,14 +23,20 @@ This charter codifies the visual grammar, spatial geometry, material elevation, 
    - `●` — Active in-flight work (single breathing accent dot)
    - `◆` — Assistant response anchor (`BrandMid` mark on line 0 of prose)
 
-4. **Dark / Light / Glass Parity (暗/亮/透三态等权律)**
+4. **Dark / Light / Glass Parity**
    Every surface, shadow, scrim, rail, and highlight must be verified across `Phosphor Moss` (dark), `Paper Draft` (light), and `Transparent` (glass). Never stack opaque or dark scrim rings that create muddy halos on light themes (`t.Light`).
 
-5. **Zero Machine Leakage (零机器字段律)**
+5. **Zero Machine Leakage**
    Never expose raw internal UUIDs (`call_41aa...`, `run 712b...`), raw database sequence numbers (`seq 4`), raw snake_case enum tokens (`allow_once`), raw UTC timestamps, or mixed-locale status strings in user-facing surfaces.
 
-6. **Right-Budget Reservation (关键信息不被截断律)**
-   Metadata suffixes (`· 14 行 · 230ms`, `· 失败`), keyboard shortcut names, and right-aligned tags always reserve width first; only variable middle payloads (long paths, long shell scripts, prose previews) truncate with `…`.
+6. **Right-Budget Reservation**
+   Metadata suffixes (`· 14 lines · 230ms`, `· failed`), keyboard shortcut names, and right-aligned tags always reserve width first; only variable middle payloads (long paths, long shell scripts, prose previews) truncate with `…`.
+
+7. **Zero Silent Loss (Content-First Overflow Discipline)**
+   Single-line truncation (`…`) is acceptable only on intentionally collapsed overview rows — never as an information dead-end:
+   - **Floating Selection Lists** (`CommandPalette`, `listDialog`, `findDialog`, `subagentsOverlay`, completion popovers) expand to content width up to the 102-col Swiss stage ceiling; whenever the highlighted row still clips, an automatic hairline-separated **Detail Strip** reveals its complete wrapped text above the footer.
+   - **Decision & Expanded Surfaces** (`ApprovalDock` commands/reasons, `QuestionWizard` questions/options, expanded `TodoStrip`, error `Toast`s, `Form` errors/subtitles) wrap across multiple lines so users never approve a truncated command or answer a half-visible question.
+   - **Single-Line Inputs** (`Form`, search wells, inline notes) use cursor-following horizontal viewports (`text.VisibleWindow`) with subtle `‹`/`›` cues so typed text never disappears off the right edge.
 
 ---
 
@@ -78,8 +84,8 @@ All built-in themes are enforced by `pkg/tui/theme/theme_test.go` for WCAG contr
 - **Application layer (e.g. `internal/cobotui`)** — Domain wiring, daemon client, localized copy, and session overlays consuming `pkg/tui` contracts without leaking raw IDs or hardcoded coordinates.
 
 ### Composer Cockpit & Optical Telemetry Footer
-- **Cockpit**: Frameless elevated `Plane` surface spanning `StageW` with a left semantic light rail (`┃`): `Accent` in standard chat, `Warning` amber (+ `SHELL` tag) when input begins with `!`, `AccentSoft` (+ `转向` tag) in `Tab` steer mode, and `Rail` when unfocused.
-- **Optical Footer**: Single `Canvas` line anchored below the cockpit so the input never feels sliced off at `y = H - 1`. Left shows steady model/mode beside a single breathing LED; center shows the fine hairline context meter (`━━━───── 17%`) or morphs cleanly into `↓ 回到底部 · End` when scrolled up; right shows 2 context-sensitive micro-hints.
+- **Cockpit**: Frameless elevated `Plane` surface spanning `StageW` with a left semantic light rail (`┃`): `Accent` in standard chat, `Warning` amber (+ `SHELL` tag) when input begins with `!`, `AccentSoft` (+ `STEER` tag) in `Tab` steer mode, and `Rail` when unfocused.
+- **Optical Footer**: Single `Canvas` line anchored below the cockpit so the input never feels sliced off at `y = H - 1`. Left shows steady model/mode beside a single breathing LED; center shows the fine hairline context meter (`━━━───── 17%`) or morphs cleanly into `↓ Jump to bottom · End` when scrolled up; right shows 2 context-sensitive micro-hints.
 
 ### Auto-Fade Overlay Scrollbar (`▕`)
 - Completely invisible when resting at the bottom (`AtBottom()`) so idle reading has zero edge noise.

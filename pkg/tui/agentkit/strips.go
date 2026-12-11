@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	maxInlineTodos  = 6
-	maxQueueVisible = 3
+	maxInlineTodos      = 6
+	maxExpandedTodoRows = 12
+	maxQueueVisible     = 3
 )
 
 // TodoStrip renders the collapsible inline Todo checklist above the Composer Cockpit
@@ -215,8 +216,36 @@ func (ts *TodoStrip) Rows() int {
 	return 0
 }
 
-func (ts *TodoStrip) Measure(_ *ui.MeasureCtx, availW, _ int) (int, int) {
+func (ts *TodoStrip) expandedBodyRows(availW int, mode text.WidthMode) int {
+	if !ts.expanded || len(ts.items) == 0 {
+		return 0
+	}
+	itemW := max(10, dockInnerTextWidth(availW)-2)
+	shown := min(len(ts.items), maxInlineTodos)
+	rows := 0
+	for i := range shown {
+		wl := text.Wrap(cleanInline(ts.items[i].Content), itemW, mode)
+		rows += max(1, min(3, len(wl)))
+		if rows >= maxExpandedTodoRows {
+			return maxExpandedTodoRows
+		}
+	}
+	return max(1, rows)
+}
+
+func (ts *TodoStrip) Measure(ctx *ui.MeasureCtx, availW, availH int) (int, int) {
+	mode := text.WidthUnicode2027
+	if ctx != nil {
+		mode = ctx.WidthMode
+	}
 	rows := ts.Rows()
+	if ts.expanded && len(ts.items) > 0 {
+		body := ts.expandedBodyRows(availW, mode)
+		if availH > 4 {
+			body = min(body, max(3, availH/3))
+		}
+		rows = 1 + body + 1
+	}
 	ts.lastRows = rows
 	return availW, rows
 }
@@ -383,12 +412,16 @@ func (ts *TodoStrip) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 		buf.DrawTextTrunc(textX, card.Y, leftMax, label, titleCol, color.None, 0)
 	}
 
-	// Render expanded Todo checklist inside recessed body directly below Plane header.
+	// Render expanded Todo checklist inside recessed body with clean hanging-indent wrapping
+	// (up to 3 lines per item) so long tasks are readable in full once expanded.
 	if ts.expanded && cardH > 1 {
 		rowY := card.Y + 1
-		availItems := card.Bottom() - rowY
-		shown := min(len(ts.items), min(maxInlineTodos, availItems))
+		itemW := max(8, insetRight-(textX+2))
+		shown := min(len(ts.items), maxInlineTodos)
 		for i := range shown {
+			if rowY >= card.Bottom() {
+				break
+			}
 			it := ts.items[i]
 			mark, markCol := "○ ", th.TextMuted
 			itemCol := th.TextSecondary
@@ -407,8 +440,19 @@ func (ts *TodoStrip) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 				itemCol = th.TextPrimary
 				itemAttr = buffer.AttrBold
 			}
-			buf.DrawText(textX, rowY+i, 2, mark, markCol, color.None, 0)
-			buf.DrawTextTrunc(textX+2, rowY+i, max(0, insetRight-(textX+2)), cleanInline(it.Content), itemCol, color.None, itemAttr)
+			availLines := card.Bottom() - rowY
+			lines := wrapCapped(it.Content, itemW, min(3, availLines), mode)
+			if len(lines) == 0 {
+				lines = []string{""}
+			}
+			buf.DrawText(textX, rowY, 2, mark, markCol, color.None, 0)
+			for _, line := range lines {
+				if rowY >= card.Bottom() {
+					break
+				}
+				buf.DrawTextTrunc(textX+2, rowY, itemW, line, itemCol, color.None, itemAttr)
+				rowY++
+			}
 		}
 	}
 }

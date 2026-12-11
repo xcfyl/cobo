@@ -209,6 +209,81 @@ func (l *SelectList) indexFromHit(hitID uint32) (int, bool) {
 	return idx, true
 }
 
+// IdealWidth measures the natural total row width (including left gutter, optional
+// swatches, label, description, and right tag) and the natural label column width
+// across all items, enabling floating dialogs to size themselves to fit content
+// without premature truncation.
+func (l *SelectList) IdealWidth(mode text.WidthMode) (totalW, labelW int) {
+	if len(l.Items) == 0 {
+		return 36, 16
+	}
+	maxLbl, maxDesc, maxTag, maxSwatch := 0, 0, 0, 0
+	for _, it := range l.Items {
+		if sw := itemSwatchWidth(it); sw > maxSwatch {
+			maxSwatch = sw
+		}
+		if lw := text.StringWidth(it.Label, mode); lw > maxLbl {
+			maxLbl = lw
+		}
+		if dw := text.StringWidth(it.Description, mode); dw > maxDesc {
+			maxDesc = dw
+		}
+		if tw := text.StringWidth(it.Tag, mode); tw > maxTag {
+			maxTag = tw
+		}
+	}
+	labelW = min(maxLbl, 34)
+	row := 2 + maxSwatch + labelW // left gutter (▎ + space) + swatches + label
+	if maxDesc > 0 {
+		row += 2 + maxDesc
+	}
+	if maxTag > 0 {
+		row += 2 + maxTag
+	}
+	row += 2 // right breathing padding
+	return max(36, row), max(12, labelW)
+}
+
+func itemSwatchWidth(it ListItem) int {
+	if len(it.Swatches) == 0 {
+		return 0
+	}
+	if !it.ChipBG.IsNone() {
+		return len(it.Swatches) + 4
+	}
+	return len(it.Swatches)*2 + 1
+}
+
+// SelectedOverflow reports whether the currently selected item's Label or
+// Description would be truncated when rendered inside a SelectList of width listW.
+func (l *SelectList) SelectedOverflow(listW int, mode text.WidthMode) (labelClipped, descClipped bool, item ListItem) {
+	it, ok := l.Current()
+	if !ok || listW <= 0 {
+		return false, false, ListItem{}
+	}
+	rightW := 0
+	if it.Tag != "" {
+		rightW = text.StringWidth(it.Tag, mode) + 2
+	}
+	avail := max(0, listW-2-itemSwatchWidth(it)-rightW-1)
+	lblW := text.StringWidth(it.Label, mode)
+	if it.Description == "" {
+		return lblW > avail, false, it
+	}
+	lblBudget := avail
+	if l.LabelWidth > 0 && l.LabelWidth < avail {
+		lblBudget = l.LabelWidth
+	}
+	labelClipped = lblW > lblBudget
+	drawn := min(lblW, lblBudget)
+	if l.LabelWidth > 0 {
+		drawn = max(drawn, min(l.LabelWidth, avail))
+	}
+	descBudget := max(0, avail-drawn-2)
+	descClipped = text.StringWidth(it.Description, mode) > descBudget
+	return labelClipped, descClipped, it
+}
+
 // Paint renders the visible window of items inside r.
 func (l *SelectList) Paint(ctx *scene.Context, r buffer.Rect) {
 	if r.Empty() {
@@ -314,11 +389,11 @@ func (l *SelectList) Paint(ctx *scene.Context, r buffer.Rect) {
 		}
 
 		lblBudget := avail
-		if l.LabelWidth > 0 && l.LabelWidth < avail {
+		if it.Description != "" && l.LabelWidth > 0 && l.LabelWidth < avail {
 			lblBudget = l.LabelWidth
 		}
 		drawn := drawTextTruncHighlighted(b, cx, y, lblBudget, it.Label, it.MatchPositions, lblFG, lblAttr, t.Accent, buffer.AttrBold)
-		if l.LabelWidth > 0 {
+		if it.Description != "" && l.LabelWidth > 0 {
 			drawn = max(drawn, min(l.LabelWidth, avail))
 		}
 		if it.Description != "" && avail-drawn > 3 {

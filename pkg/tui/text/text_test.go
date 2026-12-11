@@ -1,6 +1,7 @@
 package text
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/xcfyl/cobo/pkg/tui/color"
@@ -75,5 +76,30 @@ func TestParseANSIAndOSC8(t *testing.T) {
 	}
 	if spans[1].Text != " ok" || spans[1].Link != "" || spans[1].Attr != 0 {
 		t.Fatalf("unexpected second span: %+v", spans[1])
+	}
+}
+
+func TestVisibleWindowKeepsCursorInsideViewport(t *testing.T) {
+	url := "https://api.deepseek.com/v1/chat/completions"
+	for _, cur := range []int{0, 5, 11, 12, 24, len(url)} {
+		w := VisibleWindow(url, cur, 16, WidthUnicode2027)
+		if gotW := StringWidth(w.Text, WidthUnicode2027); gotW > 16 {
+			t.Fatalf("cur=%d: width %d > 16 (%q)", cur, gotW, w.Text)
+		}
+		if w.CursorX < 0 || w.CursorX >= 16 {
+			t.Fatalf("cur=%d: CursorX %d out of [0,15] (%q)", cur, w.CursorX, w.Text)
+		}
+	}
+	end := VisibleWindow(url, len(url), 16, WidthUnicode2027)
+	if !end.ClippedLeft || end.ClippedRight || !strings.HasSuffix(end.Text, "completions") {
+		t.Fatalf("end window should reveal tail of URL: %+v", end)
+	}
+	zh := "配置自定义模型接口地址与密钥验证"
+	zhW := StringWidth(zh, WidthUnicode2027)
+	for _, cur := range []int{0, 6, 14, zhW} {
+		w := VisibleWindow(zh, cur, 12, WidthUnicode2027)
+		if gotW := StringWidth(w.Text, WidthUnicode2027); gotW > 12 {
+			t.Fatalf("zh cur=%d: width %d > 12 (%q)", cur, gotW, w.Text)
+		}
 	}
 }

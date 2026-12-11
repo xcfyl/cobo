@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/app"
-	"cobo.local/agent/internal/config"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/app"
+	"github.com/xcfyl/cobo/internal/config"
 	"github.com/xcfyl/cobo/pkg/tui/agentkit"
 	"github.com/xcfyl/cobo/pkg/tui/i18n"
 	"github.com/xcfyl/cobo/pkg/tui/scene"
@@ -751,7 +751,7 @@ func (r *Root) openFind(ctx *scene.Context, initialQuery string) {
 			items = append(items, widget.ListItem{
 				ID:          fmt.Sprintf("seq:%d", m.Seq),
 				Label:       roleTag,
-				Description: excerptSnippet(body, query, 96),
+				Description: excerptSnippet(body, query, 220),
 				Data:        hitTarget{seq: targetSeq, turn: turn},
 			})
 		}

@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"cobo.local/agent/internal/agent"
+	"github.com/xcfyl/cobo/internal/agent"
 )
 
 type noopTool struct{ spec agent.Spec }

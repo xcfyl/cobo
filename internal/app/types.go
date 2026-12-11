@@ -3,10 +3,10 @@ package app
 import (
 	"encoding/json"
 
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/app/model"
-	"cobo.local/agent/internal/app/run"
-	"cobo.local/agent/internal/app/session"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/app/model"
+	"github.com/xcfyl/cobo/internal/app/run"
+	"github.com/xcfyl/cobo/internal/app/session"
 )
 
 type (

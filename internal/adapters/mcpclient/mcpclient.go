@@ -19,8 +19,8 @@ import (
 	"sync"
 	"time"
 
-	"cobo.local/agent/internal/adapters/workspace"
-	"cobo.local/agent/internal/agent"
+	"github.com/xcfyl/cobo/internal/adapters/workspace"
+	"github.com/xcfyl/cobo/internal/agent"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 

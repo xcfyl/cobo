@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"cobo.local/agent/internal/agent"
+	"github.com/xcfyl/cobo/internal/agent"
 )
 
 // Pricing defines USD per 1M tokens for cost estimation.

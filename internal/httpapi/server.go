@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"time"
 
-	"cobo.local/agent/internal/app"
+	"github.com/xcfyl/cobo/internal/app"
 )
 
 type server struct{ s *app.Service }

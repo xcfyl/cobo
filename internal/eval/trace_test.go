@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/agent/agenttest"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/agent/agenttest"
 )
 
 func TestBenchmarkRecorderClassifiesOutcomesAndRedactsTrace(t *testing.T) {

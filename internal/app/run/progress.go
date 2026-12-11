@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"cobo.local/agent/internal/agent"
+	"github.com/xcfyl/cobo/internal/agent"
 )
 
 // streamProgress owns the buffers for one response. Strings already sent to a

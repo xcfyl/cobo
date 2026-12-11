@@ -1,4 +1,4 @@
-module cobo.local/agent
+module github.com/xcfyl/cobo
 
 go 1.26.0
 
@@ -30,7 +30,4 @@ require (
 	modernc.org/memory v1.12.1 // indirect
 )
 
-ignore (
-	./evals
-	./ui
-)
+ignore ./evals

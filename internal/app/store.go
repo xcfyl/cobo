@@ -1,10 +1,10 @@
 package app
 
 import (
-	"cobo.local/agent/internal/agent"
-	"cobo.local/agent/internal/app/model"
-	"cobo.local/agent/internal/app/run"
-	"cobo.local/agent/internal/app/session"
+	"github.com/xcfyl/cobo/internal/agent"
+	"github.com/xcfyl/cobo/internal/app/model"
+	"github.com/xcfyl/cobo/internal/app/run"
+	"github.com/xcfyl/cobo/internal/app/session"
 )
 
 // Store is the combined storage adapter accepted by New. Each subpackage uses

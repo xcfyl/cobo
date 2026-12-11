@@ -3,7 +3,7 @@ package cobotui
 import (
 	"testing"
 
-	"cobo.local/agent/internal/app"
+	"github.com/xcfyl/cobo/internal/app"
 )
 
 func TestMergedSlashCommandsAllIncludesMCPPrompts(t *testing.T) {

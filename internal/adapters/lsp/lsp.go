@@ -23,7 +23,7 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"cobo.local/agent/internal/adapters/workspace"
+	"github.com/xcfyl/cobo/internal/adapters/workspace"
 )
 
 const (

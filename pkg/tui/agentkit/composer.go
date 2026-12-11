@@ -419,15 +419,11 @@ func (ac *AgentComposer) handleKey(ctx *ui.EventCtx, ev input.KeyEvent) bool {
 			return true
 		case input.KeyDown:
 			ac.compSel = (ac.compSel + 1) % len(ac.compItems)
-			if ac.compListNode != nil {
-				ac.compListNode.MarkDirty(ui.DirtyPaint)
-			}
+			ac.openOrUpdatePopover(ctx)
 			return true
 		case input.KeyUp:
 			ac.compSel = (ac.compSel - 1 + len(ac.compItems)) % len(ac.compItems)
-			if ac.compListNode != nil {
-				ac.compListNode.MarkDirty(ui.DirtyPaint)
-			}
+			ac.openOrUpdatePopover(ctx)
 			return true
 		case input.KeyTab, input.KeyEnter:
 			if ev.Mod == 0 {
@@ -702,9 +698,9 @@ func (ac *AgentComposer) popoverSize(mode text.WidthMode) (w, h, offsetX int) {
 	if ac.UseStageGrid && nodeW > 0 {
 		g := ComputeTapeGrid(nodeW)
 		offsetX = g.PadX
-		maxW = min(88, max(32, g.FrameW))
+		maxW = min(102, max(32, g.FrameW))
 	} else if nodeW > 0 {
-		maxW = min(84, max(32, nodeW))
+		maxW = min(100, max(32, nodeW))
 	}
 	maxLbl, maxDesc, maxHint := 0, 0, 0
 	for _, it := range ac.compItems {
@@ -719,16 +715,60 @@ func (ac *AgentComposer) popoverSize(mode text.WidthMode) (w, h, offsetX int) {
 			maxHint = hw
 		}
 	}
-	need := 5 + min(maxLbl, 28)
+	need := 5 + min(maxLbl, 36)
 	if maxDesc > 0 {
-		need += 2 + min(maxDesc, 42)
+		need += 2 + min(maxDesc, 64)
 	}
 	if maxHint > 0 {
-		need += 2 + min(maxHint, 14)
+		need += 2 + min(maxHint, 16)
 	}
 	need += 2 // right breathing + closing rail
 	w = min(maxW, max(min(36, maxW), need))
+	if ac.selectedCompletionOverflows(w, mode) != "" {
+		h += 2 // hairline + full detail preview row for selected item
+	}
 	return w, h, offsetX
+}
+
+func (ac *AgentComposer) selectedCompletionOverflows(popW int, mode text.WidthMode) string {
+	if ac.compSel < 0 || ac.compSel >= len(ac.compItems) || popW <= 12 {
+		return ""
+	}
+	it := ac.compItems[ac.compSel]
+	innerRight := popW - 2
+	availTotal := max(0, innerRight-4)
+	maxLblW := 0
+	for _, x := range ac.compItems {
+		if lw := text.StringWidth(x.Label, mode); lw > maxLblW {
+			maxLblW = lw
+		}
+	}
+	labelColW := min(maxLblW, max(10, availTotal*42/100))
+	hintW := 0
+	if hint := itemHint(it); hint != "" {
+		hw := text.StringWidth(hint, mode)
+		if popW > hw+labelColW+10 {
+			hintW = hw + 2
+		}
+	}
+	rowLimit := max(0, innerRight-hintW-4)
+	if it.Description == "" {
+		if text.StringWidth(it.Label, mode) > rowLimit {
+			return it.Label
+		}
+		return ""
+	}
+	lw := min(labelColW, rowLimit)
+	lblClip := text.StringWidth(it.Label, mode) > lw
+	descW := max(0, innerRight-hintW-(4+lw+2))
+	descClip := text.StringWidth(it.Description, mode) > descW
+	if !lblClip && !descClip {
+		return ""
+	}
+	if lblClip {
+		return it.Label + " — " + it.Description
+	}
+	return it.Description
 }
 
 func itemHint(it edit.CompletionItem) string {
@@ -764,8 +804,8 @@ func (ac *AgentComposer) openOrUpdatePopover(ctx *ui.EventCtx) {
 			Flip:         true,
 			Shift:        true,
 			ClampToAvail: true,
-			MaxWidth:     92,
-			MaxHeight:    12,
+			MaxWidth:     104,
+			MaxHeight:    14,
 		},
 		OnClose: func(bool) {
 			ac.compOpen = false
@@ -832,7 +872,12 @@ func (p *completionPopupEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 		buf.SetRune(r.Right()-1, r.Bottom()-1, '╯', rimDim, color.None, 0)
 	}
 
-	vis := max(1, r.H-2)
+	detailText := p.ac.selectedCompletionOverflows(r.W, mode)
+	detailH := 0
+	if detailText != "" && r.H > 5 {
+		detailH = 2 // hairline + full detail row
+	}
+	vis := max(1, r.H-2-detailH)
 	if r.H <= 2 {
 		vis = r.H
 	}
@@ -902,6 +947,11 @@ func (p *completionPopupEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 			buf.DrawTextTrunc(descX, y, descW, it.Description, th.TextMuted, color.None, 0)
 		}
 	}
+	if detailH > 0 {
+		ruleY := r.Bottom() - 3
+		buf.DrawHLine(r.X+1, ruleY, max(0, r.W-2), '─', th.Hairline, color.None)
+		buf.DrawTextTrunc(r.X+3, ruleY+1, max(0, r.W-5), detailText, th.TextSecondary, color.None, 0)
+	}
 }
 
 func (p *completionPopupEl) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
@@ -911,10 +961,14 @@ func (p *completionPopupEl) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 	}
 	r := ctx.CurrentTarget.ContentRect()
 	row := me.Y - r.Y
+	detailH := 0
+	if p.ac.selectedCompletionOverflows(r.W, text.WidthUnicode2027) != "" && r.H > 5 {
+		detailH = 2
+	}
 	vis := r.H
 	if r.H > 2 {
 		row--
-		vis = r.H - 2
+		vis = max(1, r.H-2-detailH)
 	}
 	if row < 0 || row >= vis {
 		return

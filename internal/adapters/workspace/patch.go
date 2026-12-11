@@ -13,7 +13,7 @@ import (
 	"strconv"
 	"strings"
 
-	"cobo.local/agent/internal/agent"
+	"github.com/xcfyl/cobo/internal/agent"
 )
 
 type PatchHunk struct {

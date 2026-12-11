@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"cobo.local/agent/internal/agent"
+	"github.com/xcfyl/cobo/internal/agent"
 )
 
 var slugInvalid = regexp.MustCompile(`[^a-zA-Z0-9-]+`)

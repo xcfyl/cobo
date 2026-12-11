@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"cobo.local/agent/internal/agent"
+	"github.com/xcfyl/cobo/internal/agent"
 )
 
 func TestMemoryStoreLifecycleAndIndex(t *testing.T) {
