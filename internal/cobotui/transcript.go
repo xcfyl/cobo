@@ -603,6 +603,27 @@ func buildEditDiffs(toolName string, args map[string]any, resultText string) []d
 		if strings.TrimSpace(path) == "" {
 			return nil
 		}
+		if rawEdits, _ := args["edits"].([]any); len(rawEdits) > 0 {
+			merged := diffview.Diff{Path: path}
+			for _, re := range rawEdits {
+				em, ok := re.(map[string]any)
+				if !ok {
+					continue
+				}
+				oldS, _ := em["old"].(string)
+				newS, _ := em["new"].(string)
+				if oldS == "" && newS == "" {
+					continue
+				}
+				hd := diffview.Compute(path, oldS, newS, false)
+				merged.Added += hd.Added
+				merged.Removed += hd.Removed
+				merged.Hunks = append(merged.Hunks, hd.Hunks...)
+			}
+			if merged.Added > 0 || merged.Removed > 0 {
+				return []diffview.Diff{merged}
+			}
+		}
 		oldText, _ := args["old"].(string)
 		if oldText == "" {
 			oldText, _ = args["old_string"].(string)

@@ -10,22 +10,82 @@ import (
 	"strings"
 
 	"cobo.local/agent/internal/agent"
+	appmodel "cobo.local/agent/internal/app/model"
 )
 
+func init() {
+	RegisterProtocol(chatProtocol{})
+}
+
+type chatProtocol struct{}
+
+func (chatProtocol) Name() string { return "chat-completions" }
+
+func (chatProtocol) Build(tr *transport, p appmodel.Profile, compat ResolvedCompat, cache *compatCache, key string) agent.Model {
+	return &chatModel{
+		tr:       tr,
+		p:        p,
+		compat:   compat,
+		cache:    cache,
+		cacheKey: compatCacheKey(p),
+		key:      key,
+	}
+}
+
+func (chatProtocol) ListModels(ctx context.Context, tr *transport, p appmodel.Profile, compat ResolvedCompat, key string) ([]string, error) {
+	return listBearerModels(ctx, tr, p, compat, key)
+}
+
+func listBearerModels(ctx context.Context, tr *transport, p appmodel.Profile, compat ResolvedCompat, key string) ([]string, error) {
+	base := strings.TrimRight(p.URL, "/")
+	resp, err := tr.do(ctx, http.MethodGet, base+"/models", bearerHeaders(key, compat.ExtraHeaders), nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var page struct {
+		Data []struct {
+			ID string `json:"id"`
+		}
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&page); err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(page.Data))
+	for _, m := range page.Data {
+		if m.ID != "" {
+			out = append(out, m.ID)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+type chatModel struct {
+	tr       *transport
+	p        appmodel.Profile
+	compat   ResolvedCompat
+	cache    *compatCache
+	cacheKey string
+	key      string
+}
+
 type chatCall struct {
-	Index    int    `json:"index"`
+	Index    *int   `json:"index"`
 	ID       string `json:"id"`
 	Function struct {
 		Name      string `json:"name"`
 		Arguments string `json:"arguments"`
 	} `json:"function"`
 }
+
 type chatMessage struct {
 	Content      string     `json:"content"`
 	Reasoning    string     `json:"reasoning_content"`
 	ReasoningAlt string     `json:"reasoning"`
 	Calls        []chatCall `json:"tool_calls"`
 }
+
 type chatPacket struct {
 	Error   *struct{ Message string } `json:"error"`
 	Choices []struct {
@@ -58,10 +118,20 @@ func replayable(history []agent.Message) bool {
 	return true
 }
 
-func (m *model) chat(ctx context.Context, system string, history []agent.Message, specs []agent.Spec, delta func(agent.Fragment)) (agent.Reply, error) {
-	request := m.chatRequest(system, history, specs)
-	response, err := m.postWithFallback(ctx, "/chat/completions", request, 4, func(detail string) bool {
-		return chatFallback(request, detail, m.p.Output)
+func (m *chatModel) effectiveCompat() ResolvedCompat {
+	if m.cache == nil {
+		return m.compat
+	}
+	return resolveCompat(m.p, m.cache.get(m.cacheKey))
+}
+
+func (m *chatModel) Generate(ctx context.Context, system string, history []agent.Message, specs []agent.Spec, delta func(agent.Fragment)) (agent.Reply, error) {
+	compat := m.effectiveCompat()
+	request := m.buildRequest(system, history, specs, compat)
+	fullURL := strings.TrimRight(m.p.URL, "/") + "/chat/completions"
+	headers := bearerHeaders(m.key, compat.ExtraHeaders)
+	response, err := m.tr.postWithFallback(ctx, fullURL, headers, request, 4, func(detail string) bool {
+		return chatFallback(request, detail, m.p.Output, m.cache, m.cacheKey)
 	})
 	if err != nil {
 		return agent.Reply{}, err
@@ -70,8 +140,12 @@ func (m *model) chat(ctx context.Context, system string, history []agent.Message
 	return decodeChatReply(response, delta)
 }
 
-func (m *model) chatRequest(system string, history []agent.Message, specs []agent.Spec) map[string]any {
-	messages := []map[string]any{{"role": "system", "content": system}}
+func (m *chatModel) buildRequest(system string, history []agent.Message, specs []agent.Spec, compat ResolvedCompat) map[string]any {
+	sysRole := compat.SystemRole
+	if sysRole == "" {
+		sysRole = "system"
+	}
+	messages := []map[string]any{{"role": sysRole, "content": system}}
 	var pendingToolImages []map[string]any
 	flushToolImages := func() {
 		if len(pendingToolImages) == 0 {
@@ -132,26 +206,42 @@ func (m *model) chatRequest(system string, history []agent.Message, specs []agen
 		messages = append(messages, row)
 	}
 	flushToolImages()
-	req := map[string]any{
-		"model":          m.p.Model,
-		"messages":       messages,
-		"stream":         true,
-		"stream_options": map[string]any{"include_usage": true},
-		"max_tokens":     m.p.Output,
+
+	maxTokensField := compat.MaxTokensField
+	if maxTokensField == "" {
+		maxTokensField = "max_tokens"
 	}
-	if m.officialHost() == "api.deepseek.com" {
-		// DeepSeek thinking is only safe once every past tool-call assistant
-		// message has reasoning that can be replayed. Older histories stay in
-		// non-thinking mode so they remain usable.
-		if strings.EqualFold(strings.TrimSpace(m.p.ReasoningEffort), "off") {
-			req["thinking"] = map[string]string{"type": "disabled"}
-		} else if replayable(history) {
-			req["thinking"] = map[string]string{"type": "enabled"}
-		} else {
-			req["thinking"] = map[string]string{"type": "disabled"}
+	req := map[string]any{
+		"model":        m.p.Model,
+		"messages":     messages,
+		"stream":       true,
+		maxTokensField: m.p.Output,
+	}
+	if compat.SupportsStreamUsage {
+		req["stream_options"] = map[string]any{"include_usage": true}
+	}
+	switch compat.ThinkingFormat {
+	case "deepseek":
+		if compat.SupportsThinking {
+			// DeepSeek thinking is only safe once every past tool-call assistant
+			// message has reasoning that can be replayed. Older histories stay in
+			// non-thinking mode so they remain usable.
+			if strings.EqualFold(strings.TrimSpace(m.p.ReasoningEffort), "off") {
+				req["thinking"] = map[string]string{"type": "disabled"}
+			} else if replayable(history) {
+				req["thinking"] = map[string]string{"type": "enabled"}
+			} else {
+				req["thinking"] = map[string]string{"type": "disabled"}
+			}
 		}
-	} else if mapped := mapOpenAIReasoningEffort(m.p.ReasoningEffort); mapped != "" {
-		req["reasoning_effort"] = mapped
+	case "disabled":
+		// Explicitly omit reasoning_effort / thinking.
+	default:
+		if compat.SupportsReasoning {
+			if mapped := mapOpenAIReasoningEffort(m.p.ReasoningEffort); mapped != "" {
+				req["reasoning_effort"] = mapped
+			}
+		}
 	}
 	if len(specs) > 0 {
 		tools := make([]map[string]any, 0, len(specs))
@@ -163,17 +253,21 @@ func (m *model) chatRequest(system string, history []agent.Message, specs []agen
 	return req
 }
 
-func chatFallback(request map[string]any, detail string, outputLimit int) bool {
+func chatFallback(request map[string]any, detail string, outputLimit int, cache *compatCache, cacheKey string) bool {
 	switch {
 	case request["stream_options"] != nil && (strings.Contains(detail, "stream_options") || strings.Contains(detail, "include_usage")):
 		delete(request, "stream_options")
+		cache.update(cacheKey, func(l *learnedCompat) { l.disableStreamUsage = true })
 	case request["max_tokens"] != nil && strings.Contains(detail, "max_tokens") && strings.Contains(detail, "max_completion_tokens"):
 		delete(request, "max_tokens")
 		request["max_completion_tokens"] = outputLimit
+		cache.update(cacheKey, func(l *learnedCompat) { l.useMaxCompletionTokens = true })
 	case request["thinking"] != nil && strings.Contains(detail, "thinking"):
 		delete(request, "thinking")
+		cache.update(cacheKey, func(l *learnedCompat) { l.disableThinking = true })
 	case request["reasoning_effort"] != nil && (strings.Contains(detail, "reasoning_effort") || strings.Contains(detail, "reasoning effort")):
 		delete(request, "reasoning_effort")
+		cache.update(cacheKey, func(l *learnedCompat) { l.disableReasoning = true })
 	default:
 		return false
 	}
@@ -185,6 +279,18 @@ func decodeChatReply(resp *http.Response, delta func(agent.Fragment)) (agent.Rep
 	var answer strings.Builder
 	var reasoning strings.Builder
 	calls := map[int]chatCall{}
+	idToSlot := map[string]int{}
+	indexAlias := map[int]int{}
+	lastSlot := -1
+	nextFreeSlot := func() int {
+		slot := 0
+		for {
+			if _, exists := calls[slot]; !exists {
+				return slot
+			}
+			slot++
+		}
+	}
 	finish := ""
 	consume := func(packet string, full bool) error {
 		if packet == "[DONE]" {
@@ -245,22 +351,61 @@ func decodeChatReply(resp *http.Response, delta func(agent.Fragment)) (agent.Rep
 				finish = choice.Finish
 			}
 			for i, c := range msg.Calls {
-				if full {
-					c.Index = i
+				var slot int
+				switch {
+				case full:
+					slot = i
+				case c.Index != nil:
+					rawIdx := *c.Index
+					if rawIdx < 0 || rawIdx >= 32 {
+						return errors.New("invalid tool call index")
+					}
+					if c.ID != "" {
+						if prevSlot, seen := idToSlot[c.ID]; seen {
+							slot = prevSlot
+						} else if existing, occupied := calls[rawIdx]; occupied && existing.ID != "" && existing.ID != c.ID {
+							// Some OpenAI-compatible gateways repeat index=0 for multiple tool calls
+							// with distinct IDs; allocate a fresh slot instead of concatenating them.
+							slot = nextFreeSlot()
+							indexAlias[rawIdx] = slot
+						} else {
+							slot = rawIdx
+							indexAlias[rawIdx] = slot
+						}
+					} else if aliased, ok := indexAlias[rawIdx]; ok {
+						slot = aliased
+					} else {
+						slot = rawIdx
+					}
+				default:
+					// Missing index in stream chunk: resolve by ID or continue last active slot.
+					if c.ID != "" {
+						if prevSlot, seen := idToSlot[c.ID]; seen {
+							slot = prevSlot
+						} else {
+							slot = nextFreeSlot()
+						}
+					} else if lastSlot >= 0 {
+						slot = lastSlot
+					} else {
+						slot = 0
+					}
 				}
-				if c.Index < 0 || c.Index >= 32 {
+				if slot < 0 || slot >= 32 {
 					return errors.New("invalid tool call index")
 				}
-				old := calls[c.Index]
+				old := calls[slot]
 				if c.ID != "" {
 					old.ID = c.ID
+					idToSlot[c.ID] = slot
 				}
 				old.Function.Name += c.Function.Name
 				old.Function.Arguments += c.Function.Arguments
 				if len(old.Function.Arguments) > 1<<20 {
 					return errors.New("tool arguments exceed size limit")
 				}
-				calls[c.Index] = old
+				calls[slot] = old
+				lastSlot = slot
 			}
 		}
 		return nil

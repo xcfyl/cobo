@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	"cobo.local/agent/internal/agent"
+	"cobo.local/agent/internal/app/model"
 )
 
 var slashSkillNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
@@ -374,6 +375,7 @@ func (r *skillRuntime) RunFork(ctx context.Context, act SkillActivation) (agent.
 		AllowNetwork:      cfg.AllowNetwork,
 		Protocol:          profile.Protocol,
 		ModelName:         profile.Model,
+		ToolStyle:         model.ResolveToolStyle(profile.Protocol, profile.Model, profile.Compat),
 		TrustProject:      r.wsCfg.Trusted,
 		HasProjectConfig:  r.wsCfg.HasProjectConfig,
 		IncludeUserSkills: r.wsCfg.HomeDir != "",

@@ -345,9 +345,29 @@ func (r *Registry) tally(calls []CallInfo) groupTally {
 			}
 			if c.Name == "edit_file" {
 				addPath(strArg(c.Args, "path"))
-				d := diffview.Compute("", strArg(c.Args, "old"), strArg(c.Args, "new"), boolArg(c.Args, "create"))
-				t.added += d.Added
-				t.removed += d.Removed
+				if rawEdits, ok := c.Args["edits"].([]any); ok && len(rawEdits) > 0 {
+					for _, raw := range rawEdits {
+						if em, ok := raw.(map[string]any); ok {
+							d := diffview.Compute("", strArg(em, "old"), strArg(em, "new"), false)
+							t.added += d.Added
+							t.removed += d.Removed
+						}
+					}
+				} else {
+					d := diffview.Compute("", strArg(c.Args, "old"), strArg(c.Args, "new"), boolArg(c.Args, "create"))
+					t.added += d.Added
+					t.removed += d.Removed
+				}
+			} else if c.Name == "write_file" {
+				addPath(strArg(c.Args, "path"))
+				content := strArg(c.Args, "content")
+				if content == "" {
+					content = strArg(c.Args, "new")
+				}
+				if content != "" {
+					d := diffview.Compute("", "", content, true)
+					t.added += d.Added
+				}
 			} else if files, ok := c.Args["files"].([]any); ok {
 				for _, raw := range files {
 					if m, ok := raw.(map[string]any); ok {

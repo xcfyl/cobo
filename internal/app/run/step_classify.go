@@ -289,7 +289,7 @@ func ClassifyStep(call agent.Call, _ agent.Result) agent.StepInfo {
 	case "read_file", "list_files", "glob", "search", "git_diff", "lsp",
 		"read_skill", "session_search", "search_tools", "read_terminal", "todo":
 		return agent.StepInfo{Kind: agent.StepRead, Label: call.Name}
-	case "edit_file", "apply_patch", "skill_manage":
+	case "edit_file", "write_file", "apply_patch", "skill_manage":
 		return agent.StepInfo{Kind: agent.StepWrite, Label: call.Name}
 	case "shell":
 		var a struct {
@@ -380,7 +380,7 @@ func UpdateWorkLedger(prev *agent.WorkLedger, compacted []agent.Entry) *agent.Wo
 				if json.Unmarshal(c.Args, &a) == nil {
 					ledger.Read = appendLRU(ledger.Read, a.Path, maxLedgerFiles)
 				}
-			case "edit_file":
+			case "edit_file", "write_file":
 				if resMsg.Failed {
 					continue
 				}

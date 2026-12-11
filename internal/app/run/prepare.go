@@ -119,6 +119,7 @@ func (s *Service) prepareRun(j Job) (runPreparation, error) {
 		AllowNetwork:        policy.AllowNetwork,
 		Protocol:            profile.Protocol,
 		ModelName:           profile.Model,
+		ToolStyle:           model.ResolveToolStyle(profile.Protocol, profile.Model, profile.Compat),
 		Profiles:            profileLabels,
 		TrustProject:        wsCfg.Trusted,
 		HasProjectConfig:    wsCfg.HasProjectConfig,

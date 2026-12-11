@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -36,9 +37,173 @@ func isParallelSafe(tool Tool, args json.RawMessage) bool {
 	return tool.Spec().Effect == ReadOnly
 }
 
+type batchKind uint8
+
+const (
+	batchNone batchKind = iota
+	batchParallel
+	batchWrite
+)
+
+func writeResourceKeys(tool Tool, args json.RawMessage) []string {
+	if tool == nil || tool.Spec().Effect != Writes {
+		return nil
+	}
+	scoped, ok := tool.(ResourceScoped)
+	if !ok {
+		return nil
+	}
+	raw := scoped.ResourceKeys(args)
+	if len(raw) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(raw))
+	for _, k := range raw {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			return nil
+		}
+		keys = append(keys, k)
+	}
+	return keys
+}
+
+func keysDisjoint(used map[string]struct{}, keys []string) bool {
+	if len(keys) == 0 {
+		return false
+	}
+	for _, k := range keys {
+		if _, exists := used[k]; exists {
+			return false
+		}
+	}
+	return true
+}
+
 func validCallArgs(args json.RawMessage) bool {
 	args = bytes.TrimSpace(args)
 	return len(args) > 0 && args[0] == '{' && json.Valid(args)
+}
+
+func sanitizeCallArgs(c *Call) {
+	raw := bytes.TrimSpace(c.Args)
+	if len(raw) == 0 {
+		c.ParseErr = "empty arguments"
+		c.Args = json.RawMessage("null")
+		return
+	}
+	// Unwrap double-encoded JSON object strings (e.g. "{\"path\":\"a.go\"}")
+	// emitted by some OpenAI-compatible gateways/models.
+	if raw[0] == '"' && json.Valid(raw) {
+		var inner string
+		if json.Unmarshal(raw, &inner) == nil {
+			if u := bytes.TrimSpace([]byte(inner)); len(u) > 0 && u[0] == '{' && json.Valid(u) {
+				c.Args = u
+				return
+			}
+		}
+	}
+	if !json.Valid(raw) {
+		var probe any
+		err := json.Unmarshal(raw, &probe)
+		c.ParseErr = formatJSONSyntaxDiagnostic(raw, err)
+		if len(raw) > 512 {
+			c.RawArgs = strings.ToValidUTF8(string(raw[:512]), "") + "…"
+		} else {
+			c.RawArgs = strings.ToValidUTF8(string(raw), "")
+		}
+		c.Args = json.RawMessage("null")
+		return
+	}
+	c.Args = raw
+	if raw[0] != '{' {
+		c.ParseErr = fmt.Sprintf("expected a JSON object, got %s", describeJSONKind(raw))
+	}
+}
+
+func describeJSONKind(raw []byte) string {
+	if len(raw) == 0 {
+		return "empty value"
+	}
+	switch raw[0] {
+	case '[':
+		return "JSON array"
+	case '"':
+		return "JSON string"
+	case 't', 'f':
+		return "JSON boolean"
+	case 'n':
+		return "JSON null"
+	default:
+		return "JSON number"
+	}
+}
+
+func formatJSONSyntaxDiagnostic(raw []byte, err error) string {
+	if err == nil {
+		return "malformed JSON"
+	}
+	var syn *json.SyntaxError
+	if errors.As(err, &syn) && syn.Offset > 0 {
+		off := int(syn.Offset) - 1
+		if off < 0 {
+			off = 0
+		}
+		if off > len(raw) {
+			off = len(raw)
+		}
+		start := max(0, off-24)
+		end := min(len(raw), off+24)
+		snippet := strings.ToValidUTF8(string(raw[start:end]), "")
+		return fmt.Sprintf("%s at byte offset %d (near %q)", syn.Error(), syn.Offset, snippet)
+	}
+	return err.Error()
+}
+
+func schemaParameterSummary(rawSchema json.RawMessage) string {
+	if len(rawSchema) == 0 {
+		return ""
+	}
+	var schema struct {
+		Properties map[string]json.RawMessage `json:"properties"`
+		Required   []string                   `json:"required"`
+	}
+	if json.Unmarshal(rawSchema, &schema) != nil || len(schema.Properties) == 0 {
+		return ""
+	}
+	reqSet := make(map[string]bool, len(schema.Required))
+	for _, r := range schema.Required {
+		reqSet[r] = true
+	}
+	names := make([]string, 0, len(schema.Properties))
+	for k := range schema.Properties {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, k := range names {
+		if reqSet[k] {
+			parts = append(parts, k+" (required)")
+		} else {
+			parts = append(parts, k)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatInvalidCallArgsError(call Call, spec Spec) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Invalid JSON arguments for tool %q", call.Name)
+	if call.ParseErr != "" {
+		fmt.Fprintf(&b, ": %s.", call.ParseErr)
+	} else {
+		b.WriteString(": expected a complete JSON object.")
+	}
+	if summary := schemaParameterSummary(spec.Schema); summary != "" {
+		fmt.Fprintf(&b, " Valid parameters: %s.", summary)
+	}
+	b.WriteString(" Fix the JSON syntax (or split large edits into smaller calls) and retry.")
+	return b.String()
 }
 
 // calls prepares each call through the same policy path. Only the scheduling
@@ -48,16 +213,26 @@ func (r *runner) calls(ctx context.Context, open []CallState) (string, error) {
 		return "", nil
 	}
 	batch := make([]preparedCall, 0, min(r.cfg.MaxParallel, len(open)))
+	kind := batchNone
+	writeKeys := make(map[string]struct{})
 	flush := func() error {
 		err := r.runBatch(ctx, batch)
 		batch = batch[:0]
+		kind = batchNone
+		clear(writeKeys)
 		return err
 	}
 	for i, state := range open {
 		tool, _ := r.Tools.Lookup(state.Call.Name)
-		if len(batch) > 0 && !mayJoinBatch(state, tool) {
-			if err := flush(); err != nil {
+		if len(batch) > 0 {
+			steering, err := r.hasSteering(ctx, state)
+			if err != nil {
 				return "", err
+			}
+			if steering || !mayJoinBatch(state, tool, kind, writeKeys) {
+				if err := flush(); err != nil {
+					return "", err
+				}
 			}
 		}
 		if len(batch) == 0 {
@@ -66,16 +241,25 @@ func (r *runner) calls(ctx context.Context, open []CallState) (string, error) {
 			}
 		}
 		plan, err := r.prepareCall(ctx, state, tool)
-		parallel := r.cfg.MaxParallel > 1 && err == nil && plan.action == executeCall && isParallelSafe(plan.tool, plan.call.Args)
-		if len(batch) > 0 && !parallel {
-			if flushErr := flush(); flushErr != nil {
-				return "", flushErr
-			}
-			if skipped, steerErr := r.skipForSteering(ctx, open[i:]); skipped || steerErr != nil {
-				return "", steerErr
-			}
-			if ctx.Err() != nil && plan.action == requestApproval {
-				plan, err = cancelledCall(ctx, plan)
+		readParallel := r.cfg.MaxParallel > 1 && err == nil && plan.action == executeCall && isParallelSafe(plan.tool, plan.call.Args)
+		var planKeys []string
+		if !readParallel && r.cfg.MaxParallel > 1 && err == nil && plan.action == executeCall {
+			planKeys = writeResourceKeys(plan.tool, plan.call.Args)
+		}
+		writeParallel := len(planKeys) > 0
+		if len(batch) > 0 {
+			canJoin := (kind == batchParallel && readParallel) ||
+				(kind == batchWrite && writeParallel && keysDisjoint(writeKeys, planKeys))
+			if !canJoin {
+				if flushErr := flush(); flushErr != nil {
+					return "", flushErr
+				}
+				if skipped, steerErr := r.skipForSteering(ctx, open[i:]); skipped || steerErr != nil {
+					return "", steerErr
+				}
+				if ctx.Err() != nil && plan.action == requestApproval {
+					plan, err = cancelledCall(ctx, plan)
+				}
 			}
 		}
 		if err != nil {
@@ -84,7 +268,24 @@ func (r *runner) calls(ctx context.Context, open []CallState) (string, error) {
 		switch plan.action {
 		case executeCall:
 			batch = append(batch, plan)
-			if !parallel || len(batch) == r.cfg.MaxParallel {
+			if len(batch) == 1 {
+				switch {
+				case readParallel:
+					kind = batchParallel
+				case writeParallel:
+					kind = batchWrite
+					for _, k := range planKeys {
+						writeKeys[k] = struct{}{}
+					}
+				default:
+					kind = batchNone
+				}
+			} else if kind == batchWrite {
+				for _, k := range planKeys {
+					writeKeys[k] = struct{}{}
+				}
+			}
+			if kind == batchNone || len(batch) == r.cfg.MaxParallel {
 				if err := flush(); err != nil {
 					return "", err
 				}
@@ -108,7 +309,7 @@ func (r *runner) calls(ctx context.Context, open []CallState) (string, error) {
 
 // mayJoinBatch avoids running hooks for a serial call before the prior batch
 // runs. Eligibility is checked again against the final arguments after hooks.
-func mayJoinBatch(state CallState, tool Tool) bool {
+func mayJoinBatch(state CallState, tool Tool, kind batchKind, writeKeys map[string]struct{}) bool {
 	if tool == nil || state.Status != Pending && state.Status != Answered {
 		return false
 	}
@@ -116,19 +317,32 @@ func mayJoinBatch(state CallState, tool Tool) bool {
 	if len(state.EffectiveArgs) != 0 {
 		args = state.EffectiveArgs
 	}
-	return isParallelSafe(tool, args)
+	switch kind {
+	case batchParallel:
+		return isParallelSafe(tool, args)
+	case batchWrite:
+		if isParallelSafe(tool, args) {
+			return false
+		}
+		return keysDisjoint(writeKeys, writeResourceKeys(tool, args))
+	default:
+		return false
+	}
 }
 
-func (r *runner) skipForSteering(ctx context.Context, remaining []CallState) (bool, error) {
-	state := remaining[0].Status
-	if ctx.Err() != nil || state != Pending && state != Answered {
+func (r *runner) hasSteering(ctx context.Context, state CallState) (bool, error) {
+	if ctx.Err() != nil || state.Status != Pending && state.Status != Answered {
 		return false, nil
 	}
 	checker, ok := r.Recorder.(SteeringChecker)
 	if !ok {
 		return false, nil
 	}
-	steering, err := checker.HasSteering()
+	return checker.HasSteering()
+}
+
+func (r *runner) skipForSteering(ctx context.Context, remaining []CallState) (bool, error) {
+	steering, err := r.hasSteering(ctx, remaining[0])
 	if err != nil || !steering {
 		return false, err
 	}
@@ -171,7 +385,7 @@ func (r *runner) prepareCall(ctx context.Context, state CallState, tool Tool) (p
 		return plan.finish(Invalid, fmt.Sprintf("Tool %q definition changed since this call was planned.", call.Name)), nil
 	}
 	if !validCallArgs(call.Args) {
-		return plan.finish(Invalid, "Invalid arguments. Supply a complete JSON object."), nil
+		return plan.finish(Invalid, formatInvalidCallArgsError(call, spec)), nil
 	}
 	approved := state.Status == Answered
 	if approved && (state.Answer == nil || !state.Answer.Approve) {
@@ -180,6 +394,14 @@ func (r *runner) prepareCall(ctx context.Context, state CallState, tool Tool) (p
 			text += " Note from the user: " + state.Answer.Note
 		}
 		return plan.finish(Denied, text), nil
+	}
+	if !approved {
+		if norm, ok := tool.(ArgumentNormalizer); ok {
+			if canonical, normErr := norm.NormalizeArgs(call.Args); normErr == nil && validCallArgs(canonical) {
+				call.Args = canonical
+				plan.call.Args = canonical
+			}
+		}
 	}
 	decision := Decision{Verdict: Allow}
 	if r.Before != nil {

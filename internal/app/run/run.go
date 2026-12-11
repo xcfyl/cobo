@@ -398,6 +398,7 @@ type BuildOptions struct {
 	AllowNetwork        bool
 	Protocol            string
 	ModelName           string
+	ToolStyle           string // "edit", "patch", "all", or "" (resolved from Protocol/ModelName)
 	Profiles            []string
 	TrustProject        bool
 	HasProjectConfig    bool
@@ -793,7 +794,7 @@ func containsGitSegment(path string) bool {
 
 func defaultBeforeToolCall(_ context.Context, ch agent.Check) (agent.Decision, error) {
 	switch ch.Call.Name {
-	case "edit_file":
+	case "edit_file", "write_file":
 		var args struct{ Path string }
 		if err := json.Unmarshal(ch.Call.Args, &args); err == nil && containsGitSegment(args.Path) {
 			return agent.Decision{Verdict: agent.Deny, Reason: "Editing Git metadata (.git) is not permitted."}, nil

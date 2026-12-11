@@ -624,3 +624,20 @@ func TestInvalidToolStateNormalizesToFailedAndExcludesFromChangedFiles(t *testin
 		t.Fatalf("expected expanded invalid apply_patch error to wrap completely:\n%s", h.PlainText())
 	}
 }
+
+func TestBuildEditDiffsSupportsMultiEditArray(t *testing.T) {
+	args := map[string]any{
+		"path": "pkg/demo.go",
+		"edits": []any{
+			map[string]any{"old": "const A = 1", "new": "const A = 10"},
+			map[string]any{"old": "const B = 2", "new": "const B = 20\nconst C = 30"},
+		},
+	}
+	diffs := buildEditDiffs("edit_file", args, "Updated pkg/demo.go")
+	if len(diffs) != 1 {
+		t.Fatalf("expected 1 merged diff, got %d", len(diffs))
+	}
+	if diffs[0].Path != "pkg/demo.go" || diffs[0].Added != 3 || diffs[0].Removed != 2 {
+		t.Fatalf("unexpected multi-edit diff stats: %+v", diffs[0])
+	}
+}

@@ -354,7 +354,7 @@ func (p preparedPatch) label() string {
 }
 
 func (w *Workspace) applyPreparedPatch(ctx context.Context, plans []preparedPatch) (string, error) {
-	var summary, diffs strings.Builder
+	var summary, diffs, synNotes strings.Builder
 	diffBudget := 60
 	for i, plan := range plans {
 		file, description, err := "", "", ctx.Err()
@@ -378,8 +378,18 @@ func (w *Workspace) applyPreparedPatch(ctx context.Context, plans []preparedPatc
 			diffs.WriteString(diff)
 			diffBudget -= strings.Count(diff, "\n")
 		}
+		if !plan.del {
+			if syn := checkInprocSyntaxDelta(file, string(plan.before), plan.after); syn != "" {
+				synNotes.WriteByte('\n')
+				synNotes.WriteString(syn)
+			}
+		}
 	}
-	return fmt.Sprintf("Applied patch to %d file(s):\n%s%s", len(plans), summary.String(), diffs.String()), nil
+	out := fmt.Sprintf("Applied patch to %d file(s):\n%s%s", len(plans), summary.String(), diffs.String())
+	if synNotes.Len() > 0 {
+		out += "\n" + synNotes.String()
+	}
+	return out, nil
 }
 
 func (w *Workspace) applyPatchFile(plan preparedPatch) (file, description string, err error) {
@@ -1082,5 +1092,5 @@ func applyPatchHunk(content string, h PatchHunk, cursorLine int) (updated string
 			}
 		}
 	}
-	return "", 0, fmt.Sprintf("old text matched %d times (must match exactly once)%s", count, matchFailureHint(content, h.Old, tier, count, false))
+	return "", 0, fmt.Sprintf("old text matched %d times (must match exactly once)%s", count, buildMissHint(content, h.Old, h.New, tier, count, false))
 }

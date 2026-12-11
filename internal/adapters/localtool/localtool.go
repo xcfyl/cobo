@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -22,6 +21,7 @@ import (
 	"cobo.local/agent/internal/adapters/workspace"
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app"
+	"cobo.local/agent/internal/app/model"
 	"cobo.local/agent/internal/app/run"
 )
 
@@ -45,117 +45,194 @@ func (t tool) Run(ctx context.Context, inv agent.Invocation) (agent.Result, erro
 	return t.fn(ctx, inv)
 }
 
-type validatedTool struct {
+type normalizedTool struct {
 	tool
+	normalize func(json.RawMessage) (json.RawMessage, error)
+}
+
+func (t normalizedTool) NormalizeArgs(args json.RawMessage) (json.RawMessage, error) {
+	return t.normalize(args)
+}
+
+type validatedTool struct {
+	normalizedTool
 	validate func(json.RawMessage) error
 }
 
 func (t validatedTool) ValidateArgs(args json.RawMessage) error { return t.validate(args) }
 
+type scopedValidatedTool struct {
+	validatedTool
+	resourceKeys func(json.RawMessage) []string
+}
+
+func (t scopedValidatedTool) ResourceKeys(args json.RawMessage) []string {
+	return t.resourceKeys(args)
+}
+
+func normalizeResourcePath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	return filepath.ToSlash(filepath.Clean(p))
+}
+
 func define[T any](name string, effect agent.Effect, descr, properties, required string, fn func(context.Context, T) (string, error)) agent.Tool {
-	return defineChecked(name, effect, descr, properties, required, "", nil, nil, fn)
+	return defineChecked(name, effect, descr, properties, required, "", argNormSpec{}, nil, nil, fn)
 }
 
-func formatDecodeError(err error, aliases map[string]string) error {
-	if err == nil || len(aliases) == 0 {
-		return err
-	}
-	const prefix = `json: unknown field "`
-	msg := err.Error()
-	if rest, ok := strings.CutPrefix(msg, prefix); ok && strings.HasSuffix(rest, `"`) {
-		field := rest[:len(rest)-1]
-		if target, ok := aliases[field]; ok {
-			return fmt.Errorf(`unknown field %q (use %s instead)`, field, target)
-		}
-	}
-	return err
+func defineNorm[T any](name string, effect agent.Effect, descr, properties, required string, norm argNormSpec, fn func(context.Context, T) (string, error)) agent.Tool {
+	return defineChecked(name, effect, descr, properties, required, "", norm, nil, nil, fn)
 }
 
-func defineChecked[T any](name string, effect agent.Effect, descr, properties, required, hint string, aliases map[string]string, check func(T) error, fn func(context.Context, T) (string, error)) agent.Tool {
-	schema := fmt.Sprintf(`{"type":"object","properties":%s,"required":%s,"additionalProperties":false}`, properties, required)
-	parse := func(raw json.RawMessage) (T, error) {
+func defineChecked[T any](
+	name string,
+	effect agent.Effect,
+	descr, properties, required, hint string,
+	norm argNormSpec,
+	check func(T) error,
+	resourceKeys func(T) []string,
+	fn func(context.Context, T) (string, error),
+) agent.Tool {
+	schema := json.RawMessage(fmt.Sprintf(`{"type":"object","properties":%s,"required":%s,"additionalProperties":false}`, properties, required))
+	root := parseSchemaNode(schema)
+	parse := func(raw json.RawMessage) (T, []string, error) {
 		var args T
-		decoder := json.NewDecoder(bytes.NewReader(raw))
-		decoder.DisallowUnknownFields()
-		err := formatDecodeError(decoder.Decode(&args), aliases)
-		if err == nil {
-			if _, terr := decoder.Token(); terr != io.EOF {
-				err = errors.New("unexpected trailing content after JSON object")
+		normalized, unknown, err := normalizeArgsRaw(raw, root, norm, true)
+		if err != nil {
+			return args, unknown, formatArgError(err, unknown, root, hint)
+		}
+		dec := json.NewDecoder(bytes.NewReader(normalized))
+		if err := dec.Decode(&args); err != nil {
+			return args, unknown, formatArgError(err, unknown, root, hint)
+		}
+		if check != nil {
+			if err := check(args); err != nil {
+				return args, unknown, formatArgError(err, unknown, root, hint)
 			}
 		}
-		if err == nil && check != nil {
-			err = check(args)
-		}
-		if err != nil {
-			err = fmt.Errorf("arguments: %w", err)
-			if hint != "" {
-				err = fmt.Errorf("%w. %s", err, hint)
+		return args, unknown, nil
+	}
+	nt := normalizedTool{
+		tool: tool{
+			spec: agent.Spec{Name: name, Description: descr, Schema: schema, Effect: effect},
+			fn: func(ctx context.Context, inv agent.Invocation) (agent.Result, error) {
+				args, unknown, err := parse(inv.Args)
+				if err != nil {
+					return agent.Result{Status: agent.Invalid}, err
+				}
+				text, err := fn(ctx, args)
+				if err == nil {
+					text = appendUnknownArgsNote(text, unknown)
+				}
+				return agent.Result{Text: text}, err
+			},
+		},
+		normalize: func(raw json.RawMessage) (json.RawMessage, error) {
+			out, _, err := normalizeArgsRaw(raw, root, norm, false)
+			return out, err
+		},
+	}
+	if check == nil && len(norm.RejectKeys) == 0 && resourceKeys == nil {
+		return nt
+	}
+	vt := validatedTool{
+		normalizedTool: nt,
+		validate: func(raw json.RawMessage) error {
+			_, _, err := parse(raw)
+			return err
+		},
+	}
+	if resourceKeys == nil {
+		return vt
+	}
+	return scopedValidatedTool{
+		validatedTool: vt,
+		resourceKeys: func(raw json.RawMessage) []string {
+			args, _, err := parse(raw)
+			if err != nil {
+				return nil
 			}
-		}
-		return args, err
+			return resourceKeys(args)
+		},
 	}
-	t := tool{agent.Spec{Name: name, Description: descr, Schema: json.RawMessage(schema), Effect: effect}, func(ctx context.Context, inv agent.Invocation) (agent.Result, error) {
-		args, err := parse(inv.Args)
-		if err != nil {
-			return agent.Result{Status: agent.Invalid}, err
-		}
-		text, err := fn(ctx, args)
-		return agent.Result{Text: text}, err
-	}}
-	if check == nil {
-		return t
-	}
-	return validatedTool{tool: t, validate: func(raw json.RawMessage) error {
-		_, err := parse(raw)
-		return err
-	}}
 }
 
 type shellTool struct {
-	dir  string
-	opts workspace.CommandOptions
+	dir        string
+	opts       workspace.CommandOptions
+	schemaNode *schemaNode
+}
+
+var shellToolSchema = json.RawMessage(`{
+	"type":"object",
+	"properties":{
+		"command":{"type":"string","description":"Shell command string to run"},
+		"description":{"type":"string","description":"Short human-readable summary of what this command does (5-12 words)"},
+		"cwd":{"type":"string","description":"Optional subdirectory relative to workspace"},
+		"timeoutSeconds":{"type":"integer","minimum":1,"maximum":600,"description":"Timeout in seconds (default 90, max 600)"}
+	},
+	"required":["command"],
+	"additionalProperties":false
+}`)
+
+func newShellTool(dir string, opts workspace.CommandOptions) shellTool {
+	return shellTool{dir: dir, opts: opts, schemaNode: parseSchemaNode(shellToolSchema)}
 }
 
 func (t shellTool) Spec() agent.Spec {
 	return agent.Spec{
 		Name:        "shell",
 		Description: "Execute a shell command string (supports pipes, redirections, globs, and chaining via zsh/sh) inside the selected workspace and OS sandbox. Use cwd for subdirectories. Oversized output preserves head+tail and spills full logs to @spill/<callId>.log.",
-		Schema: json.RawMessage(`{
-			"type":"object",
-			"properties":{
-				"command":{"type":"string","description":"Shell command string to run"},
-				"description":{"type":"string","description":"Short human-readable summary of what this command does (5-12 words)"},
-				"cwd":{"type":"string","description":"Optional subdirectory relative to workspace"},
-				"timeoutSeconds":{"type":"integer","minimum":1,"maximum":600,"description":"Timeout in seconds (default 90, max 600)"}
-			},
-			"required":["command"],
-			"additionalProperties":false
-		}`),
-		Effect: agent.External,
+		Schema:      shellToolSchema,
+		Effect:      agent.External,
 	}
 }
 
-func (t shellTool) Run(ctx context.Context, inv agent.Invocation) (agent.Result, error) {
-	var args struct {
-		Command        string `json:"command"`
-		Description    string `json:"description"`
-		Cwd            string `json:"cwd"`
-		TimeoutSeconds int    `json:"timeoutSeconds"`
+type shellArgs struct {
+	Command        string `json:"command"`
+	Description    string `json:"description"`
+	Cwd            string `json:"cwd"`
+	TimeoutSeconds int    `json:"timeoutSeconds"`
+}
+
+func (t shellTool) parseArgs(raw json.RawMessage) (shellArgs, []string, error) {
+	var args shellArgs
+	normalized, unknown, err := normalizeArgsRaw(raw, t.schemaNode, shellNormSpec, true)
+	if err != nil {
+		return args, unknown, formatArgError(err, unknown, t.schemaNode, "")
 	}
-	decoder := json.NewDecoder(bytes.NewReader(inv.Args))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&args); err != nil {
-		return agent.Result{Status: agent.Invalid}, fmt.Errorf("arguments: %w", err)
+	if err := json.Unmarshal(normalized, &args); err != nil {
+		return args, unknown, formatArgError(err, unknown, t.schemaNode, "")
 	}
 	if strings.TrimSpace(args.Command) == "" || len(args.Command) > 65536 {
-		return agent.Result{Status: agent.Invalid}, errors.New("provide a non-empty bounded shell command")
+		return args, unknown, errors.New("provide a non-empty bounded shell command")
+	}
+	if args.TimeoutSeconds != 0 && (args.TimeoutSeconds < 1 || args.TimeoutSeconds > 600) {
+		return args, unknown, errors.New("timeoutSeconds must be 1–600")
+	}
+	return args, unknown, nil
+}
+
+func (t shellTool) NormalizeArgs(raw json.RawMessage) (json.RawMessage, error) {
+	out, _, err := normalizeArgsRaw(raw, t.schemaNode, shellNormSpec, false)
+	return out, err
+}
+
+func (t shellTool) ValidateArgs(raw json.RawMessage) error {
+	_, _, err := t.parseArgs(raw)
+	return err
+}
+
+func (t shellTool) Run(ctx context.Context, inv agent.Invocation) (agent.Result, error) {
+	args, unknown, err := t.parseArgs(inv.Args)
+	if err != nil {
+		return agent.Result{Status: agent.Invalid}, err
 	}
 	timeout := args.TimeoutSeconds
 	if timeout == 0 {
 		timeout = 90
-	}
-	if timeout < 1 || timeout > 600 {
-		return agent.Result{Status: agent.Invalid}, errors.New("timeoutSeconds must be 1–600")
 	}
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 	defer cancel()
@@ -168,6 +245,8 @@ func (t shellTool) Run(ctx context.Context, inv agent.Invocation) (agent.Result,
 		if ctx.Err() != nil {
 			status = agent.Cancelled
 		}
+	} else {
+		output = appendUnknownArgsNote(output, unknown)
 	}
 	return agent.Result{Status: status, Text: output, Execution: info}, err
 }
@@ -208,37 +287,80 @@ func Core(w *workspace.Workspace, cmdOpts workspace.CommandOptions, terms *works
 }
 
 func coreWithTracker(w *workspace.Workspace, cmdOpts workspace.CommandOptions, terms *workspace.TerminalManager, tracker *workspace.SubdirTracker, requireRead bool, diagMgr *lsp.Manager) []agent.Tool {
-	readTool := tool{
-		spec: agent.Spec{
-			Name:        "read_file",
-			Description: "Read lines of a workspace text file (or @spill/<callId>.log overflow log, or configured extra read directories), or inspect an image (.png/.jpg/.webp/.gif). Always prints [file: path | lines X-Y of Z | truncated: yes/no].",
-			Schema:      json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"start":{"type":"integer","minimum":1},"end":{"type":"integer","minimum":1},"tail":{"type":"integer","minimum":1,"description":"Read the last N lines of the file"}},"required":["path"],"additionalProperties":false}`),
-			Effect:      agent.ReadOnly,
+	readSchema := json.RawMessage(`{"type":"object","properties":{"path":{"type":"string","description":"Workspace-relative file or directory path (or @spill/<callId>.log)"},"start":{"type":"integer","description":"1-based start line (negative reads the last N lines)"},"end":{"type":"integer","minimum":1,"description":"1-based inclusive end line"},"limit":{"type":"integer","minimum":1,"description":"Maximum lines to read starting from start (alternative to end)"},"tail":{"type":"integer","minimum":1,"description":"Read the last N lines of the file"}},"required":["path"],"additionalProperties":false}`)
+	readRoot := parseSchemaNode(readSchema)
+	type readArgs struct {
+		Path  string `json:"path"`
+		Start int    `json:"start"`
+		End   int    `json:"end"`
+		Limit int    `json:"limit"`
+		Tail  int    `json:"tail"`
+	}
+	parseRead := func(raw json.RawMessage) (readArgs, []string, error) {
+		var a readArgs
+		norm, unknown, err := normalizeArgsRaw(raw, readRoot, readFileNormSpec, true)
+		if err != nil {
+			return a, unknown, formatArgError(err, unknown, readRoot, "")
+		}
+		if err := json.Unmarshal(norm, &a); err != nil {
+			return a, unknown, formatArgError(err, unknown, readRoot, "")
+		}
+		if strings.TrimSpace(a.Path) == "" {
+			return a, unknown, formatArgError(errors.New("path is required"), unknown, readRoot, "")
+		}
+		return a, unknown, nil
+	}
+	readTool := validatedTool{
+		normalizedTool: normalizedTool{
+			tool: tool{
+				spec: agent.Spec{
+					Name:        "read_file",
+					Description: "Read lines of a workspace text file (formatted as LINE|CONTENT, default up to 800 lines / 32 KB), list a directory, read an @spill/<callId>.log overflow log, or inspect an image (.png/.jpg/.webp/.gif).",
+					Schema:      readSchema,
+					Effect:      agent.ReadOnly,
+				},
+				fn: func(_ context.Context, inv agent.Invocation) (agent.Result, error) {
+					a, unknown, err := parseRead(inv.Args)
+					if err != nil {
+						return agent.Result{Status: agent.Invalid}, err
+					}
+					start, end, tail := a.Start, a.End, a.Tail
+					if start < 0 && tail == 0 {
+						tail = -start
+						start = 0
+					}
+					if a.Limit > 0 && end == 0 && tail == 0 {
+						if start <= 0 {
+							start = 1
+						}
+						end = start + a.Limit - 1
+					}
+					res, err := w.ReadFile(a.Path, start, end, tail)
+					if err != nil {
+						return agent.Result{Text: res.Text}, err
+					}
+					text := appendSubdirGuidance(res.Text, tracker, a.Path)
+					text = appendUnknownArgsNote(text, unknown)
+					return agent.Result{
+						Status:      agent.Completed,
+						Text:        text,
+						Attachments: res.Attachments,
+					}, nil
+				},
+			},
+			normalize: func(raw json.RawMessage) (json.RawMessage, error) {
+				out, _, err := normalizeArgsRaw(raw, readRoot, readFileNormSpec, false)
+				return out, err
+			},
 		},
-		fn: func(_ context.Context, inv agent.Invocation) (agent.Result, error) {
-			var a struct {
-				Path             string `json:"path"`
-				Start, End, Tail int
-			}
-			dec := json.NewDecoder(bytes.NewReader(inv.Args))
-			dec.DisallowUnknownFields()
-			if err := dec.Decode(&a); err != nil {
-				return agent.Result{Status: agent.Invalid}, fmt.Errorf("arguments: %w", err)
-			}
-			res, err := w.ReadFile(a.Path, a.Start, a.End, a.Tail)
-			if err != nil {
-				return agent.Result{Text: res.Text}, err
-			}
-			return agent.Result{
-				Status:      agent.Completed,
-				Text:        appendSubdirGuidance(res.Text, tracker, a.Path),
-				Attachments: res.Attachments,
-			}, nil
+		validate: func(raw json.RawMessage) error {
+			_, _, err := parseRead(raw)
+			return err
 		},
 	}
 
 	tools := []agent.Tool{
-		define("list_files", agent.ReadOnly, "List files relative to the workspace, respecting .gitignore and optional max directory depth.", `{"path":{"type":"string","description":"Directory relative to workspace, defaults to ."},"depth":{"type":"integer","minimum":1,"maximum":20,"description":"Optional maximum recursion depth"}}`, `[]`,
+		defineNorm("list_files", agent.ReadOnly, "List files relative to the workspace, respecting .gitignore and optional max directory depth.", `{"path":{"type":"string","description":"Directory relative to workspace, defaults to ."},"depth":{"type":"integer","minimum":1,"maximum":20,"description":"Optional maximum recursion depth"}}`, `[]`, listFilesNormSpec,
 			func(ctx context.Context, a struct {
 				Path  string `json:"path"`
 				Depth int    `json:"depth"`
@@ -248,15 +370,21 @@ func coreWithTracker(w *workspace.Workspace, cmdOpts workspace.CommandOptions, t
 				}
 				return w.ListFiles(ctx, a.Path)
 			}),
-		define("glob", agent.ReadOnly, "Find workspace files matching a glob pattern (supports **, *, ?, {a,b}), respecting .gitignore and sorted by most recently modified.", `{"pattern":{"type":"string","description":"Glob pattern such as **/*.go or src/**/*.{ts,tsx}"},"path":{"type":"string","description":"Optional directory relative to workspace"},"maxResults":{"type":"integer","minimum":1,"maximum":500}}`, `["pattern"]`,
+		defineNorm("glob", agent.ReadOnly, "Find workspace files matching a glob pattern (supports **, *, ?, {a,b}), respecting .gitignore. Fast discovery order by default; set order=\"modified\" for newest first.", `{"pattern":{"type":"string","description":"Glob pattern such as **/*.go or src/**/*.{ts,tsx}"},"path":{"type":"string","description":"Optional directory relative to workspace"},"maxResults":{"type":"integer","minimum":1,"maximum":500},"order":{"type":"string","enum":["discovery","modified"],"description":"Sort order: discovery (fast, default) or modified (newest first)"}}`, `["pattern"]`, globNormSpec,
 			func(ctx context.Context, a struct {
 				Pattern    string `json:"pattern"`
 				Path       string `json:"path"`
 				MaxResults int    `json:"maxResults"`
+				Order      string `json:"order"`
 			}) (string, error) {
-				return w.Glob(ctx, a.Pattern, a.Path, a.MaxResults)
+				return w.GlobWithOptions(ctx, workspace.GlobOptions{
+					Pattern:       a.Pattern,
+					Path:          a.Path,
+					MaxResults:    a.MaxResults,
+					SortByModTime: strings.EqualFold(strings.TrimSpace(a.Order), "modified"),
+				})
 			}),
-		define("search", agent.ReadOnly, "Search text in the current workspace via ripgrep (respecting .gitignore). Supports regex/literal, case-insensitive, outputMode (content|files_with_matches|count), glob/type filters, context lines, and offset/limit pagination.", `{"pattern":{"type":"string"},"path":{"type":"string","description":"Directory relative to workspace, defaults to ."},"glob":{"type":"string","description":"Optional file glob filter such as *.go or **/*.ts"},"type":{"type":"string","description":"Optional ripgrep file type such as go, ts, py, js, rust"},"context":{"type":"integer","minimum":0,"maximum":5,"description":"Optional surrounding context lines"},"caseInsensitive":{"type":"boolean"},"fixedStrings":{"type":"boolean","description":"Treat pattern as literal text instead of regex"},"outputMode":{"type":"string","enum":["content","files_with_matches","count"]},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":250}}`, `["pattern"]`,
+		defineNorm("search", agent.ReadOnly, "Search text in the current workspace via ripgrep (respecting .gitignore). Supports regex/literal, case-insensitive, outputMode (content|files_with_matches|count), glob/type filters, context lines, and offset/limit pagination.", `{"pattern":{"type":"string"},"path":{"type":"string","description":"Directory relative to workspace, defaults to ."},"glob":{"type":"string","description":"Optional file glob filter such as *.go or **/*.ts"},"type":{"type":"string","description":"Optional ripgrep file type such as go, ts, py, js, rust"},"context":{"type":"integer","minimum":0,"maximum":5,"description":"Optional surrounding context lines"},"caseInsensitive":{"type":"boolean"},"fixedStrings":{"type":"boolean","description":"Treat pattern as literal text instead of regex"},"outputMode":{"type":"string","enum":["content","files_with_matches","count"]},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":250}}`, `["pattern"]`, searchNormSpec,
 			func(ctx context.Context, a struct {
 				Pattern         string `json:"pattern"`
 				Path            string `json:"path"`
@@ -283,12 +411,30 @@ func coreWithTracker(w *workspace.Workspace, cmdOpts workspace.CommandOptions, t
 				})
 			}),
 		readTool,
-		defineChecked("edit_file", agent.Writes, "Replace text in a workspace file (with whitespace/indent fuzzy unique fallback), create a new file (create=true), overwrite an existing file (overwrite=true), or replace all exact occurrences (replaceAll=true). Returns a compact unified diff.", `{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"create":{"type":"boolean"},"overwrite":{"type":"boolean"},"replaceAll":{"type":"boolean"}}`, `["path","new"]`, editArgsHint, editFieldAliases, editArgs.validate,
+		defineChecked("write_file", agent.Writes, "Create a new workspace file or overwrite an entire existing file with complete content (parent directories created automatically). Returns a compact unified diff.", `{"path":{"type":"string","description":"Workspace-relative file path to create or overwrite"},"content":{"type":"string","description":"Complete file contents"}}`, `["path","content"]`, writeArgsHint, writeFileNormSpec, writeArgs.validate, writeArgs.resourceKeys,
+			func(ctx context.Context, a writeArgs) (string, error) {
+				out, err := w.WriteFile(ctx, workspace.WriteOptions{
+					Path:        a.Path,
+					Content:     *a.Content,
+					RequireRead: requireRead,
+				})
+				if err != nil {
+					return out, err
+				}
+				out = appendSubdirGuidance(out, tracker, a.Path)
+				return appendPostEditDiagnostics(ctx, diagMgr, out, a.Path), nil
+			}),
+		defineChecked("edit_file", agent.Writes, "Replace exact text in an existing workspace file using either old+new (single change, or replaceAll=true) or edits:[{old,new},...] (multiple atomic non-overlapping changes against the current file). Includes whitespace/indent/unicode fuzzy fallback and returns a compact unified diff.", `{"path":{"type":"string","description":"Workspace-relative file path to edit"},"old":{"type":"string","description":"Exact text to find (for a single edit)"},"new":{"type":"string","description":"Replacement text (pass \"\" to delete matched text)"},"edits":{"type":"array","minItems":1,"description":"Multiple disjoint replacements applied atomically against the original file","items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"],"additionalProperties":false}},"replaceAll":{"type":"boolean","description":"Replace every exact occurrence of old instead of requiring a unique match"}}`, `["path"]`, editArgsHint, editFileNormSpec, editArgs.validate, editArgs.resourceKeys,
 			func(ctx context.Context, a editArgs) (string, error) {
+				newVal := ""
+				if a.New != nil {
+					newVal = *a.New
+				}
 				out, err := w.EditWithOptions(ctx, workspace.EditOptions{
 					Path:        a.Path,
 					Old:         a.Old,
-					New:         *a.New,
+					New:         newVal,
+					Edits:       a.Edits,
 					Create:      a.Create,
 					Overwrite:   a.Overwrite,
 					ReplaceAll:  a.ReplaceAll,
@@ -300,7 +446,7 @@ func coreWithTracker(w *workspace.Workspace, cmdOpts workspace.CommandOptions, t
 				out = appendSubdirGuidance(out, tracker, a.Path)
 				return appendPostEditDiagnostics(ctx, diagMgr, out, a.Path), nil
 			}),
-		defineChecked("apply_patch", agent.Writes, "Apply coordinated edits, creations, overwrites, deletions, or renames across up to 32 workspace files in one call. Provide either structured `files` array OR Codex-style unified `patch` text (*** Begin Patch ... *** End Patch).", `{"patch":{"type":"string","description":"Optional Codex-style unified patch text (*** Begin Patch ... *** End Patch)"},"files":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"path":{"type":"string"},"renameTo":{"type":"string"},"create":{"type":"boolean"},"overwrite":{"type":"boolean"},"delete":{"type":"boolean"},"content":{"type":"string"},"hunks":{"type":"array","items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"],"additionalProperties":false}}},"required":["path"],"additionalProperties":false}}}`, `[]`, patchArgsHint, patchFieldAliases, patchArgs.validate,
+		defineChecked("apply_patch", agent.Writes, "Apply coordinated edits, creations, overwrites, deletions, or renames across up to 32 workspace files in one call. Provide either structured `files` array OR Codex-style unified `patch` text (*** Begin Patch ... *** End Patch).", `{"patch":{"type":"string","description":"Optional Codex-style unified patch text (*** Begin Patch ... *** End Patch)"},"files":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"path":{"type":"string"},"renameTo":{"type":"string"},"create":{"type":"boolean"},"overwrite":{"type":"boolean"},"delete":{"type":"boolean"},"content":{"type":"string"},"hunks":{"type":"array","items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"],"additionalProperties":false}}},"required":["path"],"additionalProperties":false}}}`, `[]`, patchArgsHint, applyPatchNormSpec, patchArgs.validate, patchArgs.resourceKeys,
 			func(ctx context.Context, a patchArgs) (string, error) {
 				files := a.Files
 				if strings.TrimSpace(a.Patch) != "" {
@@ -329,7 +475,7 @@ func coreWithTracker(w *workspace.Workspace, cmdOpts workspace.CommandOptions, t
 				out = appendSubdirGuidance(out, tracker, touched...)
 				return appendPostEditDiagnostics(ctx, diagMgr, out, written...), nil
 			}),
-		shellTool{dir: w.Dir(), opts: cmdOpts},
+		newShellTool(w.Dir(), cmdOpts),
 		define("git_diff", agent.ReadOnly, "Show changes and untracked file names in the selected workspace.", `{}`, `[]`,
 			func(ctx context.Context, _ struct{}) (string, error) { return workspace.Diff(ctx, w.Dir()) }),
 	}
@@ -385,72 +531,88 @@ func coreWithTracker(w *workspace.Workspace, cmdOpts workspace.CommandOptions, t
 	return tools
 }
 
-const editArgsHint = `For a new file use {"path":"note.txt","create":true,"new":"contents"}. For a replacement use path, old, and new (set overwrite:true to replace a whole file or replaceAll:true for all exact matches).`
+const writeArgsHint = `Provide {"path":"note.txt","content":"complete file contents"}.`
+const editArgsHint = `Provide path + old + new (optional replaceAll:true), or path + edits:[{old,new},...] for multiple disjoint edits in one file. Use write_file to create or overwrite a whole file.`
 const patchArgsHint = "Provide exactly one of files (array of {path, hunks:[{old,new}]} or create/overwrite/delete/renameTo) or patch text (*** Begin Patch ... *** End Patch)."
 
-var editFieldAliases = map[string]string{
-	"content":     `"new"`,
-	"contents":    `"new"`,
-	"new_string":  `"new"`,
-	"newString":   `"new"`,
-	"new_text":    `"new"`,
-	"newText":     `"new"`,
-	"replacement": `"new"`,
-	"old_string":  `"old"`,
-	"oldString":   `"old"`,
-	"old_text":    `"old"`,
-	"oldText":     `"old"`,
-	"search":      `"old"`,
-	"target":      `"old"`,
-	"file_path":   `"path"`,
-	"filePath":    `"path"`,
-	"file":        `"path"`,
-	"filename":    `"path"`,
-	"replace_all": `"replaceAll"`,
+type writeArgs struct {
+	Path    string  `json:"path"`
+	Content *string `json:"content"`
 }
 
-var patchFieldAliases = map[string]string{
-	"diff":       `"patch"`,
-	"unified":    `"patch"`,
-	"input":      `"patch"`,
-	"file_path":  `"path"`,
-	"filePath":   `"path"`,
-	"rename_to":  `"renameTo"`,
-	"new_path":   `"renameTo"`,
-	"move_to":    `"renameTo"`,
-	"old_string": `"old"`,
-	"oldString":  `"old"`,
-	"new_string": `"new"`,
-	"newString":  `"new"`,
+func (a writeArgs) validate() error {
+	if strings.TrimSpace(a.Path) == "" {
+		return errors.New("path is required")
+	}
+	if a.Content == nil {
+		return errors.New(`content is required (pass "" to write an empty file)`)
+	}
+	return nil
+}
+
+func (a writeArgs) resourceKeys() []string {
+	if p := normalizeResourcePath(a.Path); p != "" {
+		return []string{p}
+	}
+	return nil
 }
 
 type editArgs struct {
-	Path       string  `json:"path"`
-	Old        string  `json:"old"`
-	New        *string `json:"new"`
-	Create     bool    `json:"create"`
-	Overwrite  bool    `json:"overwrite"`
-	ReplaceAll bool    `json:"replaceAll"`
+	Path       string                 `json:"path"`
+	Old        string                 `json:"old"`
+	New        *string                `json:"new"`
+	Edits      []workspace.EditChange `json:"edits"`
+	ReplaceAll bool                   `json:"replaceAll"`
+	// Unadvertised backward-compatible fields for legacy callers or resumed runs.
+	Create    bool `json:"create"`
+	Overwrite bool `json:"overwrite"`
 }
 
 func (a editArgs) validate() error {
-	if strings.TrimSpace(a.Path) == "" || a.New == nil {
-		return errors.New("path and new are required")
+	if strings.TrimSpace(a.Path) == "" {
+		return errors.New("path is required")
 	}
-	if a.Create && a.Overwrite {
-		return errors.New("create and overwrite cannot both be true")
+	if len(a.Edits) > 0 {
+		if a.Old != "" || a.New != nil || a.ReplaceAll || a.Create || a.Overwrite {
+			return errors.New("edits cannot be combined with old, new, replaceAll, create, or overwrite")
+		}
+		for i, e := range a.Edits {
+			if e.Old == "" {
+				return fmt.Errorf("edits[%d].old must be non-empty", i)
+			}
+		}
+		return nil
 	}
-	if a.Create && a.Old != "" {
-		return errors.New("create does not accept old text (omit old when creating a new file)")
+	if a.Create || a.Overwrite {
+		if a.Create && a.Overwrite {
+			return errors.New("create and overwrite cannot both be true")
+		}
+		if a.New == nil {
+			return errors.New("new is required when create or overwrite is true")
+		}
+		if a.Old != "" {
+			if a.Create {
+				return errors.New("create does not accept old text (omit old when creating a new file)")
+			}
+			return errors.New("overwrite does not accept old text (omit old when overwriting a file)")
+		}
+		if a.ReplaceAll {
+			return errors.New("replaceAll only applies when replacing old text in an existing file")
+		}
+		return nil
 	}
-	if a.Overwrite && a.Old != "" {
-		return errors.New("overwrite does not accept old text (omit old when overwriting a file)")
+	if a.Old == "" {
+		return errors.New("old is required when replacing text in an existing file (use write_file to create or overwrite a file)")
 	}
-	if (a.Create || a.Overwrite) && a.ReplaceAll {
-		return errors.New("replaceAll only applies when replacing old text in an existing file")
+	if a.New == nil {
+		return errors.New(`new is required (pass "" to delete matched text)`)
 	}
-	if !a.Create && !a.Overwrite && a.Old == "" {
-		return errors.New("old is required when replacing text in an existing file")
+	return nil
+}
+
+func (a editArgs) resourceKeys() []string {
+	if p := normalizeResourcePath(a.Path); p != "" {
+		return []string{p}
 	}
 	return nil
 }
@@ -476,7 +638,40 @@ func (a patchArgs) validate() error {
 	return workspace.ValidateFilePatches(files)
 }
 
+func (a patchArgs) resourceKeys() []string {
+	files := a.Files
+	if strings.TrimSpace(a.Patch) != "" {
+		parsed, err := workspace.ParseUnifiedPatch(a.Patch)
+		if err != nil {
+			return nil
+		}
+		files = parsed
+	}
+	if len(files) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(files))
+	keys := make([]string, 0, len(files))
+	for _, f := range files {
+		for _, raw := range []string{f.Path, f.RenameTo} {
+			if strings.TrimSpace(raw) == "" {
+				continue
+			}
+			k := normalizeResourcePath(raw)
+			if k == "" {
+				return nil
+			}
+			if _, ok := seen[k]; !ok {
+				seen[k] = struct{}{}
+				keys = append(keys, k)
+			}
+		}
+	}
+	return keys
+}
+
 var lowFreqBuiltinTools = map[string]bool{
+	"list_files":     true,
 	"start_terminal": true,
 	"read_terminal":  true,
 	"write_terminal": true,
@@ -524,8 +719,9 @@ func newLSPTool(mgr *lsp.Manager) agent.Tool {
 		`{"action":{"type":"string","enum":["diagnostics","definition","references","hover","documentSymbol","workspaceSymbol"]},"path":{"type":"string","description":"Workspace-relative file path (required except for workspaceSymbol, where it is an optional file path or language/extension hint such as \"go\" or \".ts\")"},"line":{"type":"integer","minimum":1,"description":"1-based line (for definition/references/hover)"},"col":{"type":"integer","minimum":1,"description":"1-based column (for definition/references/hover)"},"query":{"type":"string","description":"Symbol name query substring (for workspaceSymbol)"},"includeDeclaration":{"type":"boolean","description":"Include declaration in references (default true)"}}`,
 		`["action"]`,
 		"",
-		nil,
+		lspNormSpec,
 		lspToolArgs.validate,
+		nil,
 		func(ctx context.Context, a lspToolArgs) (string, error) {
 			switch a.Action {
 			case "diagnostics":
@@ -970,6 +1166,20 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 	set.Defer(deferredMCP...)
 	if mode == workspace.ModeReadOnly {
 		set.FilterModelTools(func(spec agent.Spec) bool { return spec.Effect != agent.Writes })
+	}
+	toolStyle := strings.ToLower(strings.TrimSpace(opts.ToolStyle))
+	if toolStyle == "" && (opts.ModelName != "" || opts.Protocol != "") {
+		toolStyle = model.ResolveToolStyle(opts.Protocol, opts.ModelName, nil)
+	}
+	switch toolStyle {
+	case "edit":
+		set.FilterModelTools(func(spec agent.Spec) bool {
+			return spec.Name != "apply_patch"
+		})
+	case "patch":
+		set.FilterModelTools(func(spec agent.Spec) bool {
+			return spec.Name != "edit_file" && spec.Name != "write_file"
+		})
 	}
 
 	parts := []string{

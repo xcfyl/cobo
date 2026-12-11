@@ -824,12 +824,31 @@ func (w *Workspace) searchBuiltin(ctx context.Context, clean string, opts Search
 	return out.String(), nil
 }
 
+// GlobOptions configures Workspace.GlobWithOptions.
+type GlobOptions struct {
+	Pattern       string
+	Path          string
+	MaxResults    int
+	SortByModTime bool // false = fast bounded discovery order (ripgrep); true = global newest-first
+}
+
 // Glob matches workspace regular files under dir against a doublestar/brace glob
 // pattern (supporting **, *, ?, [...], and {a,b}), respecting hardcoded ignore
 // directories and .gitignore rules, sorted by ModTime descending (most recently
 // modified first).
 func (w *Workspace) Glob(ctx context.Context, pattern, dir string, maxResults int) (string, error) {
-	pat := strings.TrimSpace(pattern)
+	return w.GlobWithOptions(ctx, GlobOptions{
+		Pattern:       pattern,
+		Path:          dir,
+		MaxResults:    maxResults,
+		SortByModTime: true,
+	})
+}
+
+// GlobWithOptions matches workspace regular files under opts.Path using ripgrep
+// (`rg --files`) when available for high speed, falling back to Go fs.WalkDir.
+func (w *Workspace) GlobWithOptions(ctx context.Context, opts GlobOptions) (string, error) {
+	pat := strings.TrimSpace(opts.Pattern)
 	if pat == "" {
 		return "", errors.New("provide a glob pattern")
 	}
@@ -839,6 +858,7 @@ func (w *Workspace) Glob(ctx context.Context, pattern, dir string, maxResults in
 	if err := validateGlobPattern(pat, false); err != nil {
 		return "", err
 	}
+	dir := opts.Path
 	if dir == "" {
 		dir = "."
 	}
@@ -846,6 +866,7 @@ func (w *Workspace) Glob(ctx context.Context, pattern, dir string, maxResults in
 	if err != nil {
 		return "", err
 	}
+	maxResults := opts.MaxResults
 	if maxResults <= 0 {
 		maxResults = 200
 	}
@@ -856,9 +877,153 @@ func (w *Workspace) Glob(ctx context.Context, pattern, dir string, maxResults in
 	if err != nil {
 		return "", err
 	}
-
-	rules := loadGitignore(w)
 	cleanSlash := filepath.ToSlash(clean)
+
+	if rgPath, rgErr := exec.LookPath("rg"); rgErr == nil {
+		if res, ok, err := w.globRipgrep(ctx, rgPath, clean, cleanSlash, pat, matchers, maxResults, opts.SortByModTime); ok || err != nil {
+			return res, err
+		}
+	}
+	return w.globBuiltin(ctx, cleanSlash, matchers, maxResults, opts.SortByModTime)
+}
+
+func (w *Workspace) globRipgrep(ctx context.Context, rgPath, clean, cleanSlash, pat string, matchers []*regexp.Regexp, maxResults int, sortByModTime bool) (string, bool, error) {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	// Ensure the target directory exists inside the workspace root so errors match WalkDir.
+	if clean != "." {
+		info, err := w.root.Stat(clean)
+		if err != nil {
+			return "", true, err
+		}
+		if !info.IsDir() {
+			return "", true, fmt.Errorf("%s is not a directory", clean)
+		}
+	}
+
+	args := []string{
+		"--files",
+		"--color=never",
+		"--no-require-git",
+		"--glob=!.git/**",
+		"--glob=!node_modules/**",
+		"--glob=!.venv/**",
+		"--glob=!vendor/**",
+		"--glob=!dist/**",
+		"--glob=!target/**",
+	}
+	// Do NOT pass positive --glob flags to ripgrep: ripgrep treats positive
+	// --glob as an explicit whitelist that overrides .gitignore rules. Letting
+	// `rg --files` handle fast multi-threaded directory walk + .gitignore and
+	// filtering with compiled Go matchers preserves exact .gitignore & brace semantics.
+	targetDir := w.dir
+	if clean != "." {
+		targetDir = filepath.Join(w.dir, clean)
+	}
+	cmd := exec.CommandContext(runCtx, rgPath, args...)
+	cmd.Dir = targetDir
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", false, nil
+	}
+	if err := cmd.Start(); err != nil {
+		return "", false, nil
+	}
+
+	type globEntry struct {
+		path    string
+		modTime time.Time
+	}
+	var hits []globEntry
+	truncated := false
+	const maxCollectForSort = 5000
+
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 16<<10), 1<<20)
+	for scanner.Scan() {
+		rel := filepath.ToSlash(strings.TrimPrefix(scanner.Text(), "./"))
+		if rel == "" {
+			continue
+		}
+		matched := false
+		for _, re := range matchers {
+			if re.MatchString(rel) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		fullRel := rel
+		if cleanSlash != "." {
+			fullRel = cleanSlash + "/" + rel
+		}
+		if !sortByModTime && len(hits) >= maxResults {
+			truncated = true
+			cancel()
+			break
+		}
+		if sortByModTime && len(hits) >= maxCollectForSort {
+			truncated = true
+			cancel()
+			break
+		}
+		hits = append(hits, globEntry{path: fullRel})
+	}
+	_, _ = io.Copy(io.Discard, stdout)
+	waitErr := cmd.Wait()
+	if ctx.Err() != nil {
+		return "", true, ctx.Err()
+	}
+	if waitErr != nil && !truncated {
+		var exitErr *exec.ExitError
+		if !(errors.As(waitErr, &exitErr) && exitErr.ExitCode() == 1) {
+			return "", false, nil
+		}
+	}
+	if len(hits) == 0 {
+		return "No matching files.", true, nil
+	}
+
+	if sortByModTime {
+		for i := range hits {
+			if info, serr := w.root.Stat(filepath.FromSlash(hits[i].path)); serr == nil {
+				hits[i].modTime = info.ModTime()
+			}
+		}
+		sort.Slice(hits, func(i, j int) bool {
+			if !hits[i].modTime.Equal(hits[j].modTime) {
+				return hits[i].modTime.After(hits[j].modTime)
+			}
+			return hits[i].path < hits[j].path
+		})
+	} else {
+		sort.Slice(hits, func(i, j int) bool { return hits[i].path < hits[j].path })
+	}
+
+	total := len(hits)
+	capped := false
+	if len(hits) > maxResults {
+		hits = hits[:maxResults]
+		capped = true
+	}
+	var out strings.Builder
+	for _, h := range hits {
+		out.WriteString(h.path)
+		out.WriteByte('\n')
+	}
+	if capped {
+		fmt.Fprintf(&out, "[glob results truncated: showing %d of %d matches]\n", maxResults, total)
+	} else if truncated {
+		out.WriteString("[glob results truncated]\n")
+	}
+	return out.String(), true, nil
+}
+
+func (w *Workspace) globBuiltin(ctx context.Context, cleanSlash string, matchers []*regexp.Regexp, maxResults int, sortByModTime bool) (string, error) {
+	rules := loadGitignore(w)
 
 	type globEntry struct {
 		path    string
@@ -868,7 +1033,7 @@ func (w *Workspace) Glob(ctx context.Context, pattern, dir string, maxResults in
 	visited := 0
 	walkTruncated := false
 
-	err = fs.WalkDir(w.root.FS(), cleanSlash, func(name string, e fs.DirEntry, walkErr error) error {
+	err := fs.WalkDir(w.root.FS(), cleanSlash, func(name string, e fs.DirEntry, walkErr error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -912,9 +1077,15 @@ func (w *Workspace) Glob(ctx context.Context, pattern, dir string, maxResults in
 		if !matched {
 			return nil
 		}
+		if !sortByModTime && len(hits) >= maxResults {
+			walkTruncated = true
+			return fs.SkipAll
+		}
 		var mt time.Time
-		if info, ierr := e.Info(); ierr == nil {
-			mt = info.ModTime()
+		if sortByModTime {
+			if info, ierr := e.Info(); ierr == nil {
+				mt = info.ModTime()
+			}
 		}
 		hits = append(hits, globEntry{path: name, modTime: mt})
 		return nil
@@ -926,12 +1097,16 @@ func (w *Workspace) Glob(ctx context.Context, pattern, dir string, maxResults in
 		return "No matching files.", nil
 	}
 
-	sort.Slice(hits, func(i, j int) bool {
-		if !hits[i].modTime.Equal(hits[j].modTime) {
-			return hits[i].modTime.After(hits[j].modTime)
-		}
-		return hits[i].path < hits[j].path
-	})
+	if sortByModTime {
+		sort.Slice(hits, func(i, j int) bool {
+			if !hits[i].modTime.Equal(hits[j].modTime) {
+				return hits[i].modTime.After(hits[j].modTime)
+			}
+			return hits[i].path < hits[j].path
+		})
+	} else {
+		sort.Slice(hits, func(i, j int) bool { return hits[i].path < hits[j].path })
+	}
 
 	total := len(hits)
 	capped := false

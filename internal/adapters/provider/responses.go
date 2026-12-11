@@ -10,7 +10,40 @@ import (
 	"strings"
 
 	"cobo.local/agent/internal/agent"
+	appmodel "cobo.local/agent/internal/app/model"
 )
+
+func init() {
+	RegisterProtocol(responsesProtocol{})
+}
+
+type responsesProtocol struct{}
+
+func (responsesProtocol) Name() string { return "responses" }
+
+func (responsesProtocol) Build(tr *transport, p appmodel.Profile, compat ResolvedCompat, cache *compatCache, key string) agent.Model {
+	return &responsesModel{
+		tr:       tr,
+		p:        p,
+		compat:   compat,
+		cache:    cache,
+		cacheKey: compatCacheKey(p),
+		key:      key,
+	}
+}
+
+func (responsesProtocol) ListModels(ctx context.Context, tr *transport, p appmodel.Profile, compat ResolvedCompat, key string) ([]string, error) {
+	return listBearerModels(ctx, tr, p, compat, key)
+}
+
+type responsesModel struct {
+	tr       *transport
+	p        appmodel.Profile
+	compat   ResolvedCompat
+	cache    *compatCache
+	cacheKey string
+	key      string
+}
 
 type responsesUsage struct {
 	Input        int `json:"input_tokens"`
@@ -72,10 +105,20 @@ type responsesEvent struct {
 	Message     string           `json:"message"`
 }
 
-func (m *model) responses(ctx context.Context, system string, history []agent.Message, specs []agent.Spec, delta func(agent.Fragment)) (agent.Reply, error) {
-	request := m.responsesRequest(ctx, system, history, specs)
-	response, err := m.postWithFallback(ctx, "/responses", request, 4, func(detail string) bool {
-		return responsesFallback(request, detail)
+func (m *responsesModel) effectiveCompat() ResolvedCompat {
+	if m.cache == nil {
+		return m.compat
+	}
+	return resolveCompat(m.p, m.cache.get(m.cacheKey))
+}
+
+func (m *responsesModel) Generate(ctx context.Context, system string, history []agent.Message, specs []agent.Spec, delta func(agent.Fragment)) (agent.Reply, error) {
+	compat := m.effectiveCompat()
+	request := m.buildRequest(ctx, system, history, specs, compat)
+	fullURL := strings.TrimRight(m.p.URL, "/") + "/responses"
+	headers := bearerHeaders(m.key, compat.ExtraHeaders)
+	response, err := m.tr.postWithFallback(ctx, fullURL, headers, request, 4, func(detail string) bool {
+		return responsesFallback(request, detail, m.cache, m.cacheKey)
 	})
 	if err != nil {
 		return agent.Reply{}, err
@@ -84,7 +127,7 @@ func (m *model) responses(ctx context.Context, system string, history []agent.Me
 	return decodeResponsesReply(response, delta)
 }
 
-func (m *model) responsesRequest(ctx context.Context, system string, history []agent.Message, specs []agent.Spec) map[string]any {
+func (m *responsesModel) buildRequest(ctx context.Context, system string, history []agent.Message, specs []agent.Spec, compat ResolvedCompat) map[string]any {
 	input := make([]map[string]any, 0, len(history))
 	for _, msg := range history {
 		switch msg.Role {
@@ -179,18 +222,26 @@ func (m *model) responsesRequest(ctx context.Context, system string, history []a
 		"model":             m.p.Model,
 		"input":             input,
 		"stream":            true,
-		"store":             false,
-		"include":           []string{"reasoning.encrypted_content"},
 		"max_output_tokens": m.p.Output,
+	}
+	if compat.SupportsStore {
+		req["store"] = false
+	}
+	if compat.SupportsInclude {
+		req["include"] = []string{"reasoning.encrypted_content"}
 	}
 	if system != "" {
 		req["instructions"] = system
 	}
-	if mapped := mapOpenAIReasoningEffort(m.p.ReasoningEffort); mapped != "" {
-		req["reasoning"] = map[string]any{"effort": mapped, "summary": "auto"}
+	if compat.SupportsReasoning && compat.ThinkingFormat != "disabled" {
+		if mapped := mapOpenAIReasoningEffort(m.p.ReasoningEffort); mapped != "" {
+			req["reasoning"] = map[string]any{"effort": mapped, "summary": "auto"}
+		}
 	}
-	if key := agent.SessionCacheKey(ctx); key != "" {
-		req["prompt_cache_key"] = key
+	if compat.SupportsPromptCache {
+		if key := agent.SessionCacheKey(ctx); key != "" {
+			req["prompt_cache_key"] = key
+		}
 	}
 	if len(specs) > 0 {
 		tools := make([]map[string]any, 0, len(specs))
@@ -208,16 +259,20 @@ func (m *model) responsesRequest(ctx context.Context, system string, history []a
 	return req
 }
 
-func responsesFallback(request map[string]any, detail string) bool {
+func responsesFallback(request map[string]any, detail string, cache *compatCache, cacheKey string) bool {
 	switch {
 	case request["include"] != nil && (strings.Contains(detail, "include") || strings.Contains(detail, "encrypted_content")):
 		delete(request, "include")
+		cache.update(cacheKey, func(l *learnedCompat) { l.disableInclude = true })
 	case request["store"] != nil && strings.Contains(detail, "store"):
 		delete(request, "store")
+		cache.update(cacheKey, func(l *learnedCompat) { l.disableStore = true })
 	case request["reasoning"] != nil && strings.Contains(detail, "reasoning"):
 		delete(request, "reasoning")
+		cache.update(cacheKey, func(l *learnedCompat) { l.disableReasoning = true })
 	case request["prompt_cache_key"] != nil && strings.Contains(detail, "prompt_cache_key"):
 		delete(request, "prompt_cache_key")
+		cache.update(cacheKey, func(l *learnedCompat) { l.disablePromptCache = true })
 	default:
 		return false
 	}

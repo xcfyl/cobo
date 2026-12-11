@@ -306,3 +306,182 @@ func TestLoopPersistsInPlaceCheckpointRefold(t *testing.T) {
 		t.Fatalf("refold lost Ledger: %+v", rec.Checkpoint.Ledger)
 	}
 }
+
+func TestInvalidJSONPreservesSyntaxDiagnosticAndUnwrapsDoubleEncoded(t *testing.T) {
+	var seenArgs string
+	edit := &agenttest.Tool{
+		ToolSpec: agent.Spec{
+			Name:   "edit_file",
+			Effect: agent.Writes,
+			Schema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}`),
+		},
+		RunFn: func(_ context.Context, inv agent.Invocation) (agent.Result, error) {
+			seenArgs = string(inv.Args)
+			return agent.Result{Text: "ok"}, nil
+		},
+	}
+	model := &agenttest.Model{
+		Steps: []agenttest.Step{
+			{Reply: agent.Reply{Calls: []agent.Call{
+				// 1. Malformed JSON with unescaped newline / truncated string.
+				{Name: "edit_file", Args: json.RawMessage(`{"path":"a.go","old":"bad`)},
+				// 2. Double-encoded JSON object string should be unwrapped automatically.
+				{Name: "edit_file", Args: json.RawMessage(`"{\"path\":\"a.go\",\"old\":\"x\",\"new\":\"y\"}"`)},
+			}}},
+			{Reply: agent.Reply{Text: "done"}},
+		},
+	}
+	rec := agenttest.NewRecorder(agent.Message{Role: "user", Text: "go"})
+	loop := agent.Loop{Model: model, Tools: mustToolset(t, edit), Recorder: rec, Config: baseConfig()}
+	out, err := loop.Run(t.Context(), rec.State(nil))
+	if err != nil || out.Kind != agent.Finished {
+		t.Fatalf("unexpected outcome: %+v (%v)", out, err)
+	}
+	if len(rec.Calls) != 2 {
+		t.Fatalf("expected 2 calls, got %d", len(rec.Calls))
+	}
+	if rec.Calls[0].Terminal != agent.Invalid {
+		t.Fatalf("call 0 should be Invalid, got %s", rec.Calls[0].Terminal)
+	}
+	var toolTexts []string
+	for _, e := range rec.Entries {
+		if e.Message.Role == "tool" {
+			toolTexts = append(toolTexts, e.Message.Text)
+		}
+	}
+	if len(toolTexts) != 2 {
+		t.Fatalf("expected 2 tool entries, got %d", len(toolTexts))
+	}
+	errMsg := toolTexts[0]
+	if !strings.Contains(errMsg, "Invalid JSON arguments") || !strings.Contains(errMsg, "byte offset") || !strings.Contains(errMsg, "path (required)") {
+		t.Fatalf("expected rich JSON syntax diagnostic + schema summary, got: %q", errMsg)
+	}
+	if rec.Calls[1].Terminal != agent.Completed {
+		t.Fatalf("call 1 (double-encoded JSON) should auto-unwrap and succeed, got %s: %s", rec.Calls[1].Terminal, toolTexts[1])
+	}
+	if seenArgs != `{"path":"a.go","old":"x","new":"y"}` {
+		t.Fatalf("unexpected unwrapped args: %s", seenArgs)
+	}
+}
+
+type scopedWriteTool struct {
+	spec agent.Spec
+	run  func(context.Context, agent.Invocation) (agent.Result, error)
+}
+
+func (t *scopedWriteTool) Spec() agent.Spec { return t.spec }
+func (t *scopedWriteTool) Run(ctx context.Context, inv agent.Invocation) (agent.Result, error) {
+	return t.run(ctx, inv)
+}
+func (t *scopedWriteTool) ResourceKeys(raw json.RawMessage) []string {
+	var a struct {
+		Path string `json:"path"`
+	}
+	if json.Unmarshal(raw, &a) != nil || a.Path == "" {
+		return nil
+	}
+	return []string{a.Path}
+}
+
+func TestResourceScopedDisjointWritesParallelizeAndSamePathSerializes(t *testing.T) {
+	started := make(chan string, 4)
+	releaseDisjoint := make(chan struct{})
+	var events []string
+	var evMu = make(chan struct{}, 1)
+	record := func(s string) {
+		evMu <- struct{}{}
+		events = append(events, s)
+		<-evMu
+	}
+
+	writeTool := &scopedWriteTool{
+		spec: agent.Spec{Name: "edit_file", Effect: agent.Writes},
+		run: func(ctx context.Context, inv agent.Invocation) (agent.Result, error) {
+			var a struct {
+				Path string `json:"path"`
+				Seq  int    `json:"seq"`
+			}
+			_ = json.Unmarshal(inv.Args, &a)
+			tag := fmt.Sprintf("w:%s:%d", a.Path, a.Seq)
+			record("start:" + tag)
+			if a.Seq == 1 {
+				started <- a.Path
+				<-releaseDisjoint
+			}
+			record("end:" + tag)
+			return agent.Result{Text: tag}, nil
+		},
+	}
+	readTool := &agenttest.Tool{
+		ToolSpec: agent.Spec{Name: "read_file", Effect: agent.ReadOnly},
+		RunFn: func(_ context.Context, inv agent.Invocation) (agent.Result, error) {
+			var a struct {
+				Path string `json:"path"`
+			}
+			_ = json.Unmarshal(inv.Args, &a)
+			record("read:" + a.Path)
+			return agent.Result{Text: "read:" + a.Path}, nil
+		},
+	}
+
+	// Sequence:
+	// 1-2: edit a.go (seq 1) & edit b.go (seq 1) -> MUST run concurrently (barrier proves overlap)
+	// 3:   edit a.go (seq 2)                     -> same path as #1, MUST run after #1+#2 finish
+	// 4:   read a.go                             -> ReadOnly after Writes, MUST run after #3 finishes
+	model := &agenttest.Model{Steps: []agenttest.Step{
+		{Reply: agent.Reply{Calls: []agent.Call{
+			{Name: "edit_file", Args: json.RawMessage(`{"path":"a.go","seq":1}`)},
+			{Name: "edit_file", Args: json.RawMessage(`{"path":"b.go","seq":1}`)},
+			{Name: "edit_file", Args: json.RawMessage(`{"path":"a.go","seq":2}`)},
+			{Name: "read_file", Args: json.RawMessage(`{"path":"a.go"}`)},
+		}}},
+		{Reply: agent.Reply{Text: "done"}},
+	}}
+
+	go func() {
+		// Wait for both disjoint writes to be in flight concurrently before releasing.
+		<-started
+		<-started
+		close(releaseDisjoint)
+	}()
+
+	rec := agenttest.NewRecorder(agent.Message{Role: "user", Text: "edit"})
+	cfg := baseConfig()
+	cfg.MaxParallel = 4
+	loop := agent.Loop{Model: model, Tools: mustToolset(t, writeTool, readTool), Recorder: rec, Config: cfg}
+	out, err := loop.Run(t.Context(), rec.State(nil))
+	if err != nil || out.Kind != agent.Finished {
+		t.Fatalf("loop.Run = %+v, %v", out, err)
+	}
+	// Verify results committed in strict model order.
+	var toolTexts []string
+	for _, e := range rec.Entries {
+		if e.Message.Role == "tool" {
+			toolTexts = append(toolTexts, e.Message.Text)
+		}
+	}
+	wantTexts := []string{"w:a.go:1", "w:b.go:1", "w:a.go:2", "read:a.go"}
+	if len(toolTexts) != len(wantTexts) {
+		t.Fatalf("got %d tool texts (%v), want %v", len(toolTexts), toolTexts, wantTexts)
+	}
+	for i, want := range wantTexts {
+		if toolTexts[i] != want {
+			t.Fatalf("call %d result = %q, want %q", i, toolTexts[i], want)
+		}
+	}
+	// Verify ordering barriers: both seq:1 ended before start:w:a.go:2, and end:w:a.go:2 before read:a.go.
+	idx := func(ev string) int {
+		for i, e := range events {
+			if e == ev {
+				return i
+			}
+		}
+		return -1
+	}
+	if idx("end:w:a.go:1") > idx("start:w:a.go:2") || idx("end:w:b.go:1") > idx("start:w:a.go:2") {
+		t.Fatalf("same-path write started before prior write batch finished: %v", events)
+	}
+	if idx("end:w:a.go:2") > idx("read:a.go") {
+		t.Fatalf("read started before write finished: %v", events)
+	}
+}

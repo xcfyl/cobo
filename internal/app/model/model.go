@@ -18,18 +18,58 @@ type InputError string
 
 func (e InputError) Error() string { return string(e) }
 
+// ProviderCompat declares provider/gateway wire dialect overrides and tool
+// exposure policy on top of automatic preset resolution.
+type ProviderCompat struct {
+	ThinkingFormat       string            `json:"thinkingFormat,omitempty"`       // openai | deepseek | anthropic | disabled
+	MaxTokensField       string            `json:"maxTokensField,omitempty"`       // max_tokens | max_completion_tokens
+	SystemRole           string            `json:"systemRole,omitempty"`           // system | developer
+	SupportsStreamUsage  *bool             `json:"supportsStreamUsage,omitempty"`  // chat-completions stream_options.include_usage
+	SupportsCacheControl *bool             `json:"supportsCacheControl,omitempty"` // anthropic cache_control blocks
+	SupportsStore        *bool             `json:"supportsStore,omitempty"`        // responses store=false
+	ToolStyle            string            `json:"toolStyle,omitempty"`            // "" (auto) | edit | patch | all
+	ToolCallCodec        string            `json:"toolCallCodec,omitempty"`        // "" (auto) | none | dsml
+	ExtraHeaders         map[string]string `json:"extraHeaders,omitempty"`
+}
+
 type Profile struct {
-	ID              string `json:"id"`
-	Name            string `json:"name"`
-	Protocol        string `json:"protocol"`
-	URL             string `json:"url"`
-	Model           string `json:"model"`
-	Context         int    `json:"context"`
-	Output          int    `json:"output"`
-	ReasoningEffort string `json:"reasoningEffort,omitempty"`
-	ThinkingBudget  int    `json:"thinkingBudget,omitempty"`
-	HasKey          bool   `json:"hasKey"`
-	Credential      string `json:"-"`
+	ID              string          `json:"id"`
+	Name            string          `json:"name"`
+	Protocol        string          `json:"protocol"`
+	URL             string          `json:"url"`
+	Model           string          `json:"model"`
+	Context         int             `json:"context"`
+	Output          int             `json:"output"`
+	ReasoningEffort string          `json:"reasoningEffort,omitempty"`
+	ThinkingBudget  int             `json:"thinkingBudget,omitempty"`
+	Compat          *ProviderCompat `json:"compat,omitempty"`
+	HasKey          bool            `json:"hasKey"`
+	Credential      string          `json:"-"`
+}
+
+// ResolveToolStyle returns the mutually-exclusive file-editing tool surface for
+// a model ("edit" for write_file+edit_file, "patch" for apply_patch, or "all"
+// when explicitly requested via Compat.ToolStyle).
+func ResolveToolStyle(protocol, modelName string, compat *ProviderCompat) string {
+	if compat != nil {
+		switch strings.ToLower(strings.TrimSpace(compat.ToolStyle)) {
+		case "edit", "patch", "all":
+			return strings.ToLower(strings.TrimSpace(compat.ToolStyle))
+		}
+	}
+	lower := strings.ToLower(strings.TrimSpace(modelName))
+	if idx := strings.LastIndex(lower, "/"); idx >= 0 {
+		lower = lower[idx+1:]
+	}
+	// OpenAI GPT-5+ and Codex models are RL-trained on apply_patch; every other
+	// model family edits more reliably with dedicated write_file + edit_file.
+	isOpenAIPatchFamily := (strings.Contains(lower, "gpt-5") || strings.Contains(lower, "codex")) &&
+		!strings.Contains(lower, "oss") &&
+		!strings.Contains(lower, "gpt-4")
+	if isOpenAIPatchFamily || (strings.EqualFold(strings.TrimSpace(protocol), "responses") && strings.HasPrefix(lower, "gpt-") && !strings.HasPrefix(lower, "gpt-4") && !strings.Contains(lower, "oss")) {
+		return "patch"
+	}
+	return "edit"
 }
 
 type Probe struct {
@@ -145,6 +185,51 @@ func normalize(p Profile, needModel bool) (Profile, error) {
 	}
 	if p.ThinkingBudget < 0 || p.ThinkingBudget > 200000 {
 		return p, InputError("thinking budget must be between 0 and 200000")
+	}
+	if p.Compat != nil {
+		c := *p.Compat
+		c.ThinkingFormat = strings.ToLower(strings.TrimSpace(c.ThinkingFormat))
+		switch c.ThinkingFormat {
+		case "", "openai", "deepseek", "anthropic", "disabled":
+		default:
+			return p, InputError("invalid compat.thinkingFormat (want openai, deepseek, anthropic, or disabled)")
+		}
+		c.MaxTokensField = strings.ToLower(strings.TrimSpace(c.MaxTokensField))
+		switch c.MaxTokensField {
+		case "", "max_tokens", "max_completion_tokens":
+		default:
+			return p, InputError("invalid compat.maxTokensField (want max_tokens or max_completion_tokens)")
+		}
+		c.SystemRole = strings.ToLower(strings.TrimSpace(c.SystemRole))
+		switch c.SystemRole {
+		case "", "system", "developer":
+		default:
+			return p, InputError("invalid compat.systemRole (want system or developer)")
+		}
+		c.ToolStyle = strings.ToLower(strings.TrimSpace(c.ToolStyle))
+		switch c.ToolStyle {
+		case "", "edit", "patch", "all":
+		default:
+			return p, InputError("invalid compat.toolStyle (want edit, patch, or all)")
+		}
+		c.ToolCallCodec = strings.ToLower(strings.TrimSpace(c.ToolCallCodec))
+		switch c.ToolCallCodec {
+		case "", "none", "dsml":
+		default:
+			return p, InputError("invalid compat.toolCallCodec (want none or dsml)")
+		}
+		if len(c.ExtraHeaders) > 0 {
+			cleanHeaders := make(map[string]string, len(c.ExtraHeaders))
+			for k, v := range c.ExtraHeaders {
+				tk := strings.TrimSpace(k)
+				if tk == "" || strings.ContainsAny(tk, "\r\n") || strings.ContainsAny(v, "\r\n") {
+					return p, InputError("invalid compat.extraHeaders entry")
+				}
+				cleanHeaders[tk] = strings.TrimSpace(v)
+			}
+			c.ExtraHeaders = cleanHeaders
+		}
+		p.Compat = &c
 	}
 	if p.Context == 0 {
 		p.Context = 128000

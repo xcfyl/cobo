@@ -238,8 +238,11 @@ You are FAST_CUSTOM_ROLE. Reply briefly.
 		}
 		return false
 	}
-	if !has(turn1Tools, "search_tools") || !has(turn1Tools, "read_file") || !has(turn1Tools, "edit_file") {
-		t.Fatalf("turn 1 missing core/search_tools: %v", turn1Tools)
+	if !has(turn1Tools, "search_tools") || !has(turn1Tools, "read_file") || !has(turn1Tools, "apply_patch") {
+		t.Fatalf("turn 1 missing core/search_tools for gpt-5 patch tool style: %v", turn1Tools)
+	}
+	if has(turn1Tools, "edit_file") || has(turn1Tools, "write_file") {
+		t.Fatalf("gpt-5 should expose apply_patch exclusively without edit_file/write_file: %v", turn1Tools)
 	}
 	for _, lowFreq := range []string{"start_terminal", "skill_manage", "web_fetch", "memory", "session_search", "wait_subagent"} {
 		if has(turn1Tools, lowFreq) {

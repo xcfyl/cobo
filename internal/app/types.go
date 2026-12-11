@@ -10,8 +10,9 @@ import (
 )
 
 type (
-	InputError   = model.InputError
-	Profile      = model.Profile
+	InputError     = model.InputError
+	ProviderCompat = model.ProviderCompat
+	Profile        = model.Profile
 	Probe        = model.Probe
 	ModelFactory = model.Factory
 	Credentials  = model.Credentials

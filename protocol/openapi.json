@@ -892,6 +892,42 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "compat": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "extraHeaders": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "maxTokensField": {
+                "type": "string"
+              },
+              "supportsCacheControl": {
+                "type": "boolean"
+              },
+              "supportsStore": {
+                "type": "boolean"
+              },
+              "supportsStreamUsage": {
+                "type": "boolean"
+              },
+              "systemRole": {
+                "type": "string"
+              },
+              "thinkingFormat": {
+                "type": "string"
+              },
+              "toolCallCodec": {
+                "type": "string"
+              },
+              "toolStyle": {
+                "type": "string"
+              }
+            }
+          },
           "context": {
             "type": "integer"
           },

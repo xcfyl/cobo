@@ -120,6 +120,15 @@ type Parallelizable interface {
 	CanParallel(args json.RawMessage) bool
 }
 
+// ResourceScoped may be implemented by Writes tools to declare the logical
+// resource keys (e.g. normalized workspace-relative paths) a call mutates.
+// Consecutive ResourceScoped Writes calls with non-empty, pairwise-disjoint
+// resource keys may execute concurrently within a write batch, while overlapping
+// keys or transitions between read and write batches serialize strictly.
+type ResourceScoped interface {
+	ResourceKeys(args json.RawMessage) []string
+}
+
 // Tool runs one call. A returned error marks the call failed and is shown to
 // the model together with any Result text; Result.Status may refine it.
 type Tool interface {
@@ -131,6 +140,14 @@ type Tool interface {
 // for approval. It must not perform I/O or modify the arguments.
 type ArgumentValidator interface {
 	ValidateArgs(json.RawMessage) error
+}
+
+// ArgumentNormalizer canonicalizes model-emitted JSON arguments (such as
+// unambiguous parameter aliases or string-encoded scalars) before policy
+// checks, approval prompts, validation, and execution. It must be pure and
+// idempotent (no I/O).
+type ArgumentNormalizer interface {
+	NormalizeArgs(json.RawMessage) (json.RawMessage, error)
 }
 
 // Reconciler is implemented by tools that can confirm the outcome of a call

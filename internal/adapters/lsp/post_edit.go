@@ -6,12 +6,13 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
-	postEditTotalBudget = 1500 * time.Millisecond
-	postEditDiagWait    = 800 * time.Millisecond
+	postEditTotalBudget = 900 * time.Millisecond
+	postEditDiagWait    = 650 * time.Millisecond
 	postEditMaxFiles    = 5
 	postEditMaxErrors   = 20
 )
@@ -51,14 +52,32 @@ func (m *Manager) PostEditDiagnostics(ctx context.Context, relPaths []string) st
 	budgetCtx, cancel := context.WithTimeout(normalizeContext(ctx), postEditTotalBudget)
 	defer cancel()
 
-	var sections []string
-	for _, relPath := range unique {
-		if budgetCtx.Err() != nil {
-			break
+	// Single-file fast path avoids goroutine overhead; multi-file edits query
+	// LSP servers concurrently so latency stays bounded by one wait window.
+	if len(unique) == 1 {
+		section := m.postEditDiagnosticsForFile(budgetCtx, unique[0])
+		if section == "" {
+			return ""
 		}
-		section := m.postEditDiagnosticsForFile(budgetCtx, relPath)
-		if section != "" {
-			sections = append(sections, section)
+		return "[LSP diagnostics]\n" + section
+	}
+
+	results := make([]string, len(unique))
+	var wg sync.WaitGroup
+	for i, relPath := range unique {
+		wg.Go(func() {
+			if budgetCtx.Err() != nil {
+				return
+			}
+			results[i] = m.postEditDiagnosticsForFile(budgetCtx, relPath)
+		})
+	}
+	wg.Wait()
+
+	var sections []string
+	for _, s := range results {
+		if s != "" {
+			sections = append(sections, s)
 		}
 	}
 	if len(sections) == 0 {

@@ -2,6 +2,7 @@ package provider
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -12,6 +13,45 @@ import (
 
 	"cobo.local/agent/internal/agent"
 )
+
+func init() {
+	RegisterToolCallCodec("dsml", newDSMLCodecMiddleware)
+}
+
+type dsmlCodecModel struct {
+	next agent.Model
+}
+
+func newDSMLCodecMiddleware(next agent.Model) agent.Model {
+	if next == nil {
+		return nil
+	}
+	return &dsmlCodecModel{next: next}
+}
+
+func (m *dsmlCodecModel) Generate(ctx context.Context, instructions string, history []agent.Message, specs []agent.Spec, delta func(agent.Fragment)) (agent.Reply, error) {
+	var dsmlFilter *dsmlStreamFilter
+	streamDelta := delta
+	if len(specs) > 0 && delta != nil {
+		dsmlFilter = newDSMLStreamFilter(delta)
+		streamDelta = dsmlFilter.Push
+	}
+	reply, err := m.next.Generate(ctx, instructions, history, specs, streamDelta)
+	if err != nil {
+		return reply, err
+	}
+	if len(specs) > 0 && len(reply.Calls) == 0 && strings.Contains(reply.Text, "DSML") {
+		if cleanText, recovered := recoverDSMLCalls(reply.Text, allowedToolSet(specs)); len(recovered) > 0 {
+			reply.Text = cleanText
+			reply.Calls = recovered
+			return reply, nil
+		}
+	}
+	if dsmlFilter != nil {
+		dsmlFilter.Flush()
+	}
+	return reply, nil
+}
 
 var dsmlCallSeq atomic.Uint64
 

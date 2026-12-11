@@ -27,7 +27,8 @@ const (
 	maxImageReadBytes = 5 << 20
 	maxStampBytes     = 4 << 20
 	maxFullScanBytes  = 16 << 20
-	maxReadBodyBytes  = 22000
+	defaultReadLines  = 800
+	maxReadBodyBytes  = 32000
 	binarySniffBytes  = 8 << 10
 )
 
@@ -56,9 +57,17 @@ type EditOptions struct {
 	Path        string
 	Old         string
 	New         string
+	Edits       []EditChange
 	Create      bool
 	Overwrite   bool
 	ReplaceAll  bool
+	RequireRead bool
+}
+
+// WriteOptions configures Workspace.WriteFile for creating or overwriting a whole file.
+type WriteOptions struct {
+	Path        string
+	Content     string
 	RequireRead bool
 }
 
@@ -72,6 +81,24 @@ type Workspace struct {
 	stampMu    sync.Mutex
 	readStamps map[string]fileStamp
 	preRead    map[string]bool
+	fileLockMu sync.Mutex
+	fileLocks  map[string]*sync.Mutex
+}
+
+func (w *Workspace) withFileLock(clean string, fn func() error) error {
+	w.fileLockMu.Lock()
+	if w.fileLocks == nil {
+		w.fileLocks = make(map[string]*sync.Mutex)
+	}
+	mu := w.fileLocks[clean]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		w.fileLocks[clean] = mu
+	}
+	w.fileLockMu.Unlock()
+	mu.Lock()
+	defer mu.Unlock()
+	return fn()
 }
 
 func Open(dir string) (*Workspace, error) {
@@ -457,6 +484,11 @@ func (w *Workspace) ReadLines(name string, start, end int) (string, error) {
 func (w *Workspace) ReadFile(name string, start, end, tail int) (ReadFileResult, error) {
 	f, rel, isWorkspace, err := w.openForRead(name)
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) && !strings.HasPrefix(name, "@spill/") && !filepath.IsAbs(name) {
+			if suggestions := w.suggestMissingPath(name); len(suggestions) > 0 {
+				return ReadFileResult{}, fmt.Errorf("%w (did you mean: %s?)", err, strings.Join(suggestions, ", "))
+			}
+		}
 		return ReadFileResult{}, err
 	}
 	defer f.Close()
@@ -464,6 +496,12 @@ func (w *Workspace) ReadFile(name string, start, end, tail int) (ReadFileResult,
 	info, err := f.Stat()
 	if err != nil {
 		return ReadFileResult{}, err
+	}
+	if info.IsDir() {
+		if isWorkspace {
+			return w.readDirectory(rel, name, start, end)
+		}
+		return ReadFileResult{}, errors.New("expected a regular file")
 	}
 	if !info.Mode().IsRegular() {
 		return ReadFileResult{}, errors.New("expected a regular file")
@@ -497,7 +535,7 @@ func (w *Workspace) ReadFile(name string, start, end, tail int) (ReadFileResult,
 
 	start = max(1, start)
 	if end == 0 {
-		end = start + 199
+		end = start + defaultReadLines - 1
 	}
 	if end < start {
 		return ReadFileResult{}, errors.New("no lines in requested range")
@@ -520,7 +558,7 @@ func (w *Workspace) ReadFile(name string, start, end, tail int) (ReadFileResult,
 		var prefix string
 		rem := 0
 		if inRange {
-			prefix = fmt.Sprintf("%d  ", nextLine)
+			prefix = fmt.Sprintf("%d|", nextLine)
 			rem = maxReadBodyBytes - body.Len() - len(prefix) - 1
 			if first == 0 {
 				captureLimit = max(1, maxReadBodyBytes-len(prefix))
@@ -591,14 +629,123 @@ func (w *Workspace) ReadFile(name string, start, end, tail int) (ReadFileResult,
 	}, nil
 }
 
+func (w *Workspace) readDirectory(rel, displayName string, start, end int) (ReadFileResult, error) {
+	entries, err := fs.ReadDir(w.root.FS(), filepath.ToSlash(rel))
+	if err != nil {
+		return ReadFileResult{}, err
+	}
+	rules := loadGitignore(w)
+	var rows []string
+	prefix := filepath.ToSlash(rel)
+	for _, e := range entries {
+		name := e.Name()
+		if name == ".git" {
+			continue
+		}
+		childPath := name
+		if prefix != "." && prefix != "" {
+			childPath = prefix + "/" + name
+		}
+		if isIgnored(rules, childPath, e.IsDir()) {
+			continue
+		}
+		if e.IsDir() {
+			rows = append(rows, name+"/")
+		} else if info, ierr := e.Info(); ierr == nil {
+			rows = append(rows, fmt.Sprintf("%s (%d bytes)", name, info.Size()))
+		} else {
+			rows = append(rows, name)
+		}
+	}
+	total := len(rows)
+	if total == 0 {
+		return ReadFileResult{Text: fmt.Sprintf("[dir: %s | 0 entries]\n(empty directory)\n", displayName)}, nil
+	}
+	start = max(1, start)
+	if end == 0 {
+		end = start + 299
+	}
+	if start > total {
+		return ReadFileResult{}, errors.New("no entries in requested range")
+	}
+	last := min(total, end)
+	truncated := last < total
+	truncStr := "no"
+	if truncated {
+		truncStr = "yes"
+	}
+	var out strings.Builder
+	fmt.Fprintf(&out, "[dir: %s | entries %d-%d of %d | truncated: %s]\n", displayName, start, last, total, truncStr)
+	for i := start - 1; i < last; i++ {
+		out.WriteString(rows[i])
+		out.WriteByte('\n')
+	}
+	if truncated {
+		fmt.Fprintf(&out, "[use read_file with path=%q start=%d to read more]\n", displayName, last+1)
+	}
+	return ReadFileResult{Text: out.String()}, nil
+}
+
+func (w *Workspace) suggestMissingPath(raw string) []string {
+	clean, err := CleanPath(raw)
+	if err != nil {
+		return nil
+	}
+	dir := filepath.ToSlash(filepath.Dir(clean))
+	base := strings.ToLower(filepath.Base(clean))
+	if base == "" || base == "." {
+		return nil
+	}
+	entries, err := fs.ReadDir(w.root.FS(), dir)
+	if err != nil {
+		return nil
+	}
+	var exactCase, similar []string
+	joinRel := func(name string) string {
+		if dir == "." {
+			return name
+		}
+		return dir + "/" + name
+	}
+	for _, e := range entries {
+		name := e.Name()
+		lower := strings.ToLower(name)
+		if lower == base {
+			exactCase = append(exactCase, joinRel(name))
+			continue
+		}
+		if strings.Contains(lower, base) || strings.Contains(base, lower) {
+			similar = append(similar, joinRel(name))
+		}
+	}
+	if len(exactCase) > 0 {
+		return exactCase[:min(3, len(exactCase))]
+	}
+	if len(similar) > 0 {
+		sort.Strings(similar)
+		return similar[:min(3, len(similar))]
+	}
+	return nil
+}
+
 func (w *Workspace) readFileTail(f *os.File, name, rel string, isWorkspace bool, size int64, tail int) (ReadFileResult, error) {
 	if size <= maxFullScanBytes {
+		// Single-pass ring buffer + streaming SHA-256 hash (eliminates second full-file pass).
 		wantHash := isWorkspace && size <= maxStampBytes
 		sr := newSniffHashReader(f, wantHash, maxStampBytes)
 		br := bufio.NewReaderSize(sr, 32<<10)
+		ringCap := min(max(1, tail), 2000)
+		type tailLine struct {
+			num       int
+			text      string
+			truncated bool
+		}
+		ring := make([]tailLine, ringCap)
+		ringLen := 0
+		ringHead := 0
 		totalLines := 0
 		for {
-			_, _, eof, err := readLineBounded(br, 0)
+			line, lineTrunc, eof, err := readLineBounded(br, maxReadBodyBytes)
 			if err != nil {
 				return ReadFileResult{}, err
 			}
@@ -606,6 +753,17 @@ func (w *Workspace) readFileTail(f *os.File, name, rel string, isWorkspace bool,
 				break
 			}
 			totalLines++
+			s := string(line)
+			if lineTrunc {
+				s = strings.ToValidUTF8(string(trimIncompleteUTF8End(line)), "\uFFFD") + "…"
+			}
+			slot := (ringHead + ringLen) % ringCap
+			if ringLen == ringCap {
+				ringHead = (ringHead + 1) % ringCap
+			} else {
+				ringLen++
+			}
+			ring[slot] = tailLine{num: totalLines, text: s, truncated: lineTrunc}
 		}
 		if isWorkspace && sr.hashValid() {
 			w.recordStampHash(rel, sr.sum(), sr.bytesRead)
@@ -615,67 +773,43 @@ func (w *Workspace) readFileTail(f *os.File, name, rel string, isWorkspace bool,
 				Text: fmt.Sprintf("[file: %s | lines 0-0 of 0 | truncated: no]\n", name),
 			}, nil
 		}
-		start := max(1, totalLines-tail+1)
-		end := totalLines
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return ReadFileResult{}, err
-		}
-		br = bufio.NewReaderSize(f, 32<<10)
 		var body strings.Builder
 		first, last := 0, 0
 		byteCapHit := false
-		for lineNum := 1; lineNum <= end; lineNum++ {
-			inRange := lineNum >= start && !byteCapHit
-			captureLimit := 0
-			var prefix string
-			rem := 0
-			if inRange {
-				prefix = fmt.Sprintf("%d  ", lineNum)
-				rem = maxReadBodyBytes - body.Len() - len(prefix) - 1
-				if first == 0 {
-					captureLimit = max(1, maxReadBodyBytes-len(prefix))
-				} else if rem > 0 {
-					captureLimit = rem + 1
-				} else {
-					byteCapHit = true
-					break
-				}
-			}
-			line, lineTrunc, eof, err := readLineBounded(br, captureLimit)
-			if err != nil {
-				return ReadFileResult{}, err
-			}
-			if eof {
-				break
-			}
-			if !inRange {
-				continue
-			}
+		for i := 0; i < ringLen; i++ {
+			item := ring[(ringHead+i)%ringCap]
+			prefix := fmt.Sprintf("%d|", item.num)
+			rem := maxReadBodyBytes - body.Len() - len(prefix) - 1
 			if first == 0 {
-				if lineTrunc || len(line) > maxReadBodyBytes-len(prefix)-1 {
+				if item.truncated || len(item.text) > maxReadBodyBytes-len(prefix)-1 {
 					cut := max(0, maxReadBodyBytes-len(prefix)-len("…\n"))
-					if cut < len(line) {
-						line = trimIncompleteUTF8End(line[:cut])
+					text := item.text
+					if cut < len(text) {
+						text = string(trimIncompleteUTF8End([]byte(text[:cut])))
 					}
 					body.WriteString(prefix)
-					body.WriteString(strings.ToValidUTF8(string(line), "\uFFFD"))
+					body.WriteString(strings.ToValidUTF8(text, "\uFFFD"))
 					body.WriteString("…\n")
 					byteCapHit = true
 				} else {
 					body.WriteString(prefix)
-					body.Write(line)
+					body.WriteString(item.text)
 					body.WriteByte('\n')
 				}
-				first, last = lineNum, lineNum
-			} else if lineTrunc || len(line) > rem {
+				first, last = item.num, item.num
+				if byteCapHit {
+					break
+				}
+				continue
+			}
+			if item.truncated || len(item.text) > rem {
 				byteCapHit = true
 				break
-			} else {
-				body.WriteString(prefix)
-				body.Write(line)
-				body.WriteByte('\n')
-				last = lineNum
 			}
+			body.WriteString(prefix)
+			body.WriteString(item.text)
+			body.WriteByte('\n')
+			last = item.num
 		}
 		if first == 0 {
 			return ReadFileResult{}, errors.New("no lines in requested range")
@@ -730,7 +864,7 @@ func (w *Workspace) readFileTail(f *os.File, name, rel string, isWorkspace bool,
 	byteCapHit := false
 	shown := 0
 	for i, s := range ring {
-		prefix := fmt.Sprintf("%d  ", i+1)
+		prefix := fmt.Sprintf("%d|", i+1)
 		if body.Len()+len(prefix)+len(s)+1 > maxReadBodyBytes {
 			if shown == 0 {
 				cut := max(0, maxReadBodyBytes-len(prefix)-len("…\n"))
@@ -873,6 +1007,85 @@ func (w *Workspace) Edit(ctx context.Context, name, old, replacement string, cre
 	})
 }
 
+// WriteFile creates a new file or atomically overwrites an existing file.
+// When overwriting an existing file with RequireRead=true, the caller must have
+// read the file previously and it must not have changed externally since.
+func (w *Workspace) WriteFile(ctx context.Context, opts WriteOptions) (string, error) {
+	name, err := CleanPath(opts.Path)
+	if err != nil {
+		return "", err
+	}
+	if len(opts.Content) > 1<<20 {
+		return "", errors.New("content exceeds file size limit")
+	}
+	var out string
+	err = w.withFileLock(name, func() error {
+		info, statErr := w.root.Lstat(name)
+		var before []byte
+		perm := fs.FileMode(0644)
+		isNewFile := false
+		if errors.Is(statErr, fs.ErrNotExist) {
+			if dir := filepath.Dir(name); dir != "." {
+				if err := w.root.MkdirAll(dir, 0755); err != nil {
+					return err
+				}
+			}
+			isNewFile = true
+		} else if statErr != nil {
+			return statErr
+		} else if !info.Mode().IsRegular() {
+			return errors.New("write_file requires a regular file")
+		} else {
+			if opts.RequireRead && !w.hasStamp(name) {
+				return fmt.Errorf("read before overwrite: call read_file on %s before overwriting it", name)
+			}
+			perm = info.Mode().Perm()
+			raw, rerr := w.Read(name, 1<<20)
+			if rerr != nil {
+				return rerr
+			}
+			if err := w.checkStale(name, raw); err != nil {
+				return err
+			}
+			before = raw
+		}
+
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if isNewFile {
+			if err := w.writeAtomic(name, opts.Content, perm, true, nil); err != nil {
+				return err
+			}
+		} else {
+			if err := w.writeAtomic(name, opts.Content, perm, false, before); err != nil {
+				return err
+			}
+		}
+		w.recordStamp(name, []byte(opts.Content))
+
+		verb := "Updated "
+		if isNewFile {
+			verb = "Created "
+		}
+		diff := compactUnifiedDiff(name, string(before), opts.Content, 40)
+		var b strings.Builder
+		b.WriteString(verb)
+		b.WriteString(name)
+		if diff != "" {
+			b.WriteByte('\n')
+			b.WriteString(diff)
+		}
+		if syn := checkInprocSyntaxDelta(name, string(before), opts.Content); syn != "" {
+			b.WriteString("\n\n")
+			b.WriteString(syn)
+		}
+		out = b.String()
+		return nil
+	})
+	return out, err
+}
+
 func (w *Workspace) EditWithOptions(ctx context.Context, opts EditOptions) (string, error) {
 	name, err := CleanPath(opts.Path)
 	if err != nil {
@@ -881,137 +1094,255 @@ func (w *Workspace) EditWithOptions(ctx context.Context, opts EditOptions) (stri
 	if opts.Create && opts.Overwrite {
 		return "", errors.New("create and overwrite cannot both be set")
 	}
+	if len(opts.Edits) > 0 && (opts.Create || opts.Overwrite || opts.ReplaceAll || opts.Old != "") {
+		return "", errors.New("edits array cannot be combined with create, overwrite, replaceAll, or top-level old/new")
+	}
 	if len(opts.New) > 1<<20 {
 		return "", errors.New("replacement exceeds file size limit")
 	}
-	info, err := w.root.Lstat(name)
-	var before []byte
-	perm := fs.FileMode(0644)
-	after := opts.New
-	isNewFile := false
-	casReplace := false
 
-	switch {
-	case opts.Create:
-		if opts.Old != "" {
-			return "", errors.New("create requires a missing file and an empty old value (omit old when creating a new file)")
-		}
-		if !errors.Is(err, fs.ErrNotExist) {
-			if err == nil {
-				return "", fmt.Errorf("create requires a missing file: %s already exists (pass old/new to edit, or set overwrite=true)", name)
-			}
-			return "", err
-		}
-		if dir := filepath.Dir(name); dir != "." {
-			if err := w.root.MkdirAll(dir, 0755); err != nil {
-				return "", err
-			}
-		}
-		isNewFile = true
+	var out string
+	err = w.withFileLock(name, func() error {
+		info, statErr := w.root.Lstat(name)
+		var before []byte
+		perm := fs.FileMode(0644)
+		after := opts.New
+		isNewFile := false
+		casReplace := false
+		var notes []string
 
-	case opts.Overwrite:
-		if errors.Is(err, fs.ErrNotExist) {
+		switch {
+		case opts.Create:
+			if opts.Old != "" {
+				return errors.New("create requires a missing file and an empty old value (omit old when creating a new file)")
+			}
+			if !errors.Is(statErr, fs.ErrNotExist) {
+				if statErr == nil {
+					return fmt.Errorf("create requires a missing file: %s already exists (pass old/new to edit, or set overwrite=true)", name)
+				}
+				return statErr
+			}
 			if dir := filepath.Dir(name); dir != "." {
 				if err := w.root.MkdirAll(dir, 0755); err != nil {
-					return "", err
+					return err
 				}
 			}
 			isNewFile = true
-		} else if err != nil {
-			return "", err
-		} else if !info.Mode().IsRegular() {
-			return "", errors.New("overwrite requires a regular file")
-		} else {
+
+		case opts.Overwrite:
+			if errors.Is(statErr, fs.ErrNotExist) {
+				if dir := filepath.Dir(name); dir != "." {
+					if err := w.root.MkdirAll(dir, 0755); err != nil {
+						return err
+					}
+				}
+				isNewFile = true
+			} else if statErr != nil {
+				return statErr
+			} else if !info.Mode().IsRegular() {
+				return errors.New("overwrite requires a regular file")
+			} else {
+				perm = info.Mode().Perm()
+				if raw, rerr := w.Read(name, 1<<20); rerr == nil {
+					before = raw
+				}
+			}
+
+		default:
+			if statErr != nil {
+				return statErr
+			}
+			if !info.Mode().IsRegular() {
+				return errors.New("edit requires a regular file")
+			}
+			if len(opts.Edits) == 0 && opts.Old == "" {
+				return errors.New("edit requires a regular file and non-empty old text")
+			}
+			if opts.RequireRead && !w.hasStamp(name) {
+				return fmt.Errorf("read before edit: call read_file on %s before editing it", name)
+			}
 			perm = info.Mode().Perm()
-			if raw, rerr := w.Read(name, 1<<20); rerr == nil {
-				before = raw
+			var rerr error
+			before, rerr = w.Read(name, 1<<20)
+			if rerr != nil {
+				return rerr
 			}
+			if err := w.checkStale(name, before); err != nil {
+				return err
+			}
+			beforeStr := string(before)
+			if len(opts.Edits) > 0 {
+				updated, editNotes, merr := applyDisjointEdits(beforeStr, opts.Edits)
+				if merr != nil {
+					return merr
+				}
+				notes = append(notes, editNotes...)
+				after = updated
+			} else if opts.ReplaceAll {
+				oldStr, newStr, note, derr := maybeCorrectQuoteEscapeDrift(opts.Old, opts.New, beforeStr)
+				if derr != nil {
+					return derr
+				}
+				if note != "" {
+					notes = append(notes, note)
+				}
+				count := strings.Count(beforeStr, oldStr)
+				if count == 0 {
+					return fmt.Errorf("old text must match at least once%s", buildMissHint(beforeStr, oldStr, newStr, "", 0, false))
+				}
+				after = strings.ReplaceAll(beforeStr, oldStr, newStr)
+			} else {
+				oldStr, newStr, note, derr := maybeCorrectQuoteEscapeDrift(opts.Old, opts.New, beforeStr)
+				if derr != nil {
+					return derr
+				}
+				if note != "" {
+					notes = append(notes, note)
+				}
+				if oldStr == newStr {
+					return errors.New("no changes to apply: old and new text are identical")
+				}
+				updated, tier, count := applyUniqueMatch(beforeStr, oldStr, newStr)
+				if count != 1 {
+					return fmt.Errorf("old text must match exactly once (matched %d times)%s", count, buildMissHint(beforeStr, oldStr, newStr, tier, count, true))
+				}
+				after = updated
+			}
+			if len(after) > 1<<20 {
+				return errors.New("edited file exceeds size limit")
+			}
+			casReplace = true
 		}
 
-	default:
+		if perm == 0 {
+			perm = 0644
+		}
+		tmp := filepath.Join(filepath.Dir(name), ".cobo-"+agent.ID())
+		f, err := w.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 		if err != nil {
-			return "", err
+			return err
 		}
-		if !info.Mode().IsRegular() || opts.Old == "" {
-			return "", errors.New("edit requires a regular file and non-empty old text")
+		defer w.root.Remove(tmp)
+		if _, err := f.WriteString(after); err != nil {
+			_ = f.Close()
+			return err
 		}
-		if opts.RequireRead && !w.hasStamp(name) {
-			return "", fmt.Errorf("read before edit: call read_file on %s before editing it", name)
+		if err := f.Close(); err != nil {
+			return err
 		}
-		perm = info.Mode().Perm()
-		before, err = w.Read(name, 1<<20)
-		if err != nil {
-			return "", err
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if err := w.checkStale(name, before); err != nil {
-			return "", err
-		}
-		beforeStr := string(before)
-		if opts.ReplaceAll {
-			count := strings.Count(beforeStr, opts.Old)
-			if count == 0 {
-				return "", fmt.Errorf("old text must match at least once%s", matchFailureHint(beforeStr, opts.Old, "", 0, false))
+		switch {
+		case isNewFile:
+			if err := w.root.Link(tmp, name); err != nil {
+				return err
 			}
-			after = strings.ReplaceAll(beforeStr, opts.Old, opts.New)
-		} else {
-			updated, tier, count := applyUniqueMatch(beforeStr, opts.Old, opts.New)
-			if count != 1 {
-				return "", fmt.Errorf("old text must match exactly once (matched %d times)%s", count, matchFailureHint(beforeStr, opts.Old, tier, count, true))
+		case casReplace:
+			current, err := w.Read(name, 1<<20)
+			if err != nil {
+				return err
 			}
-			after = updated
+			if !bytes.Equal(current, before) {
+				return errors.New("file changed while preparing edit; reread it")
+			}
+			if err := w.root.Rename(tmp, name); err != nil {
+				return err
+			}
+		default:
+			if err := w.root.Rename(tmp, name); err != nil {
+				return err
+			}
 		}
-		if len(after) > 1<<20 {
-			return "", errors.New("edited file exceeds size limit")
+		w.recordStamp(name, []byte(after))
+		diff := compactUnifiedDiff(name, string(before), after, 40)
+		var b strings.Builder
+		b.WriteString("Updated ")
+		b.WriteString(name)
+		if len(opts.Edits) > 1 {
+			fmt.Fprintf(&b, " (%d edits)", len(opts.Edits))
 		}
-		casReplace = true
-	}
+		if diff != "" {
+			b.WriteByte('\n')
+			b.WriteString(diff)
+		}
+		for _, note := range notes {
+			b.WriteString("\n[note] ")
+			b.WriteString(note)
+		}
+		if syn := checkInprocSyntaxDelta(name, string(before), after); syn != "" {
+			b.WriteString("\n\n")
+			b.WriteString(syn)
+		}
+		out = b.String()
+		return nil
+	})
+	return out, err
+}
 
-	if perm == 0 {
-		perm = 0644
+// applyDisjointEdits matches every edit in edits against the SAME original
+// snapshot (eliminating sequential hunk drift), verifies non-overlapping spans,
+// and applies replacements in reverse offset order.
+func applyDisjointEdits(content string, edits []EditChange) (string, []string, error) {
+	type matchedEdit struct {
+		idx   int
+		start int
+		end   int
+		old   string
+		rep   string
+		tier  string
 	}
-	tmp := filepath.Join(filepath.Dir(name), ".cobo-"+agent.ID())
-	f, err := w.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
-	if err != nil {
-		return "", err
-	}
-	defer w.root.Remove(tmp)
-	if _, err := f.WriteString(after); err != nil {
-		_ = f.Close()
-		return "", err
-	}
-	if err := f.Close(); err != nil {
-		return "", err
-	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	switch {
-	case isNewFile:
-		if err := w.root.Link(tmp, name); err != nil {
-			return "", err
+	matched := make([]matchedEdit, 0, len(edits))
+	var notes []string
+	for i, e := range edits {
+		if e.Old == "" {
+			return "", nil, fmt.Errorf("edits[%d]: old text must be non-empty", i)
 		}
-	case casReplace:
-		current, err := w.Read(name, 1<<20)
-		if err != nil {
-			return "", err
+		oldStr, newStr, note, derr := maybeCorrectQuoteEscapeDrift(e.Old, e.New, content)
+		if derr != nil {
+			return "", nil, fmt.Errorf("edits[%d]: %w", i, derr)
 		}
-		if !bytes.Equal(current, before) {
-			return "", errors.New("file changed while preparing edit; reread it")
+		if note != "" {
+			notes = append(notes, fmt.Sprintf("edits[%d]: %s", i, note))
 		}
-		if err := w.root.Rename(tmp, name); err != nil {
-			return "", err
+		if oldStr == newStr {
+			return "", nil, fmt.Errorf("edits[%d]: old and new text are identical", i)
 		}
-	default:
-		if err := w.root.Rename(tmp, name); err != nil {
-			return "", err
+		start, end, tier, count := findUniqueMatch(content, oldStr)
+		if count != 1 {
+			return "", nil, fmt.Errorf("edits[%d] old text must match exactly once (matched %d times)%s", i, count, buildMissHint(content, oldStr, newStr, tier, count, false))
+		}
+		matched = append(matched, matchedEdit{
+			idx:   i,
+			start: start,
+			end:   end,
+			old:   oldStr,
+			rep:   newStr,
+			tier:  tier,
+		})
+	}
+	sort.Slice(matched, func(i, j int) bool {
+		if matched[i].start != matched[j].start {
+			return matched[i].start < matched[j].start
+		}
+		return matched[i].end < matched[j].end
+	})
+	for i := 1; i < len(matched); i++ {
+		prev := matched[i-1]
+		cur := matched[i]
+		if prev.end > cur.start {
+			return "", nil, fmt.Errorf("edits[%d] and edits[%d] overlap in the file; merge nearby changes into a single edit", prev.idx, cur.idx)
 		}
 	}
-	w.recordStamp(name, []byte(after))
-	diff := compactUnifiedDiff(name, string(before), after, 40)
-	if diff == "" {
-		return "Updated " + name, nil
+	updated := content
+	for i := len(matched) - 1; i >= 0; i-- {
+		m := matched[i]
+		updated = applyMatchAt(updated, m.start, m.end, m.old, m.rep, m.tier)
 	}
-	return "Updated " + name + "\n" + diff, nil
+	if updated == content {
+		return "", nil, errors.New("no changes to apply: replacements produced identical content")
+	}
+	return updated, notes, nil
 }
 
 type lineSpan struct {
@@ -1060,14 +1391,33 @@ func normalizeTrailingWS(s string) (norm string, strippedEnd bool) {
 	return strings.Join(lines, "\n"), strippedEnd
 }
 
-// findUniqueMatch locates old inside content using 3 deterministic tiers:
+// findUniqueMatch locates old inside content using 5 deterministic tiers:
 //  1. "exact": exact substring match
-//  2. "whitespace": CRLF->LF and stripped trailing horizontal whitespace per line
-//  3. "indent": contiguous trimmed-line block match (requires >=1 non-empty line)
+//  2. "unicode": Unicode typographic punctuation/space normalized to ASCII
+//  3. "whitespace": CRLF->LF + Unicode normalized + stripped trailing horizontal whitespace per line
+//  4. "indent": contiguous trimmed-line block match (with Unicode normalization; requires >=1 non-empty line)
+//  5. "inner_ws": contiguous line block collapsing internal horizontal whitespace (handles gofmt struct alignment)
+//
+// If a model accidentally copied read_file line-number prefixes (e.g. "42|code")
+// onto every non-empty line of old and none of the primary tiers match, it retries
+// once with those prefixes stripped.
 //
 // If a higher tier finds multiple (>1) matches, it stops immediately and reports
 // that ambiguity rather than falling through to a looser tier.
 func findUniqueMatch(content, old string) (start, end int, tier string, count int) {
+	start, end, tier, count = findUniqueMatchCore(content, old)
+	if count > 0 {
+		return start, end, tier, count
+	}
+	if stripped, ok := stripAccidentalLineNumbers(old); ok && stripped != old {
+		if s, e, t, c := findUniqueMatchCore(content, stripped); c > 0 {
+			return s, e, t, c
+		}
+	}
+	return 0, 0, "", 0
+}
+
+func findUniqueMatchCore(content, old string) (start, end int, tier string, count int) {
 	if old == "" {
 		return 0, 0, "", 0
 	}
@@ -1081,13 +1431,27 @@ func findUniqueMatch(content, old string) (start, end int, tier string, count in
 		return 0, 0, "exact", c
 	}
 
+	// Tier 2: Unicode punctuation/space normalization (smart quotes, dashes, NBSP).
+	normContentUni, uniStart, uniEnd := buildUnicodeNormIndex(content)
+	normOldUni := normalizeUnicodePunct(old)
+	if normContentUni != content || normOldUni != old {
+		if c := strings.Count(normContentUni, normOldUni); c > 0 {
+			if c == 1 {
+				idx := strings.Index(normContentUni, normOldUni)
+				endIdx := idx + len(normOldUni)
+				return uniStart[idx], uniEnd[endIdx-1], "unicode", 1
+			}
+			return 0, 0, "unicode", c
+		}
+	}
+
 	spans := splitLineSpans(content)
 	if len(spans) == 0 {
 		return 0, 0, "", 0
 	}
 
-	// Tier 2: normalized line endings (\r\n -> \n) + stripped trailing spaces/tabs per line.
-	normOld, oldStrippedEnd := normalizeTrailingWS(old)
+	// Tier 3: normalized line endings (\r\n -> \n) + Unicode + stripped trailing spaces/tabs per line.
+	normOld, oldStrippedEnd := normalizeTrailingWS(normalizeUnicodePunct(old))
 	if strings.TrimSpace(normOld) != "" {
 		normBytes := make([]byte, 0, len(content))
 		normStart := make([]int, 0, len(content))
@@ -1095,10 +1459,11 @@ func findUniqueMatch(content, old string) (start, end int, tier string, count in
 		for _, sp := range spans {
 			raw := content[sp.start:sp.textEnd]
 			trimmed := strings.TrimRight(raw, " \t")
-			for j := 0; j < len(trimmed); j++ {
-				normBytes = append(normBytes, trimmed[j])
-				normStart = append(normStart, sp.start+j)
-				normEnd = append(normEnd, sp.start+j+1)
+			uNorm, uStart, uEnd := buildUnicodeNormIndex(trimmed)
+			for j := 0; j < len(uNorm); j++ {
+				normBytes = append(normBytes, uNorm[j])
+				normStart = append(normStart, sp.start+uStart[j])
+				normEnd = append(normEnd, sp.start+uEnd[j])
 			}
 			if sp.eol != "" {
 				nlStart := sp.textEnd
@@ -1145,7 +1510,7 @@ func findUniqueMatch(content, old string) (start, end int, tier string, count in
 		}
 	}
 
-	// Tier 3: trimmed-line / indentation-agnostic contiguous block match.
+	// Tier 4: trimmed-line / indentation-agnostic contiguous block match (with Unicode normalization).
 	oldLF := strings.ReplaceAll(old, "\r\n", "\n")
 	oldHasNL := strings.HasSuffix(oldLF, "\n")
 	if oldHasNL {
@@ -1155,7 +1520,7 @@ func findUniqueMatch(content, old string) (start, end int, tier string, count in
 	oldTrimmed := make([]string, len(oldLines))
 	hasNonEmpty := false
 	for i, l := range oldLines {
-		t := strings.TrimSpace(l)
+		t := strings.TrimSpace(normalizeUnicodePunct(l))
 		oldTrimmed[i] = t
 		if t != "" {
 			hasNonEmpty = true
@@ -1171,7 +1536,7 @@ func findUniqueMatch(content, old string) (start, end int, tier string, count in
 		ok := true
 		for k := 0; k < len(oldLines); k++ {
 			sp := spans[i+k]
-			if strings.TrimSpace(content[sp.start:sp.textEnd]) != oldTrimmed[k] {
+			if strings.TrimSpace(normalizeUnicodePunct(content[sp.start:sp.textEnd])) != oldTrimmed[k] {
 				ok = false
 				break
 			}
@@ -1192,6 +1557,40 @@ func findUniqueMatch(content, old string) (start, end int, tier string, count in
 	}
 	if matches > 1 {
 		return 0, 0, "indent", matches
+	}
+
+	// Tier 5: internal horizontal whitespace collapsed per line (handles gofmt struct alignment
+	// differences where models write 1 space instead of alignment padding).
+	oldCollapsed := make([]string, len(oldLines))
+	for i, l := range oldLines {
+		oldCollapsed[i] = collapseHorizontalWS(l)
+	}
+	matches = 0
+	for i := 0; i <= len(spans)-len(oldLines); i++ {
+		ok := true
+		for k := 0; k < len(oldLines); k++ {
+			sp := spans[i+k]
+			if collapseHorizontalWS(content[sp.start:sp.textEnd]) != oldCollapsed[k] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			matchStart = spans[i].start
+			last := spans[i+len(oldLines)-1]
+			if oldHasNL {
+				matchEnd = last.end
+			} else {
+				matchEnd = last.textEnd
+			}
+			matches++
+		}
+	}
+	if matches == 1 {
+		return matchStart, matchEnd, "inner_ws", 1
+	}
+	if matches > 1 {
+		return 0, 0, "inner_ws", matches
 	}
 	return 0, 0, "", 0
 }
@@ -1265,10 +1664,10 @@ func adjustIndent(matched, old, replacement string) string {
 func applyMatchAt(content string, start, end int, old, replacement, tier string) string {
 	matched := content[start:end]
 	rep := replacement
-	if tier == "indent" {
+	if tier == "indent" || tier == "inner_ws" {
 		rep = adjustIndent(matched, old, rep)
 	}
-	if (tier == "whitespace" || tier == "indent") && strings.Contains(matched, "\r\n") && !strings.Contains(rep, "\r\n") {
+	if (tier == "whitespace" || tier == "indent" || tier == "inner_ws") && strings.Contains(matched, "\r\n") && !strings.Contains(rep, "\r\n") {
 		rep = strings.ReplaceAll(rep, "\n", "\r\n")
 	}
 	return content[:start] + rep + content[end:]
@@ -1320,16 +1719,29 @@ func findMatchLines(content, old, tier string, limit int) []int {
 			lines = append(lines, lineNumberAt(content, idx))
 			off = idx + len(old)
 		}
+	case "unicode":
+		normContent, uniStart, _ := buildUnicodeNormIndex(content)
+		normOld := normalizeUnicodePunct(old)
+		for off := 0; off <= len(normContent)-len(normOld) && len(lines) < limit; {
+			pos := strings.Index(normContent[off:], normOld)
+			if pos < 0 {
+				break
+			}
+			idx := off + pos
+			lines = append(lines, lineNumberAt(content, uniStart[idx]))
+			off = idx + len(normOld)
+		}
 	case "whitespace":
 		spans := splitLineSpans(content)
-		normOld, oldStrippedEnd := normalizeTrailingWS(old)
+		normOld, oldStrippedEnd := normalizeTrailingWS(normalizeUnicodePunct(old))
 		var normBytes []byte
 		var normStart []int
 		for _, sp := range spans {
 			trimmed := strings.TrimRight(content[sp.start:sp.textEnd], " \t")
-			for j := 0; j < len(trimmed); j++ {
-				normBytes = append(normBytes, trimmed[j])
-				normStart = append(normStart, sp.start+j)
+			uNorm, uStart, _ := buildUnicodeNormIndex(trimmed)
+			for j := 0; j < len(uNorm); j++ {
+				normBytes = append(normBytes, uNorm[j])
+				normStart = append(normStart, sp.start+uStart[j])
 			}
 			if sp.eol != "" {
 				nlStart := sp.textEnd
@@ -1360,13 +1772,33 @@ func findMatchLines(content, old, tier string, limit int) []int {
 		oldLF := strings.TrimSuffix(strings.ReplaceAll(old, "\r\n", "\n"), "\n")
 		oldLines := strings.Split(oldLF, "\n")
 		for i, l := range oldLines {
-			oldLines[i] = strings.TrimSpace(l)
+			oldLines[i] = strings.TrimSpace(normalizeUnicodePunct(l))
 		}
 		for i := 0; i <= len(spans)-len(oldLines) && len(lines) < limit; i++ {
 			ok := true
 			for k := 0; k < len(oldLines); k++ {
 				sp := spans[i+k]
-				if strings.TrimSpace(content[sp.start:sp.textEnd]) != oldLines[k] {
+				if strings.TrimSpace(normalizeUnicodePunct(content[sp.start:sp.textEnd])) != oldLines[k] {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				lines = append(lines, i+1)
+			}
+		}
+	case "inner_ws":
+		spans := splitLineSpans(content)
+		oldLF := strings.TrimSuffix(strings.ReplaceAll(old, "\r\n", "\n"), "\n")
+		oldLines := strings.Split(oldLF, "\n")
+		for i, l := range oldLines {
+			oldLines[i] = collapseHorizontalWS(l)
+		}
+		for i := 0; i <= len(spans)-len(oldLines) && len(lines) < limit; i++ {
+			ok := true
+			for k := 0; k < len(oldLines); k++ {
+				sp := spans[i+k]
+				if collapseHorizontalWS(content[sp.start:sp.textEnd]) != oldLines[k] {
 					ok = false
 					break
 				}
@@ -1379,49 +1811,9 @@ func findMatchLines(content, old, tier string, limit int) []int {
 	return lines
 }
 
-// matchFailureHint adds compact, actionable line guidance when old fails to
-// match uniquely so the model can correct its next edit in one turn.
+// matchFailureHint delegates to buildMissHint for callers without a replacement string.
 func matchFailureHint(content, old, tier string, count int, allowReplaceAll bool) string {
-	if count > 1 {
-		lines := findMatchLines(content, old, tier, 5)
-		var b strings.Builder
-		if len(lines) > 0 {
-			fmt.Fprintf(&b, " at lines %s", formatLineNumbers(lines, count))
-		}
-		b.WriteString("; include more surrounding lines in old to match uniquely")
-		if allowReplaceAll {
-			b.WriteString(", or set replaceAll=true")
-		}
-		return b.String()
-	}
-	anchor := ""
-	for _, line := range strings.Split(strings.ReplaceAll(old, "\r\n", "\n"), "\n") {
-		if t := strings.TrimSpace(line); t != "" {
-			anchor = t
-			break
-		}
-	}
-	if anchor != "" {
-		spans := splitLineSpans(content)
-		var near []int
-		total := 0
-		for i, sp := range spans {
-			if strings.Contains(strings.TrimSpace(content[sp.start:sp.textEnd]), anchor) {
-				total++
-				if len(near) < 3 {
-					near = append(near, i+1)
-				}
-			}
-		}
-		if len(near) > 0 {
-			preview := anchor
-			if len(preview) > 60 {
-				preview = string(trimIncompleteUTF8End([]byte(preview[:60]))) + "..."
-			}
-			return fmt.Sprintf("; nearest line matching %q: %s — call read_file and copy old verbatim", preview, formatLineNumbers(near, total))
-		}
-	}
-	return "; call read_file and copy old verbatim"
+	return buildMissHint(content, old, "", tier, count, allowReplaceAll)
 }
 
 type diffOp struct {

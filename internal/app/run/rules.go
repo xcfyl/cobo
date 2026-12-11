@@ -424,7 +424,7 @@ func matchesPathRule(toolName, pattern string, args json.RawMessage, strictAllow
 		return false
 	}
 	switch toolName {
-	case "edit_file", "read_file":
+	case "edit_file", "write_file", "read_file":
 		var a struct {
 			Path string `json:"path"`
 		}
@@ -466,7 +466,7 @@ func toolMayMatchAllowRules(rules []string, spec agent.Spec) bool {
 		}
 		if toolPrefix, rest, ok := strings.Cut(rule, ":"); ok && strings.TrimSpace(rest) != "" {
 			switch toolPrefix {
-			case "shell", "start_terminal", "edit_file", "read_file", "apply_patch":
+			case "shell", "start_terminal", "edit_file", "write_file", "read_file", "apply_patch":
 				if spec.Name == toolPrefix {
 					return true
 				}
@@ -578,7 +578,7 @@ func matchRuleMode(rule string, ch agent.Check, strictAllow bool) bool {
 		seg := append([]string{parsed.Program}, parsed.Args...)
 		return segmentMatchesPrefix(seg, tokens)
 	}
-	for _, ft := range []string{"edit_file", "read_file", "apply_patch"} {
+	for _, ft := range []string{"edit_file", "write_file", "read_file", "apply_patch"} {
 		if pat, ok := strings.CutPrefix(rule, ft+":"); ok && ch.Call.Name == ft {
 			return matchesPathRule(ft, pat, ch.Call.Args, strictAllow)
 		}

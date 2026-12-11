@@ -45,7 +45,7 @@ func collectReadPaths(state agent.State) []string {
 				c.Args = effective
 			}
 			switch c.Name {
-			case "read_file", "edit_file":
+			case "read_file", "edit_file", "write_file":
 				var a struct {
 					Path string `json:"path"`
 				}

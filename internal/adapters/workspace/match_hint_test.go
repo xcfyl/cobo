@@ -56,13 +56,13 @@ func TestEditAndPatchMatchFailureHints(t *testing.T) {
 		t.Fatalf("unexpected multi-match indent error: %v", err)
 	}
 
-	// Zero matches with matching first line reports nearest line number and stays valid UTF-8.
+	// Zero matches with matching line reports nearest line + actual file snippet and stays valid UTF-8.
 	_, err = ws.EditWithOptions(context.Background(), EditOptions{
 		Path: "demo.go",
 		Old:  "// 这是一行非常长的中文注释用于验证截断锚点时不会把多字节UTF8字符切坏导致非法编码输出\nmissing line",
 		New:  "replacement",
 	})
-	if err == nil || !strings.Contains(err.Error(), "matched 0 times") || !strings.Contains(err.Error(), ": 8") {
+	if err == nil || !strings.Contains(err.Error(), "matched 0 times") || !strings.Contains(err.Error(), "line 8") || !strings.Contains(err.Error(), "Closest lines in file:") || !strings.Contains(err.Error(), "8|// 这是一行非常长的中文注释") {
 		t.Fatalf("unexpected zero-match anchor error: %v", err)
 	}
 	if !utf8.ValidString(err.Error()) {

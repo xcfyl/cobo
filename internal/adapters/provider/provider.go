@@ -10,8 +10,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -123,12 +121,16 @@ func (r *idleTimeoutReadCloser) Close() error {
 	return r.closeErr
 }
 
+// Factory constructs agent.Model instances from registered WireProtocols,
+// declarative Compat presets, and opt-in Middleware codecs.
 type Factory struct {
 	client            *http.Client
 	streamIdleTimeout time.Duration
+	cache             *compatCache
+	middleware        []Middleware
 }
 
-func New() *Factory {
+func New(middlewares ...Middleware) *Factory {
 	var tr *http.Transport
 	if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		tr = base.Clone()
@@ -142,6 +144,8 @@ func New() *Factory {
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 		streamIdleTimeout: defaultStreamIdleTimeout,
+		cache:             newCompatCache(),
+		middleware:        middlewares,
 	}
 }
 
@@ -152,11 +156,63 @@ func (f *Factory) idleTimeout() time.Duration {
 	return defaultStreamIdleTimeout
 }
 
-type model struct {
+func (f *Factory) compatStore() *compatCache {
+	if f.cache == nil {
+		f.cache = newCompatCache()
+	}
+	return f.cache
+}
+
+func (f *Factory) httpTransport() *transport {
+	return &transport{
+		client:      f.client,
+		idleTimeout: f.idleTimeout(),
+	}
+}
+
+// New resolves the wire protocol, merges declarative Compat defaults/presets/
+// learned capabilities/user overrides, and wraps the model only with explicitly
+// selected codec or factory middlewares.
+func (f *Factory) New(p appmodel.Profile, key string) (agent.Model, error) {
+	proto, ok := LookupProtocol(p.Protocol)
+	if !ok {
+		return nil, errors.New("unsupported model protocol")
+	}
+	cache := f.compatStore()
+	compat := resolveCompat(p, cache.get(compatCacheKey(p)))
+	m := proto.Build(f.httpTransport(), p, compat, cache, key)
+	if compat.ToolCallCodec != "" {
+		if mw, ok := LookupToolCallCodec(compat.ToolCallCodec); ok {
+			m = mw(m)
+		}
+	}
+	for i := len(f.middleware) - 1; i >= 0; i-- {
+		if f.middleware[i] != nil {
+			m = f.middleware[i](m)
+		}
+	}
+	return m, nil
+}
+
+// List queries the provider's model listing endpoint via its registered WireProtocol.
+func (f *Factory) List(ctx context.Context, p appmodel.Profile, key string) ([]string, error) {
+	proto, ok := LookupProtocol(p.Protocol)
+	if !ok {
+		return nil, errors.New("unsupported model protocol")
+	}
+	compat := resolveCompat(p, nil)
+	return proto.ListModels(ctx, f.httpTransport(), p, compat, key)
+}
+
+// transport is the protocol-agnostic HTTP/SSE request layer shared by all WireProtocols.
+type transport struct {
 	client      *http.Client
-	p           appmodel.Profile
-	key         string
 	idleTimeout time.Duration
+}
+
+type requestHeaders struct {
+	setHeader func(req *http.Request)
+	redactKey string
 }
 
 func retryAfter(header string) time.Duration {
@@ -175,18 +231,9 @@ func retryAfter(header string) time.Duration {
 	return 0
 }
 
-func (f *Factory) New(p appmodel.Profile, key string) (agent.Model, error) {
-	if p.Protocol != "chat-completions" && p.Protocol != "responses" && p.Protocol != "anthropic" {
-		return nil, errors.New("unsupported model protocol")
-	}
-	return &model{client: f.client, p: p, key: key, idleTimeout: f.idleTimeout()}, nil
-}
-
-// postWithFallback retries a bad request only when the protocol adapter can
-// remove an option that the endpoint rejected. It leaves transport retries to the loop.
-func (m *model) postWithFallback(ctx context.Context, path string, body any, retries int, fallback func(string) bool) (*http.Response, error) {
+func (t *transport) postWithFallback(ctx context.Context, fullURL string, headers requestHeaders, body any, retries int, fallback func(string) bool) (*http.Response, error) {
 	for {
-		response, err := m.request(ctx, http.MethodPost, path, body)
+		response, err := t.do(ctx, http.MethodPost, fullURL, headers, body)
 		var rejected *agent.ModelError
 		if retries == 0 || !errors.As(err, &rejected) || rejected.Status != http.StatusBadRequest || !fallback(strings.ToLower(rejected.Detail)) {
 			return response, err
@@ -195,21 +242,7 @@ func (m *model) postWithFallback(ctx context.Context, path string, body any, ret
 	}
 }
 
-func (m *model) endpoint(path string) string {
-	base := strings.TrimRight(m.p.URL, "/")
-	if m.p.Protocol == "anthropic" && !strings.HasSuffix(base, "/v1") {
-		base += "/v1"
-	}
-	return base + path
-}
-func (m *model) officialHost() string {
-	base, err := url.Parse(m.p.URL)
-	if err != nil || base.Scheme != "https" || (base.Port() != "" && base.Port() != "443") {
-		return ""
-	}
-	return strings.ToLower(base.Hostname())
-}
-func (m *model) request(ctx context.Context, method, path string, body any) (*http.Response, error) {
+func (t *transport) do(ctx context.Context, method, fullURL string, headers requestHeaders, body any) (*http.Response, error) {
 	var input io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -218,22 +251,17 @@ func (m *model) request(ctx context.Context, method, path string, body any) (*ht
 		}
 		input = bytes.NewReader(raw)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, m.endpoint(path), input)
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, input)
 	if err != nil {
 		return nil, err
 	}
 	if input != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if m.p.Protocol == "anthropic" {
-		req.Header.Set("anthropic-version", "2023-06-01")
-		if m.key != "" {
-			req.Header.Set("x-api-key", m.key)
-		}
-	} else if m.key != "" {
-		req.Header.Set("Authorization", "Bearer "+m.key)
+	if headers.setHeader != nil {
+		headers.setHeader(req)
 	}
-	resp, err := m.client.Do(req)
+	resp, err := t.client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -246,7 +274,7 @@ func (m *model) request(ctx context.Context, method, path string, body any) (*ht
 		return nil, &agent.ModelError{Kind: kind, Detail: err.Error()}
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		resp.Body = newIdleTimeoutReadCloser(resp.Body, m.idleTimeout)
+		resp.Body = newIdleTimeoutReadCloser(resp.Body, t.idleTimeout)
 		return resp, nil
 	}
 	defer resp.Body.Close()
@@ -259,8 +287,8 @@ func (m *model) request(ctx context.Context, method, path string, body any) (*ht
 	}
 	_ = json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&message)
 	detail := strings.TrimSpace(message.Error.Message)
-	if m.key != "" {
-		detail = strings.ReplaceAll(detail, m.key, "[redacted]")
+	if headers.redactKey != "" {
+		detail = strings.ReplaceAll(detail, headers.redactKey, "[redacted]")
 	}
 	if len(detail) > 600 {
 		detail = strings.ToValidUTF8(detail[:600], "") + "…"
@@ -293,74 +321,18 @@ func (m *model) request(ctx context.Context, method, path string, body any) (*ht
 	}
 }
 
-func (f *Factory) List(ctx context.Context, p appmodel.Profile, key string) ([]string, error) {
-	m := &model{client: f.client, p: p, key: key, idleTimeout: f.idleTimeout()}
-	out := []string{}
-	path := "/models"
-	for range 20 {
-		resp, err := m.request(ctx, http.MethodGet, path, nil)
-		if err != nil {
-			return nil, err
-		}
-		var page struct {
-			Data []struct {
-				ID string `json:"id"`
+func bearerHeaders(key string, extra map[string]string) requestHeaders {
+	return requestHeaders{
+		redactKey: key,
+		setHeader: func(req *http.Request) {
+			if key != "" {
+				req.Header.Set("Authorization", "Bearer "+key)
 			}
-			HasMore bool   `json:"has_more"`
-			LastID  string `json:"last_id"`
-		}
-		err = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&page)
-		resp.Body.Close()
-		if err != nil {
-			return nil, err
-		}
-		for _, model := range page.Data {
-			if model.ID != "" {
-				out = append(out, model.ID)
+			for k, v := range extra {
+				req.Header.Set(k, v)
 			}
-		}
-		if !page.HasMore || page.LastID == "" || p.Protocol != "anthropic" {
-			break
-		}
-		path = "/models?after_id=" + url.QueryEscape(page.LastID)
+		},
 	}
-	sort.Strings(out)
-	return out, nil
-}
-func (m *model) Generate(ctx context.Context, instructions string, history []agent.Message, specs []agent.Spec, delta func(agent.Fragment)) (agent.Reply, error) {
-	var dsmlFilter *dsmlStreamFilter
-	streamDelta := delta
-	if len(specs) > 0 && delta != nil {
-		dsmlFilter = newDSMLStreamFilter(delta)
-		streamDelta = dsmlFilter.Push
-	}
-
-	var (
-		reply agent.Reply
-		err   error
-	)
-	switch m.p.Protocol {
-	case "anthropic":
-		reply, err = m.anthropic(ctx, instructions, history, specs, streamDelta)
-	case "responses":
-		reply, err = m.responses(ctx, instructions, history, specs, streamDelta)
-	default:
-		reply, err = m.chat(ctx, instructions, history, specs, streamDelta)
-	}
-	if err != nil {
-		return reply, err
-	}
-	if len(specs) > 0 && len(reply.Calls) == 0 && strings.Contains(reply.Text, "DSML") {
-		if cleanText, recovered := recoverDSMLCalls(reply.Text, allowedToolSet(specs)); len(recovered) > 0 {
-			reply.Text = cleanText
-			reply.Calls = recovered
-			return reply, nil
-		}
-	}
-	if dsmlFilter != nil {
-		dsmlFilter.Flush()
-	}
-	return reply, nil
 }
 
 func stream(r io.Reader, receive func(string) error) error {

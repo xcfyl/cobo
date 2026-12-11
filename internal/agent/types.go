@@ -10,9 +10,11 @@ import (
 )
 
 type Call struct {
-	ID   string          `json:"id"`
-	Name string          `json:"name"`
-	Args json.RawMessage `json:"args"`
+	ID       string          `json:"id"`
+	Name     string          `json:"name"`
+	Args     json.RawMessage `json:"args"`
+	RawArgs  string          `json:"-"` // bounded raw snippet preserved when model emitted malformed JSON
+	ParseErr string          `json:"-"` // exact JSON parse diagnostic shown back to the model
 }
 
 // Usage records normalized token accounting for a single model reply or

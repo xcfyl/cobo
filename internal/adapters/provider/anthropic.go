@@ -6,11 +6,99 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 
 	"cobo.local/agent/internal/agent"
+	appmodel "cobo.local/agent/internal/app/model"
 )
+
+func init() {
+	RegisterProtocol(anthropicProtocol{})
+}
+
+type anthropicProtocol struct{}
+
+func (anthropicProtocol) Name() string { return "anthropic" }
+
+func (anthropicProtocol) Build(tr *transport, p appmodel.Profile, compat ResolvedCompat, cache *compatCache, key string) agent.Model {
+	return &anthropicModel{
+		tr:       tr,
+		p:        p,
+		compat:   compat,
+		cache:    cache,
+		cacheKey: compatCacheKey(p),
+		key:      key,
+	}
+}
+
+func anthropicEndpoint(rawURL, path string) string {
+	base := strings.TrimRight(rawURL, "/")
+	if !strings.HasSuffix(base, "/v1") {
+		base += "/v1"
+	}
+	return base + path
+}
+
+func anthropicHeaders(key string, extra map[string]string) requestHeaders {
+	return requestHeaders{
+		redactKey: key,
+		setHeader: func(req *http.Request) {
+			req.Header.Set("anthropic-version", "2023-06-01")
+			if key != "" {
+				req.Header.Set("x-api-key", key)
+			}
+			for k, v := range extra {
+				req.Header.Set(k, v)
+			}
+		},
+	}
+}
+
+func (anthropicProtocol) ListModels(ctx context.Context, tr *transport, p appmodel.Profile, compat ResolvedCompat, key string) ([]string, error) {
+	headers := anthropicHeaders(key, compat.ExtraHeaders)
+	out := []string{}
+	path := "/models"
+	for range 20 {
+		resp, err := tr.do(ctx, http.MethodGet, anthropicEndpoint(p.URL, path), headers, nil)
+		if err != nil {
+			return nil, err
+		}
+		var page struct {
+			Data []struct {
+				ID string `json:"id"`
+			}
+			HasMore bool   `json:"has_more"`
+			LastID  string `json:"last_id"`
+		}
+		err = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&page)
+		resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range page.Data {
+			if m.ID != "" {
+				out = append(out, m.ID)
+			}
+		}
+		if !page.HasMore || page.LastID == "" {
+			break
+		}
+		path = "/models?after_id=" + url.QueryEscape(page.LastID)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+type anthropicModel struct {
+	tr       *transport
+	p        appmodel.Profile
+	compat   ResolvedCompat
+	cache    *compatCache
+	cacheKey string
+	key      string
+}
 
 type content struct {
 	Type      string          `json:"type"`
@@ -46,9 +134,17 @@ type anthropicPacket struct {
 	}
 }
 
-func (m *model) anthropic(ctx context.Context, system string, history []agent.Message, specs []agent.Spec, delta func(agent.Fragment)) (agent.Reply, error) {
-	request := m.anthropicRequest(system, history, specs)
-	response, err := m.postWithFallback(ctx, "/messages", request.body, 2, request.fallback)
+func (m *anthropicModel) effectiveCompat() ResolvedCompat {
+	if m.cache == nil {
+		return m.compat
+	}
+	return resolveCompat(m.p, m.cache.get(m.cacheKey))
+}
+
+func (m *anthropicModel) Generate(ctx context.Context, system string, history []agent.Message, specs []agent.Spec, delta func(agent.Fragment)) (agent.Reply, error) {
+	compat := m.effectiveCompat()
+	request := m.buildRequest(system, history, specs, compat)
+	response, err := m.tr.postWithFallback(ctx, anthropicEndpoint(m.p.URL, "/messages"), anthropicHeaders(m.key, compat.ExtraHeaders), request.body, 2, request.fallback)
 	if err != nil {
 		return agent.Reply{}, err
 	}
@@ -61,9 +157,11 @@ type anthropicRequest struct {
 	system                string
 	lastTool, cachedBlock map[string]any
 	strippedCache         bool
+	cache                 *compatCache
+	cacheKey              string
 }
 
-func (m *model) anthropicRequest(system string, history []agent.Message, specs []agent.Spec) anthropicRequest {
+func (m *anthropicModel) buildRequest(system string, history []agent.Message, specs []agent.Spec, compat ResolvedCompat) anthropicRequest {
 	type row struct {
 		Role    string           `json:"role"`
 		Content []map[string]any `json:"content"`
@@ -138,51 +236,46 @@ func (m *model) anthropicRequest(system string, history []agent.Message, specs [
 	}
 	ephemeral := map[string]string{"type": "ephemeral"}
 	var cachedBlock map[string]any
-	for i := len(messages) - 1; i >= 0 && cachedBlock == nil; i-- {
-		for j := len(messages[i].Content) - 1; j >= 0; j-- {
-			b := messages[i].Content[j]
-			if t, _ := b["type"].(string); t != "thinking" && t != "redacted_thinking" {
-				b["cache_control"] = ephemeral
-				cachedBlock = b
-				break
+	if compat.SupportsCacheControl {
+		for i := len(messages) - 1; i >= 0 && cachedBlock == nil; i-- {
+			for j := len(messages[i].Content) - 1; j >= 0; j-- {
+				b := messages[i].Content[j]
+				if t, _ := b["type"].(string); t != "thinking" && t != "redacted_thinking" {
+					b["cache_control"] = ephemeral
+					cachedBlock = b
+					break
+				}
 			}
 		}
 	}
 	req := map[string]any{"model": m.p.Model, "messages": messages, "max_tokens": m.p.Output, "stream": true}
 	if system != "" {
-		req["system"] = []map[string]any{{"type": "text", "text": system, "cache_control": ephemeral}}
+		if compat.SupportsCacheControl {
+			req["system"] = []map[string]any{{"type": "text", "text": system, "cache_control": ephemeral}}
+		} else {
+			req["system"] = system
+		}
 	}
-	effort := strings.ToLower(strings.TrimSpace(m.p.ReasoningEffort))
-	switch effort {
-	case "off":
-		req["thinking"] = map[string]string{"type": "disabled"}
-	case "low", "medium", "high", "max":
-		budget := m.p.ThinkingBudget
-		if budget <= 0 {
-			switch effort {
-			case "low":
-				budget = 2048
-			case "medium":
-				budget = 8192
-			case "high":
-				budget = 16384
-			case "max":
-				budget = 32768
+	if compat.SupportsThinking {
+		effort := strings.ToLower(strings.TrimSpace(m.p.ReasoningEffort))
+		switch effort {
+		case "off":
+			req["thinking"] = map[string]string{"type": "disabled"}
+		case "low", "medium", "high", "max":
+			budget := m.p.ThinkingBudget
+			if budget <= 0 {
+				switch effort {
+				case "low":
+					budget = 2048
+				case "medium":
+					budget = 8192
+				case "high":
+					budget = 16384
+				case "max":
+					budget = 32768
+				}
 			}
-		}
-		if m.p.Output > 1024 {
-			if budget >= m.p.Output {
-				budget = m.p.Output - 1
-			}
-			if budget < 1024 {
-				budget = 1024
-			}
-			req["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget}
-		}
-	default:
-		if m.p.ThinkingBudget > 0 {
 			if m.p.Output > 1024 {
-				budget := m.p.ThinkingBudget
 				if budget >= m.p.Output {
 					budget = m.p.Output - 1
 				}
@@ -191,12 +284,20 @@ func (m *model) anthropicRequest(system string, history []agent.Message, specs [
 				}
 				req["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget}
 			}
-		} else {
-			switch m.officialHost() {
-			case "api.minimax.cn", "api.minimax.io", "api.minimaxi.com":
-				if m.p.Model == "MiniMax-M3" {
-					req["thinking"] = map[string]string{"type": "disabled"}
+		default:
+			if m.p.ThinkingBudget > 0 {
+				if m.p.Output > 1024 {
+					budget := m.p.ThinkingBudget
+					if budget >= m.p.Output {
+						budget = m.p.Output - 1
+					}
+					if budget < 1024 {
+						budget = 1024
+					}
+					req["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget}
 				}
+			} else if compat.ThinkingFormat == "disabled" {
+				req["thinking"] = map[string]string{"type": "disabled"}
 			}
 		}
 	}
@@ -207,10 +308,20 @@ func (m *model) anthropicRequest(system string, history []agent.Message, specs [
 			tools = append(tools, map[string]any{"name": s.Name, "description": s.Description, "input_schema": s.Schema})
 		}
 		lastTool = tools[len(tools)-1]
-		lastTool["cache_control"] = ephemeral
+		if compat.SupportsCacheControl {
+			lastTool["cache_control"] = ephemeral
+		}
 		req["tools"] = tools
 	}
-	return anthropicRequest{body: req, system: system, lastTool: lastTool, cachedBlock: cachedBlock}
+	return anthropicRequest{
+		body:          req,
+		system:        system,
+		lastTool:      lastTool,
+		cachedBlock:   cachedBlock,
+		strippedCache: !compat.SupportsCacheControl,
+		cache:         m.cache,
+		cacheKey:      m.cacheKey,
+	}
 }
 
 func (r *anthropicRequest) fallback(detail string) bool {
@@ -221,10 +332,12 @@ func (r *anthropicRequest) fallback(detail string) bool {
 		delete(r.lastTool, "cache_control")
 		delete(r.cachedBlock, "cache_control")
 		r.strippedCache = true
+		r.cache.update(r.cacheKey, func(l *learnedCompat) { l.disableCacheControl = true })
 		return true
 	}
 	if r.body["thinking"] != nil && (strings.Contains(detail, "thinking") || strings.Contains(detail, "budget_tokens")) {
 		delete(r.body, "thinking")
+		r.cache.update(r.cacheKey, func(l *learnedCompat) { l.disableThinking = true })
 		return true
 	}
 	return false

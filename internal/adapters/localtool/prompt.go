@@ -38,7 +38,6 @@ func renderToolInstructions(opts toolPromptOptions, specs []agent.Spec) string {
 	for _, spec := range specs {
 		available[spec.Name] = true
 	}
-	lowerModel := strings.ToLower(strings.TrimSpace(opts.Model))
 	var rules []string
 
 	var nav []string
@@ -61,39 +60,40 @@ func renderToolInstructions(opts toolPromptOptions, specs []agent.Spec) string {
 		rules = append(rules, "Prefer dedicated inspection tools: "+strings.Join(nav, "; ")+". Batch independent read-only calls in one reply.")
 	}
 	if available["read_file"] {
-		rule := "Use read_file directly when the path is known"
+		rule := "Use read_file directly when a file or directory path is known"
 		if len(nav) == 0 {
 			rule += " and batch independent reads in one reply"
 		}
-		rule += ". For truncated output, read the needed start/end line range, tail, or the referenced @spill log."
+		rule += ". File lines are prefixed as LINE|CONTENT; for truncated files, read the needed start/limit/end range, tail, or @spill log."
 		rules = append(rules, rule)
 	}
 	if available["git_diff"] {
 		rules = append(rules, "Use git_diff to inspect workspace modifications and untracked files.")
 	}
-	if available["edit_file"] {
-		rule := "Use edit_file for a focused single-file change. " + editArgsHint
+	if available["write_file"] {
+		rule := "Use write_file to create a new file or overwrite an entire file with complete content."
 		if available["read_file"] {
-			rule += " Read existing files first and copy old text verbatim from the current file."
+			rule += " Read an existing file before overwriting it."
+		}
+		rules = append(rules, rule)
+	}
+	if available["edit_file"] {
+		rule := "Use edit_file to modify existing files (old+new for a single change or replaceAll=true; edits:[{old,new},...] for multiple non-overlapping changes in one file). Batch edits to different files in one reply."
+		if available["read_file"] {
+			rule += " Read existing files first and copy old text verbatim without the LINE| prefix."
 		}
 		rules = append(rules, rule)
 	}
 	if available["apply_patch"] {
-		rule := "Use apply_patch for coordinated multi-hunk or multi-file changes, deletes, or renames. " + patchArgsHint
-		switch {
-		case strings.Contains(lowerModel, "deepseek"):
-			rule += ` Prefer structured files, e.g. {"files":[{"path":"note.txt","hunks":[{"old":"before","new":"after"}]}]}.`
-		case opts.Protocol == "responses" || strings.Contains(lowerModel, "gpt-5") || strings.Contains(lowerModel, "codex"):
-			rule += " Prefer unified patch (`*** Begin Patch` ... `*** End Patch`) for multi-file edits."
-		}
+		rule := "Use apply_patch for coordinated edits, creations, deletes, or renames across one or more files. " + patchArgsHint
 		if available["read_file"] {
-			rule += " Read existing targets before changing them."
+			rule += " Read existing targets first and copy old text verbatim without the LINE| prefix."
 		}
 		rules = append(rules, rule)
 	}
 	if available["shell"] {
 		var rule string
-		if len(nav) > 0 || available["read_file"] || available["edit_file"] || available["apply_patch"] {
+		if len(nav) > 0 || available["read_file"] || available["write_file"] || available["edit_file"] || available["apply_patch"] {
 			rule = "Reserve shell for builds, tests, git, and commands not covered by dedicated tools (provide a concise description summarizing intent)."
 		} else {
 			rule = "Use shell for builds, tests, and commands (provide a concise description summarizing intent)."
@@ -172,9 +172,6 @@ func renderToolInstructions(opts toolPromptOptions, specs []agent.Spec) string {
 			hidden = append(hidden, fmt.Sprintf("%d MCP tool(s)", opts.DeferredMCPCount))
 		}
 		rules = append(rules, "Use search_tools(query=...) to activate deferred tools on demand ("+strings.Join(hidden, "; ")+").")
-	}
-	if strings.Contains(lowerModel, "deepseek") && len(rules) > 0 {
-		rules = append(rules, "Emit strictly valid single-object JSON matching each tool schema (no prose or markdown inside arguments).")
 	}
 	if len(rules) == 0 {
 		return ""

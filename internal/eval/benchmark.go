@@ -21,6 +21,7 @@ import (
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/agent/agenttest"
 	"cobo.local/agent/internal/app"
+	"cobo.local/agent/internal/app/model"
 )
 
 type VerifySpec struct {
@@ -301,6 +302,7 @@ func runBenchmarkTask(ctx context.Context, task BenchmarkTask, opts BenchmarkOpt
 		AllowNetwork:      opts.AllowNet,
 		Protocol:          opts.Profile.Protocol,
 		ModelName:         modelName,
+		ToolStyle:         model.ResolveToolStyle(opts.Profile.Protocol, modelName, opts.Profile.Compat),
 		SpillDir:          spillDir,
 		DeferBuiltinTools: !opts.DisableDeferBuiltins,
 		RequireReadBefore: !opts.UseOracle,

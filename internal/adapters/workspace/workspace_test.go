@@ -14,7 +14,7 @@ import (
 func TestReadFileHeaderPaginationAndByteCap(t *testing.T) {
 	dir := t.TempDir()
 	var lines strings.Builder
-	for i := 1; i <= 250; i++ {
+	for i := 1; i <= 850; i++ {
 		fmt.Fprintf(&lines, "line-%03d content\n", i)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "many.txt"), []byte(lines.String()), 0644); err != nil {
@@ -26,7 +26,7 @@ func TestReadFileHeaderPaginationAndByteCap(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "bin.dat"), []byte("hello\x00world"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	// Long lines triggering 22,000-byte body cap before 200 lines.
+	// Long lines triggering 32,000-byte body cap before 100 lines.
 	var wide strings.Builder
 	for i := 1; i <= 100; i++ {
 		fmt.Fprintf(&wide, "row-%03d %s\n", i, strings.Repeat("x", 500))
@@ -34,8 +34,8 @@ func TestReadFileHeaderPaginationAndByteCap(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "wide.txt"), []byte(wide.String()), 0644); err != nil {
 		t.Fatal(err)
 	}
-	// Single line exceeding 22,000 bytes with multi-byte UTF-8.
-	if err := os.WriteFile(filepath.Join(dir, "single.txt"), []byte(strings.Repeat("界", 10000)+"\n"), 0644); err != nil {
+	// Single line exceeding 32,000 bytes with multi-byte UTF-8.
+	if err := os.WriteFile(filepath.Join(dir, "single.txt"), []byte(strings.Repeat("界", 15000)+"\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -45,24 +45,24 @@ func TestReadFileHeaderPaginationAndByteCap(t *testing.T) {
 	}
 	defer ws.Close()
 
-	// Default end=0 reads 200 lines and emits truncation header + hint.
+	// Default end=0 reads defaultReadLines (800) and emits truncation header + hint.
 	res, err := ws.ReadFile("many.txt", 1, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(res.Text, "[file: many.txt | lines 1-200 of 250 | truncated: yes]\n") {
+	if !strings.HasPrefix(res.Text, "[file: many.txt | lines 1-800 of 850 | truncated: yes]\n") {
 		t.Fatalf("unexpected header:\n%s", res.Text[:min(120, len(res.Text))])
 	}
-	if !strings.Contains(res.Text, "[use read_file with start=201 to read more]\n") {
+	if !strings.Contains(res.Text, "[use read_file with start=801 to read more]\n") {
 		t.Fatalf("missing continuation hint in:\n%s", res.Text[max(0, len(res.Text)-120):])
 	}
 
 	// Second page reaches EOF -> truncated: no, no hint.
-	res2, err := ws.ReadFile("many.txt", 201, 0, 0)
+	res2, err := ws.ReadFile("many.txt", 801, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(res2.Text, "[file: many.txt | lines 201-250 of 250 | truncated: no]\n") {
+	if !strings.HasPrefix(res2.Text, "[file: many.txt | lines 801-850 of 850 | truncated: no]\n") {
 		t.Fatalf("unexpected page 2 header:\n%s", res2.Text[:min(120, len(res2.Text))])
 	}
 	if strings.Contains(res2.Text, "use read_file") {
@@ -71,7 +71,7 @@ func TestReadFileHeaderPaginationAndByteCap(t *testing.T) {
 
 	// ReadLines delegates to ReadFile.
 	rl, err := ws.ReadLines("many.txt", 10, 12)
-	if err != nil || !strings.HasPrefix(rl, "[file: many.txt | lines 10-12 of 250 | truncated: yes]\n") || !strings.Contains(rl, "10  line-010 content") {
+	if err != nil || !strings.HasPrefix(rl, "[file: many.txt | lines 10-12 of 850 | truncated: yes]\n") || !strings.Contains(rl, "10|line-010 content") {
 		t.Fatalf("ReadLines = %q, %v", rl, err)
 	}
 
@@ -140,7 +140,7 @@ func TestReadFileLargeOver1MiBStreamingAndTail(t *testing.T) {
 		t.Fatalf("streaming large file failed: %v", err)
 	}
 	if !strings.HasPrefix(mid.Text, "[file: large.log | lines 7500-7502 of 15000 | truncated: yes]\n") ||
-		!strings.Contains(mid.Text, "7500  L07500 ") || !strings.Contains(mid.Text, "7502  L07502 ") {
+		!strings.Contains(mid.Text, "7500|L07500 ") || !strings.Contains(mid.Text, "7502|L07502 ") {
 		t.Fatalf("unexpected middle slice:\n%s", mid.Text)
 	}
 	if !ws.hasStamp("large.log") {
@@ -152,7 +152,7 @@ func TestReadFileLargeOver1MiBStreamingAndTail(t *testing.T) {
 		t.Fatalf("tail read failed: %v", err)
 	}
 	if !strings.HasPrefix(tailRes.Text, "[file: large.log | lines 14998-15000 of 15000 | truncated: no]\n") ||
-		!strings.Contains(tailRes.Text, "14998  L14998 ") || !strings.Contains(tailRes.Text, "15000  L15000 ") {
+		!strings.Contains(tailRes.Text, "14998|L14998 ") || !strings.Contains(tailRes.Text, "15000|L15000 ") {
 		t.Fatalf("unexpected tail slice:\n%s", tailRes.Text)
 	}
 }

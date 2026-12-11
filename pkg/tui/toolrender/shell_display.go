@@ -62,6 +62,22 @@ func (r *Registry) OutcomeEcho(c CallInfo) string {
 	switch r.Lookup(c.Name).Category() {
 	case CatEdit:
 		if c.Name == "edit_file" {
+			if rawEdits, ok := c.Args["edits"].([]any); ok && len(rawEdits) > 0 {
+				var added, removed int
+				for _, raw := range rawEdits {
+					if em, ok := raw.(map[string]any); ok {
+						d := diffview.Compute("", strArg(em, "old"), strArg(em, "new"), false)
+						added += d.Added
+						removed += d.Removed
+					}
+				}
+				if removed > 0 {
+					return fmt.Sprintf("+%d -%d", added, removed)
+				}
+				if added > 0 {
+					return fmt.Sprintf("+%d", added)
+				}
+			}
 			if _, ok := c.Args["new"].(string); ok {
 				create := boolArg(c.Args, "create")
 				d := diffview.Compute("", strArg(c.Args, "old"), strArg(c.Args, "new"), create)

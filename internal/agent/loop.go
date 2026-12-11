@@ -332,10 +332,7 @@ func (l *Loop) Run(ctx context.Context, s State) (Outcome, error) {
 		}
 		for i := range reply.Calls {
 			reply.Calls[i].ID = "call_" + ID()
-			reply.Calls[i].Args = bytes.TrimSpace(reply.Calls[i].Args)
-			if !json.Valid(reply.Calls[i].Args) {
-				reply.Calls[i].Args = json.RawMessage("null")
-			}
+			sanitizeCallArgs(&reply.Calls[i])
 		}
 		if len(reply.Calls) == 0 && strings.TrimSpace(reply.Text) == "" {
 			return Outcome{}, errors.New("empty model response")
