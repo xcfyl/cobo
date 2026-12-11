@@ -836,7 +836,7 @@ func (we *welcomeEl) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 		widget.DrawRailSurface(buf, card, bg, th.Warning)
 		we.setupRect = card
 		if cardH >= 1 {
-			badge := " /setup "
+			badge := " /model add "
 			bw := text.StringWidth(badge, mode)
 			titleMax := max(8, cardW-bw-5)
 			buf.DrawTextTrunc(x+3, y, titleMax, ctx.T(i18n.KeyWelcomeSetupTitle), th.TextPrimary, color.None, buffer.AttrBold)

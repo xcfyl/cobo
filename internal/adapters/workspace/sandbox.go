@@ -600,9 +600,9 @@ func sandboxErrorHint(mode string, allowNetwork bool) string {
 		net = "with network access enabled"
 	}
 	if mode == ModeReadOnly {
-		return fmt.Sprintf("[sandbox: blocked by %s sandbox (all filesystem writes denied %s); switch session mode with /mode to grant write access]", mode, net)
+		return fmt.Sprintf("[sandbox: blocked by %s sandbox (all filesystem writes denied %s); switch session permission with /permission to grant write access]", mode, net)
 	}
-	return fmt.Sprintf("[sandbox: blocked by %s sandbox (writes restricted to workspace, temporary files, and allowed paths %s); switch session mode with /mode to full-access if broader host access is required]", mode, net)
+	return fmt.Sprintf("[sandbox: blocked by %s sandbox (writes restricted to workspace, temporary files, and allowed paths %s); switch session permission with /permission to full-access if broader host access is required]", mode, net)
 }
 
 var errSandboxUnavailable = errors.New("OS sandbox unavailable")

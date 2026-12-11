@@ -33,7 +33,7 @@ Most terminal coding agents are short-lived scripts coupled to your terminal ses
 | Pillar | What Cobo Ships |
 | --- | --- |
 | **Durable Local Daemon** | `cobod` holds sessions, runs, approvals, undo checkpoints, and FTS5 search in transactional pure-Go SQLite (`modernc.org/sqlite`). Close your terminal mid-task, reopen later, and resume seamlessly from cursor-replayed SSE events. |
-| **OS-Level Sandbox + Live `/mode`** | Every shell command, PTY terminal, LSP, extension hook, and local stdio MCP runs inside **macOS Seatbelt** or **Linux Bubblewrap** (`read-only`, `workspace-write`, `full-access`). Switch modes live mid-run with `Shift+Tab` or `/mode full`. |
+| **OS-Level Sandbox + Live `/permission`** | Every shell command, PTY terminal, LSP, extension hook, and local stdio MCP runs inside **macOS Seatbelt** or **Linux Bubblewrap** (`read-only`, `workspace-write`, `full-access`). Switch permission modes live mid-run with `Shift+Tab` or `/permission full`. |
 | **Zero-Flicker Optical TUI (`pkg/tui`)** | Built on our standalone pure-Go retained TUI engine: SoA framebuffer, `0.29 µs` / `0 alloc` diffing, DEC `?2026` sync output, 6 calibrated dark/light/glass themes, adaptive split/unified syntax diffs, and zero scroll jitter. |
 | **Model-Agnostic & Cross-Ecosystem** | Native streaming for **OpenAI Chat Completions**, **OpenAI Responses**, and **Anthropic Messages** with a declarative provider compatibility registry. Reads `AGENTS.md`, `CLAUDE.md`, `.claude`/`.codex`/`.agents` Skills, MCP (stdio + Streamable HTTP + PKCE OAuth), and local extensions. |
 | **Verifiable Reliability** | Ships with an automated `cobo-eval` gate: **8/8** offline crash/compaction/sandbox reliability scenarios and **24/24** deterministic coding benchmarks — all runnable locally with zero API keys. |
@@ -70,7 +70,7 @@ cobo
 git clone https://github.com/xcfyl/cobo.git
 cd cobo
 make build          # Pure-Go CGO_ENABLED=0 binaries -> ./build/{cobo,cobod,cobo-eval,cobo-tui}
-./build/cobo        # Auto-starts cobod on first launch; run /setup to add a model profile
+./build/cobo        # Auto-starts cobod on first launch; run /model add to configure a provider
 ```
 
 > **Requirements**: macOS or Linux. Building from source requires **Go 1.26+** (`CGO_ENABLED=0`, no C compiler needed). Linux restricted sandbox modes require [Bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) with unprivileged user namespaces.
@@ -177,7 +177,7 @@ make bench-tui     # Run pkg/tui microbenchmarks
 | --- | --- |
 | [Architecture](docs/architecture.md) | Daemon lifecycle, durable transactional loop, SSE cursor replay, and package layering |
 | [Configuration](docs/configuration.md) | Layered JSONC `~/.cobo/config.json`, `cobo config`, providers, reasoning effort, and cost budgets |
-| [Sandbox & Security](docs/sandbox-security.md) | macOS Seatbelt & Linux Bubblewrap policies, live `/mode` switching, trust gating, and undo snapshots |
+| [Sandbox & Security](docs/sandbox-security.md) | macOS Seatbelt & Linux Bubblewrap policies, live `/permission` switching, trust gating, and `/rewind` checkpoints |
 | [Tools, Skills, MCP & Extensions](docs/tools-and-skills.md) | Built-in tools, `AGENTS.md`/`CLAUDE.md`, cross-ecosystem Skills, MCP OAuth pool, hooks, subagents, and triggers |
 | [Keybindings & Slash Commands](docs/keybindings.md) | Complete TUI keyboard shortcuts, leader chords, and slash commands |
 | [`pkg/tui` Engine Guide](pkg/tui/README.md) | Using Cobo's pure-Go retained TUI engine & `agentkit` standalone |

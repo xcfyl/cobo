@@ -306,13 +306,61 @@ func (s *Service) CreateTrigger(in TriggerInput) (Trigger, error) {
 	return s.sessionHistory.CreateTrigger(tr)
 }
 
-func (s *Service) ToggleTrigger(id string, enabled bool) (Trigger, error) {
+func (s *Service) UpdateTrigger(id string, patch TriggerPatch) (Trigger, error) {
 	tr, err := s.sessionHistory.GetTrigger(strings.TrimSpace(id))
 	if err != nil {
 		return Trigger{}, err
 	}
-	tr.Enabled = enabled
-	if enabled {
+	changed := false
+	reschedule := false
+	if patch.Name != nil {
+		name := strings.TrimSpace(*patch.Name)
+		if name == "" || len(name) > maxTriggerNameBytes {
+			return Trigger{}, InputError("trigger name must be 1..120 characters")
+		}
+		tr.Name = name
+		changed = true
+	}
+	if patch.Schedule != nil {
+		sched := strings.TrimSpace(*patch.Schedule)
+		if _, err := NextScheduleTime(sched, time.Now().UTC()); err != nil {
+			return Trigger{}, err
+		}
+		tr.Schedule = sched
+		reschedule = true
+		changed = true
+	}
+	if patch.PreflightCmd != nil {
+		tr.PreflightCmd = strings.TrimSpace(*patch.PreflightCmd)
+		changed = true
+	}
+	if patch.Prompt != nil {
+		prompt := strings.TrimSpace(*patch.Prompt)
+		if prompt == "" {
+			return Trigger{}, InputError("trigger prompt is required")
+		}
+		tr.Prompt = prompt
+		changed = true
+	}
+	if patch.Mode != nil {
+		mode := strings.TrimSpace(*patch.Mode)
+		if mode != "read-only" && mode != "workspace-write" && mode != "full-access" {
+			return Trigger{}, InputError("invalid trigger mode (want read-only, workspace-write, or full-access)")
+		}
+		tr.Mode = mode
+		changed = true
+	}
+	if patch.Enabled != nil {
+		tr.Enabled = *patch.Enabled
+		if tr.Enabled {
+			reschedule = true
+		}
+		changed = true
+	}
+	if !changed {
+		return Trigger{}, InputError("provide at least one trigger field to update")
+	}
+	if reschedule && tr.Enabled {
 		if next, nErr := NextScheduleTime(tr.Schedule, time.Now().UTC()); nErr == nil {
 			tr.NextRun = next.UTC().Format(time.RFC3339)
 		}

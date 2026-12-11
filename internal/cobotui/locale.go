@@ -73,14 +73,13 @@ func (r *Root) SetLocale(loc i18n.Bundle) {
 
 func (r *Root) applyLanguage(ctx *scene.Context, loc i18n.Bundle) {
 	r.SetLocale(loc)
-	r.prefs.Language = i18n.CanonicalCode(loc)
+	code := i18n.CanonicalCode(loc)
+	r.prefs.Language = code
 	if ctx != nil {
-		r.savePrefs(ctx.Theme)
 		ctx.ForceFull()
 		ctx.ShowToast(trLoc(loc, "Language set to English", "已切换为简体中文"), scene.ToastOK)
-	} else {
-		_ = SavePrefs(r.opts.HomeDir, r.prefs)
 	}
+	r.persistDaemonPrefs(ctx, map[string]any{"ui.language": code})
 }
 
 func (r *Root) commandLanguage(ctx *scene.Context, arg string) {
@@ -90,7 +89,7 @@ func (r *Root) commandLanguage(ctx *scene.Context, arg string) {
 			r.applyLanguage(ctx, loc)
 			return
 		}
-		ctx.ShowToast(r.tr("Usage: /lang en | zh", "用法：/lang en | zh"), scene.ToastWarn)
+		ctx.ShowToast(r.tr("Supported languages: en | zh", "支持语言：en | zh"), scene.ToastWarn)
 		return
 	}
 	r.openLanguage(ctx)

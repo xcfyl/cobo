@@ -190,7 +190,7 @@ func TestSubagentCommandOutputIsLiveAndReplayable(t *testing.T) {
 		}
 		return child.ID != ""
 	})
-	route := base + "/subagents/" + child.ID
+	route := base + "/agents/" + child.ID
 	var stdout, stderr bool
 	readEvents(t, api.URL, route, 0, func(event app.Event) bool {
 		if event.Type != "tool.output" {

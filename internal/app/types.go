@@ -29,8 +29,9 @@ type (
 	ApprovalAnswer   = run.ApprovalAnswer
 	TodoItem         = run.TodoItem
 	MessageHit       = run.MessageHit
-	UndoCheckpoint   = run.UndoCheckpoint
-	UndoResult       = run.UndoResult
+	RewindCheckpoint = run.RewindCheckpoint
+	RewindResult     = run.RewindResult
+	AgentRoleInfo    = run.AgentRoleInfo
 	RunInput         = run.Input
 	SubagentEvent    = run.SubagentEvent
 	Partial          = run.Partial
@@ -88,18 +89,148 @@ type Compaction struct {
 }
 
 type Snapshot struct {
-	Session       Session          `json:"session"`
-	Messages      []agent.Entry    `json:"messages"`
-	Runs          []Run            `json:"runs"`
-	Tools         []ToolRecord     `json:"tools"`
-	Approvals     []Approval       `json:"approvals,omitempty"`
-	Compactions   []Compaction     `json:"compactions"`
-	Undo          []UndoCheckpoint `json:"undo,omitempty"`
-	Subagents     []SubagentEvent  `json:"subagents,omitempty"`
-	Todos         []TodoItem       `json:"todos,omitempty"`
-	PendingInputs []RunInput       `json:"pendingInputs,omitempty"`
-	After         int64            `json:"after"`
-	Partial       Partial          `json:"partial"`
+	Session        Session            `json:"session"`
+	Messages       []agent.Entry      `json:"messages"`
+	Runs           []Run              `json:"runs"`
+	Tools          []ToolRecord       `json:"tools"`
+	Approvals      []Approval         `json:"approvals,omitempty"`
+	Compactions    []Compaction       `json:"compactions"`
+	ClearedThrough int64              `json:"clearedThrough,omitempty"`
+	Checkpoints    []RewindCheckpoint `json:"checkpoints,omitempty"`
+	Agents         []SubagentEvent    `json:"agents,omitempty"`
+	Todos          []TodoItem         `json:"todos,omitempty"`
+	PendingInputs  []RunInput         `json:"pendingInputs,omitempty"`
+	After          int64              `json:"after"`
+	Partial        Partial            `json:"partial"`
+}
+
+type ClearResult struct {
+	SessionID      string `json:"sessionId"`
+	ClearedThrough int64  `json:"clearedThrough"`
+	Event          int64  `json:"event"`
+}
+
+type RewindStatus struct {
+	Checkpoints []RewindCheckpoint `json:"checkpoints"`
+	State       string             `json:"state"`
+}
+
+type RewindRequest struct {
+	Target     string `json:"target,omitempty"` // "files" | "conversation" | "both"
+	Scope      string `json:"scope,omitempty"`  // "run" | "turn"
+	RunID      string `json:"runId,omitempty"`
+	ThroughSeq int64  `json:"throughSeq,omitempty"`
+}
+
+type ContextSegment struct {
+	Key    string `json:"key"`
+	Label  string `json:"label"`
+	Tokens int    `json:"tokens"`
+	Bytes  int    `json:"bytes"`
+}
+
+type ContextBreakdown struct {
+	Window          int              `json:"window"`
+	OutputReserve   int              `json:"outputReserve"`
+	Used            int              `json:"used"`
+	Free            int              `json:"free"`
+	LastInputTokens int              `json:"lastInputTokens,omitempty"`
+	Compacted       bool             `json:"compacted,omitempty"`
+	ClearedThrough  int64            `json:"clearedThrough,omitempty"`
+	Segments        []ContextSegment `json:"segments"`
+}
+
+type SessionCostSummary struct {
+	Runs             int     `json:"runs"`
+	InputTokens      int     `json:"inputTokens"`
+	OutputTokens     int     `json:"outputTokens"`
+	CacheReadTokens  int     `json:"cacheReadTokens"`
+	CacheWriteTokens int     `json:"cacheWriteTokens"`
+	CacheHitPct      int     `json:"cacheHitPct"`
+	EstimatedCostUSD float64 `json:"estimatedCostUsd"`
+	CacheSavedUSD    float64 `json:"cacheSavedUsd"`
+}
+
+type CostReport struct {
+	Session         *SessionCostSummary `json:"session,omitempty"`
+	DailyCostUSD    float64             `json:"dailyCostUsd"`
+	MaxRunCostUSD   *float64            `json:"maxRunCostUsd,omitempty"`
+	MaxDailyCostUSD *float64            `json:"maxDailyCostUsd,omitempty"`
+}
+
+type SideAnswer struct {
+	Question string       `json:"question"`
+	Answer   string       `json:"answer"`
+	Model    string       `json:"model,omitempty"`
+	Usage    *agent.Usage `json:"usage,omitempty"`
+}
+
+type MemoryEntry struct {
+	Kind    string `json:"kind"`  // "memory" | "instruction"
+	Scope   string `json:"scope"` // "global" | "project"
+	Name    string `json:"name"`
+	Path    string `json:"path"`
+	Bytes   int64  `json:"bytes"`
+	Exists  bool   `json:"exists"`
+	Preview string `json:"preview,omitempty"`
+}
+
+type MemoryOverview struct {
+	Enabled       bool          `json:"enabled"`
+	MaxIndexBytes int           `json:"maxIndexBytes"`
+	GlobalDir     string        `json:"globalDir,omitempty"`
+	ProjectDir    string        `json:"projectDir,omitempty"`
+	Entries       []MemoryEntry `json:"entries"`
+}
+
+type MemorySaveInput struct {
+	Workspace string `json:"workspace,omitempty"`
+	SessionID string `json:"sessionId,omitempty"`
+	Scope     string `json:"scope,omitempty"` // "global" | "project"
+	File      string `json:"file,omitempty"`
+	Content   string `json:"content"`
+	Append    bool   `json:"append,omitempty"`
+}
+
+type DoctorCheck struct {
+	ID         string `json:"id"`
+	Category   string `json:"category"`
+	Label      string `json:"label"`
+	Status     string `json:"status"` // "ok" | "warn" | "error"
+	Summary    string `json:"summary"`
+	Detail     string `json:"detail,omitempty"`
+	FixCommand string `json:"fixCommand,omitempty"`
+}
+
+type DoctorReport struct {
+	Workspace string        `json:"workspace,omitempty"`
+	Trusted   bool          `json:"trusted"`
+	Checks    []DoctorCheck `json:"checks"`
+}
+
+type TriggerPatch struct {
+	Name         *string `json:"name,omitempty"`
+	Schedule     *string `json:"schedule,omitempty"`
+	PreflightCmd *string `json:"preflightCmd,omitempty"`
+	Prompt       *string `json:"prompt,omitempty"`
+	Mode         *string `json:"mode,omitempty"`
+	Enabled      *bool   `json:"enabled,omitempty"`
+}
+
+type ContextStaticInfo struct {
+	SystemBytes       int
+	InstructionsBytes int
+	MemoryBytes       int
+	BuiltinToolsBytes int
+	MCPToolsBytes     int
+	MCPToolCount      int
+}
+
+type EnvProbe struct {
+	SandboxAvailable bool
+	SandboxEngine    string
+	RipgrepPath      string
+	AvailableLSPs    []string
 }
 
 type SubagentSnapshot struct {

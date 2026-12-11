@@ -286,12 +286,12 @@ func TestSkillTrustAndRuntimeEnforcementEndToEnd(t *testing.T) {
 	if len(untrustedSkills) != 0 {
 		t.Fatalf("expected 0 skills in untrusted workspace, got %+v", untrustedSkills)
 	}
-	if code, msg := postStatus(t, api.URL, "/skills/expand", map[string]string{"workspace": ws, "name": "scoped"}); code != http.StatusBadRequest || !strings.Contains(msg, "/trust allow") {
-		t.Fatalf("expected 400 with /trust allow hint, got %d: %s", code, msg)
+	if code, msg := postStatus(t, api.URL, "/skills/expand", map[string]string{"workspace": ws, "name": "scoped"}); code != http.StatusBadRequest || !strings.Contains(msg, "untrusted") {
+		t.Fatalf("expected 400 with untrusted hint, got %d: %s", code, msg)
 	}
 	var s1 app.Session
 	call(t, api.URL, "POST", "/sessions", map[string]string{"workspace": ws, "profileId": mainProf.ID}, &s1)
-	if code, msg := postStatus(t, api.URL, "/sessions/"+s1.ID+"/runs", map[string]string{"submissionId": "untrusted-slash", "input": "/skill:scoped"}); code != http.StatusBadRequest || !strings.Contains(msg, "/trust allow") {
+	if code, msg := postStatus(t, api.URL, "/sessions/"+s1.ID+"/runs", map[string]string{"submissionId": "untrusted-slash", "input": "/skill:scoped"}); code != http.StatusBadRequest || !strings.Contains(msg, "untrusted") {
 		t.Fatalf("expected /skill submit blocked in untrusted workspace, got %d: %s", code, msg)
 	}
 	call(t, api.URL, "POST", "/sessions/"+s1.ID+"/runs", map[string]string{"submissionId": "u1", "input": "hello"}, nil)
@@ -302,9 +302,12 @@ func TestSkillTrustAndRuntimeEnforcementEndToEnd(t *testing.T) {
 
 	// Trust workspace and verify policy rules.
 	call(t, api.URL, "PUT", "/workspaces/trust", map[string]any{"workspace": ws, "trusted": true}, nil)
-	call(t, api.URL, "PUT", "/tools/policy", app.ToolPolicy{
-		Deny:            []string{"apply_patch:.env"},
-		RequireApproval: []string{"shell:echo"},
+	call(t, api.URL, "PATCH", "/config", map[string]any{
+		"scope": "global",
+		"patch": map[string]any{
+			"policy.deny":            []string{"apply_patch:.env"},
+			"policy.requireApproval": []string{"shell:echo"},
+		},
 	}, nil)
 
 	// 2. Inline allowed-tools: same-turn serialization, deferred lsp auto-activation,
@@ -426,7 +429,10 @@ func TestSkillTrustAndRuntimeEnforcementEndToEnd(t *testing.T) {
 	}
 
 	// 7. context:fork fails closed when run_subagent is disabled (never returns body inline).
-	call(t, api.URL, "PUT", "/tools/policy", app.ToolPolicy{Disabled: []string{"run_subagent"}}, nil)
+	call(t, api.URL, "PATCH", "/config", map[string]any{
+		"scope": "global",
+		"patch": map[string]any{"policy.disabled": []string{"run_subagent"}},
+	}, nil)
 	scenario.Store("fork-disabled")
 	mainTurn.Store(0)
 	var s8 app.Session

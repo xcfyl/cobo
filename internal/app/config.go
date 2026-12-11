@@ -297,7 +297,10 @@ func (s *Service) PatchConfig(scope, workspace, sessionID string, patch map[stri
 	default:
 		return config.Resolved{}, InputError("scope must be global, project, or local")
 	}
-	if _, err := config.PatchFile(target, patch, perm); err != nil {
+	s.configMu.Lock()
+	_, err = config.PatchFile(target, patch, perm)
+	s.configMu.Unlock()
+	if err != nil {
 		return config.Resolved{}, InputError(err.Error())
 	}
 	return s.Config(ws, "")

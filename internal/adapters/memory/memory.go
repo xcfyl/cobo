@@ -37,6 +37,177 @@ func NewStore(homeDir, workspace, runID string) *Store {
 	return &Store{globalDir: g, projectDir: p, runID: runID}
 }
 
+func (s *Store) GlobalDir() string {
+	if s == nil {
+		return ""
+	}
+	return s.globalDir
+}
+
+func (s *Store) ProjectDir() string {
+	if s == nil {
+		return ""
+	}
+	return s.projectDir
+}
+
+// FileInfo describes a global or project Markdown memory file for /memory inspection.
+type FileInfo struct {
+	Scope   string // "global" | "project"
+	Name    string
+	Path    string
+	Bytes   int64
+	Exists  bool
+	Preview string
+}
+
+// ListFiles returns all global and project Markdown memory files (ensuring MEMORY.md
+// entries are surfaced even if not yet created so users can open them directly).
+func (s *Store) ListFiles() []FileInfo {
+	if s == nil {
+		return nil
+	}
+	var out []FileInfo
+	scanScope := func(scope, dir string) {
+		if dir == "" {
+			return
+		}
+		entries, err := os.ReadDir(dir)
+		foundIndex := false
+		var topics []FileInfo
+		if err == nil {
+			for _, e := range entries {
+				if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
+					continue
+				}
+				full := filepath.Join(dir, e.Name())
+				raw, _ := os.ReadFile(full)
+				info, _ := e.Info()
+				sz := int64(len(raw))
+				if info != nil {
+					sz = info.Size()
+				}
+				fi := FileInfo{
+					Scope:   scope,
+					Name:    e.Name(),
+					Path:    full,
+					Bytes:   sz,
+					Exists:  true,
+					Preview: memoryPreview(string(raw), 220),
+				}
+				if e.Name() == "MEMORY.md" {
+					foundIndex = true
+					out = append(out, fi)
+				} else {
+					topics = append(topics, fi)
+				}
+			}
+		}
+		if !foundIndex {
+			out = append(out, FileInfo{
+				Scope:  scope,
+				Name:   "MEMORY.md",
+				Path:   filepath.Join(dir, "MEMORY.md"),
+				Exists: false,
+			})
+		}
+		sort.Slice(topics, func(i, j int) bool { return topics[i].Name < topics[j].Name })
+		out = append(out, topics...)
+	}
+	scanScope("project", s.projectDir)
+	scanScope("global", s.globalDir)
+	return out
+}
+
+// Upsert writes or appends content to a global/project Markdown memory file atomically.
+func (s *Store) Upsert(scope, file, content string, appendMode bool) (FileInfo, error) {
+	dir, err := s.dirForScope(scope)
+	if err != nil {
+		return FileInfo{}, err
+	}
+	name, err := cleanMemoryFile(file)
+	if err != nil {
+		return FileInfo{}, err
+	}
+	body := strings.TrimSpace(strings.ReplaceAll(content, "\r\n", "\n"))
+	if body == "" {
+		return FileInfo{}, errors.New("memory content must be non-empty")
+	}
+	runLabel := s.runID
+	if runLabel == "" {
+		runLabel = "manual"
+	}
+	stamp := fmt.Sprintf("<!-- updated: %s run: %s -->", time.Now().UTC().Format("2006-01-02"), runLabel)
+	target := filepath.Join(dir, name)
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		return FileInfo{}, err
+	}
+	var final string
+	if appendMode {
+		prev, _ := os.ReadFile(target)
+		prevText := strings.TrimRight(string(prev), "\n")
+		if prevText != "" {
+			final = prevText + "\n\n" + stamp + "\n" + body + "\n"
+		} else {
+			final = stamp + "\n" + body + "\n"
+		}
+	} else {
+		if !strings.Contains(body, "<!-- updated:") {
+			final = stamp + "\n" + body + "\n"
+		} else {
+			final = body + "\n"
+		}
+	}
+	if len(final) > maxMemoryFileBytes {
+		return FileInfo{}, fmt.Errorf("memory file exceeds %d byte limit", maxMemoryFileBytes)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(target), ".mem-*.tmp")
+	if err != nil {
+		return FileInfo{}, err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.WriteString(final); err != nil {
+		tmp.Close()
+		return FileInfo{}, err
+	}
+	if err := tmp.Close(); err != nil {
+		return FileInfo{}, err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		return FileInfo{}, err
+	}
+	scopeLabel := strings.ToLower(strings.TrimSpace(scope))
+	if scopeLabel == "" {
+		scopeLabel = "project"
+	}
+	return FileInfo{
+		Scope:   scopeLabel,
+		Name:    name,
+		Path:    target,
+		Bytes:   int64(len(final)),
+		Exists:  true,
+		Preview: memoryPreview(final, 220),
+	}, nil
+}
+
+func memoryPreview(raw string, maxBytes int) string {
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	var kept []string
+	for _, l := range lines {
+		t := strings.TrimSpace(l)
+		if t == "" || strings.HasPrefix(t, "<!--") {
+			continue
+		}
+		kept = append(kept, t)
+	}
+	flat := strings.Join(kept, " · ")
+	if len(flat) <= maxBytes {
+		return flat
+	}
+	return strings.ToValidUTF8(flat[:maxBytes], "") + "…"
+}
+
 func (s *Store) dirForScope(scope string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(scope)) {
 	case "", "project":

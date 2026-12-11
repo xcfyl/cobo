@@ -28,7 +28,7 @@ type RawStep struct {
 // with cumulative turn telemetry for the active in-flight turn.
 type DistillResult struct {
 	Blocks         []Block
-	FirstByID      map[int64]string // maps RawStep.Seq -> first emitted Block.ID (for /find jumps)
+	FirstByID      map[int64]string // maps RawStep.Seq -> first emitted Block.ID (for Ctrl+F search jumps)
 	LiveBeat       WorkBeatSummary  // cumulative counters for the active in-flight turn
 	LiveToolIdx    int              // index in Blocks of the latest running/pending standalone tool, or -1
 	LiveToolCallID string           // Call.ID of the live tool at LiveToolIdx

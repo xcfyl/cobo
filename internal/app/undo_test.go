@@ -73,7 +73,7 @@ func TestUndoReservesOnlyItsWorkspace(t *testing.T) {
 
 	result := make(chan error, 1)
 	go func() {
-		_, err := service.Undo(session.ID, "run", "")
+		_, err := service.Rewind(t.Context(), session.ID, app.RewindRequest{Target: "files", Scope: "run"})
 		result <- err
 	}()
 	select {
@@ -89,8 +89,8 @@ func TestUndoReservesOnlyItsWorkspace(t *testing.T) {
 			t.Errorf("submit in reserved workspace: got %v, want conflict", err)
 		}
 	}
-	if _, err := service.Undo(sameWorkspace.ID, "run", ""); !errors.Is(err, app.ErrConflict) {
-		t.Errorf("concurrent undo in reserved workspace: got %v, want conflict", err)
+	if _, err := service.Rewind(t.Context(), sameWorkspace.ID, app.RewindRequest{Target: "files", Scope: "run"}); !errors.Is(err, app.ErrConflict) {
+		t.Errorf("concurrent rewind in reserved workspace: got %v, want conflict", err)
 	}
 	if _, err := service.Submit(otherWorkspace.ID, "independent", "Independent task", nil); err != nil {
 		t.Errorf("submit in separate workspace: %v", err)

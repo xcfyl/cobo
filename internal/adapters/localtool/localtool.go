@@ -1436,7 +1436,7 @@ func (f Factory) MCPHealth(ctx context.Context, dir string, global []app.MCPServ
 			Source:    src,
 			Enabled:   false,
 			Healthy:   false,
-			Error:     "untrusted workspace (run /trust or pass --trust to enable project MCP servers)",
+			Error:     "untrusted workspace (approve Workspace trust in TUI / Ctrl+P or pass --trust to enable project MCP servers)",
 		})
 	}
 	return out, nil
@@ -1585,7 +1585,7 @@ func (f Factory) ExpandSkill(dir, name, args string, trustProject bool) (app.Exp
 		}, nil
 	}
 	if !trustProject && skill.HasProjectSkill(dir, name) {
-		return app.ExpandedSkill{}, app.InputError("workspace is untrusted; run /trust allow to enable project skill " + name)
+		return app.ExpandedSkill{}, app.InputError("workspace is untrusted; trust this workspace from the untrusted banner or Ctrl+P -> Workspace trust to enable project skill " + name)
 	}
 	return app.ExpandedSkill{}, app.ErrNotFound
 }

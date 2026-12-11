@@ -91,7 +91,10 @@ main();
 
 	_, api, stop := startBackend(t, filepath.Join(t.TempDir(), "state.sqlite"), nil)
 	defer stop()
-	call(t, api.URL, "PUT", "/tools/policy", app.ToolPolicy{AllowNetwork: true}, nil)
+	call(t, api.URL, "PATCH", "/config", map[string]any{
+		"scope": "global",
+		"patch": map[string]any{"sandbox.allowNetwork": true},
+	}, nil)
 	var profile app.Profile
 	call(t, api.URL, "PUT", "/providers", map[string]any{"profile": app.Profile{
 		Name: "p", Protocol: "chat-completions", URL: cloud.URL, Model: "m",

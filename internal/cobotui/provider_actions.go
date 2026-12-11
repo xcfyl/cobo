@@ -12,7 +12,7 @@ import (
 )
 
 func (r *Root) openModes(ctx *scene.Context) {
-	d := newListDialog(r.alloc, r.locale, r.tr("Execution Mode", "选择执行模式"), r.tr("↑↓ select · Enter apply · Esc close", "↑↓ 选择 · Enter 应用 · Esc 关闭"), 8)
+	d := newListDialog(r.alloc, r.locale, r.tr("Permission Mode (/permission)", "权限模式 (/permission)"), r.tr("↑↓ select · Enter apply · p tool rules · Esc close", "↑↓ 选择 · Enter 应用 · p 工具规则 · Esc 关闭"), 8)
 	d.list.LabelWidth = 18
 	cur := ""
 	if r.state != nil {
@@ -36,28 +36,116 @@ func (r *Root) openModes(ctx *scene.Context) {
 		c.PopOverlay(false)
 		r.applyMode(c, it.Data.(string))
 	}
+	d.onKey = func(c *scene.Context, ev input.KeyEvent) bool {
+		if ev.Code == input.KeyText && ev.Mod == 0 && ev.Text == "p" {
+			c.PopOverlay(false)
+			r.openConfigWithFilter(c, "policy")
+			return true
+		}
+		return false
+	}
 	ctx.PushOverlay(d)
 }
 
+func (r *Root) commandModel(ctx *scene.Context, arg string) {
+	trimmed := strings.TrimSpace(arg)
+	if trimmed == "" {
+		r.openModels(ctx)
+		return
+	}
+	fields := strings.Fields(trimmed)
+	if strings.EqualFold(fields[0], "add") {
+		preset := ""
+		if len(fields) > 1 {
+			preset = strings.Join(fields[1:], " ")
+		}
+		r.openSetupWithArg(ctx, preset)
+		return
+	}
+	// Filter existing profiles; switch directly on exact or unique match.
+	q := strings.ToLower(trimmed)
+	var exact *app.Profile
+	var matches []app.Profile
+	for i := range r.profiles {
+		p := r.profiles[i]
+		if strings.EqualFold(p.ID, trimmed) || strings.EqualFold(p.Name, trimmed) || strings.EqualFold(p.Model, trimmed) {
+			cp := p
+			exact = &cp
+			break
+		}
+		if strings.Contains(strings.ToLower(p.Name), q) || strings.Contains(strings.ToLower(p.Model), q) || strings.Contains(strings.ToLower(p.ID), q) {
+			matches = append(matches, p)
+		}
+	}
+	if exact != nil {
+		r.selectSessionModel(ctx, *exact)
+		return
+	}
+	if len(matches) == 1 {
+		r.selectSessionModel(ctx, matches[0])
+		return
+	}
+	r.openModelsFiltered(ctx, trimmed)
+}
+
+func (r *Root) selectSessionModel(ctx *scene.Context, p app.Profile) {
+	if r.state == nil {
+		return
+	}
+	sid := r.state.Snap.Session.ID
+	if r.client == nil {
+		r.state.Snap.Session.ProfileID = p.ID
+		r.state.Version++
+		ctx.ShowToast(r.tr("Switched model: ", "已切换模型：")+CleanText(p.Model), scene.ToastOK)
+		return
+	}
+	go func() {
+		err := r.client.SelectModel(r.appCtx, sid, p.ID)
+		ctx.Post(func(uc *scene.Context) {
+			if err != nil {
+				uc.ShowToast(r.tr("Failed to switch model: ", "切换模型失败：")+err.Error(), scene.ToastError)
+				return
+			}
+			if r.state != nil && r.state.Snap.Session.ID == sid {
+				r.state.Snap.Session.ProfileID = p.ID
+				r.state.Version++
+			}
+			uc.ShowToast(r.tr("Switched model: ", "已切换模型：")+CleanText(p.Model), scene.ToastOK)
+		})
+	}()
+}
+
 func (r *Root) openModels(ctx *scene.Context) {
-	d := newListDialog(r.alloc, r.locale, r.tr("Models & Providers", "模型与提供商"), r.tr("Enter use · d default · n new · e edit · Esc close", "Enter 选用 · d 设为默认 · n 新增 · e 编辑 · Esc 关闭"), 32)
-	d.list.EmptyText = r.tr("No models configured yet (press n to add)", "暂无已配置模型（按 n 新增）")
+	r.openModelsFiltered(ctx, "")
+}
+
+func (r *Root) openModelsFiltered(ctx *scene.Context, filter string) {
+	title := r.tr("Models & Providers (/model)", "模型与提供商 (/model)")
+	if strings.TrimSpace(filter) != "" {
+		title = r.tr("Models · ", "模型 · ") + strings.TrimSpace(filter)
+	}
+	d := newListDialog(r.alloc, r.locale, title, r.tr("Enter use · d default · n add · e edit · Esc close", "Enter 选用 · d 设为默认 · n 新增 · e 编辑 · Esc 关闭"), 32)
+	d.list.EmptyText = r.tr("No matching models (press n to add)", "未找到匹配模型（按 n 新增）")
+	q := strings.ToLower(strings.TrimSpace(filter))
 	fill := func() {
 		curID := ""
 		if r.state != nil {
 			curID = r.state.Snap.Session.ProfileID
 		}
-		items := make([]widget.ListItem, len(r.profiles))
+		var items []widget.ListItem
 		sel := 0
-		for i, p := range r.profiles {
+		for _, p := range r.profiles {
+			if q != "" && !strings.Contains(strings.ToLower(p.Name), q) && !strings.Contains(strings.ToLower(p.Model), q) && !strings.Contains(strings.ToLower(p.ID), q) {
+				continue
+			}
 			if p.ID == curID {
-				sel = i
+				sel = len(items)
 			}
 			tag := p.Protocol
 			if p.ID == r.defaultProfID {
 				tag = r.tr("★ default · ", "★ 默认 · ") + tag
 			}
-			items[i] = widget.ListItem{ID: p.ID, Label: CleanText(p.Name), Description: CleanText(p.Model), Tag: tag, Data: p}
+			items = append(items, widget.ListItem{ID: p.ID, Label: CleanText(p.Name), Description: CleanText(p.Model), Tag: tag, Data: p})
 		}
 		d.list.SetItems(items)
 		d.list.Selected = sel
@@ -66,23 +154,7 @@ func (r *Root) openModels(ctx *scene.Context) {
 	d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
 		p := it.Data.(app.Profile)
 		c.PopOverlay(false)
-		if r.state == nil {
-			return
-		}
-		sid := r.state.Snap.Session.ID
-		go func() {
-			err := r.client.SelectModel(r.appCtx, sid, p.ID)
-			c.Post(func(uc *scene.Context) {
-				if err != nil {
-					uc.ShowToast(r.tr("Failed to switch model: ", "切换模型失败：")+err.Error(), scene.ToastError)
-					return
-				}
-				if r.state != nil && r.state.Snap.Session.ID == sid {
-					r.state.Snap.Session.ProfileID = p.ID
-				}
-				uc.ShowToast(r.tr("Switched model: ", "已切换模型：")+CleanText(p.Model), scene.ToastOK)
-			})
-		}()
+		r.selectSessionModel(c, p)
 	}
 	d.onKey = func(c *scene.Context, ev input.KeyEvent) bool {
 		if ev.Code != input.KeyText || ev.Mod != 0 {
@@ -218,7 +290,7 @@ func (r *Root) openSetup(ctx *scene.Context, existing *app.Profile) {
 		r.openProviderForm(ctx, existing, nil)
 		return
 	}
-	d := newListDialog(r.alloc, r.locale, r.tr("Select Model Provider (/setup)", "选择模型提供商 (/setup)"), r.tr("Enter pick preset · Esc close", "Enter 选择预设 · Esc 关闭"), 26)
+	d := newListDialog(r.alloc, r.locale, r.tr("Add Model Provider (/model add)", "添加模型提供商 (/model add)"), r.tr("Enter pick preset · Esc close", "Enter 选择预设 · Esc 关闭"), 26)
 	items := make([]widget.ListItem, 0, len(builtinProviderPresets))
 	for i := range builtinProviderPresets {
 		pr := builtinProviderPresets[i]

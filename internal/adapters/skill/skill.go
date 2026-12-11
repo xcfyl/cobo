@@ -752,7 +752,7 @@ func (t manageTool) Run(_ context.Context, inv agent.Invocation) (agent.Result, 
 		}
 		note := "available starting next run"
 		if strings.EqualFold(strings.TrimSpace(args.Scope), "project") && !t.trustProject {
-			note = "trust this workspace with /trust allow to activate project skills"
+			note = "trust this workspace (TUI banner / Ctrl+P or --trust) to activate project skills"
 		}
 		return agent.Result{Status: agent.Completed, Text: fmt.Sprintf("Created skill file %s (%s).", target, note)}, nil
 

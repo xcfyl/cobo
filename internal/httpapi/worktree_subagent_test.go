@@ -327,18 +327,18 @@ func TestM4SubagentExploreCompactSummaryAndCascadeCancel(t *testing.T) {
 	if snap.Runs[0].State != "completed" {
 		t.Fatalf("parent run failed: %+v", snap.Runs[0])
 	}
-	if len(snap.Subagents) != 1 || snap.Subagents[0].Phase != "completed" || snap.Subagents[0].Model != "mini-model" || snap.Subagents[0].Role != "explore" {
-		t.Fatalf("unexpected subagent state in snapshot: %+v", snap.Subagents)
+	if len(snap.Agents) != 1 || snap.Agents[0].Phase != "completed" || snap.Agents[0].Model != "mini-model" || snap.Agents[0].Role != "explore" {
+		t.Fatalf("unexpected agent state in snapshot: %+v", snap.Agents)
 	}
 	for _, msg := range snap.Messages {
 		if strings.Contains(msg.Text, "VERBOSE_SECRET_NOISE") {
 			t.Fatalf("parent history should not contain raw verbose reads from subagent")
 		}
 	}
-	historyPath := base + "/subagents/" + snap.Subagents[0].ID
+	historyPath := base + "/agents/" + snap.Agents[0].ID
 	var history app.SubagentSnapshot
 	call(t, api.URL, "GET", historyPath, nil, &history)
-	if history.Agent.ID != snap.Subagents[0].ID || history.Agent.Task != "Find HandleOAuthCallback" ||
+	if history.Agent.ID != snap.Agents[0].ID || history.Agent.Task != "Find HandleOAuthCallback" ||
 		history.Agent.Phase != "completed" || history.Agent.Turn != 2 || history.Agent.Detail == "" ||
 		history.After == 0 || history.Partial.Text != "" {
 		t.Fatalf("unexpected child history metadata: %+v", history.Agent)
@@ -362,7 +362,7 @@ func TestM4SubagentExploreCompactSummaryAndCascadeCancel(t *testing.T) {
 	var other app.Session
 	call(t, api.URL, "POST", "/sessions", map[string]any{"workspace": ws, "profileId": mainProfile.ID}, &other)
 	for _, suffix := range []string{"", "/events"} {
-		req, err := http.NewRequest("GET", api.URL+"/v1/sessions/"+other.ID+"/subagents/"+history.Agent.ID+suffix, nil)
+		req, err := http.NewRequest("GET", api.URL+"/v1/sessions/"+other.ID+"/agents/"+history.Agent.ID+suffix, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -387,10 +387,10 @@ func TestM4SubagentExploreCompactSummaryAndCascadeCancel(t *testing.T) {
 	}
 	var during app.Snapshot
 	call(t, api.URL, "GET", base, nil, &during)
-	if len(during.Subagents) != 2 || during.Partial.Text != "" {
+	if len(during.Agents) != 2 || during.Partial.Text != "" {
 		t.Fatal("child stream appeared in the parent partial")
 	}
-	livePath := base + "/subagents/" + during.Subagents[1].ID
+	livePath := base + "/agents/" + during.Agents[1].ID
 	var live app.SubagentSnapshot
 	call(t, api.URL, "GET", livePath, nil, &live)
 	if live.Agent.Phase != "running" || live.After == 0 {
@@ -426,8 +426,8 @@ func TestM4SubagentExploreCompactSummaryAndCascadeCancel(t *testing.T) {
 	if len(cancelSnap.Runs) < 2 || cancelSnap.Runs[1].State != "cancelled" {
 		t.Fatalf("expected cancelled parent run, got %+v", cancelSnap.Runs)
 	}
-	if len(cancelSnap.Subagents) < 2 || cancelSnap.Subagents[1].Phase != "cancelled" {
-		t.Fatalf("expected cancelled subagent event, got %+v", cancelSnap.Subagents)
+	if len(cancelSnap.Agents) < 2 || cancelSnap.Agents[1].Phase != "cancelled" {
+		t.Fatalf("expected cancelled agent event, got %+v", cancelSnap.Agents)
 	}
 	readEvents(t, api.URL, livePath, live.After, func(event app.Event) bool {
 		var status app.SubagentEvent

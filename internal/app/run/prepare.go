@@ -26,7 +26,9 @@ func (s *Service) prepareRun(j Job) (runPreparation, error) {
 	eff := wsCfg.Resolved.Effective
 
 	profile := j.Profile
-	if profile.ReasoningEffort == "" && eff.ReasoningEffort != "" {
+	if sessionEffort := strings.TrimSpace(s.SessionEffort(j.SessionID, j.Effort)); sessionEffort != "" {
+		profile.ReasoningEffort = sessionEffort
+	} else if profile.ReasoningEffort == "" && eff.ReasoningEffort != "" {
 		profile.ReasoningEffort = eff.ReasoningEffort
 	}
 	if profile.ThinkingBudget == 0 && eff.ThinkingBudget != nil {

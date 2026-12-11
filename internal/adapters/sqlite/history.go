@@ -155,8 +155,8 @@ func (s *Store) ForkSessionWithMeta(sourceSessionID string, throughSeq int64, ti
 		}
 		newID := agent.ID()
 		if _, err := tx.Exec(
-			"INSERT INTO sessions(id,title,workspace,profile,mode,archived,parent_id,fork_seq,worktree_repo,worktree_branch) VALUES(?,?,?,?,?,0,?,?,?,?)",
-			newID, title, targetWS, source.ProfileID, source.Mode, source.ID, effectiveThrough, strings.TrimSpace(wtRepo), strings.TrimSpace(wtBranch),
+			"INSERT INTO sessions(id,title,workspace,profile,mode,effort,goal,goal_verify,archived,parent_id,fork_seq,worktree_repo,worktree_branch) VALUES(?,?,?,?,?,?,?,?,0,?,?,?,?)",
+			newID, title, targetWS, source.ProfileID, source.Mode, source.Effort, source.Goal, source.GoalVerify, source.ID, effectiveThrough, strings.TrimSpace(wtRepo), strings.TrimSpace(wtBranch),
 		); err != nil {
 			return err
 		}
@@ -205,4 +205,82 @@ func (s *Store) ForkSessionWithMeta(sourceSessionID string, throughSeq int64, ti
 		return err
 	})
 	return forked, err
+}
+
+// ClearSession resets the session's active context window in-place by advancing the
+// checkpoint boundary to the latest message sequence with an empty summary/ledger.
+func (s *Store) ClearSession(sessionID string) (app.ClearResult, error) {
+	var out app.ClearResult
+	out.SessionID = sessionID
+	err := s.tx(func(tx *transaction) error {
+		if _, err := readSession(tx.QueryRow("SELECT "+sessionColumns+" FROM sessions WHERE id=?", sessionID)); err != nil {
+			return err
+		}
+		var active int
+		if err := tx.QueryRow("SELECT count(*) FROM runs WHERE session=? AND state IN ('queued','running','waiting')", sessionID).Scan(&active); err != nil {
+			return err
+		}
+		if active > 0 {
+			return app.ErrConflict
+		}
+		var maxSeq int64
+		if err := tx.QueryRow("SELECT coalesce(max(seq),0) FROM messages WHERE session=?", sessionID).Scan(&maxSeq); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(
+			"INSERT INTO checkpoints(session,through_seq,summary,focus,ledger) VALUES(?,?,'','','') ON CONFLICT(session) DO UPDATE SET through_seq=excluded.through_seq,summary='',focus='',ledger=''",
+			sessionID, maxSeq,
+		); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM session_todos WHERE session=?", sessionID); err != nil {
+			return err
+		}
+		out.ClearedThrough = maxSeq
+		var latestRunID string
+		if rErr := tx.QueryRow("SELECT id FROM runs WHERE session=? ORDER BY rowid DESC LIMIT 1", sessionID).Scan(&latestRunID); rErr == nil && latestRunID != "" {
+			res, err := appendEvent(tx, sessionID, latestRunID, "context.cleared", map[string]any{"through": maxSeq})
+			if err != nil {
+				return err
+			}
+			if eid, err := res.LastInsertId(); err == nil {
+				out.Event = eid
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
+// ActiveContextState returns the current active checkpoint, post-checkpoint messages,
+// and latest context.cleared boundary for /context and /btw.
+func (s *Store) ActiveContextState(sessionID string) (agent.Checkpoint, []agent.Entry, int64, error) {
+	var cp agent.Checkpoint
+	var history []agent.Entry
+	var clearedThrough int64
+	err := s.tx(func(tx *transaction) error {
+		if _, err := readSession(tx.QueryRow("SELECT "+sessionColumns+" FROM sessions WHERE id=?", sessionID)); err != nil {
+			return err
+		}
+		var ledgerRaw string
+		err := tx.QueryRow("SELECT through_seq,summary,focus,ledger FROM checkpoints WHERE session=?", sessionID).
+			Scan(&cp.Through, &cp.Summary, &cp.Focus, &ledgerRaw)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		cp.Ledger = decodeLedger(ledgerRaw)
+		history, err = list(tx, "SELECT seq,body FROM messages WHERE session=? AND seq>? ORDER BY seq", readEntry, sessionID, cp.Through)
+		if err != nil {
+			return err
+		}
+		var clearRaw string
+		if cErr := tx.QueryRow("SELECT data FROM events WHERE session=? AND type='context.cleared' ORDER BY id DESC LIMIT 1", sessionID).Scan(&clearRaw); cErr == nil && clearRaw != "" {
+			// Minimal JSON parse without extra import by looking up through_seq when summary/ledger are empty.
+			if cp.Summary == "" && cp.Ledger.IsEmpty() && cp.Through > 0 {
+				clearedThrough = cp.Through
+			}
+		}
+		return nil
+	})
+	return cp, history, clearedThrough, err
 }

@@ -190,7 +190,7 @@ func runTrigger(ctx context.Context, args []string, stdout, stderr io.Writer) in
 			return ExitDaemon
 		}
 		var tr app.Trigger
-		if err := c.doJSON(ctx, http.MethodPost, "/triggers/"+url.PathEscape(fs.Arg(0))+"/toggle",
+		if err := c.doJSON(ctx, http.MethodPatch, "/triggers/"+url.PathEscape(fs.Arg(0)),
 			map[string]bool{"enabled": sub == "enable"}, &tr); err != nil {
 			fmt.Fprintln(stderr, "error:", err)
 			return mapErrExit(err)

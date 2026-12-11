@@ -16,79 +16,239 @@ import (
 
 type server struct{ s *app.Service }
 
+// Options carries daemon runtime metadata and lifecycle hooks surfaced by
+// GET /v1/daemon/health and POST /v1/daemon/shutdown.
+type Options struct {
+	Version   string
+	Commit    string
+	Date      string
+	PID       int
+	StartedAt string
+	Binary    string
+	Shutdown  func()
+}
+
+// HealthResponse describes live cobod readiness and process metadata.
+type HealthResponse struct {
+	Ready      bool   `json:"ready"`
+	Version    string `json:"version,omitempty"`
+	Commit     string `json:"commit,omitempty"`
+	PID        int    `json:"pid,omitempty"`
+	StartedAt  string `json:"startedAt,omitempty"`
+	Binary     string `json:"binary,omitempty"`
+	ActiveRuns int    `json:"activeRuns"`
+}
+
+// RouteSpec pairs an HTTP method and pattern registered on cobod's ServeMux.
+type RouteSpec struct {
+	Method string
+	Path   string
+}
+
+// RegisteredRoutes returns the canonical list of HTTP routes served by NewWithOptions
+// (used by tests to enforce 100% parity with protocol/openapi.json).
+func RegisteredRoutes() []RouteSpec {
+	var routes []RouteSpec
+	registerRoutes(server{}, Options{}, func(pattern string, _ func(http.ResponseWriter, *http.Request)) {
+		method, path, ok := splitRoutePattern(pattern)
+		if ok {
+			routes = append(routes, RouteSpec{Method: method, Path: path})
+		}
+	})
+	return routes
+}
+
+func splitRoutePattern(pattern string) (string, string, bool) {
+	for i := 0; i < len(pattern); i++ {
+		if pattern[i] == ' ' {
+			return pattern[:i], pattern[i+1:], true
+		}
+	}
+	return "", "", false
+}
+
 func New(s *app.Service, token string) http.Handler {
+	return NewWithOptions(s, token, Options{})
+}
+
+func NewWithOptions(s *app.Service, token string, opts Options) http.Handler {
 	api := server{s}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, _ *http.Request) { send(w, http.StatusOK, map[string]bool{"ready": true}) })
-	mux.HandleFunc("GET /v1/sessions", func(w http.ResponseWriter, r *http.Request) {
+	registerRoutes(api, opts, mux.HandleFunc)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+			send(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func registerRoutes(api server, opts Options, handle func(string, func(http.ResponseWriter, *http.Request))) {
+	s := api.s
+	// Daemon & Diagnostics
+	handle("GET /v1/daemon/health", func(w http.ResponseWriter, _ *http.Request) {
+		send(w, http.StatusOK, HealthResponse{
+			Ready:      true,
+			Version:    opts.Version,
+			Commit:     opts.Commit,
+			PID:        opts.PID,
+			StartedAt:  opts.StartedAt,
+			Binary:     opts.Binary,
+			ActiveRuns: s.ActiveRunCount(),
+		})
+	})
+	handle("POST /v1/daemon/shutdown", func(w http.ResponseWriter, r *http.Request) {
+		if opts.Shutdown == nil {
+			send(w, http.StatusNotImplemented, map[string]string{"error": "daemon shutdown is not enabled"})
+			return
+		}
+		force := r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
+		if !force && r.Body != nil {
+			var req struct {
+				Force bool `json:"force"`
+			}
+			_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req)
+			force = req.Force
+		}
+		if active := s.ActiveRunCount(); active > 0 && !force {
+			send(w, http.StatusConflict, map[string]any{
+				"error":      fmt.Sprintf("cannot stop cobod while %d run(s) are active (pass force=true to override)", active),
+				"activeRuns": active,
+			})
+			return
+		}
+		send(w, http.StatusOK, map[string]any{"stopping": true, "pid": opts.PID})
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			opts.Shutdown()
+		}()
+	})
+	handle("GET /v1/doctor", func(w http.ResponseWriter, r *http.Request) {
+		rep, err := s.Doctor(r.Context(), r.URL.Query().Get("workspace"), r.URL.Query().Get("session"))
+		respond(w, rep, err)
+	})
+	handle("POST /v1/reload", api.reload)
+
+	// Sessions & Timeline
+	handle("GET /v1/sessions", func(w http.ResponseWriter, r *http.Request) {
 		items, err := s.Sessions(app.SessionListFilter{
 			Query:    r.URL.Query().Get("q"),
 			Archived: r.URL.Query().Get("archived"),
 		})
 		respond(w, items, err)
 	})
-	mux.HandleFunc("POST /v1/sessions", api.create)
-	mux.HandleFunc("GET /v1/sessions/{session}", func(w http.ResponseWriter, r *http.Request) {
+	handle("POST /v1/sessions", api.create)
+	handle("GET /v1/sessions/{session}", func(w http.ResponseWriter, r *http.Request) {
 		snap, err := s.Snapshot(r.PathValue("session"))
 		respond(w, snap, err)
 	})
-	mux.HandleFunc("PATCH /v1/sessions/{session}", api.updateSession)
-	mux.HandleFunc("PUT /v1/sessions/{session}", api.updateSession)
-	mux.HandleFunc("GET /v1/sessions/{session}/files", api.sessionFiles)
-	mux.HandleFunc("PUT /v1/sessions/{session}/model", api.selectModel)
-	mux.HandleFunc("PUT /v1/sessions/{session}/mode", api.selectMode)
-	mux.HandleFunc("POST /v1/sessions/{session}/fork", api.fork)
-	mux.HandleFunc("POST /v1/sessions/{session}/worktree/merge", api.mergeWorktree)
-	mux.HandleFunc("POST /v1/sessions/{session}/worktree/cleanup", api.cleanupWorktree)
-	mux.HandleFunc("DELETE /v1/sessions/{session}/worktree", api.cleanupWorktree)
-	mux.HandleFunc("POST /v1/sessions/{session}/compact", api.compact)
-	mux.HandleFunc("GET /v1/sessions/{session}/undo", func(w http.ResponseWriter, r *http.Request) {
-		status, err := s.UndoStatus(r.Context(), r.PathValue("session"))
-		respond(w, status, err)
-	})
-	mux.HandleFunc("POST /v1/sessions/{session}/undo", api.undo)
-	mux.HandleFunc("POST /v1/sessions/{session}/runs", api.submit)
-	mux.HandleFunc("GET /v1/sessions/{session}/events", api.events)
-	mux.HandleFunc("GET /v1/sessions/{session}/subagents/{agent}", func(w http.ResponseWriter, r *http.Request) {
-		snap, err := s.SubagentSnapshot(r.PathValue("session"), r.PathValue("agent"))
-		respond(w, snap, err)
-	})
-	mux.HandleFunc("GET /v1/sessions/{session}/subagents/{agent}/events", api.subagentEvents)
-	mux.HandleFunc("POST /v1/sessions/{session}/subagents/{agent}/inputs", api.addSubagentInput)
-	mux.HandleFunc("GET /v1/sessions/{session}/tools/{call}/output", func(w http.ResponseWriter, r *http.Request) {
-		log, err := s.ToolLog(r.PathValue("session"), r.PathValue("call"))
-		respond(w, log, err)
-	})
-	mux.HandleFunc("GET /v1/sessions/{session}/diff", func(w http.ResponseWriter, r *http.Request) {
+	handle("PATCH /v1/sessions/{session}", api.updateSession)
+	handle("GET /v1/sessions/{session}/events", api.events)
+	handle("GET /v1/sessions/{session}/files", api.sessionFiles)
+	handle("GET /v1/sessions/{session}/diff", func(w http.ResponseWriter, r *http.Request) {
 		diff, err := s.Diff(r.Context(), r.PathValue("session"))
 		respond(w, map[string]string{"diff": diff}, err)
 	})
-	mux.HandleFunc("POST /v1/runs/{run}/cancel", func(w http.ResponseWriter, r *http.Request) {
+	handle("GET /v1/sessions/{session}/context", func(w http.ResponseWriter, r *http.Request) {
+		bd, err := s.ContextBreakdown(r.Context(), r.PathValue("session"))
+		respond(w, bd, err)
+	})
+	handle("POST /v1/sessions/{session}/clear", func(w http.ResponseWriter, r *http.Request) {
+		res, err := s.ClearSession(r.PathValue("session"))
+		respond(w, res, err)
+	})
+	handle("POST /v1/sessions/{session}/compact", api.compact)
+	handle("POST /v1/sessions/{session}/fork", api.fork)
+	handle("GET /v1/sessions/{session}/rewind", func(w http.ResponseWriter, r *http.Request) {
+		status, err := s.RewindStatus(r.Context(), r.PathValue("session"))
+		respond(w, status, err)
+	})
+	handle("POST /v1/sessions/{session}/rewind", api.rewind)
+	handle("POST /v1/sessions/{session}/btw", api.askSideQuestion)
+	handle("POST /v1/sessions/{session}/worktree/merge", api.mergeWorktree)
+	handle("DELETE /v1/sessions/{session}/worktree", api.cleanupWorktree)
+
+	// Session Execution Controls
+	handle("PUT /v1/sessions/{session}/model", api.selectModel)
+	handle("PUT /v1/sessions/{session}/permission", api.selectPermission)
+	handle("PUT /v1/sessions/{session}/effort", api.selectEffort)
+	handle("PUT /v1/sessions/{session}/goal", api.setGoal)
+	handle("DELETE /v1/sessions/{session}/goal", func(w http.ResponseWriter, r *http.Request) {
+		sess, err := s.ClearGoal(r.PathValue("session"))
+		respond(w, sess, err)
+	})
+
+	// Runs, Tools, Approvals & Agents
+	handle("POST /v1/sessions/{session}/runs", api.submit)
+	handle("POST /v1/runs/{run}/cancel", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, map[string]bool{"ok": true}, s.Cancel(r.PathValue("run")))
 	})
-	mux.HandleFunc("POST /v1/runs/{run}/inputs", api.addInput)
-	mux.HandleFunc("DELETE /v1/runs/{run}/inputs/{input}", api.withdrawInput)
-	mux.HandleFunc("POST /v1/approvals/{id}", api.answerApproval)
-	mux.HandleFunc("GET /v1/providers", func(w http.ResponseWriter, _ *http.Request) {
+	handle("POST /v1/runs/{run}/inputs", api.addInput)
+	handle("DELETE /v1/runs/{run}/inputs/{input}", api.withdrawInput)
+	handle("POST /v1/approvals/{id}", api.answerApproval)
+	handle("GET /v1/sessions/{session}/tools/{call}/output", func(w http.ResponseWriter, r *http.Request) {
+		log, err := s.ToolLog(r.PathValue("session"), r.PathValue("call"))
+		respond(w, log, err)
+	})
+	handle("GET /v1/sessions/{session}/agents/{agent}", func(w http.ResponseWriter, r *http.Request) {
+		snap, err := s.AgentSnapshot(r.PathValue("session"), r.PathValue("agent"))
+		respond(w, snap, err)
+	})
+	handle("GET /v1/sessions/{session}/agents/{agent}/events", api.agentEvents)
+	handle("POST /v1/sessions/{session}/agents/{agent}/inputs", api.addAgentInput)
+	handle("GET /v1/agents/roles", func(w http.ResponseWriter, r *http.Request) {
+		roles, err := s.AgentRoles(r.URL.Query().Get("workspace"), r.URL.Query().Get("session"))
+		respond(w, roles, err)
+	})
+
+	// Providers
+	handle("GET /v1/providers", func(w http.ResponseWriter, _ *http.Request) {
 		items, id, err := s.Profiles()
 		respond(w, map[string]any{"profiles": items, "defaultId": id}, err)
 	})
-	mux.HandleFunc("PUT /v1/providers", api.save)
-	mux.HandleFunc("PUT /v1/providers/default", api.setDefault)
-	mux.HandleFunc("POST /v1/providers/models", api.models)
-	mux.HandleFunc("POST /v1/providers/test", api.probe)
-	mux.HandleFunc("GET /v1/mcp", func(w http.ResponseWriter, _ *http.Request) { cfg, err := s.MCP(); respond(w, cfg, err) })
-	mux.HandleFunc("PUT /v1/mcp", func(w http.ResponseWriter, r *http.Request) {
-		var cfg app.MCPConfig
-		if parse(w, r, &cfg) {
-			respond(w, map[string]bool{"ok": true}, s.SaveMCP(cfg))
+	handle("PUT /v1/providers", api.save)
+	handle("PUT /v1/providers/default", api.setDefault)
+	handle("POST /v1/providers/models", api.models)
+	handle("POST /v1/providers/probe", api.probe)
+
+	// Memory, Skills, MCP, Extensions & Triggers
+	handle("GET /v1/memory", func(w http.ResponseWriter, r *http.Request) {
+		ov, err := s.MemoryOverview(r.URL.Query().Get("workspace"), r.URL.Query().Get("session"))
+		respond(w, ov, err)
+	})
+	handle("POST /v1/memory", func(w http.ResponseWriter, r *http.Request) {
+		var in app.MemorySaveInput
+		if parse(w, r, &in) {
+			entry, err := s.SaveMemoryEntry(in)
+			respond(w, entry, err)
 		}
 	})
-	mux.HandleFunc("GET /v1/mcp/servers", func(w http.ResponseWriter, r *http.Request) {
+	handle("GET /v1/skills", func(w http.ResponseWriter, r *http.Request) {
+		items, err := s.Skills(r.URL.Query().Get("workspace"), r.URL.Query().Get("session"))
+		respond(w, items, err)
+	})
+	handle("POST /v1/skills/expand", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Workspace string `json:"workspace"`
+			SessionID string `json:"sessionId"`
+			Name      string `json:"name"`
+			Args      string `json:"args"`
+		}
+		if parse(w, r, &req) {
+			exp, err := s.ExpandSkill(req.Workspace, req.SessionID, req.Name, req.Args)
+			respond(w, exp, err)
+		}
+	})
+	handle("GET /v1/mcp/servers", func(w http.ResponseWriter, r *http.Request) {
 		items, err := s.EffectiveMCP(r.URL.Query().Get("workspace"), r.URL.Query().Get("session"))
 		respond(w, items, err)
 	})
-	mux.HandleFunc("PUT /v1/mcp/servers", func(w http.ResponseWriter, r *http.Request) {
+	handle("PUT /v1/mcp/servers", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Servers []app.MCPServer `json:"servers"`
 		}
@@ -96,25 +256,25 @@ func New(s *app.Service, token string) http.Handler {
 			respond(w, map[string]bool{"ok": true}, s.SaveMCPServers(req.Servers))
 		}
 	})
-	mux.HandleFunc("POST /v1/mcp/servers/{name}/toggle", func(w http.ResponseWriter, r *http.Request) {
+	handle("PATCH /v1/mcp/servers/{name}", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Enabled bool `json:"enabled"`
+			Enabled *bool `json:"enabled"`
 		}
 		if parse(w, r, &req) {
-			srv, err := s.ToggleMCPServer(r.PathValue("name"), req.Enabled)
+			srv, err := s.UpdateMCPServer(r.PathValue("name"), req.Enabled)
 			respond(w, srv, err)
 		}
 	})
-	mux.HandleFunc("GET /v1/mcp/health", func(w http.ResponseWriter, r *http.Request) {
+	handle("GET /v1/mcp/health", func(w http.ResponseWriter, r *http.Request) {
 		statuses, err := s.MCPHealth(r.Context(), r.URL.Query().Get("workspace"), r.URL.Query().Get("session"))
 		respond(w, statuses, err)
 	})
-	mux.HandleFunc("GET /v1/mcp/resources", func(w http.ResponseWriter, r *http.Request) {
+	handle("GET /v1/mcp/resources", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		list, err := s.MCPResources(r.Context(), q.Get("workspace"), q.Get("session"), q.Get("server"))
 		respond(w, list, err)
 	})
-	mux.HandleFunc("POST /v1/mcp/resources/read", func(w http.ResponseWriter, r *http.Request) {
+	handle("POST /v1/mcp/resources/read", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Workspace string `json:"workspace"`
 			SessionID string `json:"sessionId"`
@@ -126,12 +286,12 @@ func New(s *app.Service, token string) http.Handler {
 			respond(w, content, err)
 		}
 	})
-	mux.HandleFunc("GET /v1/mcp/prompts", func(w http.ResponseWriter, r *http.Request) {
+	handle("GET /v1/mcp/prompts", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		list, err := s.MCPPrompts(r.Context(), q.Get("workspace"), q.Get("session"), q.Get("server"))
 		respond(w, list, err)
 	})
-	mux.HandleFunc("POST /v1/mcp/prompts/expand", func(w http.ResponseWriter, r *http.Request) {
+	handle("POST /v1/mcp/prompts/expand", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Workspace string            `json:"workspace"`
 			SessionID string            `json:"sessionId"`
@@ -145,7 +305,7 @@ func New(s *app.Service, token string) http.Handler {
 			respond(w, exp, err)
 		}
 	})
-	mux.HandleFunc("POST /v1/mcp/servers/{name}/oauth/start", func(w http.ResponseWriter, r *http.Request) {
+	handle("POST /v1/mcp/servers/{name}/oauth/start", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Workspace string `json:"workspace"`
 			SessionID string `json:"sessionId"`
@@ -155,7 +315,7 @@ func New(s *app.Service, token string) http.Handler {
 			respond(w, started, err)
 		}
 	})
-	mux.HandleFunc("POST /v1/mcp/servers/{name}/oauth/wait", func(w http.ResponseWriter, r *http.Request) {
+	handle("POST /v1/mcp/servers/{name}/oauth/wait", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			State string `json:"state"`
 		}
@@ -164,7 +324,7 @@ func New(s *app.Service, token string) http.Handler {
 			respond(w, status, err)
 		}
 	})
-	mux.HandleFunc("POST /v1/mcp/servers/{name}/oauth/logout", func(w http.ResponseWriter, r *http.Request) {
+	handle("POST /v1/mcp/servers/{name}/oauth/logout", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Workspace string `json:"workspace"`
 			SessionID string `json:"sessionId"`
@@ -173,41 +333,42 @@ func New(s *app.Service, token string) http.Handler {
 			respond(w, map[string]bool{"ok": true}, s.LogoutMCPOAuth(req.Workspace, req.SessionID, r.PathValue("name")))
 		}
 	})
-	mux.HandleFunc("GET /v1/extensions", func(w http.ResponseWriter, r *http.Request) {
+	handle("GET /v1/extensions", func(w http.ResponseWriter, r *http.Request) {
 		items, err := s.Extensions(r.URL.Query().Get("workspace"), r.URL.Query().Get("session"))
 		respond(w, items, err)
 	})
-	mux.HandleFunc("GET /v1/skills", func(w http.ResponseWriter, r *http.Request) {
-		items, err := s.Skills(r.URL.Query().Get("workspace"), r.URL.Query().Get("session"))
+	handle("GET /v1/triggers", func(w http.ResponseWriter, _ *http.Request) {
+		items, err := s.ListTriggers()
 		respond(w, items, err)
 	})
-	mux.HandleFunc("POST /v1/skills/expand", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Workspace string `json:"workspace"`
-			SessionID string `json:"sessionId"`
-			Name      string `json:"name"`
-			Args      string `json:"args"`
-		}
-		if parse(w, r, &req) {
-			exp, err := s.ExpandSkill(req.Workspace, req.SessionID, req.Name, req.Args)
-			respond(w, exp, err)
+	handle("POST /v1/triggers", func(w http.ResponseWriter, r *http.Request) {
+		var in app.TriggerInput
+		if parse(w, r, &in) {
+			tr, err := s.CreateTrigger(in)
+			respond(w, tr, err)
 		}
 	})
-	mux.HandleFunc("GET /v1/tools/policy", func(w http.ResponseWriter, _ *http.Request) {
-		policy, err := s.ToolPolicy()
-		respond(w, policy, err)
-	})
-	mux.HandleFunc("PUT /v1/tools/policy", func(w http.ResponseWriter, r *http.Request) {
-		var policy app.ToolPolicy
-		if parse(w, r, &policy) {
-			respond(w, map[string]bool{"ok": true}, s.SaveToolPolicy(policy))
+	handle("PATCH /v1/triggers/{id}", func(w http.ResponseWriter, r *http.Request) {
+		var patch app.TriggerPatch
+		if parse(w, r, &patch) {
+			tr, err := s.UpdateTrigger(r.PathValue("id"), patch)
+			respond(w, tr, err)
 		}
 	})
-	mux.HandleFunc("GET /v1/config", func(w http.ResponseWriter, r *http.Request) {
+	handle("DELETE /v1/triggers/{id}", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, map[string]bool{"ok": true}, s.DeleteTrigger(r.PathValue("id")))
+	})
+	handle("POST /v1/triggers/{id}/run", func(w http.ResponseWriter, r *http.Request) {
+		res, err := s.RunTriggerNow(r.Context(), r.PathValue("id"))
+		respond(w, res, err)
+	})
+
+	// Config, Cost & Workspace Trust
+	handle("GET /v1/config", func(w http.ResponseWriter, r *http.Request) {
 		res, err := s.Config(r.URL.Query().Get("workspace"), r.URL.Query().Get("session"))
 		respond(w, res, err)
 	})
-	mux.HandleFunc("PATCH /v1/config", func(w http.ResponseWriter, r *http.Request) {
+	handle("PATCH /v1/config", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Scope     string         `json:"scope"`
 			Workspace string         `json:"workspace"`
@@ -219,11 +380,12 @@ func New(s *app.Service, token string) http.Handler {
 			respond(w, res, err)
 		}
 	})
-	mux.HandleFunc("GET /v1/workspaces/trust", func(w http.ResponseWriter, r *http.Request) {
+	handle("GET /v1/cost", api.cost)
+	handle("GET /v1/workspaces/trust", func(w http.ResponseWriter, r *http.Request) {
 		st, err := s.WorkspaceTrustStatus(r.URL.Query().Get("workspace"))
 		respond(w, st, err)
 	})
-	mux.HandleFunc("PUT /v1/workspaces/trust", func(w http.ResponseWriter, r *http.Request) {
+	handle("PUT /v1/workspaces/trust", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Workspace string `json:"workspace"`
 			Trusted   bool   `json:"trusted"`
@@ -232,43 +394,6 @@ func New(s *app.Service, token string) http.Handler {
 			st, err := s.SetWorkspaceTrust(req.Workspace, req.Trusted)
 			respond(w, st, err)
 		}
-	})
-	mux.HandleFunc("POST /v1/reload", api.reload)
-	mux.HandleFunc("GET /v1/budget", api.budget)
-	mux.HandleFunc("GET /v1/triggers", func(w http.ResponseWriter, _ *http.Request) {
-		items, err := s.ListTriggers()
-		respond(w, items, err)
-	})
-	mux.HandleFunc("POST /v1/triggers", func(w http.ResponseWriter, r *http.Request) {
-		var in app.TriggerInput
-		if parse(w, r, &in) {
-			tr, err := s.CreateTrigger(in)
-			respond(w, tr, err)
-		}
-	})
-	mux.HandleFunc("POST /v1/triggers/{id}/toggle", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Enabled bool `json:"enabled"`
-		}
-		if parse(w, r, &req) {
-			tr, err := s.ToggleTrigger(r.PathValue("id"), req.Enabled)
-			respond(w, tr, err)
-		}
-	})
-	mux.HandleFunc("POST /v1/triggers/{id}/run", func(w http.ResponseWriter, r *http.Request) {
-		res, err := s.RunTriggerNow(r.Context(), r.PathValue("id"))
-		respond(w, res, err)
-	})
-	mux.HandleFunc("DELETE /v1/triggers/{id}", func(w http.ResponseWriter, r *http.Request) {
-		respond(w, map[string]bool{"ok": true}, s.DeleteTrigger(r.PathValue("id")))
-	})
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
-			send(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
-			return
-		}
-		mux.ServeHTTP(w, r)
 	})
 }
 func send(w http.ResponseWriter, code int, value any) {
@@ -346,15 +471,46 @@ func (a server) sessionFiles(w http.ResponseWriter, r *http.Request) {
 	respond(w, files, err)
 }
 func (a server) selectModel(w http.ResponseWriter, r *http.Request) {
-	var req struct{ ProfileID string }
+	var req struct {
+		ProfileID string `json:"profileId"`
+	}
 	if parse(w, r, &req) {
 		respond(w, map[string]bool{"ok": true}, a.s.SelectProfile(r.PathValue("session"), req.ProfileID))
 	}
 }
-func (a server) selectMode(w http.ResponseWriter, r *http.Request) {
-	var req struct{ Mode string }
+func (a server) selectPermission(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Permission string `json:"permission"`
+	}
 	if parse(w, r, &req) {
-		respond(w, map[string]bool{"ok": true}, a.s.SelectMode(r.PathValue("session"), req.Mode))
+		respond(w, map[string]bool{"ok": true}, a.s.SelectPermission(r.PathValue("session"), req.Permission))
+	}
+}
+func (a server) selectEffort(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Effort string `json:"effort"`
+	}
+	if parse(w, r, &req) {
+		respond(w, map[string]bool{"ok": true}, a.s.SelectEffort(r.PathValue("session"), req.Effort))
+	}
+}
+func (a server) setGoal(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Text      string `json:"text"`
+		VerifyCmd string `json:"verifyCmd"`
+	}
+	if parse(w, r, &req) {
+		sess, err := a.s.SetGoal(r.PathValue("session"), req.Text, req.VerifyCmd)
+		respond(w, sess, err)
+	}
+}
+func (a server) askSideQuestion(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Question string `json:"question"`
+	}
+	if parse(w, r, &req) {
+		ans, err := a.s.AskSideQuestion(r.Context(), r.PathValue("session"), req.Question)
+		respond(w, ans, err)
 	}
 }
 func (a server) compact(w http.ResponseWriter, r *http.Request) {
@@ -403,27 +559,9 @@ func (a server) reload(w http.ResponseWriter, r *http.Request) {
 	res, err := a.s.Reload(r.Context(), req.Workspace, req.SessionID)
 	respond(w, res, err)
 }
-func (a server) budget(w http.ResponseWriter, r *http.Request) {
-	daily, err := a.s.DailyCostUSD()
-	if err != nil {
-		respond(w, nil, err)
-		return
-	}
-	cfgRes, err := a.s.Config(r.URL.Query().Get("workspace"), r.URL.Query().Get("session"))
-	if err != nil {
-		respond(w, nil, err)
-		return
-	}
-	out := map[string]any{
-		"dailyCostUSD": daily,
-	}
-	if cfgRes.Effective.MaxRunCostUSD != nil {
-		out["maxRunCostUSD"] = *cfgRes.Effective.MaxRunCostUSD
-	}
-	if cfgRes.Effective.MaxDailyCostUSD != nil {
-		out["maxDailyCostUSD"] = *cfgRes.Effective.MaxDailyCostUSD
-	}
-	respond(w, out, nil)
+func (a server) cost(w http.ResponseWriter, r *http.Request) {
+	rep, err := a.s.CostReport(r.URL.Query().Get("workspace"), r.URL.Query().Get("session"))
+	respond(w, rep, err)
 }
 func (a server) fork(w http.ResponseWriter, r *http.Request) {
 	var req struct {
@@ -463,18 +601,15 @@ func (a server) cleanupWorktree(w http.ResponseWriter, r *http.Request) {
 	sess, err := a.s.CleanupWorktree(r.Context(), r.PathValue("session"))
 	respond(w, sess, err)
 }
-func (a server) undo(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Scope string `json:"scope"`
-		RunID string `json:"runId"`
-	}
+func (a server) rewind(w http.ResponseWriter, r *http.Request) {
+	var req app.RewindRequest
 	if r.Body != nil {
 		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
 		if err != nil {
 			respond(w, nil, app.InputError("invalid request: "+err.Error()))
 			return
 		}
-		if len(raw) > 0 {
+		if len(bytes.TrimSpace(raw)) > 0 {
 			d := json.NewDecoder(bytes.NewReader(raw))
 			d.DisallowUnknownFields()
 			if err := d.Decode(&req); err != nil {
@@ -488,7 +623,7 @@ func (a server) undo(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	result, err := a.s.Undo(r.PathValue("session"), req.Scope, req.RunID)
+	result, err := a.s.Rewind(r.Context(), r.PathValue("session"), req)
 	respond(w, result, err)
 }
 func (a server) submit(w http.ResponseWriter, r *http.Request) {
@@ -525,14 +660,14 @@ func (a server) withdrawInput(w http.ResponseWriter, r *http.Request) {
 	result, err := a.s.WithdrawInput(r.PathValue("run"), id)
 	respond(w, result, err)
 }
-func (a server) addSubagentInput(w http.ResponseWriter, r *http.Request) {
+func (a server) addAgentInput(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		SubmissionID string `json:"submissionId"`
 		Input        string `json:"input"`
 		Kind         string `json:"kind"`
 	}
 	if parse(w, r, &req) {
-		err := a.s.SendSubagentInput(r.PathValue("session"), r.PathValue("agent"), req.SubmissionID, req.Input, req.Kind)
+		err := a.s.SendAgentInput(r.PathValue("session"), r.PathValue("agent"), req.SubmissionID, req.Input, req.Kind)
 		respond(w, map[string]bool{"ok": true}, err)
 	}
 }
@@ -588,11 +723,11 @@ func (a server) events(w http.ResponseWriter, r *http.Request) {
 		func(after int64) ([]app.Event, app.Partial, error) { return a.s.SessionEvents(sid, after) })
 }
 
-func (a server) subagentEvents(w http.ResponseWriter, r *http.Request) {
+func (a server) agentEvents(w http.ResponseWriter, r *http.Request) {
 	sid, id := r.PathValue("session"), r.PathValue("agent")
-	serveEvents(w, r, func() error { return a.s.CheckSubagent(sid, id) },
+	serveEvents(w, r, func() error { return a.s.CheckAgent(sid, id) },
 		func() (<-chan struct{}, func()) { return a.s.WatchEvents(id) },
-		func(after int64) ([]app.Event, app.Partial, error) { return a.s.SubagentEvents(sid, id, after) })
+		func(after int64) ([]app.Event, app.Partial, error) { return a.s.AgentEvents(sid, id, after) })
 }
 
 func serveEvents(w http.ResponseWriter, r *http.Request, check func() error, watch func() (<-chan struct{}, func()), read func(int64) ([]app.Event, app.Partial, error)) {

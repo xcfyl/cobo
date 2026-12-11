@@ -32,7 +32,9 @@ func startBackend(t *testing.T, dbPath string, hook agent.BeforeToolCall) (*app.
 		_ = store.Close()
 		t.Fatal(err)
 	}
-	svc := app.New(store, provider.New(), secrets{}, localtool.Factory{})
+	home := filepath.Dir(dbPath)
+	svc := app.New(store, provider.New(), secrets{}, localtool.Factory{HomeDir: home})
+	svc.SetHomeDir(home)
 	if hook != nil {
 		svc.SetBeforeToolCall(hook)
 	}

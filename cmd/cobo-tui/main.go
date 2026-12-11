@@ -91,7 +91,7 @@ func buildDemoSnapshot(mode, lang string) app.Snapshot {
 			Workspace: "/workspace/cobo",
 			Mode:      "workspace-write",
 		},
-		Undo: []app.UndoCheckpoint{
+		Checkpoints: []app.RewindCheckpoint{
 			{ID: 1, RunID: "run_1", Turn: 1, Seq: 1, Created: "00:30"},
 		},
 		Messages: []agent.Entry{
@@ -255,7 +255,7 @@ func main() {
 	svgOut := flag.String("svg", "", "write a vector SVG screenshot to this path (with --dump or --gallery)")
 	dumpCols := flag.Int("cols", 120, "columns for --dump")
 	dumpRows := flag.Int("rows", 30, "rows for --dump")
-	dumpOverlay := flag.String("overlay", "", "optional state/overlay for --dump (welcome|thinking|running|approval|palette|themes|lang|help|inspector)")
+	dumpOverlay := flag.String("overlay", "", "optional state/overlay for --dump (welcome|thinking|running|approval|palette|themes|lang|config|daemon|help|inspector)")
 	flag.Parse()
 
 	if *showGallery {
@@ -341,7 +341,18 @@ func main() {
 		case "themes":
 			appInst.Dispatch(input.KeyEvent{Code: input.KeyText, Text: "t", Mod: input.ModCtrl}, now)
 		case "lang":
-			for _, ch := range "/lang" {
+			appInst.Dispatch(input.KeyEvent{Code: input.KeyText, Text: "p", Mod: input.ModCtrl}, now)
+			for _, ch := range "Language" {
+				appInst.Dispatch(input.KeyEvent{Code: input.KeyText, Text: string(ch)}, now)
+			}
+			appInst.Dispatch(input.KeyEvent{Code: input.KeyEnter}, now)
+		case "config":
+			for _, ch := range "/config" {
+				appInst.Dispatch(input.KeyEvent{Code: input.KeyText, Text: string(ch)}, now)
+			}
+			appInst.Dispatch(input.KeyEvent{Code: input.KeyEnter}, now)
+		case "daemon":
+			for _, ch := range "/daemon" {
 				appInst.Dispatch(input.KeyEvent{Code: input.KeyText, Text: string(ch)}, now)
 			}
 			appInst.Dispatch(input.KeyEvent{Code: input.KeyEnter}, now)

@@ -170,7 +170,7 @@ A terminal interface must **never flicker under any condition** — not during h
      - **Edits, Patches, Creations & Unresolved Failures**: Never folded into exploration; `edit_file`, `write_file`, and `apply_patch` (single-file and multi-file, preserving real file line numbers when unified diff output is complete) render via the shared `widget.DiffCard` strictly flush to the `102`-col Swiss silhouette (Scheme A: auto Unified when changed lines exceed a split half-pane so 95% of code reads completely untruncated, auto Split for short lines, clickable `unified`/`split` header pill, sticky-gutter horizontal panning via trackpad swipe or `Shift+Wheel`, anti-confetti word-diff guard, 16 rows default, click body expands to 80 rows + `Thinking` rationale); unresolved failures stay open with red `✕`.
 
 3. **International-First Bilingual Craft (`en` Default ↔ `zh` Live Switch)**
-   - Default locale is clean, idiomatic English (`en-US`); users switch live between English and Simplified Chinese (`zh-CN`) via `/lang` or Command Palette (`Ctrl+P`), persisted in user preferences (`tui_prefs.json`) and overridable via `COBO_LANG`.
+   - Default locale is clean, idiomatic English (`en-US`); users switch live between English and Simplified Chinese (`zh-CN`) via `/config` (`ui.language`) or Command Palette (`Ctrl+P` → Language), persisted in `~/.cobo/config.json` and overridable via `COBO_LANG`.
    - Zero machine-translated engineering jargon in either language.
 
 4. **Attention Respect, Safety & Direct Manipulation**

@@ -187,6 +187,89 @@ func DiscoverInstructions(workspaceDir, homeDir string) string {
 	return strings.TrimRight(out.String(), "\n")
 }
 
+// InstructionFileInfo describes a discovered instruction or rule file for /memory inspection.
+type InstructionFileInfo struct {
+	Scope   string // "global" | "project"
+	Label   string
+	Path    string
+	Bytes   int64
+	Preview string
+}
+
+// ListInstructionFiles returns all active global/project instruction files and rules
+// discovered for workspaceDir without modifying disk state.
+func ListInstructionFiles(workspaceDir, homeDir string) []InstructionFileInfo {
+	var out []InstructionFileInfo
+	var seenFiles []os.FileInfo
+	seenPaths := map[string]bool{}
+	add := func(scope, label, fullPath, body string, info os.FileInfo) {
+		cleanPath := filepath.Clean(fullPath)
+		if seenPaths[cleanPath] {
+			return
+		}
+		if info != nil {
+			for _, prev := range seenFiles {
+				if os.SameFile(prev, info) {
+					return
+				}
+			}
+			seenFiles = append(seenFiles, info)
+		}
+		seenPaths[cleanPath] = true
+		var sz int64
+		if info != nil {
+			sz = info.Size()
+		} else {
+			sz = int64(len(body))
+		}
+		out = append(out, InstructionFileInfo{
+			Scope:   scope,
+			Label:   label,
+			Path:    cleanPath,
+			Bytes:   sz,
+			Preview: previewSnippet(body, 220),
+		})
+	}
+
+	for _, cand := range globalInstructionCandidates(homeDir) {
+		if text, info, ok := readAndExpandInstructionFile(cand.path, "", seenFiles); ok {
+			add("global", cand.label, cand.path, text, info)
+		}
+	}
+	if homeDir != "" {
+		for _, lr := range loadRulesFromDir(filepath.Join(homeDir, "rules"), "global/rules/", "", seenFiles) {
+			add("global", lr.rule.Label, lr.rule.Path, lr.rule.Body, lr.info)
+		}
+	}
+	if ws, ok := resolveExistingDir(workspaceDir); ok {
+		gitRoot := findGitRoot(ws)
+		dirs := dirChain(gitRoot, ws)
+		base := ws
+		if gitRoot != "" {
+			base = gitRoot
+		}
+		for _, cand := range projectInstructionCandidates(base, ws, dirs) {
+			if text, info, ok := readAndExpandInstructionFile(cand.path, cand.boundaryDir, seenFiles); ok {
+				add("project", cand.label, cand.path, text, info)
+			}
+		}
+		for _, spec := range workspaceRuleDirs(ws) {
+			for _, lr := range loadRulesFromDir(spec.dir, spec.labelPrefix, ws, seenFiles) {
+				add("project", lr.rule.Label, lr.rule.Path, lr.rule.Body, lr.info)
+			}
+		}
+	}
+	return out
+}
+
+func previewSnippet(raw string, maxBytes int) string {
+	flat := strings.Join(strings.Fields(strings.ReplaceAll(raw, "\r\n", "\n")), " ")
+	if len(flat) <= maxBytes {
+		return flat
+	}
+	return strings.ToValidUTF8(flat[:maxBytes], "") + "…"
+}
+
 // LoadPathRules loads markdown rules from <homeDir>/rules/*.md,
 // <workspaceDir>/.cobo/rules/*.md, and <workspaceDir>/.claude/rules/*.md,
 // deduplicated by file identity and content SHA-256.

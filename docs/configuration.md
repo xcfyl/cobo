@@ -31,7 +31,7 @@ cobo config edit                                    # Open config in $EDITOR
 
 ## Model Providers & Protocols
 
-Configure providers interactively inside the TUI via **`/setup`**, or manage them through the HTTP API. API keys are persisted atomically in **`~/.cobo/credentials.json`** (`0600` file permissions inside `0700` directory), never inside project repositories.
+Configure providers interactively inside the TUI via **`/model add`** (or **`/model`** → `n`), or manage them through the HTTP API. API keys are persisted atomically in **`~/.cobo/credentials.json`** (`0600` file permissions inside `0700` directory), never inside project repositories.
 
 Supported wire protocols:
 
@@ -43,7 +43,7 @@ Supported wire protocols:
 
 ### Reasoning Effort & Role Overrides
 
-- Adjust default reasoning depth with `/think off|low|medium|high|max` or `reasoningEffort` in `config.json`.
+- Adjust reasoning depth per session with **`/effort [inherit|off|low|medium|high|max]`** (or press `g` in the picker / set `reasoningEffort` in `config.json` for global default).
 - Override effort per subagent role via `roleReasoning` (defaults to `explore: "off"` so fast read-only exploration never wastes reasoning tokens).
 
 ---
@@ -58,10 +58,10 @@ Supported wire protocols:
 | `maxRunCostUSD` | `0` (unlimited) | Server-enforced hard USD cap per run (also `--max-budget-usd` in `cobo exec`) |
 | `maxDailyCostUSD` | `0` (unlimited) | Server-enforced hard USD cap across all runs per UTC day |
 | `deferBuiltinTools` | `false` | Defer low-frequency built-in tools behind on-demand `search_tools` |
-| `snapshot` | `true` | Enable automatic per-turn Git undo checkpoints (set `false` in local scope to disable) |
+| `snapshot` | `true` | Enable automatic per-turn Git rewind checkpoints (set `false` in local scope to disable) |
 | `sandbox.allowNetwork` | `false` | Permit outbound network access inside sandboxed shell commands |
-| `sandbox.extraReadDirs` | `[]` | Additional read-only directories exposed to sandboxed tools and `read_file` |
-| `sandbox.writablePaths` | `[]` | Additional writable paths in `workspace-write` mode |
+| `sandbox.extraReadDirs` | `[]` | Additional read-only directories exposed to sandboxed tools and `read_file` (also manageable via `/add-dir`) |
+| `sandbox.writablePaths` | `[]` | Additional writable paths in `workspace-write` mode (also manageable via `/add-dir <path> --write`) |
 | `web.search` | disabled | Enable `web_search` via `tavily`, `brave`, `exa`, `firecrawl`, or `searxng` |
 
 ---

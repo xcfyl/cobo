@@ -111,14 +111,34 @@ func run() error {
 	service.SetMaxWorkers(effectiveWorkers)
 	token := agent.ID() + agent.ID()
 	endpoint := filepath.Join(dir, "endpoint.json")
-	if err := publish(dir, endpoint, map[string]string{"url": "http://" + listener.Addr().String(), "token": token}); err != nil {
+	exePath, binMtime := currentBinaryMeta()
+	startedAt := time.Now().UTC().Format(time.RFC3339)
+	epMeta := map[string]any{
+		"url":         "http://" + listener.Addr().String(),
+		"token":       token,
+		"pid":         os.Getpid(),
+		"version":     version,
+		"commit":      commit,
+		"binary":      exePath,
+		"binaryMtime": binMtime,
+		"startedAt":   startedAt,
+	}
+	if err := publish(dir, endpoint, epMeta); err != nil {
 		return err
 	}
 	defer os.Remove(endpoint)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	httpServer := &http.Server{
-		Handler:           httpapi.New(service, token),
+		Handler: httpapi.NewWithOptions(service, token, httpapi.Options{
+			Version:   version,
+			Commit:    commit,
+			Date:      date,
+			PID:       os.Getpid(),
+			StartedAt: startedAt,
+			Binary:    exePath,
+			Shutdown:  stop,
+		}),
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
@@ -185,7 +205,21 @@ func ensurePrivateDir(dir string) error {
 	return nil
 }
 
-func publish(dir, path string, data map[string]string) error {
+func currentBinaryMeta() (string, int64) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", 0
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != "" {
+		exe = resolved
+	}
+	if info, err := os.Stat(exe); err == nil {
+		return exe, info.ModTime().UnixNano()
+	}
+	return exe, 0
+}
+
+func publish(dir, path string, data any) error {
 	tmp, err := os.CreateTemp(dir, "endpoint-*")
 	if err != nil {
 		return err

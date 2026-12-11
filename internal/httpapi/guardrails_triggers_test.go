@@ -107,10 +107,10 @@ func TestS3CostCapsAndUntrustedSanitization(t *testing.T) {
 		"patch": map[string]any{"maxRunCostUSD": 5.0, "maxDailyCostUSD": 0.20},
 	}, nil)
 
-	var budget map[string]float64
-	call(t, api.URL, "GET", "/budget?workspace="+ws, nil, &budget)
-	if budget["dailyCostUSD"] < 0.40 || budget["maxDailyCostUSD"] != 0.20 {
-		t.Fatalf("unexpected /v1/budget payload: %+v", budget)
+	var cost app.CostReport
+	call(t, api.URL, "GET", "/cost?workspace="+ws, nil, &cost)
+	if cost.DailyCostUSD < 0.40 || cost.MaxDailyCostUSD == nil || *cost.MaxDailyCostUSD != 0.20 {
+		t.Fatalf("unexpected /v1/cost payload: %+v", cost)
 	}
 
 	calls.Store(0)
@@ -427,7 +427,7 @@ func TestS3ZeroTokenPreflightTrigger(t *testing.T) {
 
 	// 4. Toggle & delete.
 	var toggled app.Trigger
-	call(t, api.URL, "POST", "/triggers/"+tr.ID+"/toggle", map[string]bool{"enabled": false}, &toggled)
+	call(t, api.URL, "PATCH", "/triggers/"+tr.ID, map[string]bool{"enabled": false}, &toggled)
 	if toggled.Enabled {
 		t.Fatal("expected trigger disabled")
 	}

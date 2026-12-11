@@ -220,8 +220,13 @@ func Open(path string) (*Store, error) {
 			}
 			fallthrough
 		case 12:
-			return migrateCheckpointLedger(tx)
+			if err := migrateCheckpointLedger(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case 13:
+			return migrateSessionControls(tx)
+		case 14:
 			return nil
 		default:
 			return fmt.Errorf("unsupported database version %d", version)
@@ -295,12 +300,12 @@ func list[T any](q querier, query string, f func(scan) (T, error), args ...any) 
 	return out, rows.Err()
 }
 
-const sessionColumns = "id,title,workspace,profile,mode,archived,parent_id,fork_seq,worktree_repo,worktree_branch,created"
+const sessionColumns = "id,title,workspace,profile,mode,effort,goal,goal_verify,archived,parent_id,fork_seq,worktree_repo,worktree_branch,created"
 
 func readSession(row scan) (app.Session, error) {
 	var x app.Session
 	var archived int
-	err := row.Scan(&x.ID, &x.Title, &x.Workspace, &x.ProfileID, &x.Mode, &archived, &x.ParentID, &x.ForkSeq, &x.WorktreeRepo, &x.WorktreeBranch, &x.Created)
+	err := row.Scan(&x.ID, &x.Title, &x.Workspace, &x.ProfileID, &x.Mode, &x.Effort, &x.Goal, &x.GoalVerify, &archived, &x.ParentID, &x.ForkSeq, &x.WorktreeRepo, &x.WorktreeBranch, &x.Created)
 	if err == nil {
 		if x.Mode == "" {
 			x.Mode = "workspace-write"
@@ -340,8 +345,8 @@ func (s *Store) Create(x app.Session) error {
 		archived = 1
 	}
 	_, err := s.db.Exec(
-		"INSERT INTO sessions(id,title,workspace,profile,mode,archived,parent_id,fork_seq,worktree_repo,worktree_branch) VALUES(?,?,?,?,?,?,?,?,?,?)",
-		x.ID, x.Title, x.Workspace, x.ProfileID, x.Mode, archived, x.ParentID, x.ForkSeq, x.WorktreeRepo, x.WorktreeBranch,
+		"INSERT INTO sessions(id,title,workspace,profile,mode,effort,goal,goal_verify,archived,parent_id,fork_seq,worktree_repo,worktree_branch) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+		x.ID, x.Title, x.Workspace, x.ProfileID, x.Mode, x.Effort, x.Goal, x.GoalVerify, archived, x.ParentID, x.ForkSeq, x.WorktreeRepo, x.WorktreeBranch,
 	)
 	return err
 }
@@ -359,8 +364,8 @@ func (s *Store) SelectProfile(id, profile string) error {
 	}
 	return err
 }
-func (s *Store) SelectMode(id, mode string) error {
-	res, err := s.db.Exec("UPDATE sessions SET mode=? WHERE id=?", mode, id)
+func (s *Store) SelectPermission(id, permission string) error {
+	res, err := s.db.Exec("UPDATE sessions SET mode=? WHERE id=?", permission, id)
 	if err != nil {
 		return err
 	}
@@ -369,6 +374,23 @@ func (s *Store) SelectMode(id, mode string) error {
 		return app.ErrNotFound
 	}
 	return err
+}
+func (s *Store) SelectEffort(id, effort string) error {
+	res, err := s.db.Exec("UPDATE sessions SET effort=? WHERE id=?", effort, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
+		return app.ErrNotFound
+	}
+	return err
+}
+func (s *Store) SetGoal(id, text, verifyCmd string) (app.Session, error) {
+	return readSession(s.db.QueryRow("UPDATE sessions SET goal=?,goal_verify=? WHERE id=? RETURNING "+sessionColumns, text, verifyCmd, id))
+}
+func (s *Store) ClearGoal(id string) (app.Session, error) {
+	return readSession(s.db.QueryRow("UPDATE sessions SET goal='',goal_verify='' WHERE id=? RETURNING "+sessionColumns, id))
 }
 func (s *Store) UpdateSession(id string, title *string, archived *bool) (app.Session, error) {
 	var sets []string
@@ -500,13 +522,16 @@ func (s *Store) Claim(excludeWorkspaces []string) (app.Job, error) {
 			toolsRaw   string
 			workspace  string
 			mode       string
+			effort     string
+			goal       string
+			goalVerify string
 		}
 		candidates, err := list(tx,
-			"SELECT r.id,r.session,r.state,r.error,r.provider,r.model,r.created,r.started,r.finished,r.usage,r.snapshot,r.credential,r.tools,s.workspace,s.mode FROM runs r JOIN sessions s ON s.id=r.session WHERE r.state='queued' ORDER BY r.rowid",
+			"SELECT r.id,r.session,r.state,r.error,r.provider,r.model,r.created,r.started,r.finished,r.usage,r.snapshot,r.credential,r.tools,s.workspace,s.mode,s.effort,s.goal,s.goal_verify FROM runs r JOIN sessions s ON s.id=r.session WHERE r.state='queued' ORDER BY r.rowid",
 			func(row scan) (candidate, error) {
 				var c candidate
 				var err error
-				c.run, err = scanRun(row, &c.encoded, &c.credential, &c.toolsRaw, &c.workspace, &c.mode)
+				c.run, err = scanRun(row, &c.encoded, &c.credential, &c.toolsRaw, &c.workspace, &c.mode, &c.effort, &c.goal, &c.goalVerify)
 				return c, err
 			})
 		if err != nil {
@@ -538,6 +563,9 @@ func (s *Store) Claim(excludeWorkspaces []string) (app.Job, error) {
 		}
 		job.Workspace = picked.workspace
 		job.Mode = picked.mode
+		job.Effort = picked.effort
+		job.Goal = picked.goal
+		job.GoalVerify = picked.goalVerify
 		if err := tx.QueryRow("UPDATE runs SET state='running',started=CASE WHEN started='' THEN CURRENT_TIMESTAMP ELSE started END WHERE id=? RETURNING started", job.ID).Scan(&job.Started); err != nil {
 			return err
 		}
@@ -612,9 +640,18 @@ func (s *Store) Snapshot(id string) (app.Snapshot, error) {
 		if todoErr := tx.QueryRow("SELECT body FROM session_todos WHERE session=?", id).Scan(&todoRaw); todoErr == nil && strings.TrimSpace(todoRaw) != "" {
 			_ = json.Unmarshal([]byte(todoRaw), &snap.Todos)
 		}
-		snap.Undo, err = list(tx, "SELECT id,run,turn,seq,created FROM undo_checkpoints WHERE session=? AND undone=0 ORDER BY id", readUndoCheckpoint, id)
+		snap.Checkpoints, err = list(tx, "SELECT id,run,turn,seq,created FROM undo_checkpoints WHERE session=? AND undone=0 ORDER BY id", readRewindCheckpoint, id)
 		if err != nil {
 			return err
+		}
+		var clearRaw string
+		if cErr := tx.QueryRow("SELECT data FROM events WHERE session=? AND type='context.cleared' ORDER BY id DESC LIMIT 1", id).Scan(&clearRaw); cErr == nil && clearRaw != "" {
+			var payload struct {
+				Through int64 `json:"through"`
+			}
+			if json.Unmarshal([]byte(clearRaw), &payload) == nil {
+				snap.ClearedThrough = payload.Through
+			}
 		}
 		snap.Compactions, err = list(tx, "SELECT id,run,data FROM events WHERE session=? AND type='context.compacted' ORDER BY id",
 			func(row scan) (app.Compaction, error) {
@@ -657,10 +694,10 @@ func (s *Store) Snapshot(id string) (app.Snapshot, error) {
 			idx := make(map[string]int, len(subEvents))
 			for _, ev := range subEvents {
 				if pos, ok := idx[ev.ID]; ok {
-					snap.Subagents[pos] = ev
+					snap.Agents[pos] = ev
 				} else {
-					idx[ev.ID] = len(snap.Subagents)
-					snap.Subagents = append(snap.Subagents, ev)
+					idx[ev.ID] = len(snap.Agents)
+					snap.Agents = append(snap.Agents, ev)
 				}
 			}
 		}
@@ -732,6 +769,28 @@ func migrateCheckpointLedger(tx *transaction) error {
 		}
 	}
 	_, err := tx.Exec("PRAGMA user_version=13")
+	return err
+}
+
+func migrateSessionControls(tx *transaction) error {
+	cols := []struct {
+		name string
+		sql  string
+	}{
+		{"effort", "ALTER TABLE sessions ADD COLUMN effort TEXT NOT NULL DEFAULT ''"},
+		{"goal", "ALTER TABLE sessions ADD COLUMN goal TEXT NOT NULL DEFAULT ''"},
+		{"goal_verify", "ALTER TABLE sessions ADD COLUMN goal_verify TEXT NOT NULL DEFAULT ''"},
+	}
+	for _, col := range cols {
+		if ok, err := hasColumn(tx, "sessions", col.name); err != nil {
+			return err
+		} else if !ok {
+			if _, err := tx.Exec(col.sql); err != nil {
+				return err
+			}
+		}
+	}
+	_, err := tx.Exec("PRAGMA user_version=14")
 	return err
 }
 

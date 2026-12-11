@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -63,7 +64,9 @@ func TestEndToEndAgainstRealCobod(t *testing.T) {
 	}
 	defer store.Close()
 
+	home := t.TempDir()
 	svc := app.New(store, provider.New(), noopCreds{}, localtool.Factory{})
+	svc.SetHomeDir(home)
 	prof, err := svc.SaveProfile(app.Profile{
 		Name:     "e2e-model",
 		Protocol: "chat-completions",
@@ -78,7 +81,9 @@ func TestEndToEndAgainstRealCobod(t *testing.T) {
 	if err := svc.Default(prof.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.SaveToolPolicy(app.ToolPolicy{RequireApproval: []string{"edit_file"}}); err != nil {
+	if _, err := svc.PatchConfig("global", "", "", map[string]any{
+		"policy.requireApproval": []string{"edit_file"},
+	}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -95,7 +100,6 @@ func TestEndToEndAgainstRealCobod(t *testing.T) {
 	defer apiSrv.Close()
 
 	// Write a real endpoint.json in COBO_HOME to exercise endpoint resolution too.
-	home := t.TempDir()
 	epJSON := fmt.Sprintf(`{"url":%q,"token":%q}`, apiSrv.URL, token)
 	if err := os.WriteFile(filepath.Join(home, "endpoint.json"), []byte(epJSON), 0o600); err != nil {
 		t.Fatal(err)
@@ -116,8 +120,8 @@ func TestEndToEndAgainstRealCobod(t *testing.T) {
 	if err != nil || len(files) != 1 || files[0] != "calc.go" {
 		t.Fatalf("SessionFiles got %v err=%v", files, err)
 	}
-	if err := cli.SelectMode(ctx, sess.ID, "workspace-write"); err != nil {
-		t.Fatalf("SelectMode: %v", err)
+	if err := cli.SelectPermission(ctx, sess.ID, "workspace-write"); err != nil {
+		t.Fatalf("SelectPermission: %v", err)
 	}
 	if err := cli.SelectModel(ctx, sess.ID, prof.ID); err != nil {
 		t.Fatalf("SelectModel: %v", err)
@@ -183,9 +187,9 @@ func TestEndToEndAgainstRealCobod(t *testing.T) {
 	if _, err := cli.ToolLog(ctx, sess.ID, state.Snap.Tools[0].ID); err != nil {
 		t.Fatalf("ToolLog(%s): %v", state.Snap.Tools[0].ID, err)
 	}
-	pol, err := cli.ToolPolicy(ctx)
-	if err != nil || len(pol.RequireApproval) != 1 || pol.RequireApproval[0] != "edit_file" {
-		t.Fatalf("ToolPolicy mismatch: %+v err=%v", pol, err)
+	cfgRes, err := cli.Config(ctx, ws, sess.ID)
+	if err != nil || cfgRes.Effective.Policy == nil || !slices.Contains(cfgRes.Effective.Policy.RequireApproval, "edit_file") {
+		t.Fatalf("Config policy mismatch: %+v err=%v", cfgRes.Effective.Policy, err)
 	}
 
 	// Render final hydrated snapshot through cobotui.Root in testkit.

@@ -19,12 +19,24 @@ func ValidMode(mode string) bool {
 	return mode == ModeReadOnly || mode == ModeWorkspaceWrite || mode == ModeFullAccess
 }
 
+func ValidEffort(effort string) bool {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "", "off", "low", "medium", "high", "max":
+		return true
+	default:
+		return false
+	}
+}
+
 type Session struct {
 	ID             string `json:"id"`
 	Title          string `json:"title"`
 	Workspace      string `json:"workspace"`
 	ProfileID      string `json:"profileId"`
 	Mode           string `json:"mode"`
+	Effort         string `json:"effort,omitempty"`
+	Goal           string `json:"goal,omitempty"`
+	GoalVerify     string `json:"goalVerify,omitempty"`
 	Archived       bool   `json:"archived,omitempty"`
 	ParentID       string `json:"parentId,omitempty"`
 	ForkSeq        int64  `json:"forkSeq,omitempty"`
@@ -48,7 +60,10 @@ type Store interface {
 	Create(Session) error
 	Session(string) (Session, error)
 	SelectProfile(string, string) error
-	SelectMode(string, string) error
+	SelectPermission(string, string) error
+	SelectEffort(string, string) error
+	SetGoal(id, text, verifyCmd string) (Session, error)
+	ClearGoal(id string) (Session, error)
 	UpdateSession(id string, title *string, archived *bool) (Session, error)
 }
 
@@ -171,10 +186,34 @@ func (s *Service) SelectProfile(sessionID, profileID string) error {
 	return s.sessions.SelectProfile(sessionID, profileID)
 }
 
-func (s *Service) SelectMode(sessionID, mode string) error {
-	mode = strings.TrimSpace(mode)
-	if !ValidMode(mode) {
-		return model.InputError("select a supported execution mode (read-only, workspace-write, full-access)")
+func (s *Service) SelectPermission(sessionID, permission string) error {
+	permission = strings.TrimSpace(permission)
+	if !ValidMode(permission) {
+		return model.InputError("select a supported permission mode (read-only, workspace-write, full-access)")
 	}
-	return s.sessions.SelectMode(sessionID, mode)
+	return s.sessions.SelectPermission(sessionID, permission)
+}
+
+func (s *Service) SelectEffort(sessionID, effort string) error {
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	if !ValidEffort(effort) {
+		return model.InputError("select a supported effort level (off, low, medium, high, max, or empty to inherit default)")
+	}
+	return s.sessions.SelectEffort(sessionID, effort)
+}
+
+func (s *Service) SetGoal(sessionID, text, verifyCmd string) (Session, error) {
+	text = strings.TrimSpace(text)
+	verifyCmd = strings.TrimSpace(verifyCmd)
+	if text == "" || len(text) > 4000 {
+		return Session{}, model.InputError("provide a session goal between 1 and 4000 characters")
+	}
+	if len(verifyCmd) > 1000 {
+		return Session{}, model.InputError("goal verification command must be at most 1000 characters")
+	}
+	return s.sessions.SetGoal(sessionID, text, verifyCmd)
+}
+
+func (s *Service) ClearGoal(sessionID string) (Session, error) {
+	return s.sessions.ClearGoal(sessionID)
 }

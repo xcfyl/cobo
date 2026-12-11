@@ -13,7 +13,7 @@
     "tools": [],
     "approvals": [],
     "compactions": [],
-    "undo": [],
+    "checkpoints": [],
     "after": 0,
     "partial": {
       "revision": 0,
@@ -429,8 +429,9 @@
     {
       "id": 25,
       "runId": "run_1",
-      "type": "workspace.undone",
+      "type": "session.rewound",
       "data": {
+        "target": "files",
         "checkpointId": 1,
         "runId": "run_1",
         "scope": "run",

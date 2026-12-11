@@ -162,3 +162,73 @@ func parseAgentMarkdown(raw, fallbackName, source string) (CustomAgentDef, bool)
 	}
 	return def, true
 }
+
+// AgentRoleInfo describes a built-in or user-defined subagent role for /agents inspection.
+type AgentRoleInfo struct {
+	Name            string   `json:"name"`
+	Description     string   `json:"description"`
+	Source          string   `json:"source"` // "builtin" | "global" | "project"
+	Mode            string   `json:"mode,omitempty"`
+	ReadOnly        bool     `json:"readOnly,omitempty"`
+	Tools           []string `json:"tools,omitempty"`
+	DisallowedTools []string `json:"disallowedTools,omitempty"`
+	Model           string   `json:"model,omitempty"`
+	ReasoningEffort string   `json:"reasoningEffort,omitempty"`
+	MaxTurns        int      `json:"maxTurns,omitempty"`
+}
+
+// ListAgentRoles returns built-in subagent roles followed by sorted discovered custom roles.
+func ListAgentRoles(workspaceDir, homeDir string, trustProject bool) []AgentRoleInfo {
+	out := []AgentRoleInfo{
+		{
+			Name:        "explore",
+			Description: "Fast read-only codebase explorer for parallel search and analysis",
+			Source:      "builtin",
+			Mode:        "read-only",
+			ReadOnly:    true,
+		},
+		{
+			Name:        "review",
+			Description: "Read-only code reviewer for bug hunting, security, and regression checks",
+			Source:      "builtin",
+			Mode:        "read-only",
+			ReadOnly:    true,
+		},
+		{
+			Name:        "worker",
+			Description: "General-purpose implementation subagent (supports isolated Git worktrees)",
+			Source:      "builtin",
+			Mode:        "workspace-write",
+		},
+	}
+	custom := DiscoverCustomAgents(workspaceDir, homeDir, trustProject)
+	names := make([]string, 0, len(custom))
+	for name := range custom {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		d := custom[name]
+		mode := strings.TrimSpace(d.Mode)
+		if mode == "" {
+			if d.IsReadOnly() {
+				mode = "read-only"
+			} else {
+				mode = "workspace-write"
+			}
+		}
+		out = append(out, AgentRoleInfo{
+			Name:            d.Name,
+			Description:     d.Description,
+			Source:          d.Source,
+			Mode:            mode,
+			ReadOnly:        d.IsReadOnly(),
+			Tools:           append([]string(nil), d.Tools...),
+			DisallowedTools: append([]string(nil), d.DisallowedTools...),
+			Model:           d.Model,
+			ReasoningEffort: d.ReasoningEffort,
+			MaxTurns:        d.MaxTurns,
+		})
+	}
+	return out
+}

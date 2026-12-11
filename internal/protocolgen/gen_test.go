@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/xcfyl/cobo/internal/httpapi"
 )
 
 func TestOpenAPIAndTypeScriptDriftDetection(t *testing.T) {
@@ -44,5 +46,37 @@ func TestOpenAPIAndTypeScriptDriftDetection(t *testing.T) {
 	}
 	if bytes.Equal(ts, mutatedTS) || !strings.Contains(string(mutatedTS), "driftProbeField?: string;") {
 		t.Fatal("mutated schema did not propagate into generated TypeScript types")
+	}
+}
+
+func TestServerOpenAPIRouteParity(t *testing.T) {
+	raw, err := BuildOpenAPI()
+	if err != nil {
+		t.Fatalf("BuildOpenAPI: %v", err)
+	}
+	var doc struct {
+		Paths map[string]map[string]any `json:"paths"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal OpenAPI: %v", err)
+	}
+	openapiSet := make(map[string]bool)
+	for path, methods := range doc.Paths {
+		for method := range methods {
+			openapiSet[strings.ToUpper(method)+" "+path] = true
+		}
+	}
+	serverSet := make(map[string]bool)
+	for _, r := range httpapi.RegisteredRoutes() {
+		key := strings.ToUpper(r.Method) + " " + r.Path
+		serverSet[key] = true
+		if !openapiSet[key] {
+			t.Errorf("route registered in httpapi missing from OpenAPI: %s", key)
+		}
+	}
+	for key := range openapiSet {
+		if !serverSet[key] {
+			t.Errorf("route declared in OpenAPI missing from httpapi: %s", key)
+		}
 	}
 }

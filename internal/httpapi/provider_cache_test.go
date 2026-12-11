@@ -253,7 +253,10 @@ func TestManualCompactRejectsActiveRun(t *testing.T) {
 
 	_, api, stop := startBackend(t, filepath.Join(t.TempDir(), "state.sqlite"), nil)
 	defer stop()
-	call(t, api.URL, "PUT", "/tools/policy", app.ToolPolicy{RequireApproval: []string{"edit_file"}}, nil)
+	call(t, api.URL, "PATCH", "/config", map[string]any{
+		"scope": "global",
+		"patch": map[string]any{"policy.requireApproval": []string{"edit_file"}},
+	}, nil)
 	var profile app.Profile
 	call(t, api.URL, "PUT", "/providers", map[string]any{"profile": app.Profile{
 		Name: "p", Protocol: "chat-completions", URL: cloud.URL, Model: "m",

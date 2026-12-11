@@ -33,7 +33,7 @@
 | 核心特性 | Cobo 的工程实现 |
 | --- | --- |
 | **耐久本机守护进程** | 纯 Go 后台 `cobod` 将会话、运行状态、审批、撤销快照与 FTS5 检索持久化在事务型 SQLite（`modernc.org/sqlite`）中。关闭终端任务不断，重连后按 SSE 游标无损续播。 |
-| **OS 级沙箱 + 实时 `/mode`** | 所有 `shell`、持久 PTY、LSP、扩展钩子与本地 stdio MCP 均运行在 **macOS Seatbelt** 或 **Linux Bubblewrap** 沙箱内（`read-only` / `workspace-write` / `full-access`），运行中用 `Shift+Tab` 或 `/mode full` 即刻生效。 |
+| **OS 级沙箱 + 实时 `/permission`** | 所有 `shell`、持久 PTY、LSP、扩展钩子与本地 stdio MCP 均运行在 **macOS Seatbelt** 或 **Linux Bubblewrap** 沙箱内（`read-only` / `workspace-write` / `full-access`），运行中用 `Shift+Tab` 或 `/permission full` 即刻生效。 |
 | **零闪烁光学 TUI（`pkg/tui`）** | 自研独立纯 Go 保留式 TUI 引擎：SoA 帧缓冲、`0.29 µs` / `0 alloc` 帧差分、DEC `?2026` 同步帧、6 套明度校准深/浅/透明主题、自适应双栏/统一语法 Diff，彻底消除滚屏闪烁与跳动。 |
 | **模型中立 & 跨生态兼容** | 原生流式支持 **OpenAI Chat Completions**、**OpenAI Responses** 与 **Anthropic Messages**（内置声明式 Provider 兼容注册表）。直接兼容 `AGENTS.md`、`CLAUDE.md`、`.claude`/`.codex`/`.agents` Skill、多 MCP（stdio + Streamable HTTP + PKCE OAuth）与本地扩展。 |
 | **可复现的评测门禁** | 内置 `cobo-eval` 自动化评测套件：**8/8** 离线故障恢复/压缩/沙箱可靠性场景 + **24/24** 编码基准任务，无需 API Key 即可本地复现。 |
@@ -70,7 +70,7 @@ cobo
 git clone https://github.com/xcfyl/cobo.git
 cd cobo
 make build          # 纯 Go CGO_ENABLED=0 编译 -> ./build/{cobo,cobod,cobo-eval,cobo-tui}
-./build/cobo        # 首次启动自动拉起 cobod，输入 /setup 即可配置模型
+./build/cobo        # 首次启动自动拉起 cobod，输入 /model add 即可配置模型
 ```
 
 > **环境要求**：支持 macOS 与 Linux。源码编译需要 **Go 1.26+**（`CGO_ENABLED=0`，无需 C 编译器）。Linux 受限沙箱模式需要系统安装 [Bubblewrap](https://github.com/containers/bubblewrap)（`bwrap`）并开启非特权用户命名空间。
@@ -177,7 +177,7 @@ make bench-tui     # 运行 pkg/tui 微基准测试
 | --- | --- |
 | [系统架构](docs/architecture.md) | `cobod` 守护进程、事务型耐久循环、SSE 游标重放与分层包边界 |
 | [配置参考](docs/configuration.md) | `~/.cobo/config.json` 分层 JSONC、`cobo config`、模型协议、推理深度与预算上限 |
-| [沙箱与安全模型](docs/sandbox-security.md) | macOS Seatbelt / Linux Bubblewrap 策略、实时 `/mode` 切换、工作区信任门禁与 `/undo` 快照 |
+| [沙箱与安全模型](docs/sandbox-security.md) | macOS Seatbelt / Linux Bubblewrap 策略、实时 `/permission` 切换、工作区信任门禁与 `/rewind` 检查点 |
 | [工具、Skill、MCP 与扩展](docs/tools-and-skills.md) | 内置工具、`AGENTS.md`/`CLAUDE.md`、跨生态 Skill、MCP OAuth 连接池、钩子、子 Agent 与触发器 |
 | [快捷键与斜杠命令](docs/keybindings.md) | 完整 TUI 快捷键、Leader 和弦与斜杠命令速查表 |
 | [`pkg/tui` 引擎文档](pkg/tui/README.md) | 独立集成纯 Go TUI 引擎与 `agentkit` 组件库 |

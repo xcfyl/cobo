@@ -31,7 +31,7 @@ Cobo automatically discovers and budget-injects instruction files from both glob
 Cobo scans project and global skill directories across ecosystems:
 - `.cobo/skills/`, `.agents/skills/`, `.claude/skills/`, `.codex/skills/` (symlinks supported)
 - Full YAML frontmatter support: `allowed-tools`, `disable-model-invocation`, `user-invocable`, `argument-hint`, `context: fork`, `model`.
-- Invoke directly in the TUI with `/skill:<name> [arguments]` (expands `$ARGUMENTS`).
+- Browse discovered skills with **`/skills [query]`** and invoke directly in the TUI with **`/<name> [arguments]`** (or explicit `/skill:<name> [arguments]` if a built-in command uses the same name; expands `$ARGUMENTS`).
 
 ---
 

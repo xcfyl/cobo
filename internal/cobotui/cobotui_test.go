@@ -16,6 +16,7 @@ import (
 
 	"github.com/xcfyl/cobo/internal/agent"
 	"github.com/xcfyl/cobo/internal/app"
+	"github.com/xcfyl/cobo/internal/config"
 	"github.com/xcfyl/cobo/pkg/tui/input"
 	"github.com/xcfyl/cobo/pkg/tui/testkit"
 	"github.com/xcfyl/cobo/pkg/tui/theme"
@@ -29,7 +30,7 @@ type fixtureBundle struct {
 
 func TestCommandRegistryDispatchAndCompletionAgree(t *testing.T) {
 	seen := make(map[string]bool)
-	for _, spec := range MergedSlashCommands([]app.ExtensionCommand{{Name: "/sidebar"}, {Name: "/extra"}}) {
+	for _, spec := range MergedSlashCommands([]app.ExtensionCommand{{Name: "/status"}, {Name: "/extra"}}) {
 		if seen[spec.Name] {
 			t.Fatalf("duplicate completion %s", spec.Name)
 		}
@@ -38,8 +39,19 @@ func TestCommandRegistryDispatchAndCompletionAgree(t *testing.T) {
 			t.Fatalf("completion has no command handler: %s", spec.Name)
 		}
 	}
-	if !seen["/extra"] || seen["/sidebar"] || findSlashCommand("/sidebar") != findSlashCommand("/info") || findSlashCommand("/q") != findSlashCommand("/quit") {
-		t.Fatal("built-in aliases or extension precedence changed")
+	if !seen["/extra"] || !seen["/status"] {
+		t.Fatal("built-in or extension command resolution failed")
+	}
+	// Verify zero legacy aliases or removed commands leak into slash dispatch.
+	removed := []string{
+		"/quit", "/q", "/policy", "/setup", "/steer", "/attach",
+		"/logs", "/find", "/lang", "/language", "/trust", "/mode",
+		"/sidebar", "/info", "/think", "/undo", "/edit",
+	}
+	for _, old := range removed {
+		if findSlashCommand(old) != nil || seen[old] {
+			t.Fatalf("removed/alias command %s must not be registered", old)
+		}
 	}
 	modeCases := map[string]string{
 		"read":            "read-only",
@@ -132,11 +144,11 @@ func TestFixtureEventReplayParity(t *testing.T) {
 	if len(st.Snap.Compactions) != 1 || st.Snap.Compactions[0].Through != 4 {
 		t.Fatalf("unexpected compactions: %+v", st.Snap.Compactions)
 	}
-	if len(st.Undone) != 1 || len(st.Undone[0].Result.Restored) != 1 || st.Undone[0].Result.Restored[0] != "main.go" {
-		t.Fatalf("unexpected undone events: %+v", st.Undone)
+	if len(st.Rewound) != 1 || len(st.Rewound[0].Result.Restored) != 1 || st.Rewound[0].Result.Restored[0] != "main.go" {
+		t.Fatalf("unexpected rewound events: %+v", st.Rewound)
 	}
-	if len(st.Snap.Subagents) != 1 || st.Snap.Subagents[0].Phase != "completed" {
-		t.Fatalf("unexpected subagents: %+v", st.Snap.Subagents)
+	if len(st.Snap.Agents) != 1 || st.Snap.Agents[0].Phase != "completed" {
+		t.Fatalf("unexpected agents: %+v", st.Snap.Agents)
 	}
 
 	// Context usage: 6000 / 32768 (~18%), cache 4920 / 6000 (82%), not compacted since seq 6 > through 4.
@@ -207,12 +219,17 @@ func TestAppendPreviewAndPreviewTailLinesEdgeCases(t *testing.T) {
 
 func TestCommandsExtensionsAttachmentsAndPrefs(t *testing.T) {
 	canonical := []string{
-		"/model", "/setup", "/mode", "/policy", "/undo", "/attach", "/fork", "/steer",
-		"/worktree", "/compact", "/logs", "/agents", "/diff", "/new", "/sessions", "/mcp", "/extensions",
-		"/exit", "/quit",
+		"/new", "/clear", "/sessions", "/rename", "/compact", "/fork", "/rewind", "/copy", "/export",
+		"/model", "/effort", "/plan", "/goal", "/review", "/init", "/btw",
+		"/permission", "/add-dir", "/diff", "/worktree",
+		"/memory", "/skills", "/mcp", "/agents", "/extensions", "/triggers",
+		"/status", "/context", "/cost", "/doctor", "/daemon", "/reload", "/config", "/theme", "/editor", "/help", "/exit",
+	}
+	if len(canonical) != 37 {
+		t.Fatalf("expected 37 canonical slash commands, got %d", len(canonical))
 	}
 	ext := []app.ExtensionCommand{
-		{Name: "/review", Description: "代码审查", Prompt: "Review {{args}} carefully"},
+		{Name: "/deploy", Description: "发布流程", Prompt: "Deploy {{args}} carefully"},
 		{Name: "/diff", Description: "duplicate ignored", Prompt: "nope"},
 	}
 	merged := MergedSlashCommands(ext)
@@ -225,10 +242,13 @@ func TestCommandsExtensionsAttachmentsAndPrefs(t *testing.T) {
 			t.Fatalf("canonical command %s count=%d", name, seen[name])
 		}
 	}
-	if seen["/review"] != 1 {
-		t.Fatal("missing merged extension command /review")
+	if len(merged) != len(canonical)+1 {
+		t.Fatalf("expected exactly %d built-in + 1 extension commands, got %d", len(canonical), len(merged))
 	}
-	if exp, ok := ExpandExtensionCommand("/review auth.go", ext); !ok || exp != "Review auth.go carefully" {
+	if seen["/deploy"] != 1 {
+		t.Fatal("missing merged extension command /deploy")
+	}
+	if exp, ok := ExpandExtensionCommand("/deploy staging", ext); !ok || exp != "Deploy staging carefully" {
 		t.Fatalf("unexpected expansion: ok=%v exp=%q", ok, exp)
 	}
 
@@ -273,7 +293,7 @@ func TestClientEndpointValidationAndSSE(t *testing.T) {
 			return
 		}
 		switch r.URL.Path {
-		case "/v1/health":
+		case "/v1/daemon/health":
 			_, _ = w.Write([]byte(`{"ready":true}`))
 		case "/v1/sessions/s1/events":
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -387,7 +407,7 @@ func TestHeadlessRootApprovalCardAndLeaderPrefs(t *testing.T) {
 	}
 	h.App.StepFrame(h.Now.Add(50*time.Millisecond), true)
 	doneText := h.PlainText()
-	if !strings.Contains(doneText, "Fixed and verified.") || !strings.Contains(doneText, "Context compacted") || !strings.Contains(doneText, "Rolled back") {
+	if !strings.Contains(doneText, "Fixed and verified.") || !strings.Contains(doneText, "Context compacted") || !strings.Contains(doneText, "Rewound") {
 		t.Fatalf("missing expected transcript markers:\n%s", doneText)
 	}
 	if strings.Contains(doneText, "No session edits") || strings.Contains(doneText, "· idle") {
@@ -581,45 +601,94 @@ func TestS1LayeredCtrlCReasoningCopyFindImageDropHistoryAndOSC(t *testing.T) {
 func TestLanguageDefaultEnglishAndLiveSwitchPersistence(t *testing.T) {
 	t.Setenv("COBO_LANG", "")
 	home := t.TempDir()
-	root := NewRoot(nil, Options{HomeDir: home})
+	tok := strings.Repeat("d", 64)
+	patchDone := make(chan string, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch && r.URL.Path == "/v1/config" {
+			var req struct {
+				Patch map[string]any `json:"patch"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_, _ = config.PatchFile(config.GlobalPath(home), req.Patch, 0o600)
+			res, _ := config.Load(config.LoadOptions{HomeDir: home})
+			_ = json.NewEncoder(w).Encode(res)
+			if v, ok := req.Patch["ui.language"].(string); ok {
+				patchDone <- v
+			}
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	cli := NewClient(home, srv.URL, tok)
+	root := NewRoot(cli, Options{HomeDir: home})
 	defer root.Close()
+	root.started = true // keep unit test offline from bootstrap SSE while exercising PATCH /v1/config
 	root.SetSnapshot(app.Snapshot{
 		Session: app.Session{ID: "s_lang", Title: "cobo", Workspace: "/tmp/proj", Mode: "workspace-write"},
 	})
 	h := testkit.New(100, 24, root, theme.Default(false), BuildKeymap())
+	h.App.OnAction(root.HandleAction)
 
 	// Default locale must be English with clean international copy.
 	if plain := h.PlainText(); !strings.Contains(plain, "? help") || !strings.Contains(plain, "Ask anything") {
 		t.Fatalf("expected English default UI:\n%s", plain)
 	}
 
-	// `/lang zh` switches instantaneously to Simplified Chinese and persists ui.language.
-	h.Type("/lang zh")
+	// Open Language picker via Command Palette (Ctrl+P -> Language), select Simplified Chinese, and persist via PATCH /v1/config.
+	h.Press(input.KeyEvent{Code: input.KeyText, Text: "p", Mod: input.ModCtrl})
+	h.Type("Language")
+	h.Press(input.KeyEvent{Code: input.KeyEnter})
+	h.Advance(50 * time.Millisecond)
+	h.Press(input.KeyEvent{Code: input.KeyDown})
 	h.Press(input.KeyEvent{Code: input.KeyEnter})
 	h.Advance(50 * time.Millisecond)
 	if plain := h.PlainText(); !strings.Contains(plain, "? 快捷键") || !strings.Contains(plain, "已切换为简体中文") {
-		t.Fatalf("expected instant Chinese switch after /lang zh:\n%s", plain)
+		t.Fatalf("expected instant Chinese switch via palette Language picker:\n%s", plain)
+	}
+	select {
+	case got := <-patchDone:
+		if got != "zh" {
+			t.Fatalf("expected PATCH ui.language=zh, got %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for PATCH /v1/config ui.language=zh")
 	}
 	if got := LoadPrefs(home).Language; got != "zh" {
 		t.Fatalf("expected persisted ui.language=zh, got %q", got)
 	}
 
 	// Reloading a new Root from the same home restores Chinese automatically.
-	root2 := NewRoot(nil, Options{HomeDir: home})
+	root2 := NewRoot(cli, Options{HomeDir: home})
 	defer root2.Close()
+	root2.started = true
 	root2.SetSnapshot(app.Snapshot{
 		Session: app.Session{ID: "s_lang2", Title: "cobo", Workspace: "/tmp/proj", Mode: "workspace-write"},
 	})
 	h2 := testkit.New(100, 24, root2, theme.Default(false), BuildKeymap())
+	h2.App.OnAction(root2.HandleAction)
 	if plain := h2.PlainText(); !strings.Contains(plain, "? 快捷键") {
 		t.Fatalf("expected persisted Chinese locale restored on restart:\n%s", plain)
 	}
 
-	// `/lang` with no args opens the interactive Language Picker modal; Enter switches back.
-	h2.Type("/lang en")
+	// Switch back to English via Command Palette (Ctrl+P -> 界面语言) and verify persistence.
+	h2.Press(input.KeyEvent{Code: input.KeyText, Text: "p", Mod: input.ModCtrl})
+	h2.Type("界面语言")
 	h2.Press(input.KeyEvent{Code: input.KeyEnter})
 	h2.Advance(50 * time.Millisecond)
+	h2.Press(input.KeyEvent{Code: input.KeyUp})
+	h2.Press(input.KeyEvent{Code: input.KeyEnter})
+	h2.Advance(50 * time.Millisecond)
+	select {
+	case got := <-patchDone:
+		if got != "en" {
+			t.Fatalf("expected PATCH ui.language=en, got %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for PATCH /v1/config ui.language=en")
+	}
 	if plain := h2.PlainText(); !strings.Contains(plain, "? help") || LoadPrefs(home).Language != "en" {
-		t.Fatalf("expected /lang en to restore English and persist:\n%s", plain)
+		t.Fatalf("expected English language restore and persist:\n%s", plain)
 	}
 }

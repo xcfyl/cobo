@@ -196,7 +196,7 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 	} else if lastUserIdx >= 0 {
 		if slashName, slashArgs, ok := ParseSlashSkill(latestPrompt); ok {
 			if env.Skills == nil {
-				return agent.Outcome{}, env.Hooks, fmt.Errorf("skill %q is unavailable (if it is a project skill, run /trust allow)", slashName)
+				return agent.Outcome{}, env.Hooks, fmt.Errorf("skill %q is unavailable (if it is a project skill, trust this workspace first)", slashName)
 			}
 			expanded, spec, err := env.Skills.Expand(slashName, slashArgs)
 			if err != nil {
@@ -277,6 +277,11 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 		}
 	}
 
+	baseInstructions := env.Instructions
+	if initGoal, initVerify := s.SessionGoal(j.SessionID, j.Goal, j.GoalVerify); initGoal != "" {
+		baseInstructions += "\n\n" + formatActiveGoalNotice(initGoal, initVerify)
+	}
+
 	loop := &agent.Loop{
 		Model:            wrappedModel,
 		Tools:            env.Tools,
@@ -288,7 +293,7 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 		TransformContext: transformFn,
 		CheckBudget:      s.budgetChecker(j.ID, eff, nil),
 		Config: agent.Config{
-			Instructions:      env.Instructions,
+			Instructions:      baseInstructions,
 			ToolInstructions:  env.ToolInstructions,
 			LedgerUpdater:     UpdateWorkLedger,
 			ClassifyStep:      ClassifyStep,
@@ -307,6 +312,9 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 				var blocks []string
 				if cur := liveMode(); cur != "" && cur != prep.build.Mode {
 					blocks = append(blocks, formatLiveModeNotice(cur))
+				}
+				if g, gv := s.SessionGoal(j.SessionID, j.Goal, j.GoalVerify); g != "" {
+					blocks = append(blocks, formatActiveGoalNotice(g, gv))
 				}
 				if todos, tErr := s.sessionTools.Todos(j.SessionID); tErr == nil && len(todos) > 0 {
 					blocks = append(blocks, FormatTodos(todos))
@@ -330,6 +338,17 @@ func formatLiveModeNotice(mode string) string {
 		desc = "full-access (OS sandbox disabled; full host filesystem and shell access active)"
 	}
 	return "## Live Execution Mode Update\n- The user switched this session's execution mode to: " + desc + ". Follow this updated mode immediately."
+}
+
+func formatActiveGoalNotice(goal, verifyCmd string) string {
+	var b strings.Builder
+	b.WriteString("## Active Session Goal\n")
+	b.WriteString("- Objective: " + goal + "\n")
+	if verifyCmd != "" {
+		b.WriteString("- Verification check: `" + verifyCmd + "`\n")
+	}
+	b.WriteString("- Keep working thoroughly until the objective is verified and complete. Do not stop prematurely; if blocked by permissions, ambiguity, or external dependencies, report the exact blocker clearly.")
+	return b.String()
 }
 
 func completeHistory(entries []agent.Entry, open []agent.CallState) []agent.Entry {

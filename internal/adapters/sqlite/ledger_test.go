@@ -130,11 +130,15 @@ func TestMigrateCheckpointLedgerFromV12(t *testing.T) {
 	defer reopened.Close()
 
 	var version int
-	if err := reopened.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 13 {
-		t.Fatalf("user_version = %d (err=%v), want 13", version, err)
+	if err := reopened.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 14 {
+		t.Fatalf("user_version = %d (err=%v), want 14", version, err)
 	}
 	var cnt int
 	if err := reopened.db.QueryRow("SELECT count(*) FROM pragma_table_info('checkpoints') WHERE name='ledger'").Scan(&cnt); err != nil || cnt != 1 {
 		t.Fatalf("ledger column missing after migration: cnt=%d err=%v", cnt, err)
+	}
+	var sessCols int
+	if err := reopened.db.QueryRow("SELECT count(*) FROM pragma_table_info('sessions') WHERE name IN ('effort','goal','goal_verify')").Scan(&sessCols); err != nil || sessCols != 3 {
+		t.Fatalf("session control columns missing after v14 migration: count=%d err=%v", sessCols, err)
 	}
 }

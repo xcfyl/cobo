@@ -243,7 +243,7 @@ func (f Factory) findMCPServer(dir string, global []app.MCPServer, trustProject 
 		if proj, pErr := mcpclient.LoadProjectConfig(dir); pErr == nil {
 			for _, s := range proj {
 				if s.Name == target {
-					return mcpclient.Server{}, app.InputError("workspace is untrusted; run /trust allow to authenticate project MCP server " + target)
+					return mcpclient.Server{}, app.InputError("workspace is untrusted; trust this workspace first (TUI banner / Ctrl+P or cobo --trust) to authenticate project MCP server " + target)
 				}
 			}
 		}

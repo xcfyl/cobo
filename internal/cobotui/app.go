@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/xcfyl/cobo/internal/app"
+	"github.com/xcfyl/cobo/internal/daemonctl"
 	"github.com/xcfyl/cobo/pkg/tui/agentkit"
 	"github.com/xcfyl/cobo/pkg/tui/buffer"
 	"github.com/xcfyl/cobo/pkg/tui/edit"
@@ -29,14 +30,15 @@ import (
 
 // Options configures launching the live Cobo TUI against cobod.
 type Options struct {
-	HomeDir     string
-	URL         string
-	Token       string
-	SessionID   string
-	Workspace   string
-	ThemeID     string
-	Language    string
-	Transparent *bool
+	HomeDir       string
+	URL           string
+	Token         string
+	SessionID     string
+	Workspace     string
+	ThemeID       string
+	Language      string
+	Transparent   *bool
+	ClientVersion string
 }
 
 type stagedAttachment struct {
@@ -133,9 +135,10 @@ type Root struct {
 	appCtx          context.Context
 	started         bool
 
-	// Set when user triggers Ctrl+X e / /edit so Run() suspends raw mode cleanly for $EDITOR.
+	// Set when user triggers Ctrl+X e / /editor or `e` in /config or /memory so Run() suspends raw mode cleanly for $EDITOR.
 	wantEditor  bool
 	editorDraft string
+	editorFile  string
 }
 
 // NewRoot builds a live Root controller backed by ui.Runtime + agentkit.Shell
@@ -303,7 +306,7 @@ func NewRoot(client *Client, opts Options) *Root {
 		OnClickContext: func() {
 			if r.lastCtx != nil {
 				r.sideOpen = true
-				r.savePrefs(r.lastCtx.Theme)
+				r.persistTUILocal()
 				r.openInspector(r.lastCtx)
 			}
 		},
@@ -651,7 +654,7 @@ func (r *Root) syncSessionDetails() {
 	r.cachedWorkspace = shortHomePath(r.state.Snap.Session.Workspace)
 	r.cachedBranch = CleanText(r.state.Snap.Session.WorktreeBranch)
 	r.cachedMode = ModeShort(r.state.Snap.Session.Mode)
-	for _, subagent := range r.state.Snap.Subagents {
+	for _, subagent := range r.state.Snap.Agents {
 		if IsSubagentRunning(subagent) {
 			r.runningSubagents++
 		}
@@ -773,13 +776,38 @@ func ResolveInitialTheme(opts Options) theme.Theme {
 	return theme.Default(detectHostLightTheme()).WithTransparent(transparent)
 }
 
-func (r *Root) savePrefs(th theme.Theme) {
-	r.prefs.ThemeID = th.ID
-	r.prefs.Language = i18n.CanonicalCode(r.locale)
-	r.prefs.Transparent = th.Transparent
+// persistTUILocal saves terminal-only state (~/.cobo/tui.json).
+// Pure no-op in --demo preview mode (r.client == nil) so previews never touch disk.
+func (r *Root) persistTUILocal() {
 	r.prefs.SideOpen = boolPtr(r.sideOpen)
-	r.prefs.SplitDiff = boolPtr(r.splitDiff)
-	_ = SavePrefs(r.opts.HomeDir, r.prefs)
+	if r.client == nil {
+		return
+	}
+	_ = SaveTUILocalState(r.opts.HomeDir, TUILocalState{
+		Transparent: boolPtr(r.prefs.Transparent),
+		SideOpen:    boolPtr(r.sideOpen),
+	})
+}
+
+// persistDaemonPrefs routes cross-client user preferences (ui.language, ui.themeId,
+// ui.splitDiff) exclusively through cobod's PATCH /v1/config (Single Write Authority).
+// Pure no-op in --demo preview mode (r.client == nil).
+func (r *Root) persistDaemonPrefs(ctx *scene.Context, patch map[string]any) {
+	if r.client == nil || len(patch) == 0 {
+		return
+	}
+	go func() {
+		_, err := r.client.PatchConfig(r.appCtx, "global", "", patch)
+		if err != nil && ctx != nil {
+			ctx.Post(func(c *scene.Context) {
+				msg := CleanText(err.Error())
+				if strings.Contains(msg, "unknown field") {
+					msg += r.tr(" (running cobod is outdated — run /daemon or `cobo daemon restart`)", "（后台 cobod 版本较旧，请运行 /daemon 或 cobo daemon restart）")
+				}
+				c.ShowToast(r.tr("Preference sync failed: ", "配置同步失败：")+msg, scene.ToastError)
+			})
+		}
+	}()
 }
 
 func (r *Root) bootstrap(ctx *scene.Context) {
@@ -936,6 +964,10 @@ func (r *Root) attachSession(ctx *scene.Context, sessionID string) {
 							case "run.cancelled":
 								r.composer.SteerMode = false
 								r.activeRunStart = time.Time{}
+							case "context.cleared":
+								r.shell.Transcript().ScrollToBottom()
+							case "session.rewound":
+								r.shell.Transcript().ScrollToBottom()
 							}
 						}
 					})
@@ -1334,14 +1366,41 @@ func (r *Root) Cursor(ctx *scene.Context) render.CursorSpec {
 	return r.rt.Cursor(ctx)
 }
 
-// openInspector opens a crisp on-demand floating session overview (Ctrl+B / click ctx meter).
+// openInspector opens a crisp on-demand floating session overview (/status / Ctrl+B / click ctx meter).
 func (r *Root) openInspector(ctx *scene.Context) {
-	d := newListDialog(r.alloc, r.locale, r.tr("Session Overview · Inspector", "会话概览 · Inspector"), r.tr("↑↓ select · Enter open · Esc close", "↑↓ 选择 · Enter 跳转 · Esc 关闭"), 32)
-	d.onClose = func(c *scene.Context, _ bool) {
+	d := newListDialog(r.alloc, r.locale, r.tr("Session Status (/status)", "会话总览 (/status)"), r.tr("↑↓ select · Enter open · Esc close", "↑↓ 选择 · Enter 跳转 · Esc 关闭"), 40)
+	d.onClose = func(_ *scene.Context, _ bool) {
 		r.sideOpen = false
-		r.savePrefs(c.Theme)
+		r.persistTUILocal()
 	}
 	var items []widget.ListItem
+
+	// Model, Permission, Effort & Goal at top for instant visibility.
+	modelDesc := r.activeModelName()
+	if modelDesc == "" {
+		modelDesc = r.tr("Not configured (press Enter to set up)", "未配置（按 Enter 设置）")
+	}
+	items = append(items, widget.ListItem{ID: "model", Label: r.tr("Model", "模型"), Description: modelDesc, Tag: "/model"})
+
+	permDesc := r.tr("workspace-write", "工作区写入")
+	if r.state != nil && r.state.Snap.Session.Mode != "" {
+		permDesc = ModeLabelLoc(r.locale, r.state.Snap.Session.Mode)
+	}
+	items = append(items, widget.ListItem{ID: "permission", Label: r.tr("Permission", "权限模式"), Description: permDesc, Tag: "/permission"})
+
+	effortDesc := r.tr("inherit (config default)", "继承全局配置")
+	if r.state != nil && strings.TrimSpace(r.state.Snap.Session.Effort) != "" {
+		effortDesc = r.state.Snap.Session.Effort
+	}
+	items = append(items, widget.ListItem{ID: "effort", Label: r.tr("Reasoning effort", "推理深度"), Description: effortDesc, Tag: "/effort"})
+
+	goalDesc := r.tr("None (set a persistent goal with /goal)", "未设置（可用 /goal 锚定持久目标）")
+	goalTag := "/goal"
+	if r.state != nil && strings.TrimSpace(r.state.Snap.Session.Goal) != "" {
+		goalDesc = singleLineSnippet(CleanText(r.state.Snap.Session.Goal), 160)
+		goalTag = r.tr("● active", "● 生效中")
+	}
+	items = append(items, widget.ListItem{ID: "goal", Label: r.tr("Session goal", "持久化目标"), Description: goalDesc, Tag: goalTag})
 
 	cu := r.state.ComputeContextUsage(r.activeContextWindow())
 	ctxDesc := r.tr("No token telemetry yet", "尚无 token 记录")
@@ -1350,14 +1409,17 @@ func (r *Root) openInspector(ctx *scene.Context) {
 		if cu.CachePct > 0 {
 			ctxDesc += fmt.Sprintf(" · %d%% cache hit", cu.CachePct)
 		}
-		if cu.CostUSD > 0 {
-			ctxDesc += fmt.Sprintf(" · $%.4f", cu.CostUSD)
-			if cu.CacheSavedUSD > 0 {
-				ctxDesc += fmt.Sprintf(" (saved $%.4f)", cu.CacheSavedUSD)
-			}
+	}
+	items = append(items, widget.ListItem{ID: "ctx", Label: r.tr("Context window", "上下文窗口"), Description: ctxDesc, Tag: "/context"})
+
+	costDesc := r.tr("View session tokens, cache savings & daily budget", "查看会话 Token、缓存节省与今日预算")
+	if cu.HasData && cu.CostUSD > 0 {
+		costDesc = fmt.Sprintf("$%.4f", cu.CostUSD)
+		if cu.CacheSavedUSD > 0 {
+			costDesc += fmt.Sprintf(" (saved $%.4f)", cu.CacheSavedUSD)
 		}
 	}
-	items = append(items, widget.ListItem{ID: "ctx", Label: r.tr("Context window", "上下文窗口"), Description: ctxDesc, Tag: cu.FooterText})
+	items = append(items, widget.ListItem{ID: "cost", Label: r.tr("Cost & budget", "费用与预算"), Description: costDesc, Tag: "/cost"})
 
 	if r.state != nil && len(r.state.Snap.Todos) > 0 {
 		for _, td := range r.state.Snap.Todos {
@@ -1388,22 +1450,22 @@ func (r *Root) openInspector(ctx *scene.Context) {
 			items = append(items, widget.ListItem{ID: "file:" + f.Path, Label: r.tr("Modified · ", "改动 · ") + filepath.Base(f.Path), Description: f.Path, Tag: stat, Data: f.Path})
 		}
 	} else {
-		items = append(items, widget.ListItem{ID: "diff", Label: r.tr("Workspace diff", "工作区 Diff"), Description: r.tr("Inspect uncommitted Git changes", "查看未提交 Git 变更"), Tag: "Ctrl+D"})
+		items = append(items, widget.ListItem{ID: "diff", Label: r.tr("Workspace diff", "工作区 Diff"), Description: r.tr("Inspect uncommitted Git changes", "查看未提交 Git 变更"), Tag: "/diff"})
 	}
 
-	if r.state != nil && len(r.state.Snap.Undo) > 0 {
+	if r.state != nil && len(r.state.Snap.Checkpoints) > 0 {
 		items = append(items, widget.ListItem{
-			ID:          "undo",
+			ID:          "rewind",
 			Label:       r.tr("Checkpoints", "回滚检查点"),
-			Description: r.tr(fmt.Sprintf("%d restorable checkpoints", len(r.state.Snap.Undo)), fmt.Sprintf("共 %d 个可恢复检查点", len(r.state.Snap.Undo))),
-			Tag:         "/undo",
+			Description: r.tr(fmt.Sprintf("%d restorable checkpoints", len(r.state.Snap.Checkpoints)), fmt.Sprintf("共 %d 个可恢复检查点", len(r.state.Snap.Checkpoints))),
+			Tag:         "/rewind",
 		})
 	}
-	if r.state != nil && len(r.state.Snap.Subagents) > 0 {
+	if r.state != nil && len(r.state.Snap.Agents) > 0 {
 		items = append(items, widget.ListItem{
 			ID:          "agents",
-			Label:       r.tr("Subagents", "子 Agent"),
-			Description: r.tr(fmt.Sprintf("%d delegated runs", len(r.state.Snap.Subagents)), fmt.Sprintf("共 %d 个委派任务", len(r.state.Snap.Subagents))),
+			Label:       r.tr("Agents", "子 Agent"),
+			Description: r.tr(fmt.Sprintf("%d delegated runs", len(r.state.Snap.Agents)), fmt.Sprintf("共 %d 个委派任务", len(r.state.Snap.Agents))),
 			Tag:         "/agents",
 		})
 	}
@@ -1419,32 +1481,72 @@ func (r *Root) openInspector(ctx *scene.Context) {
 		items = append(items, widget.ListItem{ID: "mcp", Label: "MCP · " + CleanText(st.Name), Description: st.Transport, Tag: tag})
 	}
 	daemonDesc := "cobod (" + r.connState + ")"
+	daemonTag := "/daemon"
 	if r.client == nil {
-		daemonDesc = r.tr("Offline preview (demo)", "离线预览模式（demo）")
+		daemonDesc = r.tr("Preview mode (demo)", "预览模式（demo）")
+		daemonTag = ctx.Theme.Name
+	} else {
+		st := daemonctl.Inspect(r.appCtx, r.opts.HomeDir, r.opts.ClientVersion)
+		if st.Healthy {
+			ver := st.Endpoint.Version
+			if ver == "" {
+				ver = "legacy"
+			}
+			if st.Endpoint.PID > 0 {
+				daemonDesc = fmt.Sprintf("cobod %s · PID %d", ver, st.Endpoint.PID)
+			} else {
+				daemonDesc = fmt.Sprintf("cobod %s", ver)
+			}
+			if st.Stale {
+				daemonTag = r.tr("▲ outdated", "▲ 版本较旧")
+			} else {
+				daemonTag = r.tr("● running", "● 运行中")
+			}
+		}
 	}
 	items = append(items, widget.ListItem{
 		ID:          "daemon",
 		Label:       r.tr("Daemon", "后台守护进程"),
 		Description: daemonDesc,
-		Tag:         ctx.Theme.Name,
+		Tag:         daemonTag,
+	})
+	items = append(items, widget.ListItem{
+		ID:          "doctor",
+		Label:       r.tr("Diagnostics", "环境体检"),
+		Description: r.tr("Check sandbox, provider, MCP, rg, LSP & trust", "检测沙箱、模型、MCP、rg、LSP 与信任状态"),
+		Tag:         "/doctor",
 	})
 
 	d.list.SetItems(items)
 	d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
 		c.PopOverlay(false)
 		switch {
+		case it.ID == "model":
+			r.openModels(c)
+		case it.ID == "permission":
+			r.openModes(c)
+		case it.ID == "effort":
+			r.commandEffort(c, "")
+		case it.ID == "goal":
+			r.commandGoal(c, "")
+		case it.ID == "ctx":
+			r.openContext(c)
+		case it.ID == "cost":
+			r.openCost(c)
 		case strings.HasPrefix(it.ID, "file:"):
 			r.openDiff(c, it.Data.(string))
 		case it.ID == "diff":
 			r.openDiff(c, "")
-		case it.ID == "undo":
-			r.openUndo(c)
+		case it.ID == "rewind":
+			r.openRewind(c)
 		case it.ID == "agents":
 			r.openSubagents(c, "")
 		case it.ID == "mcp":
 			r.openMCP(c)
-		case it.ID == "ctx":
-			r.execCompact(c)
+		case it.ID == "daemon":
+			r.openDaemon(c)
+		case it.ID == "doctor":
+			r.openDoctor(c)
 		}
 	}
 	ctx.PushOverlay(d)
@@ -1525,11 +1627,46 @@ func Run(opts Options) error {
 			return nil
 		}
 		root.wantEditor = false
+		if targetFile := strings.TrimSpace(root.editorFile); targetFile != "" {
+			root.editorFile = ""
+			_ = openFileInExternalEditor(targetFile)
+			// Reload UI preferences in case the user edited ~/.cobo/config.json.
+			root.prefs = LoadPrefs(opts.HomeDir)
+			if loc, ok := i18n.Lookup(root.prefs.Language); ok {
+				root.SetLocale(loc)
+			}
+			th = ResolveInitialTheme(opts)
+			continue
+		}
 		edited, err := editInExternalEditor(root.editorDraft)
 		if err == nil {
 			root.composer.SetDraft(edited)
 		}
 	}
+}
+
+func openFileInExternalEditor(path string) error {
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return err
+		}
+		if err := os.WriteFile(path, []byte("{}\n"), 0o600); err != nil {
+			return err
+		}
+	}
+	editor := strings.TrimSpace(os.Getenv("VISUAL"))
+	if editor == "" {
+		editor = strings.TrimSpace(os.Getenv("EDITOR"))
+	}
+	if editor == "" {
+		editor = "vi"
+	}
+	parts := strings.Fields(editor)
+	cmd := exec.Command(parts[0], append(parts[1:], path)...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
 }
 
 func editInExternalEditor(initial string) (string, error) {

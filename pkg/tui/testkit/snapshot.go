@@ -180,6 +180,8 @@ func RenderBufferSVG(buf *buffer.Buffer, opts SVGOptions) string {
 			run.WriteString(c.Text)
 			spanCols := int(c.Width)
 			nx := x + spanCols
+			plainRun := c.Attr&(buffer.AttrUnderline|buffer.AttrCurlUnderline|buffer.AttrStrike) == 0 && c.Link == ""
+			consecSpaces := 0
 			for nx < cols {
 				nc := buf.CellAt(nx, y)
 				if nc.Width == 0 {
@@ -193,9 +195,22 @@ func RenderBufferSVG(buf *buffer.Buffer, opts SVGOptions) string {
 				if nfg != fg || nc.Attr != c.Attr || nc.Link != c.Link || nc.ULColor != c.ULColor || nc.Width != 1 || c.Width != 1 || isSVGGeometric(nc.Text) {
 					break
 				}
+				if plainRun && nc.Text == " " {
+					consecSpaces++
+					if consecSpaces >= 2 {
+						break
+					}
+				} else {
+					consecSpaces = 0
+				}
 				run.WriteString(nc.Text)
 				spanCols++
 				nx++
+			}
+			runStr := run.String()
+			if plainRun {
+				runStr = strings.TrimRight(runStr, " ")
+				spanCols = len(runStr)
 			}
 			px := ox + float64(x)*o.CellW
 			if c.Link != "" {
@@ -217,7 +232,7 @@ func RenderBufferSVG(buf *buffer.Buffer, opts SVGOptions) string {
 				sb.WriteString(` text-decoration="line-through"`)
 			}
 			sb.WriteByte('>')
-			sb.WriteString(html.EscapeString(run.String()))
+			sb.WriteString(html.EscapeString(runStr))
 			sb.WriteString(`</text>`)
 			if c.Attr&buffer.AttrCurlUnderline != 0 {
 				ulc := c.ULColor

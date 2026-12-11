@@ -114,7 +114,7 @@ func guardToolCall(ctx context.Context, mode string, policy ToolPolicy, check ag
 		return decision, err
 	}
 	if mode == "read-only" && check.Spec.Effect == agent.Writes {
-		return agent.Decision{Verdict: agent.Deny, Reason: "Session is in read-only (Plan) mode. Switch to workspace-write or full-access with /mode before editing files."}, nil
+		return agent.Decision{Verdict: agent.Deny, Reason: "Session is in read-only (Plan) mode. Switch to workspace-write or full-access with /permission before editing files."}, nil
 	}
 	if matchesAny(policy.Deny, check) {
 		return agent.Decision{Verdict: agent.Deny, Reason: "Call denied by tool policy deny rule."}, nil

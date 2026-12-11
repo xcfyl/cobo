@@ -106,7 +106,7 @@ func TestLiveModeSwitchToFullAccessTakesEffectMidRunAndOnResume(t *testing.T) {
 	}
 
 	// Switch session to full-access MID-RUN!
-	call(t, api.URL, "PUT", "/sessions/"+sess.ID+"/mode", map[string]string{"mode": "full-access"}, nil)
+	call(t, api.URL, "PUT", "/sessions/"+sess.ID+"/permission", map[string]string{"permission": "full-access"}, nil)
 	close(modeSwitched)
 
 	snap := wait(t, api.URL, "/sessions/"+sess.ID)
@@ -161,8 +161,9 @@ func TestPausedApprovalResumeRespectsModeSwitchToFullAccess(t *testing.T) {
 	_, api, stop := startBackend(t, filepath.Join(t.TempDir(), "state.sqlite"), nil)
 	defer stop()
 
-	call(t, api.URL, "PUT", "/tools/policy", app.ToolPolicy{
-		RequireApproval: []string{"shell"},
+	call(t, api.URL, "PATCH", "/config", map[string]any{
+		"scope": "global",
+		"patch": map[string]any{"policy.requireApproval": []string{"shell"}},
 	}, nil)
 
 	var prof app.Profile
@@ -193,8 +194,8 @@ func TestPausedApprovalResumeRespectsModeSwitchToFullAccess(t *testing.T) {
 		t.Fatalf("expected run waiting for approval, got runs=%+v approvals=%+v", waiting.Runs, waiting.Approvals)
 	}
 
-	// Switch mode to full-access while paused, then approve.
-	call(t, api.URL, "PUT", "/sessions/"+sess.ID+"/mode", map[string]string{"mode": "full-access"}, nil)
+	// Switch permission to full-access while paused, then approve.
+	call(t, api.URL, "PUT", "/sessions/"+sess.ID+"/permission", map[string]string{"permission": "full-access"}, nil)
 	call(t, api.URL, "POST", "/approvals/"+waiting.Approvals[0].ID, app.ApprovalAnswer{
 		Approve: true,
 		Scope:   "allow_once",

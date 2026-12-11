@@ -39,9 +39,22 @@ var canonicalSchemas = []schemaEntry{
 	{"TodoItem", reflect.TypeOf(app.TodoItem{})},
 	{"MessageHit", reflect.TypeOf(app.MessageHit{})},
 	{"WorkspaceTrust", reflect.TypeOf(app.WorkspaceTrust{})},
-	{"UndoCheckpoint", reflect.TypeOf(app.UndoCheckpoint{})},
-	{"UndoStatus", reflect.TypeOf(app.UndoStatus{})},
-	{"UndoResult", reflect.TypeOf(app.UndoResult{})},
+	{"ClearResult", reflect.TypeOf(app.ClearResult{})},
+	{"RewindCheckpoint", reflect.TypeOf(app.RewindCheckpoint{})},
+	{"RewindStatus", reflect.TypeOf(app.RewindStatus{})},
+	{"RewindRequest", reflect.TypeOf(app.RewindRequest{})},
+	{"RewindResult", reflect.TypeOf(app.RewindResult{})},
+	{"ContextSegment", reflect.TypeOf(app.ContextSegment{})},
+	{"ContextBreakdown", reflect.TypeOf(app.ContextBreakdown{})},
+	{"SessionCostSummary", reflect.TypeOf(app.SessionCostSummary{})},
+	{"CostReport", reflect.TypeOf(app.CostReport{})},
+	{"SideAnswer", reflect.TypeOf(app.SideAnswer{})},
+	{"AgentRoleInfo", reflect.TypeOf(app.AgentRoleInfo{})},
+	{"MemoryEntry", reflect.TypeOf(app.MemoryEntry{})},
+	{"MemoryOverview", reflect.TypeOf(app.MemoryOverview{})},
+	{"MemorySaveInput", reflect.TypeOf(app.MemorySaveInput{})},
+	{"DoctorCheck", reflect.TypeOf(app.DoctorCheck{})},
+	{"DoctorReport", reflect.TypeOf(app.DoctorReport{})},
 	{"RunInput", reflect.TypeOf(app.RunInput{})},
 	{"SubagentEvent", reflect.TypeOf(app.SubagentEvent{})},
 	{"SubagentSnapshot", reflect.TypeOf(app.SubagentSnapshot{})},
@@ -50,7 +63,6 @@ var canonicalSchemas = []schemaEntry{
 	{"Compaction", reflect.TypeOf(app.Compaction{})},
 	{"Snapshot", reflect.TypeOf(app.Snapshot{})},
 	{"Event", reflect.TypeOf(app.Event{})},
-	{"MCPConfig", reflect.TypeOf(app.MCPConfig{})},
 	{"MCPOAuth", reflect.TypeOf(app.MCPOAuth{})},
 	{"MCPServer", reflect.TypeOf(app.MCPServer{})},
 	{"MCPServerStatus", reflect.TypeOf(app.MCPServerStatus{})},
@@ -68,10 +80,10 @@ var canonicalSchemas = []schemaEntry{
 	{"ExtensionInfo", reflect.TypeOf(app.ExtensionInfo{})},
 	{"SkillInfo", reflect.TypeOf(app.SkillInfo{})},
 	{"ExpandedSkill", reflect.TypeOf(app.ExpandedSkill{})},
-	{"ToolPolicy", reflect.TypeOf(app.ToolPolicy{})},
 	{"ReloadResult", reflect.TypeOf(app.ReloadResult{})},
 	{"Trigger", reflect.TypeOf(app.Trigger{})},
 	{"TriggerInput", reflect.TypeOf(app.TriggerInput{})},
+	{"TriggerPatch", reflect.TypeOf(app.TriggerPatch{})},
 	{"TriggerRunResult", reflect.TypeOf(app.TriggerRunResult{})},
 }
 
@@ -275,8 +287,17 @@ func BuildOpenAPI() ([]byte, error) {
 			"description": "Generated from internal/app and internal/agent Go protocol structs via cmd/proto-gen.",
 		},
 		"paths": map[string]any{
-			"/v1/health": map[string]any{
-				"get": map[string]any{"summary": "Daemon health check", "responses": map[string]any{"200": map[string]any{"description": "Ready"}}},
+			"/v1/daemon/health": map[string]any{
+				"get": map[string]any{"summary": "Daemon health check and runtime metadata", "responses": map[string]any{"200": map[string]any{"description": "Ready"}}},
+			},
+			"/v1/daemon/shutdown": map[string]any{
+				"post": map[string]any{"summary": "Request graceful cobod shutdown (rejects active runs unless force=true)", "responses": map[string]any{"200": map[string]any{"description": "Stopping"}, "409": map[string]any{"description": "Active runs in progress"}}},
+			},
+			"/v1/doctor": map[string]any{
+				"get": map[string]any{"summary": "Run aggregated environment, sandbox, model, MCP, and tool diagnostics", "responses": jsonResp("DoctorReport")},
+			},
+			"/v1/reload": map[string]any{
+				"post": map[string]any{"summary": "Hot-reload config, skills, extensions, custom agent roles, and idle MCP sessions", "responses": jsonResp("ReloadResult")},
 			},
 			"/v1/sessions": map[string]any{
 				"get":  map[string]any{"summary": "List sessions", "responses": jsonArrayResp("Session")},
@@ -286,17 +307,33 @@ func BuildOpenAPI() ([]byte, error) {
 				"get":   map[string]any{"summary": "Get session snapshot", "responses": jsonResp("Snapshot")},
 				"patch": map[string]any{"summary": "Update session title or archived status", "responses": jsonResp("Session")},
 			},
+			"/v1/sessions/{session}/events": map[string]any{
+				"get": eventStreamOperation("Stream durable Event records and live Partial updates over SSE"),
+			},
 			"/v1/sessions/{session}/files": map[string]any{
 				"get": map[string]any{"summary": "List workspace files for @file completion", "responses": map[string]any{"200": map[string]any{"description": "OK"}}},
 			},
-			"/v1/sessions/{session}/model": map[string]any{
-				"put": map[string]any{"summary": "Select session model profile", "responses": okResp()},
+			"/v1/sessions/{session}/diff": map[string]any{
+				"get": map[string]any{"summary": "Get workspace Git diff", "responses": map[string]any{"200": map[string]any{"description": "OK"}}},
 			},
-			"/v1/sessions/{session}/mode": map[string]any{
-				"put": map[string]any{"summary": "Select session execution mode", "responses": okResp()},
+			"/v1/sessions/{session}/context": map[string]any{
+				"get": map[string]any{"summary": "Inspect token breakdown across system, instructions, memory, tools, and history", "responses": jsonResp("ContextBreakdown")},
+			},
+			"/v1/sessions/{session}/clear": map[string]any{
+				"post": map[string]any{"summary": "Clear active conversation context in-place while preserving session metadata and goal", "responses": jsonResp("ClearResult")},
+			},
+			"/v1/sessions/{session}/compact": map[string]any{
+				"post": map[string]any{"summary": "Compact session context manually", "responses": jsonResp("Compaction")},
 			},
 			"/v1/sessions/{session}/fork": map[string]any{
 				"post": map[string]any{"summary": "Fork a new independent session from a historical message sequence", "responses": jsonResp("Session")},
+			},
+			"/v1/sessions/{session}/rewind": map[string]any{
+				"get":  map[string]any{"summary": "Rewind checkpoint availability and list", "responses": jsonResp("RewindStatus")},
+				"post": map[string]any{"summary": "Rewind workspace files, conversation history, or both", "responses": jsonResp("RewindResult")},
+			},
+			"/v1/sessions/{session}/btw": map[string]any{
+				"post": map[string]any{"summary": "Ask an ephemeral zero-tool side question using current session context", "responses": jsonResp("SideAnswer")},
 			},
 			"/v1/sessions/{session}/worktree/merge": map[string]any{
 				"post": map[string]any{"summary": "Merge Git worktree branch back into main repository", "responses": map[string]any{"200": map[string]any{"description": "OK"}}},
@@ -304,33 +341,21 @@ func BuildOpenAPI() ([]byte, error) {
 			"/v1/sessions/{session}/worktree": map[string]any{
 				"delete": map[string]any{"summary": "Remove Git worktree and archive session", "responses": jsonResp("Session")},
 			},
-			"/v1/sessions/{session}/compact": map[string]any{
-				"post": map[string]any{"summary": "Compact session context manually", "responses": jsonResp("Compaction")},
+			"/v1/sessions/{session}/model": map[string]any{
+				"put": map[string]any{"summary": "Select session model profile", "responses": okResp()},
 			},
-			"/v1/sessions/{session}/undo": map[string]any{
-				"get":  map[string]any{"summary": "Undo checkpoint availability and list", "responses": jsonResp("UndoStatus")},
-				"post": map[string]any{"summary": "Rollback workspace to a checkpoint", "responses": jsonResp("UndoResult")},
+			"/v1/sessions/{session}/permission": map[string]any{
+				"put": map[string]any{"summary": "Select session OS sandbox permission mode", "responses": okResp()},
+			},
+			"/v1/sessions/{session}/effort": map[string]any{
+				"put": map[string]any{"summary": "Set or clear session-level reasoning effort override", "responses": okResp()},
+			},
+			"/v1/sessions/{session}/goal": map[string]any{
+				"put":    map[string]any{"summary": "Set or update persistent session goal and verification check", "responses": jsonResp("Session")},
+				"delete": map[string]any{"summary": "Clear active session goal", "responses": jsonResp("Session")},
 			},
 			"/v1/sessions/{session}/runs": map[string]any{
 				"post": map[string]any{"summary": "Submit a run", "responses": jsonResp("Run")},
-			},
-			"/v1/sessions/{session}/events": map[string]any{
-				"get": eventStreamOperation("Stream durable Event records and live Partial updates over SSE"),
-			},
-			"/v1/sessions/{session}/subagents/{agent}": map[string]any{
-				"get": map[string]any{"summary": "Get a subagent's transcript snapshot", "responses": jsonResp("SubagentSnapshot")},
-			},
-			"/v1/sessions/{session}/subagents/{agent}/events": map[string]any{
-				"get": eventStreamOperation("Stream subagent events and live replies"),
-			},
-			"/v1/sessions/{session}/subagents/{agent}/inputs": map[string]any{
-				"post": map[string]any{"summary": "Send a follow-up instruction to a subagent", "responses": okResp()},
-			},
-			"/v1/sessions/{session}/tools/{call}/output": map[string]any{
-				"get": map[string]any{"summary": "Read full captured output log for a tool call", "responses": jsonResp("ToolLog")},
-			},
-			"/v1/sessions/{session}/diff": map[string]any{
-				"get": map[string]any{"summary": "Get workspace Git diff", "responses": map[string]any{"200": map[string]any{"description": "OK"}}},
 			},
 			"/v1/runs/{run}/cancel": map[string]any{
 				"post": map[string]any{"summary": "Cancel active, queued, or waiting run", "responses": okResp()},
@@ -344,6 +369,21 @@ func BuildOpenAPI() ([]byte, error) {
 			"/v1/approvals/{id}": map[string]any{
 				"post": map[string]any{"summary": "Answer a pending tool approval request", "responses": jsonResp("Approval")},
 			},
+			"/v1/sessions/{session}/tools/{call}/output": map[string]any{
+				"get": map[string]any{"summary": "Read full captured output log for a tool call", "responses": jsonResp("ToolLog")},
+			},
+			"/v1/sessions/{session}/agents/{agent}": map[string]any{
+				"get": map[string]any{"summary": "Get a delegated agent's transcript snapshot", "responses": jsonResp("SubagentSnapshot")},
+			},
+			"/v1/sessions/{session}/agents/{agent}/events": map[string]any{
+				"get": eventStreamOperation("Stream delegated agent events and live replies"),
+			},
+			"/v1/sessions/{session}/agents/{agent}/inputs": map[string]any{
+				"post": map[string]any{"summary": "Send a follow-up or steering instruction to a delegated agent", "responses": okResp()},
+			},
+			"/v1/agents/roles": map[string]any{
+				"get": map[string]any{"summary": "List built-in and discovered custom agent roles", "responses": jsonArrayResp("AgentRoleInfo")},
+			},
 			"/v1/providers": map[string]any{
 				"get": map[string]any{"summary": "List model profiles and default ID", "responses": map[string]any{"200": map[string]any{"description": "OK"}}},
 				"put": map[string]any{"summary": "Create or update a model profile", "responses": jsonResp("Profile")},
@@ -354,48 +394,74 @@ func BuildOpenAPI() ([]byte, error) {
 			"/v1/providers/models": map[string]any{
 				"post": map[string]any{"summary": "Discover available models on a provider endpoint", "responses": map[string]any{"200": map[string]any{"description": "OK"}}},
 			},
-			"/v1/providers/test": map[string]any{
+			"/v1/providers/probe": map[string]any{
 				"post": map[string]any{"summary": "Probe provider text, streaming, and tool calling", "responses": jsonResp("Probe")},
 			},
-			"/v1/mcp": map[string]any{
-				"get": map[string]any{"summary": "Legacy single stdio MCP server config", "responses": jsonResp("MCPConfig")},
-				"put": map[string]any{"summary": "Save legacy single stdio MCP server config", "responses": okResp()},
+			"/v1/memory": map[string]any{
+				"get":  map[string]any{"summary": "List transparent Markdown memory files and discovered instruction files", "responses": jsonResp("MemoryOverview")},
+				"post": map[string]any{"summary": "Create, update, or append a Markdown memory file", "responses": jsonResp("MemoryEntry")},
+			},
+			"/v1/skills": map[string]any{
+				"get": map[string]any{"summary": "List discovered global and project skills", "responses": jsonArrayResp("SkillInfo")},
+			},
+			"/v1/skills/expand": map[string]any{
+				"post": map[string]any{"summary": "Expand a user-invocable skill prompt with arguments", "responses": jsonResp("ExpandedSkill")},
 			},
 			"/v1/mcp/servers": map[string]any{
 				"get": map[string]any{"summary": "List global + project merged MCP servers", "responses": jsonArrayResp("MCPServer")},
 				"put": map[string]any{"summary": "Save global multi-MCP server list", "responses": okResp()},
 			},
-			"/v1/mcp/servers/{name}/toggle": map[string]any{
-				"post": map[string]any{"summary": "Enable or disable a global MCP server", "responses": jsonResp("MCPServer")},
+			"/v1/mcp/servers/{name}": map[string]any{
+				"patch": map[string]any{"summary": "Update a global MCP server (e.g. enabled state)", "responses": jsonResp("MCPServer")},
 			},
 			"/v1/mcp/health": map[string]any{
 				"get": map[string]any{"summary": "Probe health and discovered tools for configured MCP servers", "responses": jsonArrayResp("MCPServerStatus")},
 			},
+			"/v1/mcp/resources": map[string]any{
+				"get": map[string]any{"summary": "List MCP resources and templates", "responses": jsonResp("MCPResourceList")},
+			},
+			"/v1/mcp/resources/read": map[string]any{
+				"post": map[string]any{"summary": "Read an MCP resource URI", "responses": jsonResp("MCPResourceContent")},
+			},
+			"/v1/mcp/prompts": map[string]any{
+				"get": map[string]any{"summary": "List available MCP server prompts", "responses": jsonResp("MCPPromptList")},
+			},
+			"/v1/mcp/prompts/expand": map[string]any{
+				"post": map[string]any{"summary": "Expand an MCP server prompt with arguments", "responses": jsonResp("ExpandedMCPPrompt")},
+			},
+			"/v1/mcp/servers/{name}/oauth/start": map[string]any{
+				"post": map[string]any{"summary": "Start browser PKCE OAuth sign-in for a remote MCP server", "responses": jsonResp("MCPOAuthStart")},
+			},
+			"/v1/mcp/servers/{name}/oauth/wait": map[string]any{
+				"post": map[string]any{"summary": "Wait for MCP OAuth callback completion", "responses": jsonResp("MCPOAuthStatus")},
+			},
+			"/v1/mcp/servers/{name}/oauth/logout": map[string]any{
+				"post": map[string]any{"summary": "Clear stored MCP OAuth tokens for a server", "responses": okResp()},
+			},
 			"/v1/extensions": map[string]any{
-				"get": map[string]any{"summary": "List discovered global + project extensions", "responses": jsonArrayResp("ExtensionInfo")},
-			},
-			"/v1/tools/policy": map[string]any{
-				"get": map[string]any{"summary": "Get tool & sandbox policy", "responses": jsonResp("ToolPolicy")},
-				"put": map[string]any{"summary": "Save tool & sandbox policy", "responses": okResp()},
-			},
-			"/v1/reload": map[string]any{
-				"post": map[string]any{"summary": "Hot-reload config, skills, extensions, custom subagent roles, and idle MCP sessions", "responses": jsonResp("ReloadResult")},
-			},
-			"/v1/budget": map[string]any{
-				"get": map[string]any{"summary": "Get current UTC daily estimated USD cost and active budget limits", "responses": map[string]any{"200": map[string]any{"description": "OK"}}},
+				"get": map[string]any{"summary": "List discovered global + project extensions, commands, and hooks", "responses": jsonArrayResp("ExtensionInfo")},
 			},
 			"/v1/triggers": map[string]any{
 				"get":  map[string]any{"summary": "List configured scheduled triggers", "responses": jsonArrayResp("Trigger")},
 				"post": map[string]any{"summary": "Create a scheduled trigger with optional zero-token preflight command", "responses": jsonResp("Trigger")},
 			},
-			"/v1/triggers/{id}/toggle": map[string]any{
-				"post": map[string]any{"summary": "Enable or disable a scheduled trigger", "responses": jsonResp("Trigger")},
+			"/v1/triggers/{id}": map[string]any{
+				"patch":  map[string]any{"summary": "Update trigger settings or enabled state", "responses": jsonResp("Trigger")},
+				"delete": map[string]any{"summary": "Delete a scheduled trigger", "responses": okResp()},
 			},
 			"/v1/triggers/{id}/run": map[string]any{
 				"post": map[string]any{"summary": "Run a trigger preflight check immediately (0 LLM tokens when skipped)", "responses": jsonResp("TriggerRunResult")},
 			},
-			"/v1/triggers/{id}": map[string]any{
-				"delete": map[string]any{"summary": "Delete a scheduled trigger", "responses": okResp()},
+			"/v1/config": map[string]any{
+				"get":   map[string]any{"summary": "Inspect layered effective configuration and sources", "responses": map[string]any{"200": map[string]any{"description": "OK"}}},
+				"patch": map[string]any{"summary": "Patch global, project, or local configuration", "responses": map[string]any{"200": map[string]any{"description": "OK"}}},
+			},
+			"/v1/cost": map[string]any{
+				"get": map[string]any{"summary": "Get session token/cost breakdown, UTC daily estimated USD cost, and active budget limits", "responses": jsonResp("CostReport")},
+			},
+			"/v1/workspaces/trust": map[string]any{
+				"get": map[string]any{"summary": "Inspect workspace trust status", "responses": jsonResp("WorkspaceTrust")},
+				"put": map[string]any{"summary": "Trust or revoke trust for a workspace", "responses": jsonResp("WorkspaceTrust")},
 			},
 		},
 		"components": map[string]any{

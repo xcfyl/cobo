@@ -6,7 +6,7 @@ Cobo enforces defense-in-depth at the operating system level so agents can work 
 
 ## Execution Modes & Live Switching
 
-Switch modes at any time via **`Shift+Tab`**, **`Ctrl+X m`**, or **`/mode <read|write|full>`**. Mode changes take effect **immediately** — even mid-run, across subagents, tool visibility, undo checkpoints, and paused approval resumes.
+Switch permission modes at any time via **`Shift+Tab`**, **`Ctrl+X m`**, or **`/permission <read|write|full>`** (or `/plan` for read-only planning). Permission changes take effect **immediately** — even mid-run, across subagents, tool visibility, rewind checkpoints, and paused approval resumes.
 
 | Mode | Aliases | OS Sandbox | Filesystem Writes | External Paths | Outbound Network |
 | --- | --- | --- | --- | --- | --- |
@@ -46,12 +46,12 @@ Even in **`full-access`** mode, Cobo's built-in file tools (`read_file`, `write_
 
 Opening an untrusted repository automatically isolates potentially executable or privileged project files:
 - Ignored until trusted: `.cobo/mcp.json`, `.mcp.json`, `.cobo/extensions/`, project skills, custom project agents, and privileged `.cobo/config.json` / `.cobo/config.local.json` fields (`lsp.servers`, budget overrides, sandbox expansions).
-- Run **`/trust`** in the TUI or pass **`--trust`** to `cobo exec` to hash-pin and trust a workspace.
+- Approve workspace trust via the TUI untrusted banner, **`Ctrl+P` → Workspace trust**, or pass **`--trust`** to `cobo exec` to hash-pin and trust a workspace.
 - Modifying any protected project file invalidates the hash pin and re-prompts for trust.
 
 ---
 
-## Graded Tool Policies & Undo Snapshots
+## Graded Tool Policies & Rewind Checkpoints
 
-- **Approval rules**: Configure `allow`, `requireApproval`, and `deny` patterns (e.g., `shell:git push`, `skill_manage`, `mcp:remote`) via `/policy` or `config.json`. Extension `beforeToolCall` hooks fail closed by default.
-- **Incremental Git `/undo`**: Git repositories automatically capture isolated per-turn snapshots without polluting your Git index or commit history. Roll back any turn cleanly with `/undo`.
+- **Approval rules**: Configure `allow`, `requireApproval`, and `deny` patterns (e.g., `shell:git push`, `skill_manage`, `mcp:remote`) via **`/config policy`** (or press `p` inside `/permission`) or `config.json`. Extension `beforeToolCall` hooks fail closed by default.
+- **Incremental Git `/rewind`**: Git repositories automatically capture isolated per-turn snapshots without polluting your Git index or commit history. Roll back files, conversation history, or both cleanly with **`/rewind`**.

@@ -24,8 +24,8 @@ import (
 	"github.com/xcfyl/cobo/pkg/tui/widget"
 )
 
-// listDialog is a reusable floating single-select picker overlay used by /mode, /model,
-// /sessions, /undo, /mcp, and /extensions.
+// listDialog is a reusable floating single-select picker overlay used by /permission, /model,
+// /sessions, /rewind, /mcp, /skills, /memory, and /extensions.
 type listDialog struct {
 	title    string
 	subtitle string
@@ -574,7 +574,7 @@ func newFindDialog(
 		buf.SetText(strings.TrimSpace(initial))
 	}
 	fd := &findDialog{
-		title:     trLoc(loc, "Search Session · /find", "会话内搜索 · /find"),
+		title:     trLoc(loc, "Search Session (Ctrl+F)", "会话内搜索 (Ctrl+F)"),
 		query:     buf,
 		list:      l,
 		hitID:     alloc.One(),
@@ -711,28 +711,33 @@ func (fd *findDialog) Paint(ctx *scene.Context, screen buffer.Rect) {
 	}
 }
 
-// subagentsOverlay supports browsing subagents AND live streaming drill-down with bidirectional messaging.
+// subagentsOverlay supports browsing delegated agents, live streaming drill-down with
+// bidirectional messaging, AND inspecting built-in + custom Agent Roles (`r` toggle).
 type subagentsOverlay struct {
-	root       *Root
-	list       *widget.SelectList
-	scroll     *widget.ScrollBox
-	input      *widget.TextArea
-	hitID      uint32
-	backHitID  uint32
-	detailID   string
-	detailSnap *app.SubagentSnapshot
-	detailMsgs []agent.Entry
-	detailErr  string
-	loading    bool
-	cancelSSE  context.CancelFunc
-	mdCache    *markdown.BlockCache
-	lastCursor render.CursorSpec
+	root        *Root
+	list        *widget.SelectList
+	scroll      *widget.ScrollBox
+	input       *widget.TextArea
+	hitID       uint32
+	backHitID   uint32
+	showRoles   bool
+	roles       []app.AgentRoleInfo
+	rolesLoaded bool
+	rolesErr    string
+	detailID    string
+	detailSnap  *app.SubagentSnapshot
+	detailMsgs  []agent.Entry
+	detailErr   string
+	loading     bool
+	cancelSSE   context.CancelFunc
+	mdCache     *markdown.BlockCache
+	lastCursor  render.CursorSpec
 }
 
 func newSubagentsOverlay(root *Root, initialID string) *subagentsOverlay {
 	so := &subagentsOverlay{
 		root:      root,
-		list:      widget.NewSelectList(root.alloc, 32),
+		list:      widget.NewSelectList(root.alloc, 40),
 		scroll:    widget.NewScrollBox(root.alloc, true),
 		input:     widget.NewTextArea(root.alloc),
 		hitID:     root.alloc.One(),
@@ -746,11 +751,15 @@ func newSubagentsOverlay(root *Root, initialID string) *subagentsOverlay {
 	so.list.Locale = loc
 	so.scroll.Locale = loc
 	so.input.Locale = loc
-	so.list.LabelWidth = 20
-	so.list.EmptyText = trLoc(loc, "No subagents in this session", "当前会话暂无子 Agent 记录")
+	so.list.LabelWidth = 22
+	so.list.EmptyText = trLoc(loc, "No delegated agents in this session (press r to view roles)", "当前会话暂无子 Agent 记录（按 r 查看可用角色）")
 	so.list.OnConfirm = func(ctx *scene.Context, _ int, it widget.ListItem) {
-		sa := it.Data.(app.SubagentEvent)
-		so.openDetail(ctx, sa.ID)
+		if so.showRoles {
+			return
+		}
+		if sa, ok := it.Data.(app.SubagentEvent); ok {
+			so.openDetail(ctx, sa.ID)
+		}
 	}
 	so.input.MaxVisibleRows = 2
 	so.input.Placeholder = trLoc(loc, "Send message to running subagent (Tab to steer »)…", "向运行中的子 Agent 发送消息（Tab 切换转向 »）…")
@@ -768,12 +777,12 @@ func newSubagentsOverlay(root *Root, initialID string) *subagentsOverlay {
 			so.input.Steer = false
 		}
 		go func() {
-			err := root.client.SendSubagentInput(context.Background(), sid, aid, agent.ID(), trimmed, kind)
+			err := root.client.SendAgentInput(context.Background(), sid, aid, agent.ID(), trimmed, kind)
 			ctx.Post(func(c *scene.Context) {
 				if err != nil {
-					c.ShowToast("发送失败："+err.Error(), scene.ToastError)
+					c.ShowToast(trLoc(loc, "Send failed: ", "发送失败：")+err.Error(), scene.ToastError)
 				} else {
-					c.ShowToast("已发送至子 Agent", scene.ToastOK)
+					c.ShowToast(trLoc(loc, "Sent message to subagent", "已发送至子 Agent"), scene.ToastOK)
 				}
 			})
 		}()
@@ -785,12 +794,92 @@ func newSubagentsOverlay(root *Root, initialID string) *subagentsOverlay {
 	return so
 }
 
+func (so *subagentsOverlay) loadRoles(ctx *scene.Context) {
+	if so.root.client == nil {
+		so.rolesLoaded = true
+		so.roles = []app.AgentRoleInfo{
+			{Name: "explore", Description: "Fast read-only codebase explorer", Source: "builtin", Mode: "read-only", ReadOnly: true},
+			{Name: "review", Description: "Read-only code reviewer", Source: "builtin", Mode: "read-only", ReadOnly: true},
+			{Name: "worker", Description: "General-purpose implementation subagent", Source: "builtin", Mode: "workspace-write"},
+		}
+		so.syncList()
+		return
+	}
+	ws, sid := "", ""
+	if so.root.state != nil {
+		ws = so.root.state.Snap.Session.Workspace
+		sid = so.root.state.Snap.Session.ID
+	}
+	go func() {
+		roles, err := so.root.client.AgentRoles(so.root.appCtx, ws, sid)
+		ctx.Post(func(*scene.Context) {
+			so.rolesLoaded = true
+			if err != nil {
+				so.rolesErr = err.Error()
+			} else {
+				so.rolesErr = ""
+				so.roles = roles
+			}
+			so.syncList()
+		})
+	}()
+}
+
 func (so *subagentsOverlay) syncList() {
+	loc := so.list.Locale
+	if so.showRoles {
+		if !so.rolesLoaded {
+			so.list.EmptyText = trLoc(loc, "Loading agent roles…", "正在加载 Agent 角色…")
+			so.list.SetItems(nil)
+			return
+		}
+		if so.rolesErr != "" {
+			so.list.EmptyText = trLoc(loc, "Load failed: ", "加载失败：") + CleanText(so.rolesErr)
+			so.list.SetItems(nil)
+			return
+		}
+		so.list.EmptyText = trLoc(loc, "No agent roles discovered", "未发现 Agent 角色")
+		items := make([]widget.ListItem, len(so.roles))
+		for i, role := range so.roles {
+			desc := CleanText(role.Description)
+			var meta []string
+			if role.Mode != "" {
+				meta = append(meta, role.Mode)
+			}
+			if role.Model != "" {
+				meta = append(meta, "model:"+role.Model)
+			}
+			if role.ReasoningEffort != "" {
+				meta = append(meta, "effort:"+role.ReasoningEffort)
+			}
+			if len(role.Tools) > 0 {
+				meta = append(meta, fmt.Sprintf("%d tools", len(role.Tools)))
+			}
+			if len(meta) > 0 {
+				if desc != "" {
+					desc += " · " + strings.Join(meta, " · ")
+				} else {
+					desc = strings.Join(meta, " · ")
+				}
+			}
+			items[i] = widget.ListItem{
+				ID:          "role:" + role.Name,
+				Label:       CleanText(role.Name),
+				Description: desc,
+				Tag:         CleanText(role.Source),
+				Data:        role,
+			}
+		}
+		so.list.SetItems(items)
+		return
+	}
+
+	so.list.EmptyText = trLoc(loc, "No delegated agents in this session (press r to view roles)", "当前会话暂无子 Agent 记录（按 r 查看可用角色）")
 	if so.root.state == nil {
 		so.list.SetItems(nil)
 		return
 	}
-	agents := so.root.state.Snap.Subagents
+	agents := so.root.state.Snap.Agents
 	var ordered []app.SubagentEvent
 	for i := len(agents) - 1; i >= 0; i-- {
 		if IsSubagentRunning(agents[i]) {
@@ -848,7 +937,7 @@ func (so *subagentsOverlay) openDetail(ctx *scene.Context, agentID string) {
 	so.cancelSSE = cancel
 
 	go func() {
-		snap, err := so.root.client.SubagentSnapshot(sctx, sid, agentID)
+		snap, err := so.root.client.AgentSnapshot(sctx, sid, agentID)
 		if err != nil {
 			if sctx.Err() != nil {
 				return
@@ -883,7 +972,7 @@ func (so *subagentsOverlay) openDetail(ctx *scene.Context, agentID string) {
 		if !IsSubagentRunning(snap.Agent) {
 			return
 		}
-		_ = so.root.client.StreamSubagentEvents(sctx, sid, agentID, after,
+		_ = so.root.client.StreamAgentEvents(sctx, sid, agentID, after,
 			func(ev app.Event) {
 				ctx.Post(func(*scene.Context) {
 					if so.detailID != agentID || so.detailSnap == nil || ev.ID <= so.detailSnap.After {
@@ -944,6 +1033,15 @@ func (so *subagentsOverlay) HandleKey(ctx *scene.Context, ev input.KeyEvent) boo
 		ctx.PopOverlay(false)
 		return true
 	}
+	if ev.Code == input.KeyText && ev.Mod == 0 && ev.Text == "r" {
+		so.showRoles = !so.showRoles
+		so.list.Selected = 0
+		if so.showRoles && !so.rolesLoaded {
+			so.loadRoles(ctx)
+		}
+		so.syncList()
+		return true
+	}
 	so.list.HandleKey(ctx, ev)
 	return true
 }
@@ -980,8 +1078,14 @@ func (so *subagentsOverlay) Paint(ctx *scene.Context, screen buffer.Rect) {
 		mode := b.WidthMode()
 		escLbl := loc.T(i18n.KeyEscClose)
 		escW := text.StringWidth(escLbl, mode)
+		hdrTitle := trLoc(loc, "Agents (/agents) · Delegated Runs", "子 Agent (/agents) · 运行记录")
+		footerTxt := trLoc(loc, "↑↓ select · Enter inspect · r roles · Esc close", "↑↓ 选择 · Enter 钻取会话 · r 查看角色 · Esc 关闭")
+		if so.showRoles {
+			hdrTitle = trLoc(loc, "Agents (/agents) · Available Roles", "子 Agent (/agents) · 可用角色")
+			footerTxt = trLoc(loc, "↑↓ browse · r delegated runs · Esc close", "↑↓ 浏览 · r 返回运行记录 · Esc 关闭")
+		}
 		b.DrawText(box.X+3, box.Y+1, 2, "◆ ", t.Accent, color.None, 0)
-		b.DrawTextTrunc(box.X+5, box.Y+1, max(0, box.W-escW-9), trLoc(loc, "Subagents", "子 Agent 列表"), t.TextPrimary, color.None, buffer.AttrBold)
+		b.DrawTextTrunc(box.X+5, box.Y+1, max(0, box.W-escW-9), hdrTitle, t.TextPrimary, color.None, buffer.AttrBold)
 		b.DrawText(box.Right()-escW-3, box.Y+1, escW, escLbl, t.TextMuted, color.None, 0)
 		b.DrawHLine(box.X+2, box.Y+2, max(0, box.W-4), '─', t.Hairline, color.None)
 		lblClip, descClip, selIt := so.list.SelectedOverflow(max(0, box.W-2), mode)
@@ -995,7 +1099,7 @@ func (so *subagentsOverlay) Paint(ctx *scene.Context, screen buffer.Rect) {
 		if detailH > 0 {
 			widget.PaintDetailStrip(ctx, box, listR.Bottom(), detailLines)
 		}
-		widget.PaintDialogFooterText(ctx, box, trLoc(loc, "↑↓ select · Enter inspect · Esc close", "↑↓ 选择 · Enter 钻取会话 · Esc 关闭"))
+		widget.PaintDialogFooterText(ctx, box, footerTxt)
 		return
 	}
 

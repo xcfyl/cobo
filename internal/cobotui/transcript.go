@@ -120,7 +120,7 @@ func (r *Root) syncTranscript(rebuild bool, now time.Time) {
 		r.liveToolCallID = liveToolCallID
 		r.lastToolPreviewVer = metaVer
 		stream.start = len(history)
-		stream.undo = projectUndoNoticesLoc(r.locale, r.state)
+		stream.undo = projectRewindNoticesLoc(r.locale, r.state)
 		live := appendStreamingBlocks(blocks[:0], r.state, r.locale, len(history) > 0, pulseElapsedMs, thoughtDurMs)
 		history = append(history, live...)
 		r.shell.SyncTranscript(append(history, stream.undo...))
@@ -177,7 +177,7 @@ func (r *Root) syncLiveToolPreview() {
 
 // projectBlocks maps Cobo's hydrated SessionState into distilled Chronicle Tape
 // agentkit.Block entries rendered lazily by TranscriptView's Fenwick-tree VirtualList.
-// When blockBySeq is non-nil, it records each message Seq's first block ID for /find jumps.
+// When blockBySeq is non-nil, it records each message Seq's first block ID for Ctrl+F search jumps.
 func projectBlocks(s *SessionState, connState, connErr string, blockBySeq map[int64]string) []agentkit.Block {
 	blocks, _, _, _, _ := projectBlocksWithBeat(s, connState, connErr, blockBySeq, toolrender.NewLocalizedRegistry(i18n.EnUS), nil)
 	return blocks
@@ -232,14 +232,14 @@ func projectBlocksWithBeat(
 	for _, cp := range s.Snap.Compactions {
 		compactAfter[cp.Through] = cp
 	}
-	undoBySeq := make(map[int64]app.UndoCheckpoint, len(s.Snap.Undo))
-	for _, u := range s.Snap.Undo {
+	undoBySeq := make(map[int64]app.RewindCheckpoint, len(s.Snap.Checkpoints))
+	for _, u := range s.Snap.Checkpoints {
 		if u.Seq > 0 {
 			undoBySeq[u.Seq] = u
 		}
 	}
-	subByCall := make(map[string]app.SubagentEvent, len(s.Snap.Subagents))
-	for _, sa := range s.Snap.Subagents {
+	subByCall := make(map[string]app.SubagentEvent, len(s.Snap.Agents))
+	for _, sa := range s.Snap.Agents {
 		if sa.CallID != "" {
 			subByCall[sa.CallID] = sa
 		}
@@ -247,10 +247,14 @@ func projectBlocksWithBeat(
 
 	ar := s.ActiveRun()
 	runActive := ar != nil && ar.State != "waiting"
+	clearedThrough := s.Snap.ClearedThrough
 
-	// Find index of the final user turn so live telemetry applies only to the tail turn.
+	// Find index of the final user turn (after any /clear boundary) so live telemetry applies only to the tail turn.
 	lastUserIdx := -1
 	for i, m := range s.Snap.Messages {
+		if m.Seq <= clearedThrough {
+			continue
+		}
 		if m.Role == "user" {
 			lastUserIdx = i
 		}
@@ -316,6 +320,9 @@ func projectBlocksWithBeat(
 
 	turnNum := 0
 	for idx, m := range s.Snap.Messages {
+		if m.Seq <= clearedThrough {
+			continue
+		}
 		switch m.Role {
 		case "tool":
 			if _, ok := compactAfter[m.Seq]; ok {
@@ -515,20 +522,16 @@ func appendStreamingBlocks(
 	return blocks
 }
 
-func projectUndoNotices(s *SessionState) []agentkit.Block {
-	return projectUndoNoticesLoc(i18n.EnUS, s)
-}
-
-func projectUndoNoticesLoc(loc i18n.Bundle, s *SessionState) []agentkit.Block {
-	if s == nil || !s.Loaded || len(s.Undone) == 0 {
+func projectRewindNoticesLoc(loc i18n.Bundle, s *SessionState) []agentkit.Block {
+	if s == nil || !s.Loaded || len(s.Rewound) == 0 {
 		return nil
 	}
-	notices := make([]agentkit.Block, 0, len(s.Undone))
-	for i, u := range s.Undone {
+	notices := make([]agentkit.Block, 0, len(s.Rewound))
+	for i, u := range s.Rewound {
 		notices = append(notices, agentkit.Block{
-			ID:   fmt.Sprintf("undo:%d:%d", u.Event, i),
+			ID:   fmt.Sprintf("rewind:%d:%d", u.Event, i),
 			Kind: agentkit.BlockNotice,
-			Text: "⟲ " + FormatUndoSummaryLoc(loc, u.Result),
+			Text: "⟲ " + FormatRewindSummaryLoc(loc, u.Result),
 			Tone: widget.ToneAccent,
 		})
 	}

@@ -97,7 +97,7 @@ type MessageHit struct {
 	Snippet      string `json:"snippet"`
 }
 
-type UndoCheckpoint struct {
+type RewindCheckpoint struct {
 	ID      int64  `json:"id"`
 	RunID   string `json:"runId"`
 	Turn    int    `json:"turn"`
@@ -105,12 +105,16 @@ type UndoCheckpoint struct {
 	Created string `json:"created"`
 }
 
-type UndoResult struct {
-	CheckpointID int64    `json:"checkpointId"`
-	RunID        string   `json:"runId"`
-	Scope        string   `json:"scope"`
-	Restored     []string `json:"restored"`
-	Removed      []string `json:"removed"`
+type RewindResult struct {
+	Target          string   `json:"target"` // "files" | "conversation" | "both"
+	CheckpointID    int64    `json:"checkpointId,omitempty"`
+	RunID           string   `json:"runId,omitempty"`
+	Scope           string   `json:"scope,omitempty"`
+	ThroughSeq      int64    `json:"throughSeq,omitempty"`
+	DeletedMessages int      `json:"deletedMessages,omitempty"`
+	RestoredPrompt  string   `json:"restoredPrompt,omitempty"`
+	Restored        []string `json:"restored"`
+	Removed         []string `json:"removed"`
 }
 
 const (
@@ -447,11 +451,14 @@ type UndoSnapshots interface {
 
 type Job struct {
 	Run
-	Workspace string
-	Mode      string
-	Profile   model.Profile
-	Tools     *ToolSnapshot
-	Subagent  *SubagentJob
+	Workspace  string
+	Mode       string
+	Effort     string
+	Goal       string
+	GoalVerify string
+	Profile    model.Profile
+	Tools      *ToolSnapshot
+	Subagent   *SubagentJob
 }
 
 type Store interface {
@@ -542,6 +549,8 @@ type WorkspaceConfig struct {
 
 type WorkspaceConfigProvider func(workspace string) WorkspaceConfig
 type SessionModeProvider func(sessionID string) string
+type SessionEffortProvider func(sessionID string) string
+type SessionGoalProvider func(sessionID string) (goal, verifyCmd string)
 
 type OptionsProvider func() ([]MCPServer, ToolPolicy, error)
 type AllowPersister func(rule string) error
@@ -563,9 +572,11 @@ type Service struct {
 	tools        ToolFactory
 	options      OptionsProvider
 	persistAllow AllowPersister
-	wsConfig     WorkspaceConfigProvider
-	modeProvider SessionModeProvider
-	wake         chan struct{}
+	wsConfig       WorkspaceConfigProvider
+	modeProvider   SessionModeProvider
+	effortProvider SessionEffortProvider
+	goalProvider   SessionGoalProvider
+	wake           chan struct{}
 
 	gate           sync.Mutex
 	maxWorkers     int
@@ -575,6 +586,8 @@ type Service struct {
 	before         agent.BeforeToolCall
 	sessionAllow   map[string][]string
 	sessionModes   map[string]string
+	sessionEfforts map[string]string
+	sessionGoals   map[string][2]string
 
 	progress       sync.Mutex
 	partials       map[string]*streamProgress
@@ -601,9 +614,18 @@ func New(runs Store, records JournalStore, models ModelOpener, tools ToolFactory
 		reservations:   make(map[string]struct{}),
 		sessionAllow:   make(map[string][]string),
 		sessionModes:   make(map[string]string),
+		sessionEfforts: make(map[string]string),
+		sessionGoals:   make(map[string][2]string),
 		partials:       make(map[string]*streamProgress),
 		progressEvents: progressEvents,
 	}
+}
+
+// ActiveCount returns the number of runs currently executing in-flight.
+func (s *Service) ActiveCount() int {
+	s.gate.Lock()
+	defer s.gate.Unlock()
+	return len(s.active)
 }
 
 func (s *Service) SetBeforeToolCall(hook agent.BeforeToolCall) {
@@ -618,15 +640,27 @@ func (s *Service) SetWorkspaceConfigProvider(fn WorkspaceConfigProvider) {
 	s.wsConfig = fn
 }
 
-func (s *Service) SetSessionModeProvider(fn SessionModeProvider) {
+func (s *Service) SetSessionPermissionProvider(fn SessionModeProvider) {
 	s.gate.Lock()
 	defer s.gate.Unlock()
 	s.modeProvider = fn
 }
 
-// NotifySessionMode updates the live in-memory mode cache so active runs,
-// resumed runs, and newly spawned subagents pick up /mode switches immediately.
-func (s *Service) NotifySessionMode(sessionID, mode string) {
+func (s *Service) SetSessionEffortProvider(fn SessionEffortProvider) {
+	s.gate.Lock()
+	defer s.gate.Unlock()
+	s.effortProvider = fn
+}
+
+func (s *Service) SetSessionGoalProvider(fn SessionGoalProvider) {
+	s.gate.Lock()
+	defer s.gate.Unlock()
+	s.goalProvider = fn
+}
+
+// NotifySessionPermission updates the live in-memory mode cache so active runs,
+// resumed runs, and newly spawned subagents pick up /permission switches immediately.
+func (s *Service) NotifySessionPermission(sessionID, mode string) {
 	sessionID = strings.TrimSpace(sessionID)
 	mode = strings.TrimSpace(mode)
 	if sessionID == "" || mode == "" {
@@ -637,6 +671,45 @@ func (s *Service) NotifySessionMode(sessionID, mode string) {
 		s.sessionModes = make(map[string]string)
 	}
 	s.sessionModes[sessionID] = mode
+	s.gate.Unlock()
+}
+
+// NotifySessionEffort updates the live per-session reasoningEffort cache.
+func (s *Service) NotifySessionEffort(sessionID, effort string) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return
+	}
+	s.gate.Lock()
+	if s.sessionEfforts == nil {
+		s.sessionEfforts = make(map[string]string)
+	}
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	if effort == "" {
+		delete(s.sessionEfforts, sessionID)
+	} else {
+		s.sessionEfforts[sessionID] = effort
+	}
+	s.gate.Unlock()
+}
+
+// NotifySessionGoal updates the live per-session goal cache.
+func (s *Service) NotifySessionGoal(sessionID, goal, verifyCmd string) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return
+	}
+	s.gate.Lock()
+	if s.sessionGoals == nil {
+		s.sessionGoals = make(map[string][2]string)
+	}
+	goal = strings.TrimSpace(goal)
+	verifyCmd = strings.TrimSpace(verifyCmd)
+	if goal == "" {
+		delete(s.sessionGoals, sessionID)
+	} else {
+		s.sessionGoals[sessionID] = [2]string{goal, verifyCmd}
+	}
 	s.gate.Unlock()
 }
 
@@ -656,6 +729,41 @@ func (s *Service) SessionMode(sessionID, fallback string) string {
 		}
 	}
 	return fallback
+}
+
+// SessionEffort returns the latest per-session reasoning effort override.
+func (s *Service) SessionEffort(sessionID, fallback string) string {
+	s.gate.Lock()
+	cached, ok := s.sessionEfforts[sessionID]
+	provider := s.effortProvider
+	s.gate.Unlock()
+	if ok {
+		return cached
+	}
+	if provider != nil && sessionID != "" {
+		if live := strings.TrimSpace(provider(sessionID)); live != "" {
+			return live
+		}
+	}
+	return strings.TrimSpace(fallback)
+}
+
+// SessionGoal returns the active persistent goal and optional verification command for sessionID.
+func (s *Service) SessionGoal(sessionID, fallbackGoal, fallbackVerify string) (string, string) {
+	s.gate.Lock()
+	cached, ok := s.sessionGoals[sessionID]
+	provider := s.goalProvider
+	s.gate.Unlock()
+	if ok {
+		return cached[0], cached[1]
+	}
+	if provider != nil && sessionID != "" {
+		g, v := provider(sessionID)
+		if strings.TrimSpace(g) != "" {
+			return strings.TrimSpace(g), strings.TrimSpace(v)
+		}
+	}
+	return strings.TrimSpace(fallbackGoal), strings.TrimSpace(fallbackVerify)
 }
 
 func (s *Service) workspaceConfig(workspace string) WorkspaceConfig {

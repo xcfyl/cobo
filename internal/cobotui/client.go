@@ -210,12 +210,12 @@ type ProfilesResponse struct {
 	DefaultID string        `json:"defaultId"`
 }
 
-// Health pings GET /v1/health.
+// Health pings GET /v1/daemon/health.
 func (c *Client) Health(ctx context.Context) error {
 	var res struct {
 		Ready bool `json:"ready"`
 	}
-	return c.doJSON(ctx, http.MethodGet, "/health", nil, &res)
+	return c.doJSON(ctx, http.MethodGet, "/daemon/health", nil, &res)
 }
 
 func (c *Client) Sessions(ctx context.Context, query, archived string) ([]app.Session, error) {
@@ -281,9 +281,41 @@ func (c *Client) SelectModel(ctx context.Context, sessionID, profileID string) e
 		map[string]string{"profileId": profileID}, nil)
 }
 
-func (c *Client) SelectMode(ctx context.Context, sessionID, mode string) error {
-	return c.doJSON(ctx, http.MethodPut, "/sessions/"+url.PathEscape(sessionID)+"/mode",
-		map[string]string{"mode": mode}, nil)
+func (c *Client) SelectPermission(ctx context.Context, sessionID, permission string) error {
+	return c.doJSON(ctx, http.MethodPut, "/sessions/"+url.PathEscape(sessionID)+"/permission",
+		map[string]string{"permission": permission}, nil)
+}
+
+func (c *Client) SelectEffort(ctx context.Context, sessionID, effort string) error {
+	return c.doJSON(ctx, http.MethodPut, "/sessions/"+url.PathEscape(sessionID)+"/effort",
+		map[string]string{"effort": effort}, nil)
+}
+
+func (c *Client) SetGoal(ctx context.Context, sessionID, text, verifyCmd string) (app.Session, error) {
+	var out app.Session
+	return out, c.doJSON(ctx, http.MethodPut, "/sessions/"+url.PathEscape(sessionID)+"/goal",
+		map[string]string{"text": text, "verifyCmd": verifyCmd}, &out)
+}
+
+func (c *Client) ClearGoal(ctx context.Context, sessionID string) (app.Session, error) {
+	var out app.Session
+	return out, c.doJSON(ctx, http.MethodDelete, "/sessions/"+url.PathEscape(sessionID)+"/goal", nil, &out)
+}
+
+func (c *Client) ClearSession(ctx context.Context, sessionID string) (app.ClearResult, error) {
+	var out app.ClearResult
+	return out, c.doJSON(ctx, http.MethodPost, "/sessions/"+url.PathEscape(sessionID)+"/clear", nil, &out)
+}
+
+func (c *Client) ContextBreakdown(ctx context.Context, sessionID string) (app.ContextBreakdown, error) {
+	var out app.ContextBreakdown
+	return out, c.doJSON(ctx, http.MethodGet, "/sessions/"+url.PathEscape(sessionID)+"/context", nil, &out)
+}
+
+func (c *Client) AskSideQuestion(ctx context.Context, sessionID, question string) (app.SideAnswer, error) {
+	var out app.SideAnswer
+	return out, c.doJSON(ctx, http.MethodPost, "/sessions/"+url.PathEscape(sessionID)+"/btw",
+		map[string]string{"question": question}, &out)
 }
 
 func (c *Client) ForkSession(ctx context.Context, sessionID string, throughSeq int64, title string) (app.Session, error) {
@@ -320,9 +352,9 @@ func (c *Client) CreateTrigger(ctx context.Context, in app.TriggerInput) (app.Tr
 	return out, c.doJSON(ctx, http.MethodPost, "/triggers", in, &out)
 }
 
-func (c *Client) ToggleTrigger(ctx context.Context, id string, enabled bool) (app.Trigger, error) {
+func (c *Client) UpdateTrigger(ctx context.Context, id string, patch app.TriggerPatch) (app.Trigger, error) {
 	var out app.Trigger
-	return out, c.doJSON(ctx, http.MethodPost, "/triggers/"+url.PathEscape(id)+"/toggle", map[string]bool{"enabled": enabled}, &out)
+	return out, c.doJSON(ctx, http.MethodPatch, "/triggers/"+url.PathEscape(id), patch, &out)
 }
 
 func (c *Client) RunTriggerNow(ctx context.Context, id string) (app.TriggerRunResult, error) {
@@ -344,7 +376,7 @@ func (c *Client) MergeWorktree(ctx context.Context, sessionID string) (string, e
 
 func (c *Client) CleanupWorktree(ctx context.Context, sessionID string) (app.Session, error) {
 	var out app.Session
-	return out, c.doJSON(ctx, http.MethodPost, "/sessions/"+url.PathEscape(sessionID)+"/worktree/cleanup", nil, &out)
+	return out, c.doJSON(ctx, http.MethodDelete, "/sessions/"+url.PathEscape(sessionID)+"/worktree", nil, &out)
 }
 
 func (c *Client) Compact(ctx context.Context, sessionID string) (map[string]any, error) {
@@ -360,18 +392,14 @@ func (c *Client) CompactWithInstructions(ctx context.Context, sessionID, instruc
 	return out, c.doJSON(ctx, http.MethodPost, "/sessions/"+url.PathEscape(sessionID)+"/compact", body, &out)
 }
 
-func (c *Client) UndoStatus(ctx context.Context, sessionID string) (app.UndoStatus, error) {
-	var out app.UndoStatus
-	return out, c.doJSON(ctx, http.MethodGet, "/sessions/"+url.PathEscape(sessionID)+"/undo", nil, &out)
+func (c *Client) RewindStatus(ctx context.Context, sessionID string) (app.RewindStatus, error) {
+	var out app.RewindStatus
+	return out, c.doJSON(ctx, http.MethodGet, "/sessions/"+url.PathEscape(sessionID)+"/rewind", nil, &out)
 }
 
-func (c *Client) Undo(ctx context.Context, sessionID, scope, runID string) (app.UndoResult, error) {
-	req := struct {
-		Scope string `json:"scope,omitempty"`
-		RunID string `json:"runId,omitempty"`
-	}{Scope: scope, RunID: runID}
-	var out app.UndoResult
-	return out, c.doJSON(ctx, http.MethodPost, "/sessions/"+url.PathEscape(sessionID)+"/undo", req, &out)
+func (c *Client) Rewind(ctx context.Context, sessionID string, req app.RewindRequest) (app.RewindResult, error) {
+	var out app.RewindResult
+	return out, c.doJSON(ctx, http.MethodPost, "/sessions/"+url.PathEscape(sessionID)+"/rewind", req, &out)
 }
 
 func (c *Client) Submit(ctx context.Context, sessionID, submissionID, input string, attachments []app.AttachmentInput) (app.Run, error) {
@@ -423,20 +451,36 @@ func (c *Client) Diff(ctx context.Context, sessionID string) (string, error) {
 	return out.Diff, err
 }
 
-func (c *Client) SubagentSnapshot(ctx context.Context, sessionID, agentID string) (app.SubagentSnapshot, error) {
+func (c *Client) AgentSnapshot(ctx context.Context, sessionID, agentID string) (app.SubagentSnapshot, error) {
 	var out app.SubagentSnapshot
-	path := "/sessions/" + url.PathEscape(sessionID) + "/subagents/" + url.PathEscape(agentID)
+	path := "/sessions/" + url.PathEscape(sessionID) + "/agents/" + url.PathEscape(agentID)
 	return out, c.doJSON(ctx, http.MethodGet, path, nil, &out)
 }
 
-func (c *Client) SendSubagentInput(ctx context.Context, sessionID, agentID, submissionID, input, kind string) error {
+func (c *Client) SendAgentInput(ctx context.Context, sessionID, agentID, submissionID, input, kind string) error {
 	req := struct {
 		SubmissionID string `json:"submissionId"`
 		Input        string `json:"input"`
 		Kind         string `json:"kind,omitempty"`
 	}{SubmissionID: submissionID, Input: input, Kind: kind}
-	path := "/sessions/" + url.PathEscape(sessionID) + "/subagents/" + url.PathEscape(agentID) + "/inputs"
+	path := "/sessions/" + url.PathEscape(sessionID) + "/agents/" + url.PathEscape(agentID) + "/inputs"
 	return c.doJSON(ctx, http.MethodPost, path, req, nil)
+}
+
+func (c *Client) AgentRoles(ctx context.Context, workspace, sessionID string) ([]app.AgentRoleInfo, error) {
+	q := url.Values{}
+	if workspace != "" {
+		q.Set("workspace", workspace)
+	}
+	if sessionID != "" {
+		q.Set("session", sessionID)
+	}
+	path := "/agents/roles"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out []app.AgentRoleInfo
+	return out, c.doJSON(ctx, http.MethodGet, path, nil, &out)
 }
 
 func (c *Client) Profiles(ctx context.Context) (ProfilesResponse, error) {
@@ -461,7 +505,7 @@ func (c *Client) SetDefaultProfile(ctx context.Context, profileID string) error 
 
 func (c *Client) ProbeProfile(ctx context.Context, p app.Profile, key string, clearKey bool) (app.Probe, error) {
 	var out app.Probe
-	return out, c.doJSON(ctx, http.MethodPost, "/providers/test", profilePayload{Profile: p, Key: key, ClearKey: clearKey}, &out)
+	return out, c.doJSON(ctx, http.MethodPost, "/providers/probe", profilePayload{Profile: p, Key: key, ClearKey: clearKey}, &out)
 }
 
 func (c *Client) ListModels(ctx context.Context, p app.Profile, key string, clearKey bool) ([]string, error) {
@@ -489,9 +533,9 @@ func (c *Client) SaveMCPServers(ctx context.Context, servers []app.MCPServer) er
 	return c.doJSON(ctx, http.MethodPut, "/mcp/servers", map[string]any{"servers": servers}, nil)
 }
 
-func (c *Client) ToggleMCPServer(ctx context.Context, name string, enabled bool) (app.MCPServer, error) {
+func (c *Client) UpdateMCPServer(ctx context.Context, name string, enabled bool) (app.MCPServer, error) {
 	var out app.MCPServer
-	return out, c.doJSON(ctx, http.MethodPost, "/mcp/servers/"+url.PathEscape(name)+"/toggle",
+	return out, c.doJSON(ctx, http.MethodPatch, "/mcp/servers/"+url.PathEscape(name),
 		map[string]bool{"enabled": enabled}, &out)
 }
 
@@ -595,13 +639,57 @@ func (c *Client) ExpandSkill(ctx context.Context, workspace, sessionID, name, ar
 	}, &out)
 }
 
-func (c *Client) ToolPolicy(ctx context.Context) (app.ToolPolicy, error) {
-	var out app.ToolPolicy
-	return out, c.doJSON(ctx, http.MethodGet, "/tools/policy", nil, &out)
+func (c *Client) CostReport(ctx context.Context, workspace, sessionID string) (app.CostReport, error) {
+	q := url.Values{}
+	if workspace != "" {
+		q.Set("workspace", workspace)
+	}
+	if sessionID != "" {
+		q.Set("session", sessionID)
+	}
+	path := "/cost"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out app.CostReport
+	return out, c.doJSON(ctx, http.MethodGet, path, nil, &out)
 }
 
-func (c *Client) SaveToolPolicy(ctx context.Context, policy app.ToolPolicy) error {
-	return c.doJSON(ctx, http.MethodPut, "/tools/policy", policy, nil)
+func (c *Client) MemoryOverview(ctx context.Context, workspace, sessionID string) (app.MemoryOverview, error) {
+	q := url.Values{}
+	if workspace != "" {
+		q.Set("workspace", workspace)
+	}
+	if sessionID != "" {
+		q.Set("session", sessionID)
+	}
+	path := "/memory"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out app.MemoryOverview
+	return out, c.doJSON(ctx, http.MethodGet, path, nil, &out)
+}
+
+func (c *Client) SaveMemoryEntry(ctx context.Context, in app.MemorySaveInput) (app.MemoryEntry, error) {
+	var out app.MemoryEntry
+	return out, c.doJSON(ctx, http.MethodPost, "/memory", in, &out)
+}
+
+func (c *Client) Doctor(ctx context.Context, workspace, sessionID string) (app.DoctorReport, error) {
+	q := url.Values{}
+	if workspace != "" {
+		q.Set("workspace", workspace)
+	}
+	if sessionID != "" {
+		q.Set("session", sessionID)
+	}
+	path := "/doctor"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out app.DoctorReport
+	return out, c.doJSON(ctx, http.MethodGet, path, nil, &out)
 }
 
 // StreamSessionEvents subscribes to GET /v1/sessions/{id}/events?after={after}.
@@ -609,9 +697,9 @@ func (c *Client) StreamSessionEvents(ctx context.Context, sessionID string, afte
 	return c.streamEvents(ctx, "/sessions/"+url.PathEscape(sessionID), after, onEvent, onPartial)
 }
 
-// StreamSubagentEvents subscribes to GET /v1/sessions/{id}/subagents/{agent}/events?after={after}.
-func (c *Client) StreamSubagentEvents(ctx context.Context, sessionID, agentID string, after int64, onEvent func(app.Event), onPartial func(app.Partial)) error {
-	path := "/sessions/" + url.PathEscape(sessionID) + "/subagents/" + url.PathEscape(agentID)
+// StreamAgentEvents subscribes to GET /v1/sessions/{id}/agents/{agent}/events?after={after}.
+func (c *Client) StreamAgentEvents(ctx context.Context, sessionID, agentID string, after int64, onEvent func(app.Event), onPartial func(app.Partial)) error {
+	path := "/sessions/" + url.PathEscape(sessionID) + "/agents/" + url.PathEscape(agentID)
 	return c.streamEvents(ctx, path, after, onEvent, onPartial)
 }
 

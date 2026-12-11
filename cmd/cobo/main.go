@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -23,6 +22,7 @@ import (
 	"github.com/xcfyl/cobo/internal/app"
 	"github.com/xcfyl/cobo/internal/cobotui"
 	"github.com/xcfyl/cobo/internal/config"
+	"github.com/xcfyl/cobo/internal/daemonctl"
 )
 
 // Build metadata injected at release time via -ldflags.
@@ -71,91 +71,31 @@ func (f *stringSliceFlag) Set(v string) error {
 func (c client) healthy(timeout time.Duration) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return c.doJSON(ctx, http.MethodGet, "/health", nil, nil) == nil
+	return c.doJSON(ctx, http.MethodGet, "/daemon/health", nil, nil) == nil
 }
 
 func readEndpointFile(dir string) (client, error) {
-	raw, err := os.ReadFile(filepath.Join(dir, "endpoint.json"))
+	ep, err := daemonctl.ReadEndpoint(dir)
 	if err != nil {
-		return client{}, fmt.Errorf("cannot connect to cobod (%s/endpoint.json): %w", dir, err)
-	}
-	var ep struct {
-		URL   string `json:"url"`
-		Token string `json:"token"`
-	}
-	if err := json.Unmarshal(raw, &ep); err != nil || ep.URL == "" || ep.Token == "" {
-		return client{}, errors.New("invalid cobod endpoint.json")
+		return client{}, err
 	}
 	return client{
-		baseURL: strings.TrimRight(ep.URL, "/"),
+		baseURL: ep.URL,
 		token:   ep.Token,
 		http:    &http.Client{},
 	}, nil
 }
 
-func shouldAutoStart(dir string, noAutoStart bool) bool {
-	if noAutoStart {
-		return false
-	}
-	if cfg, ok, err := config.ReadFile(config.GlobalPath(dir)); err == nil && ok && cfg.AutoStartDaemon != nil {
-		return *cfg.AutoStartDaemon
-	}
-	return true
-}
-
-func findCobodBinary() (string, bool) {
-	if exe, err := os.Executable(); err == nil {
-		sibling := filepath.Join(filepath.Dir(exe), "cobod")
-		if info, err := os.Stat(sibling); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
-			return sibling, true
-		}
-	}
-	if p, err := exec.LookPath("cobod"); err == nil {
-		return p, true
-	}
-	return "", false
-}
-
 func ensureDaemonStarted(homeDir string, noAutoStart bool) (client, error) {
-	dir, err := config.HomeDir(homeDir)
+	res, err := daemonctl.EnsureStarted(context.Background(), homeDir, version, noAutoStart)
 	if err != nil {
 		return client{}, err
 	}
-	if c, err := readEndpointFile(dir); err == nil && c.healthy(400*time.Millisecond) {
-		return c, nil
-	}
-	if !shouldAutoStart(dir, noAutoStart) {
-		return readEndpointFile(dir)
-	}
-	bin, ok := findCobodBinary()
-	if !ok {
-		return readEndpointFile(dir)
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return client{}, err
-	}
-	logFile, err := os.OpenFile(filepath.Join(dir, "cobod.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return client{}, err
-	}
-	cmd := exec.Command(bin, "-data", dir)
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	startErr := cmd.Start()
-	_ = logFile.Close()
-	if startErr != nil {
-		return client{}, fmt.Errorf("auto-start cobod: %w", startErr)
-	}
-	_ = cmd.Process.Release()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if c, err := readEndpointFile(dir); err == nil && c.healthy(300*time.Millisecond) {
-			return c, nil
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return client{}, fmt.Errorf("auto-started cobod (%s) did not become healthy within 3s (see %s/cobod.log)", bin, dir)
+	return client{
+		baseURL: res.Endpoint.URL,
+		token:   res.Endpoint.Token,
+		http:    &http.Client{},
+	}, nil
 }
 
 func resolveEndpoint(homeDir, rawURL, rawToken string) (client, error) {
@@ -268,6 +208,8 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		return runExtensions(ctx, args[1:], stdout, stderr)
 	case "config":
 		return runConfig(args[1:], stdout, stderr)
+	case "daemon":
+		return runDaemon(ctx, args[1:], stdout, stderr)
 	case "reload":
 		return runReload(ctx, args[1:], stdout, stderr)
 	case "trigger", "triggers":
@@ -300,7 +242,14 @@ func runTUI(args []string, stderr io.Writer) int {
 		return ExitUsage
 	}
 	if strings.TrimSpace(*daemonURL) == "" && !*noAutoStart {
-		_, _ = ensureDaemonStarted(*home, false)
+		res, err := daemonctl.EnsureStarted(context.Background(), *home, version, false)
+		if err == nil {
+			if res.StaleSkippedActive {
+				fmt.Fprintf(stderr, "notice: outdated cobod kept alive (%d active run(s)) — run `cobo daemon restart` when idle\n", res.ActiveRuns)
+			} else if res.StaleLegacy {
+				fmt.Fprintf(stderr, "notice: running cobod is an older build — restart it once so future upgrades recycle automatically\n")
+			}
+		}
 	}
 	var transOverride *bool
 	fs.Visit(func(f *flag.Flag) {
@@ -310,14 +259,15 @@ func runTUI(args []string, stderr io.Writer) int {
 		}
 	})
 	if err := tuiRunner(cobotui.Options{
-		HomeDir:     *home,
-		URL:         *daemonURL,
-		Token:       *token,
-		SessionID:   *sessionID,
-		Workspace:   *workspace,
-		ThemeID:     *themeID,
-		Language:    *langID,
-		Transparent: transOverride,
+		HomeDir:       *home,
+		URL:           *daemonURL,
+		Token:         *token,
+		SessionID:     *sessionID,
+		Workspace:     *workspace,
+		ThemeID:       *themeID,
+		Language:      *langID,
+		Transparent:   transOverride,
+		ClientVersion: version,
 	}); err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return ExitFailed
@@ -333,6 +283,7 @@ func printUsage(w io.Writer) {
   cobo mcp <subcmd> [flags]            Manage MCP health, OAuth login/logout, resources, and prompts
   cobo extensions [flags]              List discovered global + project extensions
   cobo config <subcommand> [flags]     Inspect, edit, or validate ~/.cobo/config.json and .cobo/config.json
+  cobo daemon <subcommand> [flags]     Manage local cobod daemon (status|start|stop|restart|logs)
   cobo reload [flags]                  Hot-reload config, skills, extensions, roles, and idle MCP sessions
   cobo trigger <subcommand> [flags]    Manage zero-token preflight scheduled triggers (list|add|run|enable|disable|delete)
   cobo version                         Print version and build metadata

@@ -24,29 +24,27 @@ func MergedSlashCommands(extra []app.ExtensionCommand) []edit.SlashCommand {
 }
 
 // MergedSlashCommandsWithSkills merges canonical commands, loaded extension commands,
-// and user-invocable /skill:<name> entries.
+// and user-invocable skill entries.
 func MergedSlashCommandsWithSkills(extra []app.ExtensionCommand, skills []app.SkillInfo) []edit.SlashCommand {
 	return MergedSlashCommandsAll(extra, skills, nil)
 }
 
 // MergedSlashCommandsAll merges canonical commands, loaded extension commands,
-// user-invocable /skill:<name> entries, and /mcp:<server>:<prompt> entries.
+// user-invocable skill entries, and /mcp:<server>:<prompt> entries.
 func MergedSlashCommandsAll(extra []app.ExtensionCommand, skills []app.SkillInfo, mcpPrompts []app.MCPPrompt) []edit.SlashCommand {
 	return MergedSlashCommandsLocalized(i18n.EnUS, extra, skills, mcpPrompts)
 }
 
-// MergedSlashCommandsLocalized merges slash commands localized to loc.
+// MergedSlashCommandsLocalized merges canonical built-in slash commands, extension commands,
+// direct `/<skill>` (or `/skill:<name>` when colliding with a built-in), and MCP prompts.
 func MergedSlashCommandsLocalized(loc i18n.Bundle, extra []app.ExtensionCommand, skills []app.SkillInfo, mcpPrompts []app.MCPPrompt) []edit.SlashCommand {
-	seen := make(map[string]bool, len(tuiCommands))
+	seen := make(map[string]bool, len(tuiCommands)+len(extra)+len(skills))
 	out := make([]edit.SlashCommand, 0, len(tuiCommands)+len(extra)+len(skills)+len(mcpPrompts))
 	for _, command := range tuiCommands {
 		if command.name == "" {
 			continue
 		}
 		seen[command.name] = true
-		for _, alias := range command.aliases {
-			seen[alias] = true
-		}
 		out = append(out, edit.SlashCommand{
 			Name: command.name, Description: command.localizedDesc(loc), Hint: command.shortcutHint(),
 		})
@@ -67,7 +65,10 @@ func MergedSlashCommandsLocalized(loc i18n.Bundle, extra []app.ExtensionCommand,
 		if !sk.UserInvocable || sk.Name == "" {
 			continue
 		}
-		cmd := "/skill:" + sk.Name
+		cmd := "/" + sk.Name
+		if seen[cmd] {
+			cmd = "/skill:" + sk.Name
+		}
 		if seen[cmd] {
 			continue
 		}
@@ -116,6 +117,88 @@ func MergedSlashCommandsLocalized(loc i18n.Bundle, extra []app.ExtensionCommand,
 	return out
 }
 
+// ResolveDirectSkill matches a direct `/<skill-name>` invocation against user-invocable skills
+// when no built-in command claims that name.
+func ResolveDirectSkill(cmdName string, skills []app.SkillInfo) (string, bool) {
+	skillName, ok := strings.CutPrefix(strings.TrimSpace(cmdName), "/")
+	if !ok || skillName == "" || strings.Contains(skillName, ":") {
+		return "", false
+	}
+	for _, sk := range skills {
+		if sk.UserInvocable && sk.Name == skillName {
+			return sk.Name, true
+		}
+	}
+	return "", false
+}
+
+// SuggestSlashCommand returns the closest known slash command to an unrecognized `/xxx`
+// input (using prefix match and bounded Levenshtein distance) or "" if none is close.
+func SuggestSlashCommand(unknown string, extra []app.ExtensionCommand, skills []app.SkillInfo, mcpPrompts []app.MCPPrompt) string {
+	q := strings.ToLower(strings.TrimSpace(unknown))
+	if !strings.HasPrefix(q, "/") || len(q) <= 1 {
+		return ""
+	}
+	all := MergedSlashCommandsAll(extra, skills, mcpPrompts)
+	best := ""
+	bestDist := 999
+	for _, c := range all {
+		cand := strings.ToLower(c.Name)
+		if strings.HasPrefix(cand, q) || strings.HasPrefix(q, cand) {
+			d := absInt(len(cand) - len(q))
+			if d < bestDist {
+				bestDist = d
+				best = c.Name
+			}
+			continue
+		}
+		d := editDistance(q[1:], cand[1:])
+		if d < bestDist {
+			bestDist = d
+			best = c.Name
+		}
+	}
+	limit := max(2, len(q)/3)
+	if bestDist <= limit {
+		return best
+	}
+	return ""
+}
+
+func absInt(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
+func editDistance(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	if len(ra) == 0 {
+		return len(rb)
+	}
+	if len(rb) == 0 {
+		return len(ra)
+	}
+	prev := make([]int, len(rb)+1)
+	cur := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		cur[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+			cur[j] = min(min(cur[j-1]+1, prev[j]+1), prev[j-1]+cost)
+		}
+		prev, cur = cur, prev
+	}
+	return prev[len(rb)]
+}
+
 // ExpandExtensionCommand matches a /command input against loaded extension prompts
 // and substitutes {{args}}.
 func ExpandExtensionCommand(raw string, extra []app.ExtensionCommand) (string, bool) {
@@ -154,11 +237,42 @@ func CollectExtensionCommands(exts []app.ExtensionInfo) []app.ExtensionCommand {
 	return out
 }
 
+// ExtractAtImageAttachments scans `@path` references in a user prompt and automatically
+// loads any existing supported image files (PNG, JPEG, WebP, GIF) as multimodal attachments.
+func ExtractAtImageAttachments(workspace, prompt string, existingCount int) ([]stagedAttachment, error) {
+	var out []stagedAttachment
+	seen := make(map[string]bool)
+	for _, tok := range strings.Fields(prompt) {
+		if !strings.HasPrefix(tok, "@") || len(tok) <= 1 {
+			continue
+		}
+		raw := strings.TrimRight(tok[1:], ",.;:!?)]}\"'")
+		raw = strings.TrimLeft(raw, "([{\"'")
+		if raw == "" || imageMimeByExt(raw) == "" {
+			continue
+		}
+		resolved, ok := DetectDroppedImagePath(workspace, raw)
+		if !ok || seen[resolved] {
+			continue
+		}
+		if existingCount+len(out) >= maxAttachmentsPerDraft {
+			return out, fmt.Errorf("at most %d images per message", maxAttachmentsPerDraft)
+		}
+		att, label, err := LoadImageAttachment(workspace, resolved)
+		if err != nil {
+			return out, err
+		}
+		seen[resolved] = true
+		out = append(out, stagedAttachment{label: label, input: att})
+	}
+	return out, nil
+}
+
 // LoadImageAttachment validates and base64-encodes a local image for POST /runs.
 func LoadImageAttachment(workspace, rawPath string) (app.AttachmentInput, string, error) {
 	p := strings.TrimSpace(strings.Trim(rawPath, `"'`))
 	if p == "" {
-		return app.AttachmentInput{}, "", fmt.Errorf("provide an image path, e.g. /attach ./screen.png")
+		return app.AttachmentInput{}, "", fmt.Errorf("provide an image path, e.g. @./screen.png")
 	}
 	if strings.HasPrefix(p, "~/") {
 		if h, err := os.UserHomeDir(); err == nil {

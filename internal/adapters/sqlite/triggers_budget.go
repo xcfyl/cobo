@@ -66,6 +66,32 @@ func (s *Store) DailyCostUSD(dayStartUTC string) (float64, error) {
 	return cost, err
 }
 
+// SessionCostSummary aggregates token usage, cache hit savings, and estimated USD spend
+// across all runs in a session.
+func (s *Store) SessionCostSummary(sessionID string) (app.SessionCostSummary, error) {
+	var out app.SessionCostSummary
+	runs, err := list(s.db, "SELECT "+runColumns+" FROM runs WHERE session=? ORDER BY rowid", readRun, sessionID)
+	if err != nil {
+		return out, err
+	}
+	out.Runs = len(runs)
+	for _, r := range runs {
+		if r.Usage == nil {
+			continue
+		}
+		out.InputTokens += r.Usage.InputTokens
+		out.OutputTokens += r.Usage.OutputTokens
+		out.CacheReadTokens += r.Usage.CacheReadTokens
+		out.CacheWriteTokens += r.Usage.CacheWriteTokens
+		out.EstimatedCostUSD += r.Usage.EstimatedCostUSD
+		out.CacheSavedUSD += r.Usage.CacheSavedUSD
+	}
+	if out.InputTokens > 0 && out.CacheReadTokens > 0 {
+		out.CacheHitPct = min(100, int(float64(out.CacheReadTokens)*100.0/float64(out.InputTokens)+0.5))
+	}
+	return out, nil
+}
+
 const triggerColumns = `id,name,workspace,session_id,profile_id,mode,schedule,preflight_cmd,prompt,enabled,last_checked,last_fired,last_status,last_error,last_run_id,next_run,skip_count,fire_count,created`
 
 func readTrigger(row scan) (app.Trigger, error) {

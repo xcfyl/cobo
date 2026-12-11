@@ -72,57 +72,151 @@ func (r *Root) openTriggers(ctx *scene.Context, arg string) {
 		}()
 		return
 	}
-	go func() {
-		items, err := r.client.Triggers(r.appCtx)
-		ctx.Post(func(c *scene.Context) {
-			if err != nil {
-				c.ShowToast(r.tr("Failed to load triggers: ", "读取触发器失败：")+err.Error(), scene.ToastError)
+	d := newListDialog(r.alloc, r.locale, r.tr("Scheduled Triggers (/triggers)", "定时触发器 (/triggers)"), r.tr("Enter preflight · n new · Space toggle · x delete · Esc close", "Enter 预检 · n 新建 · Space 启停 · x 删除 · Esc 关闭"), 32)
+	d.list.EmptyText = r.tr("Loading…", "加载中…")
+
+	var reload func()
+	openCreate := func(c *scene.Context) {
+		ws := r.opts.Workspace
+		if r.state != nil && strings.TrimSpace(r.state.Snap.Session.Workspace) != "" {
+			ws = r.state.Snap.Session.Workspace
+		}
+		fm := widget.NewForm(r.tr("New Scheduled Trigger", "新建定时触发器"), []*widget.FormField{
+			{Name: "name", Label: r.tr("Name", "名称"), Kind: widget.FieldText, Placeholder: "ci-watch"},
+			{Name: "schedule", Label: r.tr("Cron schedule", "Cron 计划"), Kind: widget.FieldText, Value: "*/15 * * * *"},
+			{Name: "preflight", Label: r.tr("Preflight cmd", "预检命令（0 token）"), Kind: widget.FieldText, Placeholder: r.tr("Optional shell command (non-empty stdout triggers)", "可选 Shell 命令（有输出且 exit 0 才触发）")},
+			{Name: "prompt", Label: r.tr("Prompt", "触发指令"), Kind: widget.FieldText, Placeholder: r.tr("Task prompt for the agent…", "触发后发给 Agent 的任务指令…")},
+			{Name: "mode", Label: r.tr("Permission", "权限模式"), Kind: widget.FieldEnum, Value: "workspace-write", Options: []string{"workspace-write", "read-only", "full-access"}},
+		})
+		fm.Locale = r.locale
+		fm.OnCancel = func(cc *scene.Context) { cc.PopOverlay(true) }
+		fm.OnSave = func(cc *scene.Context, vals map[string]string) {
+			in := app.TriggerInput{
+				Name:         strings.TrimSpace(vals["name"]),
+				Workspace:    ws,
+				Schedule:     strings.TrimSpace(vals["schedule"]),
+				PreflightCmd: strings.TrimSpace(vals["preflight"]),
+				Prompt:       strings.TrimSpace(vals["prompt"]),
+				Mode:         strings.TrimSpace(vals["mode"]),
+			}
+			if in.Name == "" || in.Schedule == "" || in.Prompt == "" {
+				fm.Error = r.tr("Name, schedule, and prompt are required", "名称、Cron 计划和触发指令均为必填")
 				return
 			}
-			d := newListDialog(r.alloc, r.locale, r.tr("Scheduled Triggers (/triggers)", "定时触发器 (/triggers)"), r.tr("Enter run preflight · Esc close", "Enter 立即预检 · Esc 关闭"), 26)
-			if len(items) == 0 {
-				d.list.SetItems([]widget.ListItem{{
-					ID:          "empty",
-					Label:       r.tr("No scheduled triggers", "暂无定时触发器"),
-					Description: r.tr("Example: cobo trigger add --name ci --schedule '*/10 * * * *' --preflight 'git status -s'", "示例：cobo trigger add --name ci --schedule '*/10 * * * *' --preflight 'git status -s'"),
-					Tag:         "0 token preflight",
-				}})
-				c.PushOverlay(d)
-				return
-			}
-			rows := make([]widget.ListItem, 0, len(items))
-			for _, tr := range items {
-				dot := "● "
-				if !tr.Enabled {
-					dot = "○ "
-				}
-				desc := fmt.Sprintf("%s · fired %d / skipped %d", tr.Schedule, tr.FireCount, tr.SkipCount)
-				if tr.LastStatus != "" {
-					desc += " · last: " + tr.LastStatus
-				}
-				if tr.PreflightCmd != "" {
-					desc += " · preflight: " + singleLineSnippet(CleanText(tr.PreflightCmd), 160)
-				}
-				rows = append(rows, widget.ListItem{
-					ID:          tr.ID,
-					Label:       dot + CleanText(tr.Name),
-					Description: desc,
-					Tag:         tr.ID,
-					Data:        tr,
+			fm.Working = true
+			fm.Error = ""
+			go func() {
+				created, err := r.client.CreateTrigger(r.appCtx, in)
+				cc.Post(func(uc *scene.Context) {
+					fm.Working = false
+					if err != nil {
+						fm.Error = CleanText(err.Error())
+						return
+					}
+					uc.PopOverlay(false)
+					uc.ShowToast(r.tr("Created trigger: ", "已创建触发器：")+CleanText(created.Name), scene.ToastOK)
+					reload()
 				})
-			}
-			d.list.SetItems(rows)
-			d.list.OnConfirm = func(cc *scene.Context, _ int, it widget.ListItem) {
-				tr, ok := it.Data.(app.Trigger)
-				if !ok {
+			}()
+		}
+		c.PushOverlay(&formDialog{
+			form:   fm,
+			footer: r.tr("↑↓ move · ←→ permission · ^S save · Esc cancel", "↑↓ 移动 · ←→ 切换权限 · ^S 保存 · Esc 取消"),
+			hitID:  r.alloc.One(),
+		})
+	}
+
+	reload = func() {
+		go func() {
+			items, err := r.client.Triggers(r.appCtx)
+			ctx.Post(func(*scene.Context) {
+				if err != nil {
+					d.list.EmptyText = r.tr("Load failed: ", "读取失败：") + err.Error()
+					d.list.SetItems(nil)
 					return
 				}
-				cc.PopOverlay(false)
-				r.openTriggers(cc, "run "+tr.ID)
+				d.list.EmptyText = r.tr("No scheduled triggers yet (press n to create)", "暂无定时触发器（按 n 新建）")
+				rows := make([]widget.ListItem, 0, len(items))
+				for _, tr := range items {
+					dot := "● "
+					if !tr.Enabled {
+						dot = "○ "
+					}
+					desc := fmt.Sprintf("%s · fired %d / skipped %d", tr.Schedule, tr.FireCount, tr.SkipCount)
+					if tr.LastStatus != "" {
+						desc += " · last: " + tr.LastStatus
+					}
+					if tr.PreflightCmd != "" {
+						desc += " · preflight: " + singleLineSnippet(CleanText(tr.PreflightCmd), 160)
+					}
+					rows = append(rows, widget.ListItem{
+						ID:          tr.ID,
+						Label:       dot + CleanText(tr.Name),
+						Description: desc,
+						Tag:         tr.ID,
+						Data:        tr,
+					})
+				}
+				d.list.SetItems(rows)
+			})
+		}()
+	}
+
+	d.list.OnConfirm = func(cc *scene.Context, _ int, it widget.ListItem) {
+		tr, ok := it.Data.(app.Trigger)
+		if !ok {
+			return
+		}
+		cc.PopOverlay(false)
+		r.openTriggers(cc, "run "+tr.ID)
+	}
+	d.onKey = func(cc *scene.Context, ev input.KeyEvent) bool {
+		if ev.Code != input.KeyText || ev.Mod != 0 {
+			return false
+		}
+		switch ev.Text {
+		case "n":
+			openCreate(cc)
+			return true
+		case " ":
+			if it, ok := d.list.Current(); ok {
+				if tr, ok := it.Data.(app.Trigger); ok {
+					next := !tr.Enabled
+					go func() {
+						_, err := r.client.UpdateTrigger(r.appCtx, tr.ID, app.TriggerPatch{Enabled: &next})
+						cc.Post(func(uc *scene.Context) {
+							if err != nil {
+								uc.ShowToast(r.tr("Toggle failed: ", "切换失败：")+CleanText(err.Error()), scene.ToastError)
+								return
+							}
+							reload()
+						})
+					}()
+				}
 			}
-			c.PushOverlay(d)
-		})
-	}()
+			return true
+		case "x":
+			if it, ok := d.list.Current(); ok {
+				if tr, ok := it.Data.(app.Trigger); ok {
+					go func() {
+						err := r.client.DeleteTrigger(r.appCtx, tr.ID)
+						cc.Post(func(uc *scene.Context) {
+							if err != nil {
+								uc.ShowToast(r.tr("Delete failed: ", "删除失败：")+CleanText(err.Error()), scene.ToastError)
+								return
+							}
+							uc.ShowToast(r.tr("Deleted trigger: ", "已删除触发器：")+CleanText(tr.Name), scene.ToastInfo)
+							reload()
+						})
+					}()
+				}
+			}
+			return true
+		}
+		return false
+	}
+	ctx.PushOverlay(d)
+	reload()
 }
 
 func (r *Root) openMCP(ctx *scene.Context) {
@@ -198,7 +292,7 @@ func (r *Root) openMCP(ctx *scene.Context) {
 		s := it.Data.(app.MCPServer)
 		enabled := s.Enabled == nil || *s.Enabled
 		go func() {
-			_, err := r.client.ToggleMCPServer(r.appCtx, s.Name, !enabled)
+			_, err := r.client.UpdateMCPServer(r.appCtx, s.Name, !enabled)
 			c.Post(func(uc *scene.Context) {
 				if err != nil {
 					uc.ShowToast(r.tr("Toggle failed: ", "切换失败：")+err.Error(), scene.ToastError)
@@ -288,21 +382,54 @@ func (r *Root) openExtensions(ctx *scene.Context) {
 		ws = r.state.Snap.Session.Workspace
 		sid = r.state.Snap.Session.ID
 	}
-	d := newListDialog(r.alloc, r.locale, r.tr("Loaded Extensions", "已加载本地扩展"), r.tr("↑↓ browse · Esc close", "↑↓ 浏览 · Esc 关闭"), 32)
+	d := newListDialog(r.alloc, r.locale, r.tr("Extensions & Hooks (/extensions)", "本地扩展与 Hooks (/extensions)"), r.tr("↑↓ browse · r reload · Esc close", "↑↓ 浏览 · r 热重载 · Esc 关闭"), 32)
 	d.list.EmptyText = r.tr("No local extensions loaded", "未加载本地扩展")
 	fill := func(exts []app.ExtensionInfo) {
 		items := make([]widget.ListItem, len(exts))
 		for i, e := range exts {
-			tag := fmt.Sprintf("%d tools · %d cmds", len(e.Tools), len(e.Commands))
+			tag := fmt.Sprintf("%d tools · %d cmds · %d hooks", len(e.Tools), len(e.Commands), len(e.Hooks))
 			if !e.Enabled {
-				tag = "disabled"
+				tag = r.tr("disabled", "已禁用")
 			}
-			items[i] = widget.ListItem{ID: e.Name, Label: CleanText(e.Name), Description: CleanText(e.Description), Tag: tag}
+			desc := CleanText(e.Description)
+			var details []string
+			if len(e.Tools) > 0 {
+				details = append(details, "tools: "+strings.Join(e.Tools, ", "))
+			}
+			if len(e.Commands) > 0 {
+				names := make([]string, len(e.Commands))
+				for j, c := range e.Commands {
+					names[j] = c.Name
+				}
+				details = append(details, "cmds: "+strings.Join(names, ", "))
+			}
+			if len(e.Hooks) > 0 {
+				details = append(details, "hooks: "+strings.Join(e.Hooks, ", "))
+			}
+			if len(details) > 0 {
+				if desc != "" {
+					desc += " · " + strings.Join(details, " · ")
+				} else {
+					desc = strings.Join(details, " · ")
+				}
+			}
+			items[i] = widget.ListItem{ID: e.Name, Label: CleanText(e.Name), Description: desc, Tag: tag}
 		}
 		d.list.SetItems(items)
 	}
+	d.onKey = func(c *scene.Context, ev input.KeyEvent) bool {
+		if ev.Code == input.KeyText && ev.Mod == 0 && ev.Text == "r" {
+			c.PopOverlay(false)
+			r.execReload(c)
+			return true
+		}
+		return false
+	}
 	fill(r.extensions)
 	ctx.PushOverlay(d)
+	if r.client == nil {
+		return
+	}
 	go func() {
 		if exts, err := r.client.Extensions(r.appCtx, ws, sid); err == nil {
 			ctx.Post(func(*scene.Context) {

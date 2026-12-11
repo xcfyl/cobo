@@ -2,10 +2,8 @@ package cobotui
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -32,7 +30,10 @@ func (r *Root) handleSubmit(ctx *scene.Context, value string) {
 		return
 	}
 
-	if strings.HasPrefix(trimmed, "/") {
+	// Escape literal leading slash via `//...` -> `/...`.
+	if strings.HasPrefix(trimmed, "//") {
+		trimmed = trimmed[1:]
+	} else if strings.HasPrefix(trimmed, "/") {
 		name, args, _ := strings.Cut(trimmed, " ")
 		args = strings.TrimSpace(args)
 		if command := findSlashCommand(name); command != nil {
@@ -44,6 +45,10 @@ func (r *Root) handleSubmit(ctx *scene.Context, value string) {
 			r.execSkillCommand(ctx, strings.TrimSpace(skill), args)
 			return
 		}
+		if skill, ok := ResolveDirectSkill(name, r.skills); ok {
+			r.execSkillCommand(ctx, skill, args)
+			return
+		}
 		if rest, ok := strings.CutPrefix(name, "/mcp:"); ok {
 			r.execMCPPromptCommand(ctx, strings.TrimSpace(rest), args)
 			return
@@ -52,6 +57,33 @@ func (r *Root) handleSubmit(ctx *scene.Context, value string) {
 			r.sendPrompt(ctx, expanded, "")
 			return
 		}
+		// Never leak unrecognized `/cmd` silently to the LLM; suggest closest match.
+		hint := SuggestSlashCommand(name, r.extCmds, r.skills, r.mcpPrompts)
+		if hint != "" {
+			ctx.ShowToast(r.tr(
+				fmt.Sprintf("Unknown command %s · did you mean %s? (use // to send literal /)", name, hint),
+				fmt.Sprintf("未知命令 %s · 你是不是想输入 %s？（发送 / 开头原文请用 // 转义）", name, hint),
+			), scene.ToastWarn)
+		} else {
+			ctx.ShowToast(r.tr(
+				fmt.Sprintf("Unknown command %s · type /help to list commands (use // to send literal /)", name),
+				fmt.Sprintf("未知命令 %s · 输入 /help 查看可用命令（发送 / 开头原文请用 // 转义）", name),
+			), scene.ToastWarn)
+		}
+		return
+	}
+
+	// Auto-attach any local image files referenced via @path/to/image.png.
+	ws := r.opts.Workspace
+	if r.state != nil && strings.TrimSpace(r.state.Snap.Session.Workspace) != "" {
+		ws = r.state.Snap.Session.Workspace
+	}
+	if atImages, err := ExtractAtImageAttachments(ws, trimmed, len(r.attachments)); err != nil {
+		ctx.ShowToast(err.Error(), scene.ToastWarn)
+		return
+	} else if len(atImages) > 0 {
+		r.attachments = append(r.attachments, atImages...)
+		r.syncComposerAttachments()
 	}
 
 	kind := ""
@@ -169,16 +201,17 @@ func (r *Root) applyMode(ctx *scene.Context, mode string) {
 	}
 	sid := r.state.Snap.Session.ID
 	go func() {
-		err := r.client.SelectMode(r.appCtx, sid, mode)
+		err := r.client.SelectPermission(r.appCtx, sid, mode)
 		ctx.Post(func(c *scene.Context) {
 			if err != nil {
-				c.ShowToast(r.tr("Failed to switch mode: ", "切换模式失败：")+err.Error(), scene.ToastError)
+				c.ShowToast(r.tr("Failed to switch permission: ", "切换权限失败：")+err.Error(), scene.ToastError)
 				return
 			}
 			if r.state != nil && r.state.Snap.Session.ID == sid {
 				r.state.Snap.Session.Mode = mode
+				r.state.Version++
 			}
-			c.ShowToast(r.tr("Mode: ", "执行模式：")+ModeLabelLoc(r.locale, mode), scene.ToastOK)
+			c.ShowToast(r.tr("Permission: ", "权限模式：")+ModeLabelLoc(r.locale, mode), scene.ToastOK)
 		})
 	}()
 }
@@ -205,39 +238,12 @@ func (r *Root) execCompactWithHint(ctx *scene.Context, hint string) {
 	}()
 }
 
-func (r *Root) execThink(ctx *scene.Context, arg string) {
-	level := strings.ToLower(strings.TrimSpace(arg))
-	if level == "" {
-		d := newListDialog(r.alloc, r.locale, r.tr("Reasoning Effort (/think)", "推理深度 (/think)"), r.tr("Enter save to ~/.cobo/config.json · Esc close", "Enter 保存到 ~/.cobo/config.json · Esc 关闭"), 24)
-		d.list.SetItems([]widget.ListItem{
-			{ID: "off", Label: "off", Description: r.tr("Disable extended thinking (fastest / lowest cost)", "关闭扩展思考（最快/最省）")},
-			{ID: "low", Label: "low", Description: r.tr("Light reasoning (~2K budget)", "轻度思考 (~2K budget)")},
-			{ID: "medium", Label: "medium", Description: r.tr("Balanced reasoning (~8K budget)", "均衡思考 (~8K budget)")},
-			{ID: "high", Label: "high", Description: r.tr("Deep reasoning (~16K budget)", "深度思考 (~16K budget)")},
-			{ID: "max", Label: "max", Description: r.tr("Maximum reasoning (~32K budget)", "最大思考 (~32K budget)")},
-		})
-		d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
-			c.PopOverlay(false)
-			r.execThink(c, it.ID)
-		}
-		ctx.PushOverlay(d)
-		return
-	}
-	go func() {
-		_, err := r.client.PatchConfig(r.appCtx, "global", "", map[string]any{"reasoningEffort": level})
-		ctx.Post(func(c *scene.Context) {
-			if err != nil {
-				c.ShowToast(r.tr("Update failed: ", "设置失败：")+CleanText(err.Error()), scene.ToastError)
-				return
-			}
-			c.ShowToast(r.tr("Default reasoningEffort set to "+level, "已将默认 reasoningEffort 设为 "+level), scene.ToastOK)
-		})
-	}()
-}
-
 func (r *Root) openThemes(ctx *scene.Context) {
 	tp := widget.NewThemePicker(r.alloc, ctx.Theme, theme.Builtins, func(c *scene.Context, chosen theme.Theme) {
-		r.savePrefs(chosen)
+		r.prefs.ThemeID = chosen.ID
+		r.prefs.Transparent = chosen.Transparent
+		r.persistTUILocal()
+		r.persistDaemonPrefs(c, map[string]any{"ui.themeId": chosen.ID})
 		mode := r.tr("Solid", "实色背景")
 		if chosen.Transparent {
 			mode = r.tr("Glass", "透明背景")
@@ -251,130 +257,88 @@ func (r *Root) openThemes(ctx *scene.Context) {
 func (r *Root) openHelp(ctx *scene.Context) {
 	left := []widget.Hint{
 		{Key: "Ctrl+P", Desc: r.tr("Command palette", "命令面板")},
-		{Key: "Ctrl+F", Desc: r.tr("Search session (/find)", "会话内搜索 (/find)")},
-		{Key: "Ctrl+O", Desc: r.tr("Switch model", "快速切换模型")},
+		{Key: "Ctrl+F", Desc: r.tr("Search session", "会话内搜索")},
+		{Key: "Ctrl+O", Desc: r.tr("Models & providers (/model)", "模型与提供商 (/model)")},
 		{Key: "Ctrl+R", Desc: r.tr("Toggle thinking & steps", "展开/折叠思考与步骤")},
 		{Key: "Ctrl+L", Desc: r.tr("Tool output logs", "工具输出日志")},
-		{Key: "Ctrl+D", Desc: r.tr("Git diff inspector", "Git Diff 检视器")},
-		{Key: "Ctrl+T", Desc: r.tr("Themes (g glass)", "主题切换（g 切换背景）")},
-		{Key: "Ctrl+B", Desc: r.tr("Session inspector", "会话概览 Inspector")},
+		{Key: "Ctrl+D", Desc: r.tr("Git diff inspector (/diff)", "Git Diff 检视器 (/diff)")},
+		{Key: "Ctrl+T", Desc: r.tr("Themes (g glass · /theme)", "主题切换（g 玻璃 · /theme）")},
+		{Key: "Ctrl+B", Desc: r.tr("Session overview (/status)", "会话总览 (/status)")},
+		{Key: "/plan · /goal", Desc: r.tr("Plan mode / persistent goal", "只读规划 / 持久化目标")},
 	}
 	right := []widget.Hint{
 		{Key: "↑ / ↓", Desc: r.tr("Prompt history", "翻阅输入历史")},
 		{Key: "Ctrl+J / \\+↵", Desc: r.tr("Insert newline", "插入换行（兼容所有终端）")},
 		{Key: "Home / End", Desc: r.tr("Jump top / bottom", "跳到顶部 / 最新输出")},
-		{Key: "Tab / Shift+Tab", Desc: r.tr("Steer » / cycle mode", "转向 » / 切换执行模式")},
+		{Key: "Tab / Shift+Tab", Desc: r.tr("Steer » / cycle permission", "转向 » / 切换权限模式")},
 		{Key: "Ctrl+X y / o", Desc: r.tr("Copy reply / toggle tools", "复制回复 / 折叠全部工具")},
 		{Key: "Ctrl+X u / w", Desc: r.tr("Toggle tasks / withdraw", "展开 Todo / 撤回排队消息")},
 		{Key: "Ctrl+X s / a / e", Desc: r.tr("Sessions / agents / $EDITOR", "会话 / 子 Agent / $EDITOR")},
-		{Key: "Esc×2 / Ctrl+C×2", Desc: r.tr("Cancel run / clear or quit", "取消任务 / 清空草稿或退出")},
-		{Key: "/lang · !cmd", Desc: r.tr("Switch language / local shell", "切换语言 / 本地 Shell")},
+		{Key: "Esc×2 / Ctrl+C×2", Desc: r.tr("Cancel run / clear or exit", "取消任务 / 清空草稿或退出")},
+		{Key: "@img · !cmd · //", Desc: r.tr("Attach image / shell / escape /", "引用图片 / Shell / 转义 /")},
 	}
-	hm := widget.NewHelpModal(r.alloc, r.tr("cobo · Keyboard & Mouse", "cobo · 快捷键与鼠标"), left, right)
+	hm := widget.NewHelpModal(r.alloc, r.tr("cobo · Keyboard, Mouse & Commands", "cobo · 快捷键、鼠标与命令"), left, right)
 	hm.Locale = r.locale
 	ctx.PushOverlay(hm)
 }
 
-func (r *Root) openPolicy(ctx *scene.Context) {
-	go func() {
-		pol, err := r.client.ToolPolicy(r.appCtx)
-		ctx.Post(func(c *scene.Context) {
-			if err != nil {
-				c.ShowToast(r.tr("Failed to load policy: ", "读取策略失败：")+err.Error(), scene.ToastError)
-				return
-			}
-			netVal := "false"
-			if pol.AllowNetwork {
-				netVal = "true"
-			}
-			fm := widget.NewForm(r.tr("Tool & Approval Policy", "工具与审批策略"), []*widget.FormField{
-				{Name: "disabled", Label: r.tr("Disabled tools", "禁用工具"), Kind: widget.FieldText, Value: strings.Join(pol.Disabled, ", ")},
-				{Name: "require", Label: r.tr("Require approval", "强制审批"), Kind: widget.FieldText, Value: strings.Join(pol.RequireApproval, ", ")},
-				{Name: "allow", Label: r.tr("Always allow rules", "永久放行规则"), Kind: widget.FieldText, Value: strings.Join(pol.Allow, ", ")},
-				{Name: "network", Label: r.tr("Allow sandbox network", "允许沙箱网络"), Kind: widget.FieldBool, Value: netVal},
-			})
-			fm.Locale = r.locale
-			fm.Subtitle = r.tr("Separate multiple entries with commas", "多个条目以英文逗号分隔")
-			fm.OnCancel = func(uc *scene.Context) { uc.PopOverlay(true) }
-			fm.OnSave = func(uc *scene.Context, vals map[string]string) {
-				next := app.ToolPolicy{
-					Disabled:        parseCSVList(vals["disabled"]),
-					RequireApproval: parseCSVList(vals["require"]),
-					Allow:           parseCSVList(vals["allow"]),
-					AllowNetwork:    vals["network"] == "true",
-				}
-				go func() {
-					serr := r.client.SaveToolPolicy(r.appCtx, next)
-					uc.Post(func(cc *scene.Context) {
-						if serr != nil {
-							fm.Error = serr.Error()
-							return
-						}
-						cc.PopOverlay(false)
-						cc.ShowToast(r.tr("Tool policy saved", "已保存工具策略"), scene.ToastOK)
-					})
-				}()
-			}
-			c.PushOverlay(&formDialog{form: fm, footer: r.tr("Ctrl+S save · Space toggle · Esc cancel", "Ctrl+S 保存 · Space 切换开关 · Esc 取消"), hitID: r.alloc.One()})
-		})
-	}()
+func (r *Root) openConfig(ctx *scene.Context) {
+	r.openConfigWithFilter(ctx, "")
 }
 
-func (r *Root) openConfig(ctx *scene.Context) {
+func (r *Root) openConfigWithFilter(ctx *scene.Context, initialFilter string) {
 	ws, sid := "", ""
 	if r.state != nil {
 		ws = r.state.Snap.Session.Workspace
 		sid = r.state.Snap.Session.ID
 	}
-	d := newListDialog(r.alloc, r.locale, r.tr("Effective Configuration", "生效配置"), r.tr("↑↓ browse · Esc close", "↑↓ 浏览 · Esc 关闭"), 34)
-	d.list.LabelWidth = 28
-	d.list.EmptyText = r.locale.T(i18n.KeyLoading)
-	ctx.PushOverlay(d)
+	co := newConfigOverlay(r, ws, sid)
+	if f := strings.TrimSpace(initialFilter); f != "" {
+		co.filterBuf.SetText(f)
+		co.rebuildRows()
+	}
+	if r.client == nil {
+		// Synthetic --demo preview using built-in defaults (pure in-memory, zero disk writes).
+		co.setResolved(config.Resolved{
+			Effective: config.Defaults(),
+			Sources: map[string]string{
+				"mode":                  "default",
+				"sandbox.extraReadDirs": "global",
+				"ui.themeId":            "global",
+				"ui.language":           "global",
+			},
+			Paths: config.Paths{
+				Global:  "~/.cobo/config.json",
+				Project: "/workspace/cobo/.cobo/config.json",
+				Local:   "/workspace/cobo/.cobo/config.local.json",
+			},
+		})
+		ctx.PushOverlay(co)
+		return
+	}
+	co.loading = true
+	ctx.PushOverlay(co)
 	go func() {
 		res, err := r.client.Config(r.appCtx, ws, sid)
-		ctx.Post(func(c *scene.Context) {
+		ctx.Post(func(*scene.Context) {
+			co.loading = false
 			if err != nil {
-				d.list.EmptyText = r.tr("Load failed: ", "加载失败：") + CleanText(err.Error())
+				msg := CleanText(err.Error())
+				if strings.Contains(msg, "unknown field") {
+					msg += r.tr(" — running cobod is outdated; open /daemon or run `cobo daemon restart`", " — 后台 cobod 版本较旧，请打开 /daemon 或执行 cobo daemon restart")
+				}
+				co.loadErr = msg
 				return
 			}
-			if res.Paths.Global != "" {
-				d.title = r.tr("Config · ", "生效配置 · ") + shortHomePath(res.Paths.Global)
-			}
-			keys := make([]string, 0, len(res.Sources))
-			for k := range res.Sources {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			items := []widget.ListItem{
-				{ID: "_global", Label: "global path", Description: CleanText(res.Paths.Global), Tag: "file"},
-			}
-			if res.Paths.Project != "" {
-				items = append(items, widget.ListItem{ID: "_project", Label: "project path", Description: CleanText(res.Paths.Project), Tag: "file"})
-			}
-			for _, k := range keys {
-				v, ok, _ := config.Get(res.Effective, k)
-				if !ok {
-					continue
-				}
-				raw, _ := json.Marshal(v)
-				items = append(items, widget.ListItem{
-					ID:          k,
-					Label:       k,
-					Description: CleanText(string(raw)),
-					Tag:         res.Sources[k],
-				})
-			}
-			if len(res.IgnoredUntrusted) > 0 {
-				items = append(items, widget.ListItem{
-					ID:          "_ignored",
-					Label:       "ignored (untrusted project)",
-					Description: CleanText(strings.Join(res.IgnoredUntrusted, ", ")),
-					Tag:         "blocked",
-				})
-			}
-			d.list.SetItems(items)
+			co.setResolved(res)
 		})
 	}()
+}
+
+func (r *Root) openDaemon(ctx *scene.Context) {
+	ov := newDaemonOverlay(r)
+	ctx.PushOverlay(ov)
+	ov.refresh(ctx)
 }
 
 func (r *Root) openTrust(ctx *scene.Context, arg string) {
@@ -410,7 +374,7 @@ func (r *Root) openTrust(ctx *scene.Context, arg string) {
 		}()
 		return
 	}
-	d := newListDialog(r.alloc, r.locale, r.tr("Workspace Trust (/trust)", "工作区信任 (/trust)"), r.tr("Enter toggle · Esc close", "Enter 切换 · Esc 关闭"), 24)
+	d := newListDialog(r.alloc, r.locale, r.tr("Workspace Trust", "工作区信任"), r.tr("Enter toggle · Esc close", "Enter 切换 · Esc 关闭"), 24)
 	d.list.LabelWidth = 28
 	d.list.EmptyText = r.locale.T(i18n.KeyLoading)
 	ctx.PushOverlay(d)

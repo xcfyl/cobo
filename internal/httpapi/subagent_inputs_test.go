@@ -97,17 +97,17 @@ func TestSubagentInputsStayInChildAndResumeAfterRestart(t *testing.T) {
 	}
 	var snap app.Snapshot
 	call(t, api.URL, "GET", base, nil, &snap)
-	if len(snap.Subagents) != 1 {
-		t.Fatalf("expected one child, got %d", len(snap.Subagents))
+	if len(snap.Agents) != 1 {
+		t.Fatalf("expected one child, got %d", len(snap.Agents))
 	}
-	child := snap.Subagents[0]
-	path := base + "/subagents/" + child.ID
+	child := snap.Agents[0]
+	path := base + "/agents/" + child.ID
 	var history app.SubagentSnapshot
 	call(t, api.URL, "GET", path, nil, &history)
 	if !history.CanSend {
 		t.Fatal("running child did not expose its composer capability")
 	}
-	req, err := http.NewRequest("POST", api.URL+"/v1/sessions/"+other.ID+"/subagents/"+child.ID+"/inputs",
+	req, err := http.NewRequest("POST", api.URL+"/v1/sessions/"+other.ID+"/agents/"+child.ID+"/inputs",
 		strings.NewReader(`{"submissionId":"wrong","input":"misdirected input"}`))
 	if err != nil {
 		t.Fatal(err)
@@ -149,7 +149,7 @@ func TestSubagentInputsStayInChildAndResumeAfterRestart(t *testing.T) {
 		return false
 	})
 	call(t, reopened.URL, "GET", base, nil, &snap)
-	if len(snap.Runs) != 1 || len(snap.Subagents) != 1 {
+	if len(snap.Runs) != 1 || len(snap.Agents) != 1 {
 		t.Fatal("resuming a child created another parent run or another child")
 	}
 }

@@ -217,8 +217,9 @@ func TestM5UnifiedLocalStdioHTTPMCPAndExtensionWithPolicyAndHooks(t *testing.T) 
 	}, nil)
 
 	// Require approval specifically for the remote-http MCP server via mcp:<server> rule!
-	call(t, api.URL, "PUT", "/tools/policy", app.ToolPolicy{
-		RequireApproval: []string{"mcp:remote-http"},
+	call(t, api.URL, "PATCH", "/config", map[string]any{
+		"scope": "global",
+		"patch": map[string]any{"policy.requireApproval": []string{"mcp:remote-http"}},
 	}, nil)
 
 	var profile app.Profile
@@ -237,13 +238,13 @@ func TestM5UnifiedLocalStdioHTTPMCPAndExtensionWithPolicyAndHooks(t *testing.T) 
 		t.Fatalf("expected both stdio and http MCP servers healthy, got %+v", health)
 	}
 
-	// Check /v1/mcp/servers/{name}/toggle disables and re-enables cleanly.
+	// Check PATCH /v1/mcp/servers/{name} disables and re-enables cleanly.
 	var toggled app.MCPServer
-	call(t, api.URL, "POST", "/mcp/servers/local-stdio/toggle", map[string]bool{"enabled": false}, &toggled)
+	call(t, api.URL, "PATCH", "/mcp/servers/local-stdio", map[string]bool{"enabled": false}, &toggled)
 	if toggled.Enabled == nil || *toggled.Enabled {
 		t.Fatalf("expected local-stdio disabled, got %+v", toggled)
 	}
-	call(t, api.URL, "POST", "/mcp/servers/local-stdio/toggle", map[string]bool{"enabled": true}, &toggled)
+	call(t, api.URL, "PATCH", "/mcp/servers/local-stdio", map[string]bool{"enabled": true}, &toggled)
 
 	// Check /v1/extensions lists all 3 installed example extensions.
 	var exts []app.ExtensionInfo

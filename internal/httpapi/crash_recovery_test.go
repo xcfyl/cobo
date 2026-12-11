@@ -145,9 +145,12 @@ func TestRealSIGKILLDaemonRecoveryAndPolicy(t *testing.T) {
 
 	// Daemon #1: configure tool policy (disable git_diff, require approval on edit_file) and start run.
 	proc1, ep1 := startRealDaemon(t, bin, dataDir)
-	callWithToken(t, ep1, "PUT", "/tools/policy", app.ToolPolicy{
-		Disabled:        []string{"git_diff"},
-		RequireApproval: []string{"edit_file"},
+	callWithToken(t, ep1, "PATCH", "/config", map[string]any{
+		"scope": "global",
+		"patch": map[string]any{
+			"policy.disabled":        []string{"git_diff"},
+			"policy.requireApproval": []string{"edit_file"},
+		},
 	}, nil)
 	var profile app.Profile
 	callWithToken(t, ep1, "PUT", "/providers", map[string]any{"profile": app.Profile{
@@ -357,7 +360,8 @@ func TestLongTaskTwoProvidersDisconnectCompactFollowUpAndRestart(t *testing.T) {
 			_ = store.Close()
 			t.Fatal(err)
 		}
-		svc := app.New(store, provider.New(), creds, localtool.Factory{})
+		svc := app.New(store, provider.New(), creds, localtool.Factory{HomeDir: dataDir})
+		svc.SetHomeDir(dataDir)
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
 		go func() { defer close(done); svc.Worker(ctx) }()
@@ -371,7 +375,10 @@ func TestLongTaskTwoProvidersDisconnectCompactFollowUpAndRestart(t *testing.T) {
 	}
 
 	api1, stop1 := startPersistent()
-	call(t, api1.URL, "PUT", "/tools/policy", app.ToolPolicy{RequireApproval: []string{"edit_file"}}, nil)
+	call(t, api1.URL, "PATCH", "/config", map[string]any{
+		"scope": "global",
+		"patch": map[string]any{"policy.requireApproval": []string{"edit_file"}},
+	}, nil)
 	var p1, p2 app.Profile
 	call(t, api1.URL, "PUT", "/providers", map[string]any{"profile": app.Profile{
 		Name: "OpenAI-compat", Protocol: "chat-completions", URL: cloud.URL + "/v1", Model: "coder-1", Context: 10240, Output: 512,

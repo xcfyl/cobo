@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,13 +20,48 @@ import (
 	"github.com/xcfyl/cobo/pkg/tui/widget"
 )
 
-func (r *Root) execWorktree(ctx *scene.Context, arg string) {
+func (r *Root) commandWorktree(ctx *scene.Context, arg string) {
 	if r.state == nil || !r.state.Loaded {
+		ctx.ShowToast(r.tr("No active session", "当前没有活跃会话"), scene.ToastWarn)
 		return
 	}
+	trimmed := strings.TrimSpace(arg)
+	if trimmed == "" || strings.EqualFold(trimmed, "status") {
+		r.openWorktreeManager(ctx)
+		return
+	}
+	fields := strings.Fields(trimmed)
+	sub := strings.ToLower(fields[0])
+	rest := strings.TrimSpace(strings.TrimPrefix(trimmed, fields[0]))
 	sid := r.state.Snap.Session.ID
-	switch strings.ToLower(arg) {
+	switch sub {
+	case "new":
+		if r.client == nil {
+			ctx.ShowToast(r.tr("Worktree creation requires a connected daemon", "创建 Worktree 需要连接后台守护进程"), scene.ToastWarn)
+			return
+		}
+		ws := r.state.Snap.Session.Workspace
+		if r.state.Snap.Session.WorktreeRepo != "" {
+			ws = r.state.Snap.Session.WorktreeRepo
+		}
+		ctx.ShowToast(r.tr("Creating isolated Git worktree session…", "正在创建隔离 Git Worktree 会话…"), scene.ToastInfo)
+		go func() {
+			s, err := r.client.CreateSession(r.appCtx, ws, rest, r.state.Snap.Session.ProfileID, r.state.Snap.Session.Mode, true)
+			ctx.Post(func(c *scene.Context) {
+				if err != nil {
+					c.ShowToast(r.tr("Create worktree failed: ", "创建 Worktree 失败：")+CleanText(err.Error()), scene.ToastError)
+					return
+				}
+				r.attachSession(c, s.ID)
+				c.ShowToast(r.tr("Switched to worktree: ", "已切换至 Worktree：")+CleanText(s.WorktreeBranch), scene.ToastOK)
+			})
+		}()
+	case "switch":
+		r.openWorktreeSwitch(ctx)
 	case "merge":
+		if r.client == nil {
+			return
+		}
 		ctx.ShowToast(r.tr("Merging worktree…", "正在合并 Worktree…"), scene.ToastInfo)
 		go func() {
 			summary, err := r.client.MergeWorktree(r.appCtx, sid)
@@ -41,6 +77,9 @@ func (r *Root) execWorktree(ctx *scene.Context, arg string) {
 			})
 		}()
 	case "cleanup", "clean", "delete":
+		if r.client == nil {
+			return
+		}
 		go func() {
 			sess, err := r.client.CleanupWorktree(r.appCtx, sid)
 			ctx.Post(func(c *scene.Context) {
@@ -50,28 +89,161 @@ func (r *Root) execWorktree(ctx *scene.Context, arg string) {
 				}
 				if r.state != nil && r.state.Snap.Session.ID == sid {
 					r.state.Snap.Session = sess
+					r.state.Version++
 				}
 				c.ShowToast(r.tr("Worktree cleaned up", "Worktree 已清理"), scene.ToastOK)
 			})
 		}()
 	default:
-		ctx.ShowToast(r.tr("Usage: /worktree merge | cleanup", "用法：/worktree merge | cleanup"), scene.ToastInfo)
+		ctx.ShowToast(r.tr("Usage: /worktree [status | new [title] | switch | merge | cleanup]", "用法：/worktree [status | new [标题] | switch | merge | cleanup]"), scene.ToastInfo)
 	}
 }
 
-func (r *Root) execUndo(ctx *scene.Context, scope, runID string) {
+func (r *Root) openWorktreeManager(ctx *scene.Context) {
 	if r.state == nil || !r.state.Loaded {
+		return
+	}
+	sess := r.state.Snap.Session
+	d := newListDialog(r.alloc, r.locale, r.tr("Git Worktree (/worktree)", "Git Worktree 管理 (/worktree)"), r.tr("Enter run action · Esc close", "Enter 执行操作 · Esc 关闭"), 12)
+	d.list.LabelWidth = 26
+	if sess.WorktreeBranch != "" {
+		d.subtitle = r.tr("Active worktree: ", "当前 Worktree：") + CleanText(sess.WorktreeBranch) + " · " + shortHomePath(sess.Workspace)
+	} else {
+		d.subtitle = r.tr("Current session runs directly in workspace: ", "当前会话直接运行在主工作区：") + shortHomePath(sess.Workspace)
+	}
+	items := []widget.ListItem{
+		{ID: "new", Label: r.tr("New isolated worktree session", "新建隔离 Git Worktree 会话"), Description: r.tr("Create a dedicated Git branch and directory for safe parallel edits", "创建独立 Git 分支与工作目录，避免改动污染主分支"), Tag: "new"},
+		{ID: "switch", Label: r.tr("Switch to worktree session", "切换到已有 Worktree 会话"), Description: r.tr("Browse and attach to other active Git worktree sessions", "浏览并切换到其他隔离 Worktree 会话"), Tag: "switch"},
+	}
+	if sess.WorktreeBranch != "" {
+		items = append(items,
+			widget.ListItem{ID: "merge", Label: r.tr("Merge worktree into main", "合并当前 Worktree 到主分支"), Description: r.tr("Merge branch ", "合并分支 ") + CleanText(sess.WorktreeBranch), Tag: "merge"},
+			widget.ListItem{ID: "cleanup", Label: r.tr("Clean up & remove worktree", "清理并移除当前 Worktree"), Description: r.tr("Remove isolated directory and return session to base repo", "删除隔离目录并将当前会话恢复到主仓库"), Tag: "cleanup"},
+		)
+	}
+	d.list.SetItems(items)
+	d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
+		c.PopOverlay(false)
+		r.commandWorktree(c, it.ID)
+	}
+	ctx.PushOverlay(d)
+}
+
+func (r *Root) openWorktreeSwitch(ctx *scene.Context) {
+	if r.client == nil {
+		ctx.ShowToast(r.tr("Requires connected daemon", "需要连接后台守护进程"), scene.ToastWarn)
+		return
+	}
+	d := newListDialog(r.alloc, r.locale, r.tr("Switch Worktree Session", "切换 Worktree 会话"), r.tr("Enter attach · Esc close", "Enter 切换 · Esc 关闭"), 32)
+	d.list.EmptyText = r.tr("Loading…", "加载中…")
+	ctx.PushOverlay(d)
+	go func() {
+		sessions, err := r.client.Sessions(r.appCtx, "", "false")
+		ctx.Post(func(*scene.Context) {
+			if err != nil {
+				d.list.EmptyText = r.tr("Load failed: ", "加载失败：") + err.Error()
+				return
+			}
+			curID := ""
+			if r.state != nil {
+				curID = r.state.Snap.Session.ID
+			}
+			var items []widget.ListItem
+			for _, s := range sessions {
+				if strings.TrimSpace(s.WorktreeBranch) == "" {
+					continue
+				}
+				tag := CleanText(s.WorktreeBranch)
+				if s.ID == curID {
+					tag = r.tr("● current · ", "● 当前 · ") + tag
+				}
+				items = append(items, widget.ListItem{
+					ID:          s.ID,
+					Label:       CleanText(s.Title),
+					Description: shortHomePath(s.Workspace),
+					Tag:         tag,
+					Data:        s,
+				})
+			}
+			d.list.EmptyText = r.tr("No active worktree sessions (use /worktree new)", "暂无活跃 Worktree 会话（可用 /worktree new 新建）")
+			d.list.SetItems(items)
+		})
+	}()
+	d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
+		s := it.Data.(app.Session)
+		c.PopOverlay(false)
+		r.attachSession(c, s.ID)
+	}
+}
+
+func (r *Root) commandRewind(ctx *scene.Context, arg string) {
+	if r.state == nil || !r.state.Loaded {
+		return
+	}
+	trimmed := strings.TrimSpace(arg)
+	if trimmed == "" {
+		r.openRewind(ctx)
+		return
+	}
+	fields := strings.Fields(trimmed)
+	switch strings.ToLower(fields[0]) {
+	case "files":
+		req := app.RewindRequest{Target: "files", Scope: "turn"}
+		if len(fields) > 1 {
+			req.Scope = "run"
+			req.RunID = fields[1]
+		}
+		r.execRewind(ctx, req)
+	case "conversation", "chat":
+		req := app.RewindRequest{Target: "conversation"}
+		if len(fields) > 1 {
+			if seq, err := strconv.ParseInt(fields[1], 10, 64); err == nil && seq >= 0 {
+				req.ThroughSeq = seq
+			} else {
+				req.RunID = fields[1]
+			}
+		}
+		r.execRewind(ctx, req)
+	case "both":
+		req := app.RewindRequest{Target: "both", Scope: "turn"}
+		if len(fields) > 1 {
+			req.Scope = "run"
+			req.RunID = fields[1]
+		}
+		r.execRewind(ctx, req)
+	default:
+		r.execRewind(ctx, app.RewindRequest{Target: "both", Scope: "run", RunID: fields[0]})
+	}
+}
+
+func (r *Root) execRewind(ctx *scene.Context, req app.RewindRequest) {
+	if r.state == nil || !r.state.Loaded || r.client == nil {
 		return
 	}
 	sid := r.state.Snap.Session.ID
 	go func() {
-		res, err := r.client.Undo(r.appCtx, sid, scope, runID)
+		res, err := r.client.Rewind(r.appCtx, sid, req)
+		var freshSnap *app.Snapshot
+		if err == nil && res.DeletedMessages > 0 {
+			if snap, sErr := r.client.Snapshot(r.appCtx, sid); sErr == nil {
+				freshSnap = &snap
+			}
+		}
 		ctx.Post(func(c *scene.Context) {
 			if err != nil {
-				c.ShowToast(r.tr("Rollback failed: ", "回滚失败：")+err.Error(), scene.ToastError)
+				c.ShowToast(r.tr("Rewind failed: ", "回滚失败：")+CleanText(err.Error()), scene.ToastError)
 				return
 			}
-			c.ShowToast(FormatUndoSummaryLoc(r.locale, res), scene.ToastOK)
+			if freshSnap != nil && r.state != nil && r.state.Snap.Session.ID == sid {
+				r.state.Snap = *freshSnap
+				r.state.Version++
+				r.state.MetaVersion++
+				r.projValid = false
+			}
+			if strings.TrimSpace(res.RestoredPrompt) != "" && r.composer.Buf.Empty() {
+				r.composer.Buf.SetText(res.RestoredPrompt)
+			}
+			c.ShowToast(FormatRewindSummaryLoc(r.locale, res), scene.ToastOK)
 		})
 	}()
 }
@@ -121,8 +293,9 @@ func (r *Root) openDiff(ctx *scene.Context, focusPath string) {
 	}
 	ov := newDiffInspectorOverlay(r.alloc, r.locale, nil, 0, r.splitDiff, func(sp bool) {
 		r.splitDiff = sp
+		r.prefs.SplitDiff = boolPtr(sp)
 		r.shell.Transcript().SetSplitDiff(sp)
-		r.savePrefs(ctx.Theme)
+		r.persistDaemonPrefs(ctx, map[string]any{"ui.splitDiff": sp})
 	})
 	if r.client == nil {
 		var diffs []diffview.Diff
@@ -318,85 +491,159 @@ func (r *Root) openSubagents(ctx *scene.Context, initialID string) {
 	ctx.PushOverlay(newSubagentsOverlay(r, initialID))
 }
 
-func (r *Root) openUndo(ctx *scene.Context) {
+func (r *Root) openRewind(ctx *scene.Context) {
 	if r.state == nil || !r.state.Loaded {
 		return
 	}
+	type rewindItem struct {
+		cp         *app.RewindCheckpoint
+		throughSeq int64
+	}
 	sid := r.state.Snap.Session.ID
-	d := newListDialog(r.alloc, r.locale, r.tr("Rollback Checkpoints (/undo)", "回滚检查点 (/undo)"), r.tr("↑↓ select · Enter restore · t rollback turn · Esc close", "↑↓ 选择 · Enter 回滚 · t 回滚本轮 · Esc 关闭"), 32)
+	d := newListDialog(r.alloc, r.locale, r.tr("Rewind Checkpoints (/rewind)", "回滚检查点 (/rewind)"), r.tr("Enter both · f files only · c conversation only · t latest turn · Esc close", "Enter 文件+对话 · f 仅文件 · c 仅对话 · t 回滚本轮 · Esc 关闭"), 40)
+	d.list.LabelWidth = 26
 	d.list.EmptyText = r.tr("Loading…", "加载中…")
 	hasCheckpoints := false
-	d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
-		cp := it.Data.(app.UndoCheckpoint)
+
+	trigger := func(c *scene.Context, target string, it widget.ListItem) {
+		ri, ok := it.Data.(rewindItem)
+		if !ok {
+			return
+		}
+		if (target == "files" || target == "both") && ri.cp == nil {
+			if target == "files" {
+				c.ShowToast(r.tr("This turn has no file checkpoint; use c to rewind conversation only", "该轮无文件快照，请按 c 仅回退对话"), scene.ToastWarn)
+				return
+			}
+			target = "conversation"
+		}
 		c.PopOverlay(false)
-		r.execUndo(c, "run", cp.RunID)
+		req := app.RewindRequest{Target: target}
+		if ri.cp != nil {
+			req.Scope = "run"
+			req.RunID = ri.cp.RunID
+		} else {
+			req.ThroughSeq = ri.throughSeq
+		}
+		r.execRewind(c, req)
+	}
+
+	d.list.OnConfirm = func(c *scene.Context, _ int, it widget.ListItem) {
+		trigger(c, "both", it)
 	}
 	d.onKey = func(c *scene.Context, ev input.KeyEvent) bool {
-		if ev.Code == input.KeyText && ev.Mod == 0 && ev.Text == "t" {
+		if ev.Code != input.KeyText || ev.Mod != 0 {
+			return false
+		}
+		switch ev.Text {
+		case "f":
+			if it, ok := d.list.Current(); ok {
+				trigger(c, "files", it)
+			}
+			return true
+		case "c":
+			if it, ok := d.list.Current(); ok {
+				trigger(c, "conversation", it)
+			}
+			return true
+		case "t":
 			if !hasCheckpoints {
 				return true
 			}
 			c.PopOverlay(false)
-			r.execUndo(c, "turn", "")
+			r.execRewind(c, app.RewindRequest{Target: "files", Scope: "turn"})
 			return true
 		}
 		return false
 	}
 	ctx.PushOverlay(d)
+	if r.client == nil {
+		d.list.EmptyText = r.tr("Rewind requires a connected daemon", "回滚需要连接后台守护进程")
+		return
+	}
 	go func() {
-		status, err := r.client.UndoStatus(r.appCtx, sid)
+		status, err := r.client.RewindStatus(r.appCtx, sid)
 		ctx.Post(func(*scene.Context) {
 			if err != nil {
 				d.list.EmptyText = r.tr("Load failed: ", "读取失败：") + err.Error()
 				return
 			}
-			d.list.EmptyText = r.tr("No restorable checkpoints in this session", "当前会话无可回滚检查点")
-			switch status.State {
-			case "unsupported":
-				d.list.EmptyText = r.tr("Workspace does not support Git checkpoints", "当前工作区不支持 Git 检查点")
-			case "disabled":
-				d.list.EmptyText = r.tr("Git snapshots disabled for this project", "项目已关闭 Git 快照")
-			}
 			cps := status.Checkpoints
 			hasCheckpoints = len(cps) != 0
 			type userTurnInfo struct {
-				seq    int64
-				turn   int
-				prompt string
+				seq     int64
+				prevSeq int64
+				turn    int
+				prompt  string
 			}
 			var userTurns []userTurnInfo
 			if r.state != nil {
+				cleared := r.state.Snap.ClearedThrough
+				var lastSeq int64
 				for _, m := range r.state.Snap.Messages {
+					if cleared > 0 && m.Seq <= cleared {
+						lastSeq = m.Seq
+						continue
+					}
 					if m.Role == "user" {
 						userTurns = append(userTurns, userTurnInfo{
-							seq:    m.Seq,
-							turn:   len(userTurns) + 1,
-							prompt: singleLineSnippet(CleanText(m.Text), 220),
+							seq:     m.Seq,
+							prevSeq: lastSeq,
+							turn:    len(userTurns) + 1,
+							prompt:  singleLineSnippet(CleanText(m.Text), 200),
 						})
 					}
+					lastSeq = m.Seq
 				}
 			}
-			items := make([]widget.ListItem, len(cps))
-			for i := range cps {
-				cp := cps[len(cps)-1-i]
+			var items []widget.ListItem
+			usedTurns := make(map[int]bool)
+			for i := len(cps) - 1; i >= 0; i-- {
+				cp := cps[i]
+				cpCopy := cp
 				turnLabel := cp.Turn
 				desc := ""
 				for j := len(userTurns) - 1; j >= 0; j-- {
 					if cp.Seq == 0 || userTurns[j].seq <= cp.Seq {
 						turnLabel = userTurns[j].turn
 						desc = userTurns[j].prompt
+						usedTurns[userTurns[j].turn] = true
 						break
 					}
 				}
 				if desc == "" {
-					desc = r.tr("Workspace snapshot", "工作区文件快照")
+					desc = r.tr("Workspace file & conversation checkpoint", "工作区文件与对话检查点")
 				}
-				items[i] = widget.ListItem{
-					ID:          fmt.Sprintf("%d", cp.ID),
+				items = append(items, widget.ListItem{
+					ID:          fmt.Sprintf("cp:%d", cp.ID),
 					Label:       r.tr(fmt.Sprintf("Checkpoint #%d · Turn %d", cp.ID, max(1, turnLabel)), fmt.Sprintf("检查点 #%d · 第 %d 轮", cp.ID, max(1, turnLabel))),
 					Description: desc,
 					Tag:         formatLocalTimestampLoc(r.locale, cp.Created),
-					Data:        cp,
+					Data:        rewindItem{cp: &cpCopy},
+				})
+			}
+			// Also include user turns without file checkpoints so conversation-only rewind always works.
+			for i := len(userTurns) - 1; i >= 0; i-- {
+				ut := userTurns[i]
+				if usedTurns[ut.turn] {
+					continue
+				}
+				items = append(items, widget.ListItem{
+					ID:          fmt.Sprintf("turn:%d", ut.seq),
+					Label:       r.tr(fmt.Sprintf("Turn #%02d (chat only)", ut.turn), fmt.Sprintf("第 #%02d 轮（仅对话）", ut.turn)),
+					Description: ut.prompt,
+					Tag:         r.tr("chat", "对话"),
+					Data:        rewindItem{throughSeq: ut.prevSeq},
+				})
+			}
+			if len(items) == 0 {
+				switch status.State {
+				case "unsupported":
+					d.list.EmptyText = r.tr("No turns or Git checkpoints in this session", "当前会话暂无可回滚记录或 Git 检查点")
+				case "disabled":
+					d.list.EmptyText = r.tr("Git snapshots disabled and no turns to rewind", "项目已关闭 Git 快照且暂无可回退轮次")
+				default:
+					d.list.EmptyText = r.tr("No restorable checkpoints or turns in this session", "当前会话暂无可回滚检查点或对话轮次")
 				}
 			}
 			d.list.SetItems(items)

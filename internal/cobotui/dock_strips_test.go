@@ -497,7 +497,7 @@ func TestS2ParallelSubagentTreeAndSpillNameSafety(t *testing.T) {
 			{ID: "c2", Name: "run_subagent", RunID: "r_sub", State: "running"},
 			{ID: "c3", Name: "run_subagent", RunID: "r_sub", State: "running"},
 		},
-		Subagents: []app.SubagentEvent{
+		Agents: []app.SubagentEvent{
 			{ID: "sa1", CallID: "c1", Role: "explore", Model: "deepseek-chat", Turn: 2, Phase: "running", Task: "扫描路由层"},
 			{ID: "sa2", CallID: "c2", Role: "explore", Model: "deepseek-chat", Turn: 1, Phase: "running", Task: "扫描存储层"},
 			{ID: "sa3", CallID: "c3", Role: "review", Model: "deepseek-reasoner", Turn: 3, Phase: "running", Task: "审计权限边界"},

@@ -305,9 +305,12 @@ func TestM65SubagentGuardsUndoRollupAndCostPricing(t *testing.T) {
 	_, api, stop := startHomeBackend(t, home)
 	defer stop()
 	call(t, api.URL, "PUT", "/workspaces/trust", map[string]any{"workspace": ws, "trusted": true}, nil)
-	call(t, api.URL, "PUT", "/tools/policy", app.ToolPolicy{
-		Deny:            []string{"shell:rm*"},
-		RequireApproval: []string{"skill_manage"},
+	call(t, api.URL, "PATCH", "/config", map[string]any{
+		"scope": "global",
+		"patch": map[string]any{
+			"policy.deny":            []string{"shell:rm*"},
+			"policy.requireApproval": []string{"skill_manage"},
+		},
 	}, nil)
 
 	var mainProf, miniProf app.Profile
@@ -348,11 +351,11 @@ func TestM65SubagentGuardsUndoRollupAndCostPricing(t *testing.T) {
 		t.Fatalf("expected positive cost and cache savings, got %+v", u)
 	}
 
-	// Verify /undo reverts the subagent's file mutation!
-	if len(snap.Undo) == 0 {
-		t.Fatal("expected subagent write to record an undo checkpoint")
+	// Verify /rewind reverts the subagent's file mutation!
+	if len(snap.Checkpoints) == 0 {
+		t.Fatal("expected subagent write to record a rewind checkpoint")
 	}
-	call(t, api.URL, "POST", base+"/undo", map[string]string{"scope": "turn"}, nil)
+	call(t, api.URL, "POST", base+"/rewind", map[string]string{"target": "files", "scope": "turn"}, nil)
 	restored, _ := os.ReadFile(filepath.Join(ws, "target.txt"))
 	if string(restored) != "original\n" {
 		t.Fatalf("expected undo to restore subagent edit, got %q", restored)

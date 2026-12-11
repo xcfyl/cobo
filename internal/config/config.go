@@ -1027,22 +1027,26 @@ func parseScalar(raw string) any {
 }
 
 func setNested(root map[string]any, dotKey string, val any) error {
-	parts := strings.Split(strings.TrimSpace(dotKey), ".")
+	rawParts := strings.Split(strings.TrimSpace(dotKey), ".")
+	parts := make([]string, 0, len(rawParts))
+	for _, p := range rawParts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return fmt.Errorf("invalid config key %q", dotKey)
+		}
+		parts = append(parts, p)
+	}
 	if len(parts) == 0 {
 		return errors.New("empty config key")
 	}
+	if val == nil {
+		deleteNested(root, parts)
+		return nil
+	}
 	cur := root
 	for i, part := range parts {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			return fmt.Errorf("invalid config key %q", dotKey)
-		}
 		if i == len(parts)-1 {
-			if val == nil {
-				delete(cur, part)
-			} else {
-				cur[part] = val
-			}
+			cur[part] = val
 			return nil
 		}
 		next, ok := cur[part].(map[string]any)
@@ -1053,6 +1057,25 @@ func setNested(root map[string]any, dotKey string, val any) error {
 		cur = next
 	}
 	return nil
+}
+
+func deleteNested(cur map[string]any, parts []string) bool {
+	if len(parts) == 0 || cur == nil {
+		return false
+	}
+	key := parts[0]
+	if len(parts) == 1 {
+		delete(cur, key)
+		return len(cur) == 0
+	}
+	child, ok := cur[key].(map[string]any)
+	if !ok {
+		return len(cur) == 0
+	}
+	if deleteNested(child, parts[1:]) {
+		delete(cur, key)
+	}
+	return len(cur) == 0
 }
 
 // Get reads a dot-separated key from cfg.

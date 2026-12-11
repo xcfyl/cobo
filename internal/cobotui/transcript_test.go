@@ -24,7 +24,7 @@ func TestStreamingTranscriptKeepsScrollPositionAndReplacesPartial(t *testing.T) 
 		})
 	}
 	r.SetSnapshot(snapshot)
-	r.state.ApplyEvent(app.Event{ID: 1, Type: "workspace.undone", Data: json.RawMessage(`{}`)})
+	r.state.ApplyEvent(app.Event{ID: 1, Type: "session.rewound", Data: json.RawMessage(`{}`)})
 	h := testkit.New(120, 40, r, theme.Default(false), nil)
 	view := r.Shell().Transcript()
 	view.ScrollBy(-20)
@@ -45,8 +45,8 @@ func TestStreamingTranscriptKeepsScrollPositionAndReplacesPartial(t *testing.T) 
 			t.Fatalf("stream update moved scrollback from %d to %d", offset, got)
 		}
 		blocks := view.Blocks()
-		if blocks[len(blocks)-1].ID != "undo:1:0" {
-			t.Fatalf("undo notice moved or disappeared: %+v", blocks[len(blocks)-1])
+		if blocks[len(blocks)-1].ID != "rewind:1:0" {
+			t.Fatalf("rewind notice moved or disappeared: %+v", blocks[len(blocks)-1])
 		}
 		var answer string
 		var sawPulse, sawThought bool

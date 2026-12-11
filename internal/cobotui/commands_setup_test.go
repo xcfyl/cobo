@@ -187,13 +187,13 @@ func TestS4SetupProviderPresetsAndBracketedPasteAPIKey(t *testing.T) {
 	})
 	h := testkit.New(100, 26, root, theme.Default(false), BuildKeymap())
 
-	// /setup opens built-in provider preset picker with DeepSeek first.
-	h.Type("/setup")
+	// /model add opens built-in provider preset picker with DeepSeek first.
+	h.Type("/model add")
 	h.Press(input.KeyEvent{Code: input.KeyEnter})
 	h.Advance(200 * time.Millisecond)
 	plain := h.PlainText()
 	if !strings.Contains(plain, "DeepSeek Chat") || !strings.Contains(plain, "Anthropic Claude") || !strings.Contains(plain, "Ollama") {
-		t.Fatalf("expected built-in provider presets in /setup picker:\n%s", plain)
+		t.Fatalf("expected built-in provider presets in /model add picker:\n%s", plain)
 	}
 
 	// Enter selects DeepSeek Chat -> pre-fills URL/protocol/model & focuses API Key.

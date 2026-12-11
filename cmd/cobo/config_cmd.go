@@ -1,17 +1,21 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/xcfyl/cobo/internal/config"
+	"github.com/xcfyl/cobo/internal/daemonctl"
 )
 
 func runConfig(args []string, stdout, stderr io.Writer) int {
@@ -152,11 +156,45 @@ func runConfig(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "error:", err)
 			return ExitUsage
 		}
-		if _, err := config.SetInFile(p, fs.Arg(0), fs.Arg(1), perm); err != nil {
+		key, rawVal := fs.Arg(0), fs.Arg(1)
+		// Single Write Authority: when cobod is running for this COBO_HOME, route the
+		// write through cobod's serialized PATCH /v1/config endpoint instead of racing on disk.
+		if st := daemonctl.Inspect(context.Background(), homeDir, version); st.Healthy {
+			var parsed any = rawVal
+			if spec, ok := config.LookupSpec(key); ok {
+				v, perr := config.ParseSettingInput(spec, rawVal)
+				if perr != nil {
+					fmt.Fprintln(stderr, "error:", perr)
+					return ExitFailed
+				}
+				parsed = v
+			} else {
+				// Let SetInFile's scalar parsing semantics apply via a quick fallback if unknown to catalog.
+				var v any
+				if json.Unmarshal([]byte(rawVal), &v) == nil {
+					parsed = v
+				}
+			}
+			cli := client{baseURL: st.Endpoint.URL, token: st.Endpoint.Token, http: &http.Client{}}
+			reqCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			err := cli.doJSON(reqCtx, http.MethodPatch, "/config", map[string]any{
+				"scope":     strings.ToLower(strings.TrimSpace(*scope)),
+				"workspace": *workspace,
+				"patch":     map[string]any{key: parsed},
+			}, nil)
+			cancel()
+			if err != nil {
+				fmt.Fprintln(stderr, "error:", err)
+				return ExitFailed
+			}
+			fmt.Fprintf(stdout, "updated %s (%s)\n", key, p)
+			return ExitCompleted
+		}
+		if _, err := config.SetInFile(p, key, rawVal, perm); err != nil {
 			fmt.Fprintln(stderr, "error:", err)
 			return ExitFailed
 		}
-		fmt.Fprintf(stdout, "updated %s (%s)\n", fs.Arg(0), p)
+		fmt.Fprintf(stdout, "updated %s (%s)\n", key, p)
 		return ExitCompleted
 
 	case "validate":

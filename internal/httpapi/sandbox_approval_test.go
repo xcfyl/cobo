@@ -16,6 +16,7 @@ import (
 
 	"github.com/xcfyl/cobo/internal/adapters/workspace"
 	"github.com/xcfyl/cobo/internal/app"
+	"github.com/xcfyl/cobo/internal/config"
 )
 
 // TestM2SandboxAndExecutionModes verifies M2 acceptance criterion #1:
@@ -112,7 +113,7 @@ func TestM2SandboxAndExecutionModes(t *testing.T) {
 	}
 
 	// Switch to read-only (Plan Mode) and confirm edit_file is denied cleanly.
-	call(t, api.URL, "PUT", base+"/mode", map[string]string{"mode": "read-only"}, nil)
+	call(t, api.URL, "PUT", base+"/permission", map[string]string{"permission": "read-only"}, nil)
 	call(t, api.URL, "POST", base+"/runs", map[string]string{"submissionId": "sb-2", "input": "try editing"}, nil)
 	snap = wait(t, api.URL, base)
 	if snap.Session.Mode != "read-only" || snap.Tools[2].State != "denied" {
@@ -162,21 +163,21 @@ func TestHomeWorkspaceRunsShellWithoutUndoSnapshot(t *testing.T) {
 	if len(snapshot.Tools) != 1 || snapshot.Tools[0].State != "completed" {
 		t.Fatalf("home workspace shell did not complete: %+v", snapshot.Tools)
 	}
-	checkpoints, err := service.UndoCheckpoints(session.ID)
+	checkpoints, err := service.RewindCheckpoints(session.ID)
 	if err != nil || len(checkpoints) != 0 {
 		t.Fatalf("home workspace checkpoint count = %d, error = %v", len(checkpoints), err)
 	}
-	var status app.UndoStatus
-	call(t, api.URL, "GET", base+"/undo", nil, &status)
+	var status app.RewindStatus
+	call(t, api.URL, "GET", base+"/rewind", nil, &status)
 	if status.State != "unsupported" {
-		t.Fatalf("home workspace undo status = %q, want unsupported", status.State)
+		t.Fatalf("home workspace rewind status = %q, want unsupported", status.State)
 	}
 	call(t, api.URL, "PATCH", "/config", map[string]any{
 		"scope": "local", "workspace": home, "patch": map[string]any{"snapshot": false},
 	}, nil)
-	call(t, api.URL, "GET", base+"/undo", nil, &status)
+	call(t, api.URL, "GET", base+"/rewind", nil, &status)
 	if status.State != "disabled" {
-		t.Fatalf("undo status after disabling snapshots = %q, want disabled", status.State)
+		t.Fatalf("rewind status after disabling snapshots = %q, want disabled", status.State)
 	}
 }
 
@@ -249,7 +250,10 @@ func TestM2GradedApprovalRulesAndRestart(t *testing.T) {
 
 	// Daemon #1
 	_, api1, stop1 := startBackend(t, db, nil)
-	call(t, api1.URL, "PUT", "/tools/policy", app.ToolPolicy{RequireApproval: []string{"shell"}}, nil)
+	call(t, api1.URL, "PATCH", "/config", map[string]any{
+		"scope": "global",
+		"patch": map[string]any{"policy.requireApproval": []string{"shell"}},
+	}, nil)
 	var profile app.Profile
 	call(t, api1.URL, "PUT", "/providers", map[string]any{"profile": app.Profile{
 		Name: "p", Protocol: "chat-completions", URL: cloud.URL, Model: "m",
@@ -284,10 +288,10 @@ func TestM2GradedApprovalRulesAndRestart(t *testing.T) {
 	// Daemon #2 (fresh process state -> sessionAllow cleared, permanent policy.Allow persisted)
 	_, api2, stop2 := startBackend(t, db, nil)
 	defer stop2()
-	var policy app.ToolPolicy
-	call(t, api2.URL, "GET", "/tools/policy", nil, &policy)
-	if len(policy.Allow) != 1 || policy.Allow[0] != "shell:git diff" {
-		t.Fatalf("permanent allow rule did not persist: %+v", policy)
+	var cfg config.Resolved
+	call(t, api2.URL, "GET", "/config", nil, &cfg)
+	if cfg.Effective.Policy == nil || len(cfg.Effective.Policy.Allow) != 1 || cfg.Effective.Policy.Allow[0] != "shell:git diff" {
+		t.Fatalf("permanent allow rule did not persist: %+v", cfg.Effective.Policy)
 	}
 
 	call(t, api2.URL, "POST", base+"/runs", map[string]string{"submissionId": "r2", "input": "check after restart"}, nil)
@@ -368,20 +372,20 @@ func TestM2TwoRoundEditsAndUndoByteExactRollback(t *testing.T) {
 
 	call(t, api.URL, "POST", base+"/runs", map[string]string{"submissionId": "u1", "input": "edit twice"}, nil)
 	snap := wait(t, api.URL, base)
-	if len(snap.Undo) != 2 {
-		t.Fatalf("expected 2 per-turn undo checkpoints, got %+v", snap.Undo)
+	if len(snap.Checkpoints) != 2 {
+		t.Fatalf("expected 2 per-turn rewind checkpoints, got %+v", snap.Checkpoints)
 	}
 	gotAfterEdits, _ := os.ReadFile(filepath.Join(ws, "version.go"))
 	if !strings.Contains(string(gotAfterEdits), "v3") {
 		t.Fatalf("expected v3 after two rounds, got %q", gotAfterEdits)
 	}
 
-	// Execute default /undo (reverts the latest run across both edit rounds in one call).
-	var undoRes app.UndoResult
-	call(t, api.URL, "POST", base+"/undo", map[string]any{}, &undoRes)
-	if len(undoRes.Restored) != 1 || undoRes.Restored[0] != "version.go" ||
-		len(undoRes.Removed) != 1 || undoRes.Removed[0] != "notes.txt" {
-		t.Fatalf("unexpected undo result: %+v", undoRes)
+	// Execute default /rewind (reverts the latest run across both edit rounds in one call).
+	var rewindRes app.RewindResult
+	call(t, api.URL, "POST", base+"/rewind", map[string]any{"target": "files"}, &rewindRes)
+	if len(rewindRes.Restored) != 1 || rewindRes.Restored[0] != "version.go" ||
+		len(rewindRes.Removed) != 1 || rewindRes.Removed[0] != "notes.txt" {
+		t.Fatalf("unexpected rewind result: %+v", rewindRes)
 	}
 
 	gotRestored, err := os.ReadFile(filepath.Join(ws, "version.go"))
@@ -399,13 +403,13 @@ func TestM2TwoRoundEditsAndUndoByteExactRollback(t *testing.T) {
 		t.Fatalf("Git state was polluted by snapshot/undo: head %s vs %s", headBefore, headAfter)
 	}
 
-	// Verify workspace.undone event was recorded and no active undo checkpoints remain.
-	var remaining app.UndoStatus
-	call(t, api.URL, "GET", base+"/undo", nil, &remaining)
+	// Verify session.rewound event was recorded and no active checkpoints remain.
+	var remaining app.RewindStatus
+	call(t, api.URL, "GET", base+"/rewind", nil, &remaining)
 	if len(remaining.Checkpoints) != 0 || remaining.State != "empty" {
-		t.Fatalf("expected 0 remaining undo checkpoints, got %+v", remaining)
+		t.Fatalf("expected 0 remaining rewind checkpoints, got %+v", remaining)
 	}
-	if status, body := doJSON(t, api.URL, "POST", base+"/undo", nil); status != http.StatusBadRequest {
-		t.Fatalf("undo with no remaining checkpoints = %d %s, want 400", status, body)
+	if status, body := doJSON(t, api.URL, "POST", base+"/rewind", map[string]any{"target": "files"}); status != http.StatusBadRequest {
+		t.Fatalf("rewind with no remaining checkpoints = %d %s, want 400", status, body)
 	}
 }

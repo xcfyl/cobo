@@ -1,6 +1,53 @@
 {
   "components": {
     "schemas": {
+      "AgentRoleInfo": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "disallowedTools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "maxTurns": {
+            "type": "integer"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "readOnly": {
+            "type": "boolean"
+          },
+          "reasoningEffort": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "description",
+          "name",
+          "source"
+        ]
+      },
       "Approval": {
         "type": "object",
         "additionalProperties": false,
@@ -124,6 +171,26 @@
           "name"
         ]
       },
+      "ClearResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "clearedThrough": {
+            "type": "integer"
+          },
+          "event": {
+            "type": "integer"
+          },
+          "sessionId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "clearedThrough",
+          "event",
+          "sessionId"
+        ]
+      },
       "CompactStats": {
         "type": "object",
         "additionalProperties": false,
@@ -165,6 +232,147 @@
           "event",
           "runId",
           "through"
+        ]
+      },
+      "ContextBreakdown": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "clearedThrough": {
+            "type": "integer"
+          },
+          "compacted": {
+            "type": "boolean"
+          },
+          "free": {
+            "type": "integer"
+          },
+          "lastInputTokens": {
+            "type": "integer"
+          },
+          "outputReserve": {
+            "type": "integer"
+          },
+          "segments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContextSegment"
+            }
+          },
+          "used": {
+            "type": "integer"
+          },
+          "window": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "free",
+          "outputReserve",
+          "segments",
+          "used",
+          "window"
+        ]
+      },
+      "ContextSegment": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "bytes": {
+            "type": "integer"
+          },
+          "key": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "tokens": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bytes",
+          "key",
+          "label",
+          "tokens"
+        ]
+      },
+      "CostReport": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "dailyCostUsd": {
+            "type": "number"
+          },
+          "maxDailyCostUsd": {
+            "type": "number"
+          },
+          "maxRunCostUsd": {
+            "type": "number"
+          },
+          "session": {
+            "$ref": "#/components/schemas/SessionCostSummary"
+          }
+        },
+        "required": [
+          "dailyCostUsd"
+        ]
+      },
+      "DoctorCheck": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "category": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "fixCommand": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "category",
+          "id",
+          "label",
+          "status",
+          "summary"
+        ]
+      },
+      "DoctorReport": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DoctorCheck"
+            }
+          },
+          "trusted": {
+            "type": "boolean"
+          },
+          "workspace": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "checks",
+          "trusted"
         ]
       },
       "Event": {
@@ -333,29 +541,6 @@
           "enabled",
           "name",
           "source"
-        ]
-      },
-      "MCPConfig": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "args": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "command": {
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "args",
-          "command",
-          "name"
         ]
       },
       "MCPOAuth": {
@@ -722,6 +907,97 @@
           "transport"
         ]
       },
+      "MemoryEntry": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "bytes": {
+            "type": "integer"
+          },
+          "exists": {
+            "type": "boolean"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "preview": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "bytes",
+          "exists",
+          "kind",
+          "name",
+          "path",
+          "scope"
+        ]
+      },
+      "MemoryOverview": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MemoryEntry"
+            }
+          },
+          "globalDir": {
+            "type": "string"
+          },
+          "maxIndexBytes": {
+            "type": "integer"
+          },
+          "projectDir": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "enabled",
+          "entries",
+          "maxIndexBytes"
+        ]
+      },
+      "MemorySaveInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "append": {
+            "type": "boolean"
+          },
+          "content": {
+            "type": "string"
+          },
+          "file": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "workspace": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "content"
+        ]
+      },
       "Message": {
         "type": "object",
         "additionalProperties": false,
@@ -1021,6 +1297,115 @@
           "workers"
         ]
       },
+      "RewindCheckpoint": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "created": {
+            "type": "string"
+          },
+          "id": {
+            "type": "integer"
+          },
+          "runId": {
+            "type": "string"
+          },
+          "seq": {
+            "type": "integer"
+          },
+          "turn": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "created",
+          "id",
+          "runId",
+          "seq",
+          "turn"
+        ]
+      },
+      "RewindRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "runId": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "throughSeq": {
+            "type": "integer"
+          }
+        }
+      },
+      "RewindResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "checkpointId": {
+            "type": "integer"
+          },
+          "deletedMessages": {
+            "type": "integer"
+          },
+          "removed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "restored": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "restoredPrompt": {
+            "type": "string"
+          },
+          "runId": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "throughSeq": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "removed",
+          "restored",
+          "target"
+        ]
+      },
+      "RewindStatus": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "checkpoints": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RewindCheckpoint"
+            }
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "checkpoints",
+          "state"
+        ]
+      },
       "Run": {
         "type": "object",
         "additionalProperties": false,
@@ -1151,8 +1536,17 @@
           "created": {
             "type": "string"
           },
+          "effort": {
+            "type": "string"
+          },
           "forkSeq": {
             "type": "integer"
+          },
+          "goal": {
+            "type": "string"
+          },
+          "goalVerify": {
+            "type": "string"
           },
           "id": {
             "type": "string"
@@ -1191,6 +1585,68 @@
           "profileId",
           "title",
           "workspace"
+        ]
+      },
+      "SessionCostSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "cacheHitPct": {
+            "type": "integer"
+          },
+          "cacheReadTokens": {
+            "type": "integer"
+          },
+          "cacheSavedUsd": {
+            "type": "number"
+          },
+          "cacheWriteTokens": {
+            "type": "integer"
+          },
+          "estimatedCostUsd": {
+            "type": "number"
+          },
+          "inputTokens": {
+            "type": "integer"
+          },
+          "outputTokens": {
+            "type": "integer"
+          },
+          "runs": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cacheHitPct",
+          "cacheReadTokens",
+          "cacheSavedUsd",
+          "cacheWriteTokens",
+          "estimatedCostUsd",
+          "inputTokens",
+          "outputTokens",
+          "runs"
+        ]
+      },
+      "SideAnswer": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "answer": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "question": {
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          }
+        },
+        "required": [
+          "answer",
+          "question"
         ]
       },
       "SkillInfo": {
@@ -1242,11 +1698,26 @@
           "after": {
             "type": "integer"
           },
+          "agents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SubagentEvent"
+            }
+          },
           "approvals": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/Approval"
             }
+          },
+          "checkpoints": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RewindCheckpoint"
+            }
+          },
+          "clearedThrough": {
+            "type": "integer"
           },
           "compactions": {
             "type": "array",
@@ -1278,12 +1749,6 @@
           "session": {
             "$ref": "#/components/schemas/Session"
           },
-          "subagents": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/SubagentEvent"
-            }
-          },
           "todos": {
             "type": "array",
             "items": {
@@ -1294,12 +1759,6 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/ToolRecord"
-            }
-          },
-          "undo": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/UndoCheckpoint"
             }
           }
         },
@@ -1461,39 +1920,6 @@
           "truncated"
         ]
       },
-      "ToolPolicy": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "allow": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "allowNetwork": {
-            "type": "boolean"
-          },
-          "deny": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "disabled": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "requireApproval": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          }
-        }
-      },
       "ToolRecord": {
         "type": "object",
         "additionalProperties": false,
@@ -1643,6 +2069,30 @@
           "workspace"
         ]
       },
+      "TriggerPatch": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "preflightCmd": {
+            "type": "string"
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "schedule": {
+            "type": "string"
+          }
+        }
+      },
       "TriggerRunResult": {
         "type": "object",
         "additionalProperties": false,
@@ -1669,87 +2119,6 @@
         "required": [
           "status",
           "trigger"
-        ]
-      },
-      "UndoCheckpoint": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "created": {
-            "type": "string"
-          },
-          "id": {
-            "type": "integer"
-          },
-          "runId": {
-            "type": "string"
-          },
-          "seq": {
-            "type": "integer"
-          },
-          "turn": {
-            "type": "integer"
-          }
-        },
-        "required": [
-          "created",
-          "id",
-          "runId",
-          "seq",
-          "turn"
-        ]
-      },
-      "UndoResult": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "checkpointId": {
-            "type": "integer"
-          },
-          "removed": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "restored": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "runId": {
-            "type": "string"
-          },
-          "scope": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "checkpointId",
-          "removed",
-          "restored",
-          "runId",
-          "scope"
-        ]
-      },
-      "UndoStatus": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "checkpoints": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/UndoCheckpoint"
-            }
-          },
-          "state": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "checkpoints",
-          "state"
         ]
       },
       "Usage": {
@@ -1808,6 +2177,26 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/v1/agents/roles": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/AgentRoleInfo"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "List built-in and discovered custom agent roles"
+      }
+    },
     "/v1/approvals/{id}": {
       "post": {
         "responses": {
@@ -1825,14 +2214,79 @@
         "summary": "Answer a pending tool approval request"
       }
     },
-    "/v1/budget": {
+    "/v1/config": {
       "get": {
         "responses": {
           "200": {
             "description": "OK"
           }
         },
-        "summary": "Get current UTC daily estimated USD cost and active budget limits"
+        "summary": "Inspect layered effective configuration and sources"
+      },
+      "patch": {
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "summary": "Patch global, project, or local configuration"
+      }
+    },
+    "/v1/cost": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CostReport"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Get session token/cost breakdown, UTC daily estimated USD cost, and active budget limits"
+      }
+    },
+    "/v1/daemon/health": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Ready"
+          }
+        },
+        "summary": "Daemon health check and runtime metadata"
+      }
+    },
+    "/v1/daemon/shutdown": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Stopping"
+          },
+          "409": {
+            "description": "Active runs in progress"
+          }
+        },
+        "summary": "Request graceful cobod shutdown (rejects active runs unless force=true)"
+      }
+    },
+    "/v1/doctor": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DoctorReport"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Run aggregated environment, sandbox, model, MCP, and tool diagnostics"
       }
     },
     "/v1/extensions": {
@@ -1852,54 +2306,7 @@
             "description": "OK"
           }
         },
-        "summary": "List discovered global + project extensions"
-      }
-    },
-    "/v1/health": {
-      "get": {
-        "responses": {
-          "200": {
-            "description": "Ready"
-          }
-        },
-        "summary": "Daemon health check"
-      }
-    },
-    "/v1/mcp": {
-      "get": {
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/MCPConfig"
-                }
-              }
-            },
-            "description": "OK"
-          }
-        },
-        "summary": "Legacy single stdio MCP server config"
-      },
-      "put": {
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "properties": {
-                    "ok": {
-                      "type": "boolean"
-                    }
-                  },
-                  "type": "object"
-                }
-              }
-            },
-            "description": "OK"
-          }
-        },
-        "summary": "Save legacy single stdio MCP server config"
+        "summary": "List discovered global + project extensions, commands, and hooks"
       }
     },
     "/v1/mcp/health": {
@@ -1920,6 +2327,74 @@
           }
         },
         "summary": "Probe health and discovered tools for configured MCP servers"
+      }
+    },
+    "/v1/mcp/prompts": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MCPPromptList"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "List available MCP server prompts"
+      }
+    },
+    "/v1/mcp/prompts/expand": {
+      "post": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExpandedMCPPrompt"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Expand an MCP server prompt with arguments"
+      }
+    },
+    "/v1/mcp/resources": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MCPResourceList"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "List MCP resources and templates"
+      }
+    },
+    "/v1/mcp/resources/read": {
+      "post": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MCPResourceContent"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Read an MCP resource URI"
       }
     },
     "/v1/mcp/servers": {
@@ -1962,8 +2437,8 @@
         "summary": "Save global multi-MCP server list"
       }
     },
-    "/v1/mcp/servers/{name}/toggle": {
-      "post": {
+    "/v1/mcp/servers/{name}": {
+      "patch": {
         "responses": {
           "200": {
             "content": {
@@ -1976,7 +2451,95 @@
             "description": "OK"
           }
         },
-        "summary": "Enable or disable a global MCP server"
+        "summary": "Update a global MCP server (e.g. enabled state)"
+      }
+    },
+    "/v1/mcp/servers/{name}/oauth/logout": {
+      "post": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Clear stored MCP OAuth tokens for a server"
+      }
+    },
+    "/v1/mcp/servers/{name}/oauth/start": {
+      "post": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MCPOAuthStart"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Start browser PKCE OAuth sign-in for a remote MCP server"
+      }
+    },
+    "/v1/mcp/servers/{name}/oauth/wait": {
+      "post": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MCPOAuthStatus"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Wait for MCP OAuth callback completion"
+      }
+    },
+    "/v1/memory": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryOverview"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "List transparent Markdown memory files and discovered instruction files"
+      },
+      "post": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryEntry"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Create, update, or append a Markdown memory file"
       }
     },
     "/v1/providers": {
@@ -2036,7 +2599,7 @@
         "summary": "Discover available models on a provider endpoint"
       }
     },
-    "/v1/providers/test": {
+    "/v1/providers/probe": {
       "post": {
         "responses": {
           "200": {
@@ -2067,7 +2630,7 @@
             "description": "OK"
           }
         },
-        "summary": "Hot-reload config, skills, extensions, custom subagent roles, and idle MCP sessions"
+        "summary": "Hot-reload config, skills, extensions, custom agent roles, and idle MCP sessions"
       }
     },
     "/v1/runs/{run}/cancel": {
@@ -2193,6 +2756,96 @@
         "summary": "Update session title or archived status"
       }
     },
+    "/v1/sessions/{session}/agents/{agent}": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubagentSnapshot"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Get a delegated agent's transcript snapshot"
+      }
+    },
+    "/v1/sessions/{session}/agents/{agent}/events": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/Event"
+                }
+              }
+            },
+            "description": "Server-Sent Events stream (Event and Partial payloads)"
+          }
+        },
+        "summary": "Stream delegated agent events and live replies"
+      }
+    },
+    "/v1/sessions/{session}/agents/{agent}/inputs": {
+      "post": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Send a follow-up or steering instruction to a delegated agent"
+      }
+    },
+    "/v1/sessions/{session}/btw": {
+      "post": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SideAnswer"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Ask an ephemeral zero-tool side question using current session context"
+      }
+    },
+    "/v1/sessions/{session}/clear": {
+      "post": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClearResult"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Clear active conversation context in-place while preserving session metadata and goal"
+      }
+    },
     "/v1/sessions/{session}/compact": {
       "post": {
         "responses": {
@@ -2210,6 +2863,23 @@
         "summary": "Compact session context manually"
       }
     },
+    "/v1/sessions/{session}/context": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContextBreakdown"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Inspect token breakdown across system, instructions, memory, tools, and history"
+      }
+    },
     "/v1/sessions/{session}/diff": {
       "get": {
         "responses": {
@@ -2218,6 +2888,28 @@
           }
         },
         "summary": "Get workspace Git diff"
+      }
+    },
+    "/v1/sessions/{session}/effort": {
+      "put": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Set or clear session-level reasoning effort override"
       }
     },
     "/v1/sessions/{session}/events": {
@@ -2264,26 +2956,36 @@
         "summary": "Fork a new independent session from a historical message sequence"
       }
     },
-    "/v1/sessions/{session}/mode": {
-      "put": {
+    "/v1/sessions/{session}/goal": {
+      "delete": {
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
-                  "properties": {
-                    "ok": {
-                      "type": "boolean"
-                    }
-                  },
-                  "type": "object"
+                  "$ref": "#/components/schemas/Session"
                 }
               }
             },
             "description": "OK"
           }
         },
-        "summary": "Select session execution mode"
+        "summary": "Clear active session goal"
+      },
+      "put": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Set or update persistent session goal and verification check"
       }
     },
     "/v1/sessions/{session}/model": {
@@ -2308,59 +3010,8 @@
         "summary": "Select session model profile"
       }
     },
-    "/v1/sessions/{session}/runs": {
-      "post": {
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Run"
-                }
-              }
-            },
-            "description": "OK"
-          }
-        },
-        "summary": "Submit a run"
-      }
-    },
-    "/v1/sessions/{session}/subagents/{agent}": {
-      "get": {
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SubagentSnapshot"
-                }
-              }
-            },
-            "description": "OK"
-          }
-        },
-        "summary": "Get a subagent's transcript snapshot"
-      }
-    },
-    "/v1/sessions/{session}/subagents/{agent}/events": {
-      "get": {
-        "responses": {
-          "200": {
-            "content": {
-              "text/event-stream": {
-                "schema": {
-                  "$ref": "#/components/schemas/Event"
-                }
-              }
-            },
-            "description": "Server-Sent Events stream (Event and Partial payloads)"
-          }
-        },
-        "summary": "Stream subagent events and live replies"
-      }
-    },
-    "/v1/sessions/{session}/subagents/{agent}/inputs": {
-      "post": {
+    "/v1/sessions/{session}/permission": {
+      "put": {
         "responses": {
           "200": {
             "content": {
@@ -2378,7 +3029,56 @@
             "description": "OK"
           }
         },
-        "summary": "Send a follow-up instruction to a subagent"
+        "summary": "Select session OS sandbox permission mode"
+      }
+    },
+    "/v1/sessions/{session}/rewind": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RewindStatus"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Rewind checkpoint availability and list"
+      },
+      "post": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RewindResult"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Rewind workspace files, conversation history, or both"
+      }
+    },
+    "/v1/sessions/{session}/runs": {
+      "post": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Submit a run"
       }
     },
     "/v1/sessions/{session}/tools/{call}/output": {
@@ -2396,38 +3096,6 @@
           }
         },
         "summary": "Read full captured output log for a tool call"
-      }
-    },
-    "/v1/sessions/{session}/undo": {
-      "get": {
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UndoStatus"
-                }
-              }
-            },
-            "description": "OK"
-          }
-        },
-        "summary": "Undo checkpoint availability and list"
-      },
-      "post": {
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UndoResult"
-                }
-              }
-            },
-            "description": "OK"
-          }
-        },
-        "summary": "Rollback workspace to a checkpoint"
       }
     },
     "/v1/sessions/{session}/worktree": {
@@ -2457,41 +3125,41 @@
         "summary": "Merge Git worktree branch back into main repository"
       }
     },
-    "/v1/tools/policy": {
+    "/v1/skills": {
       "get": {
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ToolPolicy"
+                  "items": {
+                    "$ref": "#/components/schemas/SkillInfo"
+                  },
+                  "type": "array"
                 }
               }
             },
             "description": "OK"
           }
         },
-        "summary": "Get tool \u0026 sandbox policy"
-      },
-      "put": {
+        "summary": "List discovered global and project skills"
+      }
+    },
+    "/v1/skills/expand": {
+      "post": {
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
-                  "properties": {
-                    "ok": {
-                      "type": "boolean"
-                    }
-                  },
-                  "type": "object"
+                  "$ref": "#/components/schemas/ExpandedSkill"
                 }
               }
             },
             "description": "OK"
           }
         },
-        "summary": "Save tool \u0026 sandbox policy"
+        "summary": "Expand a user-invocable skill prompt with arguments"
       }
     },
     "/v1/triggers": {
@@ -2549,6 +3217,21 @@
           }
         },
         "summary": "Delete a scheduled trigger"
+      },
+      "patch": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Trigger"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Update trigger settings or enabled state"
       }
     },
     "/v1/triggers/{id}/run": {
@@ -2568,21 +3251,36 @@
         "summary": "Run a trigger preflight check immediately (0 LLM tokens when skipped)"
       }
     },
-    "/v1/triggers/{id}/toggle": {
-      "post": {
+    "/v1/workspaces/trust": {
+      "get": {
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Trigger"
+                  "$ref": "#/components/schemas/WorkspaceTrust"
                 }
               }
             },
             "description": "OK"
           }
         },
-        "summary": "Enable or disable a scheduled trigger"
+        "summary": "Inspect workspace trust status"
+      },
+      "put": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceTrust"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Trust or revoke trust for a workspace"
       }
     }
   }

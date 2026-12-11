@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 
 	"github.com/xcfyl/cobo/internal/agent"
 	"github.com/xcfyl/cobo/internal/app/model"
@@ -34,6 +35,10 @@ type ToolFactory interface {
 	ListExtensions(workspace string) ([]ExtensionInfo, error)
 	ListSkills(workspace string, trustProject bool) ([]SkillInfo, error)
 	ExpandSkill(workspace, name, args string, trustProject bool) (ExpandedSkill, error)
+	InspectMemory(workspace string, maxIndexBytes int) (MemoryOverview, error)
+	SaveMemory(workspace, scope, file, content string, appendMode bool) (MemoryEntry, error)
+	ContextStatic(ctx context.Context, workspace string, globalMCP []MCPServer, mcpOpts MCPReadOptions, memoryEnabled bool, memoryMaxBytes int, deferBuiltins bool) ContextStaticInfo
+	ProbeEnvironment() EnvProbe
 }
 
 // Service coordinates the session, model and run use-case services and serves
@@ -47,6 +52,15 @@ type Service struct {
 	settings       model.Settings
 	tools          ToolFactory
 	homeDir        string
+	configMu       sync.Mutex
+}
+
+// ActiveRunCount returns the number of runs currently executing in cobod.
+func (s *Service) ActiveRunCount() int {
+	if s == nil || s.runs == nil {
+		return 0
+	}
+	return s.runs.ActiveCount()
 }
 
 func New(store Store, models ModelFactory, credentials Credentials, tools ToolFactory) *Service {
@@ -94,11 +108,23 @@ func New(store Store, models ModelFactory, credentials Credentials, tools ToolFa
 			HasProjectConfig: st.HasProject,
 		}
 	})
-	s.runs.SetSessionModeProvider(func(sessionID string) string {
+	s.runs.SetSessionPermissionProvider(func(sessionID string) string {
 		if entry, err := s.sessions.Get(sessionID); err == nil {
 			return entry.Mode
 		}
 		return ""
+	})
+	s.runs.SetSessionEffortProvider(func(sessionID string) string {
+		if entry, err := s.sessions.Get(sessionID); err == nil {
+			return entry.Effort
+		}
+		return ""
+	})
+	s.runs.SetSessionGoalProvider(func(sessionID string) (string, string) {
+		if entry, err := s.sessions.Get(sessionID); err == nil {
+			return entry.Goal, entry.GoalVerify
+		}
+		return "", ""
 	})
 	return s
 }
@@ -237,12 +263,35 @@ func (s *Service) UpdateSession(id string, title *string, archived *bool) (Sessi
 func (s *Service) SelectProfile(sessionID, profileID string) error {
 	return s.sessions.SelectProfile(sessionID, profileID)
 }
-func (s *Service) SelectMode(sessionID, mode string) error {
-	if err := s.sessions.SelectMode(sessionID, mode); err != nil {
+func (s *Service) SelectPermission(sessionID, permission string) error {
+	if err := s.sessions.SelectPermission(sessionID, permission); err != nil {
 		return err
 	}
-	s.runs.NotifySessionMode(sessionID, mode)
+	s.runs.NotifySessionPermission(sessionID, permission)
 	return nil
+}
+func (s *Service) SelectEffort(sessionID, effort string) error {
+	if err := s.sessions.SelectEffort(sessionID, effort); err != nil {
+		return err
+	}
+	s.runs.NotifySessionEffort(sessionID, effort)
+	return nil
+}
+func (s *Service) SetGoal(sessionID, text, verifyCmd string) (Session, error) {
+	sess, err := s.sessions.SetGoal(sessionID, text, verifyCmd)
+	if err != nil {
+		return Session{}, err
+	}
+	s.runs.NotifySessionGoal(sessionID, sess.Goal, sess.GoalVerify)
+	return sess, nil
+}
+func (s *Service) ClearGoal(sessionID string) (Session, error) {
+	sess, err := s.sessions.ClearGoal(sessionID)
+	if err != nil {
+		return Session{}, err
+	}
+	s.runs.NotifySessionGoal(sessionID, "", "")
+	return sess, nil
 }
 func (s *Service) CheckSession(id string) error { return s.sessions.Check(id) }
 func (s *Service) SessionFiles(ctx context.Context, sessionID, query string, limit int) ([]string, error) {
@@ -290,16 +339,16 @@ func (s *Service) SessionEvents(id string, after int64) ([]Event, Partial, error
 	return events, partial, err
 }
 
-func (s *Service) CheckSubagent(session, id string) error {
+func (s *Service) CheckAgent(session, id string) error {
 	_, err := s.sessionHistory.SubagentStatus(session, id)
 	return err
 }
 
-func (s *Service) SendSubagentInput(session, id, submission, input, kind string) error {
+func (s *Service) SendAgentInput(session, id, submission, input, kind string) error {
 	return s.runs.SendSubagentInput(session, id, submission, input, kind)
 }
 
-func (s *Service) SubagentSnapshot(session, id string) (SubagentSnapshot, error) {
+func (s *Service) AgentSnapshot(session, id string) (SubagentSnapshot, error) {
 	var snapshot SubagentSnapshot
 	var err error
 	s.runs.WithSessionProgressRLock(id, func(partial Partial) {
@@ -309,7 +358,7 @@ func (s *Service) SubagentSnapshot(session, id string) (SubagentSnapshot, error)
 	return snapshot, err
 }
 
-func (s *Service) SubagentEvents(session, id string, after int64) ([]Event, Partial, error) {
+func (s *Service) AgentEvents(session, id string, after int64) ([]Event, Partial, error) {
 	var events []Event
 	var partial Partial
 	var err error
@@ -459,34 +508,29 @@ func (s *Service) AnswerApproval(id string, ans ApprovalAnswer) (Approval, error
 	return s.runs.AnswerApproval(id, ans)
 }
 
-func (s *Service) UndoCheckpoints(sessionID string) ([]UndoCheckpoint, error) {
+func (s *Service) RewindCheckpoints(sessionID string) ([]RewindCheckpoint, error) {
 	if err := s.sessions.Check(sessionID); err != nil {
 		return nil, err
 	}
-	return s.sessionHistory.UndoCheckpoints(sessionID)
+	return s.sessionHistory.RewindCheckpoints(sessionID)
 }
 
-type UndoStatus struct {
-	Checkpoints []UndoCheckpoint `json:"checkpoints"`
-	State       string           `json:"state"`
-}
-
-func (s *Service) UndoStatus(ctx context.Context, sessionID string) (UndoStatus, error) {
+func (s *Service) RewindStatus(ctx context.Context, sessionID string) (RewindStatus, error) {
 	entry, err := s.sessions.Get(sessionID)
 	if err != nil {
-		return UndoStatus{}, err
+		return RewindStatus{}, err
 	}
-	items, err := s.sessionHistory.UndoCheckpoints(sessionID)
+	items, err := s.sessionHistory.RewindCheckpoints(sessionID)
 	if err != nil {
-		return UndoStatus{}, err
+		return RewindStatus{}, err
 	}
 	if len(items) != 0 {
-		return UndoStatus{Checkpoints: items, State: "ready"}, nil
+		return RewindStatus{Checkpoints: items, State: "ready"}, nil
 	}
-	status := UndoStatus{Checkpoints: []UndoCheckpoint{}, State: "empty"}
+	status := RewindStatus{Checkpoints: []RewindCheckpoint{}, State: "empty"}
 	cfg, err := s.Config(entry.Workspace, "")
 	if err != nil {
-		return UndoStatus{}, err
+		return RewindStatus{}, err
 	}
 	if enabled := cfg.Effective.Snapshot; enabled != nil && !*enabled {
 		status.State = "disabled"
@@ -494,7 +538,7 @@ func (s *Service) UndoStatus(ctx context.Context, sessionID string) (UndoStatus,
 	}
 	snapshots, err := s.tools.UndoSnapshots(ctx, entry.Workspace)
 	if err != nil {
-		return UndoStatus{}, err
+		return RewindStatus{}, err
 	}
 	if snapshots == nil {
 		status.State = "unsupported"
@@ -502,33 +546,60 @@ func (s *Service) UndoStatus(ctx context.Context, sessionID string) (UndoStatus,
 	return status, nil
 }
 
-func (s *Service) Undo(sessionID, scope, runID string) (UndoResult, error) {
+func (s *Service) Rewind(ctx context.Context, sessionID string, req RewindRequest) (RewindResult, error) {
 	entry, err := s.sessions.Get(sessionID)
 	if err != nil {
-		return UndoResult{}, err
+		return RewindResult{}, err
 	}
-	scope = strings.TrimSpace(scope)
-	runID = strings.TrimSpace(runID)
+	target := strings.ToLower(strings.TrimSpace(req.Target))
+	scope := strings.ToLower(strings.TrimSpace(req.Scope))
+	runID := strings.TrimSpace(req.RunID)
+	if target == "" {
+		if req.ThroughSeq > 0 && runID == "" && scope == "" {
+			target = "conversation"
+		} else {
+			target = "files"
+		}
+	}
+	if target != "files" && target != "conversation" && target != "both" {
+		return RewindResult{}, InputError("select a supported rewind target (files, conversation, or both)")
+	}
 	if scope == "" {
 		scope = "run"
 	}
 	if scope != "run" && scope != "turn" {
-		return UndoResult{}, InputError("select a supported undo scope (run or turn)")
+		return RewindResult{}, InputError("select a supported rewind scope (run or turn)")
 	}
 	release, err := s.runs.ReserveWorkspace(entry.Workspace)
 	if err != nil {
-		return UndoResult{}, err
+		return RewindResult{}, err
 	}
 	defer release()
-	checkpointID, targetRunID, manifests, err := s.sessionHistory.ResolveUndo(sessionID, scope, runID)
-	if err != nil {
-		return UndoResult{}, err
+
+	var (
+		checkpointID  int64
+		targetRunID   string
+		checkpointSeq int64
+		restored      []string
+		removed       []string
+	)
+	if target == "files" || target == "both" {
+		var manifests []string
+		checkpointID, targetRunID, checkpointSeq, manifests, err = s.sessionHistory.ResolveRewind(sessionID, scope, runID)
+		if err != nil {
+			return RewindResult{}, err
+		}
+		restored, removed, err = s.tools.RestoreCheckpoints(ctx, entry.Workspace, manifests, s.blobs)
+		if err != nil {
+			return RewindResult{}, err
+		}
 	}
-	restored, removed, err := s.tools.RestoreCheckpoints(context.Background(), entry.Workspace, manifests, s.blobs)
-	if err != nil {
-		return UndoResult{}, err
+	throughSeq := req.ThroughSeq
+	if target == "both" && throughSeq == 0 && checkpointSeq > 0 {
+		throughSeq = checkpointSeq - 1
 	}
-	return s.sessionHistory.CompleteUndo(sessionID, targetRunID, checkpointID, scope, restored, removed)
+	truncateConv := target == "conversation" || target == "both"
+	return s.sessionHistory.CompleteRewind(sessionID, targetRunID, checkpointID, target, scope, throughSeq, truncateConv, restored, removed)
 }
 
 func (s *Service) Cancel(id string) error { return s.runs.Cancel(id) }
@@ -600,7 +671,7 @@ func (s *Service) SaveToolPolicy(policy ToolPolicy) error {
 	policy.Allow = cleanList(policy.Allow)
 	if s.homeDir != "" {
 		allowNet := policy.AllowNetwork
-		_, err := config.PatchFile(config.GlobalPath(s.homeDir), map[string]any{
+		_, err := s.PatchConfig("global", "", "", map[string]any{
 			"policy": config.PolicyConfig{
 				Disabled:        policy.Disabled,
 				Deny:            policy.Deny,
@@ -608,7 +679,7 @@ func (s *Service) SaveToolPolicy(policy ToolPolicy) error {
 				Allow:           policy.Allow,
 				AllowNetwork:    &allowNet,
 			},
-		}, 0o600)
+		})
 		return err
 	}
 	data, err := json.Marshal(policy)

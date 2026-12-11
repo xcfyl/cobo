@@ -178,10 +178,13 @@ func (s *Service) SaveMCPServers(servers []MCPServer) error {
 	return s.settings.SetSetting("mcp", string(data))
 }
 
-func (s *Service) ToggleMCPServer(name string, enabled bool) (MCPServer, error) {
+func (s *Service) UpdateMCPServer(name string, enabled *bool) (MCPServer, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return MCPServer{}, InputError("provide an MCP server name")
+	}
+	if enabled == nil {
+		return MCPServer{}, InputError("provide fields to update on the MCP server")
 	}
 	servers, err := s.MCPServers()
 	if err != nil {
@@ -189,7 +192,7 @@ func (s *Service) ToggleMCPServer(name string, enabled bool) (MCPServer, error) 
 	}
 	for i := range servers {
 		if servers[i].Name == name {
-			v := enabled
+			v := *enabled
 			servers[i].Enabled = &v
 			if err := s.SaveMCPServers(servers); err != nil {
 				return MCPServer{}, err
@@ -399,34 +402,4 @@ func (s *Service) resolveWorkspace(workspace, sessionID string) (string, error) 
 		return entry.Workspace, nil
 	}
 	return strings.TrimSpace(workspace), nil
-}
-
-// Legacy single-server MCP endpoints preserved for backwards compatibility.
-func (s *Service) MCP() (MCPConfig, error) {
-	servers, err := s.MCPServers()
-	if err != nil {
-		return MCPConfig{}, err
-	}
-	for _, srv := range servers {
-		if srv.Transport == "" || srv.Transport == "stdio" {
-			return MCPConfig{Name: srv.Name, Command: srv.Command, Args: srv.Args}, nil
-		}
-	}
-	return MCPConfig{}, nil
-}
-
-func (s *Service) SaveMCP(cfg MCPConfig) error {
-	cfg.Name, cfg.Command = strings.TrimSpace(cfg.Name), strings.TrimSpace(cfg.Command)
-	if cfg.Command != "" && cfg.Name == "" {
-		return InputError("give the MCP server a name")
-	}
-	if cfg.Command == "" {
-		return s.SaveMCPServers([]MCPServer{})
-	}
-	return s.SaveMCPServers([]MCPServer{{
-		Name:      cfg.Name,
-		Transport: "stdio",
-		Command:   cfg.Command,
-		Args:      cfg.Args,
-	}})
 }

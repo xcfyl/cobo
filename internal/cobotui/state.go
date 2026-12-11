@@ -17,18 +17,18 @@ import (
 
 const maxToolPreviewBytes = 4096
 
-// UndoEvent records a completed workspace.undone SSE notification in the timeline.
-type UndoEvent struct {
-	Event  int64          `json:"event"`
-	RunID  string         `json:"runId"`
-	Result app.UndoResult `json:"result"`
+// RewindEvent records a completed session.rewound SSE notification in the timeline.
+type RewindEvent struct {
+	Event  int64            `json:"event"`
+	RunID  string           `json:"runId"`
+	Result app.RewindResult `json:"result"`
 }
 
 // SessionState holds the client-side projection of a cobod session snapshot plus
 // incremental SSE deltas matching protocol/fixtures/session_events.json.
 type SessionState struct {
 	Snap        app.Snapshot
-	Undone      []UndoEvent
+	Rewound     []RewindEvent
 	Loaded      bool
 	Version     uint64 // Persisted transcript/layout mutations (messages, tools, todos, approvals, etc.).
 	MetaVersion uint64 // Telemetry-only mutations (e.g. run.usage) that never alter transcript blocks.
@@ -163,27 +163,51 @@ func (s *SessionState) ApplyEvent(ev app.Event) bool {
 		s.MetaVersion++
 		return true
 
-	case "workspace.undone":
-		var res app.UndoResult
+	case "context.cleared":
+		var data struct {
+			Through int64 `json:"through"`
+		}
+		if json.Unmarshal(ev.Data, &data) == nil {
+			s.Snap.ClearedThrough = data.Through
+			s.Snap.Todos = nil
+			s.Rewound = nil
+		}
+
+	case "session.rewound":
+		var res app.RewindResult
 		if json.Unmarshal(ev.Data, &res) == nil {
-			kept := s.Snap.Undo[:0]
-			for _, cp := range s.Snap.Undo {
-				if cp.ID < res.CheckpointID {
-					kept = append(kept, cp)
+			if res.CheckpointID > 0 {
+				kept := s.Snap.Checkpoints[:0]
+				for _, cp := range s.Snap.Checkpoints {
+					if cp.ID < res.CheckpointID {
+						kept = append(kept, cp)
+					}
+				}
+				s.Snap.Checkpoints = kept
+			}
+			if res.Target == "conversation" || res.Target == "both" {
+				kept := s.Snap.Messages[:0]
+				for _, m := range s.Snap.Messages {
+					if m.Seq <= res.ThroughSeq {
+						kept = append(kept, m)
+					}
+				}
+				s.Snap.Messages = kept
+				if s.Snap.ClearedThrough > res.ThroughSeq {
+					s.Snap.ClearedThrough = 0
 				}
 			}
-			s.Snap.Undo = kept
 			runID := ev.RunID
 			if runID == "" {
 				runID = res.RunID
 			}
-			s.Undone = append(s.Undone, UndoEvent{Event: ev.ID, RunID: runID, Result: res})
+			s.Rewound = append(s.Rewound, RewindEvent{Event: ev.ID, RunID: runID, Result: res})
 		}
 
 	case "subagent.updated":
 		var sub app.SubagentEvent
 		if json.Unmarshal(ev.Data, &sub) == nil {
-			s.Snap.Subagents = upsertSubagent(s.Snap.Subagents, sub)
+			s.Snap.Agents = upsertSubagent(s.Snap.Agents, sub)
 		}
 
 	case "run.queued", "run.started", "run.waiting", "run.resumed",
@@ -321,6 +345,7 @@ func (s *SessionState) ComputeContextUsage(fallbackWindow int) ContextUsage {
 		}
 	}
 	compacted := latestThrough > 0 && lastAssistantSeq > 0 && latestThrough >= lastAssistantSeq
+	cleared := s.Snap.ClearedThrough > 0 && lastAssistantSeq <= s.Snap.ClearedThrough
 
 	cu := ContextUsage{
 		HasData:       true,
@@ -336,6 +361,12 @@ func (s *SessionState) ComputeContextUsage(fallbackWindow int) ContextUsage {
 	}
 	if cu.ContextWindow <= 0 {
 		cu.ContextWindow = fallbackWindow
+	}
+	if cleared {
+		cu.LastInput = 0
+		cu.Label = "cleared"
+		cu.FooterText = "cleared"
+		return cu
 	}
 	if cu.LastInput > 0 && usage.LastCacheReadTokens > 0 {
 		cu.CachePct = min(100, int(math.Round(float64(usage.LastCacheReadTokens)/float64(cu.LastInput)*100)))
@@ -508,13 +539,16 @@ func NextMode(current string) string {
 	}
 }
 
-// FormatUndoSummary produces a concise summary for workspace.undone events.
-func FormatUndoSummary(res app.UndoResult) string {
-	return FormatUndoSummaryLoc(i18n.EnUS, res)
+// FormatRewindSummary produces a concise summary for session.rewound events.
+func FormatRewindSummary(res app.RewindResult) string {
+	return FormatRewindSummaryLoc(i18n.EnUS, res)
 }
 
-func FormatUndoSummaryLoc(loc i18n.Bundle, res app.UndoResult) string {
+func FormatRewindSummaryLoc(loc i18n.Bundle, res app.RewindResult) string {
 	var parts []string
+	if res.DeletedMessages > 0 {
+		parts = append(parts, trLoc(loc, fmt.Sprintf("rewound %d msgs", res.DeletedMessages), fmt.Sprintf("回退 %d 条消息", res.DeletedMessages)))
+	}
 	if len(res.Restored) > 0 {
 		parts = append(parts, trLoc(loc, fmt.Sprintf("restored %d files", len(res.Restored)), fmt.Sprintf("恢复 %d 个文件", len(res.Restored))))
 	}
@@ -522,7 +556,7 @@ func FormatUndoSummaryLoc(loc i18n.Bundle, res app.UndoResult) string {
 		parts = append(parts, trLoc(loc, fmt.Sprintf("removed %d files", len(res.Removed)), fmt.Sprintf("移除 %d 个文件", len(res.Removed))))
 	}
 	if len(parts) == 0 {
-		return trLoc(loc, "Rollback made no file changes.", "回滚未恢复或移除文件。")
+		return trLoc(loc, "Rewind made no changes.", "回滚未产生改动。")
 	}
 	all := make([]string, 0, len(res.Restored)+len(res.Removed))
 	for _, f := range res.Restored {
@@ -530,6 +564,12 @@ func FormatUndoSummaryLoc(loc i18n.Bundle, res app.UndoResult) string {
 	}
 	for _, f := range res.Removed {
 		all = append(all, CleanText(f))
+	}
+	if len(all) == 0 {
+		if isZH(loc) {
+			return "已回滚：" + strings.Join(parts, "，")
+		}
+		return "Rewound: " + strings.Join(parts, ", ")
 	}
 	extra := ""
 	if len(all) > 4 {
@@ -539,7 +579,7 @@ func FormatUndoSummaryLoc(loc i18n.Bundle, res app.UndoResult) string {
 	if isZH(loc) {
 		return fmt.Sprintf("已回滚：%s（%s%s）", strings.Join(parts, "，"), strings.Join(all, ", "), extra)
 	}
-	return fmt.Sprintf("Rolled back: %s (%s%s)", strings.Join(parts, ", "), strings.Join(all, ", "), extra)
+	return fmt.Sprintf("Rewound: %s (%s%s)", strings.Join(parts, ", "), strings.Join(all, ", "), extra)
 }
 
 func formatCompactTokens(tokens int) string {
@@ -682,7 +722,77 @@ func decodeArgs(raw json.RawMessage) map[string]any {
 	return m
 }
 
-// Prefs mirrors the `ui` section of ~/.cobo/config.json (or $COBO_HOME/config.json).
+// TUILocalState holds terminal-only UI preferences owned exclusively by the
+// TUI client (~/.cobo/tui.json), kept separate from cobod's config.json so
+// client-specific chrome never collides with daemon schema or other clients.
+type TUILocalState struct {
+	Transparent *bool `json:"transparent,omitempty"`
+	SideOpen    *bool `json:"sideOpen,omitempty"`
+}
+
+// TUILocalPath returns the TUI-local state file path (<COBO_HOME>/tui.json).
+func TUILocalPath(homeDir string) string {
+	dir, err := HomeDir(homeDir)
+	if err != nil || dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "tui.json")
+}
+
+// LoadTUILocalState reads TUI-only preferences from <COBO_HOME>/tui.json.
+func LoadTUILocalState(homeDir string) TUILocalState {
+	p := TUILocalPath(homeDir)
+	if p == "" {
+		return TUILocalState{}
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return TUILocalState{}
+	}
+	var st TUILocalState
+	if json.Unmarshal(raw, &st) != nil {
+		return TUILocalState{}
+	}
+	return st
+}
+
+// SaveTUILocalState atomically persists TUI-only preferences to <COBO_HOME>/tui.json.
+func SaveTUILocalState(homeDir string, st TUILocalState) error {
+	p := TUILocalPath(homeDir)
+	if p == "" {
+		return nil
+	}
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	tmp, err := os.CreateTemp(dir, ".tui-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, p)
+}
+
+// Prefs combines cross-client UI preferences (from ~/.cobo/config.json) with
+// TUI-only local preferences (from ~/.cobo/tui.json, falling back to legacy config.json).
 type Prefs struct {
 	ThemeID     string `json:"themeId,omitempty"`
 	Language    string `json:"language,omitempty"`
@@ -692,42 +802,56 @@ type Prefs struct {
 }
 
 func LoadPrefs(homeDir string) Prefs {
-	res, err := config.Load(config.LoadOptions{HomeDir: homeDir})
-	if err != nil || res.Effective.UI == nil {
-		return Prefs{}
+	var p Prefs
+	if res, err := config.Load(config.LoadOptions{HomeDir: homeDir}); err == nil && res.Effective.UI != nil {
+		ui := res.Effective.UI
+		p.ThemeID = ui.ThemeID
+		p.Language = ui.Language
+		p.SplitDiff = ui.SplitDiff
+		// Legacy fallback for pre-v0.1.16 config.json entries before tui.json existed.
+		if ui.Transparent != nil {
+			p.Transparent = *ui.Transparent
+		}
+		p.SideOpen = ui.SideOpen
 	}
-	ui := res.Effective.UI
-	p := Prefs{
-		ThemeID:   ui.ThemeID,
-		Language:  ui.Language,
-		SideOpen:  ui.SideOpen,
-		SplitDiff: ui.SplitDiff,
+	local := LoadTUILocalState(homeDir)
+	if local.Transparent != nil {
+		p.Transparent = *local.Transparent
 	}
-	if ui.Transparent != nil {
-		p.Transparent = *ui.Transparent
+	if local.SideOpen != nil {
+		v := *local.SideOpen
+		p.SideOpen = &v
 	}
 	return p
 }
 
+// SavePrefs writes cross-client preferences to config.json and TUI-local state to tui.json.
+// Live TUI sessions route cross-client writes through cobod (PATCH /v1/config) instead of
+// calling SavePrefs directly.
 func SavePrefs(homeDir string, p Prefs) error {
 	dir, err := HomeDir(homeDir)
 	if err != nil {
 		return err
 	}
-	patch := map[string]any{
-		"ui.transparent": p.Transparent,
+	local := TUILocalState{
+		Transparent: boolPtr(p.Transparent),
+		SideOpen:    p.SideOpen,
 	}
+	if err := SaveTUILocalState(homeDir, local); err != nil {
+		return err
+	}
+	patch := map[string]any{}
 	if strings.TrimSpace(p.ThemeID) != "" {
 		patch["ui.themeId"] = p.ThemeID
 	}
 	if strings.TrimSpace(p.Language) != "" {
 		patch["ui.language"] = p.Language
 	}
-	if p.SideOpen != nil {
-		patch["ui.sideOpen"] = *p.SideOpen
-	}
 	if p.SplitDiff != nil {
 		patch["ui.splitDiff"] = *p.SplitDiff
+	}
+	if len(patch) == 0 {
+		return nil
 	}
 	_, err = config.PatchFile(config.GlobalPath(dir), patch, 0o600)
 	return err

@@ -167,7 +167,7 @@ func TestMCPOAuthPKCEResourcesPromptsAndDestructiveApprovalEndToEnd(t *testing.T
 	defer stop()
 
 	// Untrusted workspace blocks starting OAuth login on project MCP server.
-	if code, msg := postStatus(t, api.URL, "/mcp/servers/remote/oauth/start", map[string]string{"workspace": ws}); code != http.StatusBadRequest || !strings.Contains(msg, "/trust allow") {
+	if code, msg := postStatus(t, api.URL, "/mcp/servers/remote/oauth/start", map[string]string{"workspace": ws}); code != http.StatusBadRequest || !strings.Contains(msg, "untrusted") {
 		t.Fatalf("expected 400 trust gate for project MCP OAuth, got %d: %s", code, msg)
 	}
 

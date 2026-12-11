@@ -84,11 +84,11 @@ func TestSharedProtocolFixtures(t *testing.T) {
 			if payload.Through <= 0 || payload.Reason == "" {
 				t.Fatalf("incomplete compaction payload: %+v", payload)
 			}
-		case "workspace.undone":
-			var undone app.UndoResult
-			decodeStrict(t, ev.Data, &undone)
-			if undone.CheckpointID <= 0 || undone.RunID == "" || undone.Scope == "" {
-				t.Fatalf("incomplete undo payload: %+v", undone)
+		case "session.rewound":
+			var rewound app.RewindResult
+			decodeStrict(t, ev.Data, &rewound)
+			if rewound.CheckpointID <= 0 || rewound.RunID == "" || rewound.Scope == "" {
+				t.Fatalf("incomplete rewind payload: %+v", rewound)
 			}
 		case "subagent.updated":
 			var sub app.SubagentEvent
@@ -104,7 +104,7 @@ func TestSharedProtocolFixtures(t *testing.T) {
 		"message.added", "run.queued", "run.started", "run.usage", "tool.pending", "tool.started",
 		"tool.output", "tool.finished", "approval.requested", "run.waiting",
 		"approval.resolved", "run.resumed", "input.accepted", "context.compacted", "run.completed",
-		"workspace.undone", "subagent.updated",
+		"session.rewound", "subagent.updated",
 	} {
 		if !seenTypes[required] {
 			t.Fatalf("shared protocol fixture missing required event type %q", required)
