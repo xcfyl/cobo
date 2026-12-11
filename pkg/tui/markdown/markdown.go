@@ -493,11 +493,18 @@ func renderCallout(b Block, width int, th theme.Theme, mode text.WidthMode, opts
 		return renderBlockquote(b.Raw, width, th, mode, opts, codeBlockID)
 	}
 	icon, accent := calloutStyle(alertType, th)
-	base := th.Plane
+	base := th.Float
+	if base.IsNone() {
+		base = th.Plane
+	}
 	if base.IsNone() {
 		base = th.Canvas
 	}
-	tintBG := accent.WithAlpha(16).Over(base)
+	var tintAlpha uint8 = 34
+	if th.Light {
+		tintAlpha = 24
+	}
+	tintBG := accent.WithAlpha(tintAlpha).Over(base)
 	badgeW := max(1, width-2)
 	badge := text.Truncate(icon+" "+alertType, badgeW, "…", mode)
 	out := []Line{{

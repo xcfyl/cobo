@@ -121,4 +121,21 @@ func TestOutcomeEchoLinesMultiLineAndWriteCreate(t *testing.T) {
 	if !strings.Contains(created, "hello.go") || !strings.Contains(created, "+3") {
 		t.Fatalf("expected created file echo, got %q", created)
 	}
+
+	// Internal engine steering notes ([note] ...) must be filtered from Telemetry Well echo.
+	filtered, omit := reg.OutcomeEchoLines(CallInfo{
+		Name: "shell",
+		Args: map[string]any{"command": "go test ./internal/tui"},
+		Result: "Error Trace: /tmp/composer_test.go:148\n" +
+			"Error Trace: /tmp/composer_test.go:157\n\n" +
+			"[note] Verification family \"go:test\" already passed 2 times with no intervening edits.\n",
+	}, 3)
+	if omit != 0 || len(filtered) != 2 {
+		t.Fatalf("expected [note] harness line stripped cleanly, got lines=%v omit=%d", filtered, omit)
+	}
+	for _, ln := range filtered {
+		if strings.Contains(ln, "[note]") {
+			t.Fatalf("machine note leaked into user-facing echo: %q", ln)
+		}
+	}
 }

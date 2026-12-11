@@ -1210,7 +1210,10 @@ func (st *SubagentTree) Measure(_ *ui.MeasureCtx, availW, _ int) (int, int) {
 }
 
 func (st *SubagentTree) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
-	paintSubagentLines(ctx.Buf, r.X, r.Y, r.W, r.H, st.items, ctx.Theme, ctx.Now)
+	if r.Empty() || len(st.items) == 0 {
+		return
+	}
+	paintSubagentPlate(ctx.Buf, r.X, r.Y, r.W, r.H, 2, 4, st.items, ctx.Theme, ctx.Now, ctx.Locale)
 }
 
 func (st *SubagentTree) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
@@ -1225,46 +1228,95 @@ func (st *SubagentTree) OnEvent(ctx *ui.EventCtx, ev ui.Event) {
 	}
 }
 
-func paintSubagentLines(buf *buffer.Buffer, x, y, w, h int, items []SubagentInfo, th theme.Theme, now time.Time) {
+// paintSubagentPlate renders 1..8 parallel subagents inside Cobo's unified Two-Tone
+// Swiss Plate (Plane row 0 + ┃ rail, Recess rows 1..N + │ hairline, Swiss role verb
+// column, clean summary center, and right-aligned tabular telemetry — zero ├─/└─ chrome).
+func paintSubagentPlate(buf *buffer.Buffer, stageX, y, stageW, h, spineOff, textOff int, items []SubagentInfo, th theme.Theme, now time.Time, loc i18n.Bundle) {
 	shown := min(min(len(items), 8), h)
-	hideModel := w < 68
+	if shown <= 0 || stageW < 12 {
+		return
+	}
+	stageRight := stageX + stageW
+	spineX := stageX + spineOff
+	textX := stageX + textOff
+	if textOff <= spineOff+1 {
+		spineX = stageX + 2
+		textX = stageX + 4
+	}
+	hideModel := stageW < 68
+
+	hdrRail := th.Success.WithAlpha(190)
+	for i := range shown {
+		if items[i].State == "failed" {
+			hdrRail = th.Danger
+			break
+		}
+		if items[i].State == "running" {
+			hdrRail = th.Accent
+		}
+	}
+
+	bodyBG := th.Recess
+	if bodyBG.IsNone() {
+		bodyBG = th.Plane
+	}
+	proseW := max(10, stageRight-1-textX)
+
 	for i := range shown {
 		it := items[i]
 		ry := y + i
-		conn := "├─ "
-		if i == shown-1 {
-			conn = "└─ "
+		if i == 0 {
+			widget.DrawRailSurface(buf, buffer.Rect{X: stageX, Y: ry, W: stageW, H: 1}, th.Plane, hdrRail)
+		} else {
+			buf.FillRect(buffer.Rect{X: stageX, Y: ry, W: stageW, H: 1}, bodyBG)
+			buf.SetRune(stageX, ry, '│', th.Hairline, color.None, 0)
 		}
-		buf.DrawText(x, ry, 3, conn, th.Rail, color.None, 0)
-		glyph, col := "✓", th.Success
+
+		glyph, col := "✓ ", th.Success
 		switch it.State {
 		case "running":
-			glyph, col = "●", widget.PulseColor(now, th.Accent, th.TextMuted)
+			glyph, col = "● ", widget.PulseColor(now, th.Accent, th.TextMuted)
 		case "failed":
-			glyph, col = "✕", th.Danger
+			glyph, col = "✕ ", th.Danger
 		case "cancelled":
-			glyph, col = "○", th.TextMuted
+			glyph, col = "○ ", th.TextMuted
 		}
-		buf.DrawText(x+3, ry, 2, glyph+" ", col, color.None, 0)
-		var parts []string
-		role := it.Role
+		buf.DrawText(spineX, ry, 2, glyph, col, color.None, 0)
+
+		role := strings.TrimSpace(it.Role)
 		if role == "" {
 			role = "subagent"
 		}
-		parts = append(parts, role)
+		var segs []telemetrySeg
 		if it.Turn > 0 {
-			parts = append(parts, fmt.Sprintf("t%d", it.Turn))
+			segs = append(segs, telemetrySeg{text: fmt.Sprintf("t%d", it.Turn), fg: th.TextMuted})
 		}
-		if !hideModel && it.Model != "" {
-			parts = append(parts, it.Model)
+		if !hideModel && strings.TrimSpace(it.Model) != "" {
+			segs = append(segs, telemetrySeg{text: strings.TrimSpace(it.Model), fg: th.TextMuted})
 		}
 		if d := formatCompactDuration(it.Elapsed); d != "" {
-			parts = append(parts, d)
+			segs = append(segs, telemetrySeg{text: d, fg: th.TextMuted})
 		}
-		if it.Summary != "" {
-			parts = append(parts, stripMarkdownInline(it.Summary))
+
+		rightUsed := paintRightTelemetry(buf, textX+12, stageRight-1, ry, segs, th)
+		availW := max(4, stageRight-1-textX)
+		if rightUsed > 0 {
+			availW = max(4, availW-rightUsed-3)
 		}
-		buf.DrawTextTrunc(x+5, ry, max(0, w-5), strings.Join(parts, " · "), th.TextSecondary, color.None, 0)
+		summary := stripMarkdownInline(it.Summary)
+		roleCol := th.TextSecondary
+		var roleAttr buffer.Attr
+		sumCol := th.TextSecondary
+		if i == 0 || it.State == "running" {
+			roleCol = col
+			roleAttr = buffer.AttrBold
+			sumCol = th.TextPrimary
+		} else if it.State == "failed" {
+			roleCol = th.Danger
+			roleAttr = buffer.AttrBold
+			sumCol = th.TextPrimary
+		}
+		paintSwissVerbTarget(buf, textX, ry, availW, role, summary, roleCol, sumCol, roleAttr, 0, i18n.EnUS, proseW)
 	}
 }
 

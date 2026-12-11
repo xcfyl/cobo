@@ -302,7 +302,7 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 	rightUsed := paintRightTelemetry(buf, textX+18, stageRight-1, r.Y, segs, th)
 	availW := max(4, stageRight-1-textX)
 	if rightUsed > 0 {
-		availW = max(4, availW-rightUsed-2)
+		availW = max(4, availW-rightUsed-3)
 	}
 	paintSwissVerbTarget(buf, textX, r.Y, availW, verb, target, verbCol, targetCol, verbAttr, targetAttr, ctx.Locale, g.ProseW)
 

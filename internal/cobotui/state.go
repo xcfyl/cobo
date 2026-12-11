@@ -426,21 +426,25 @@ func (s *SessionState) ChangedFilesFromHistory() []ChangedFileStat {
 				c.Args = effective
 			}
 			switch c.Name {
-			case "edit_file":
+			case "edit_file", "write_file", "apply_patch":
 				args := decodeArgs(c.Args)
-				p, _ := args["path"].(string)
-				oldS, _ := args["old"].(string)
-				newS, _ := args["new"].(string)
-				create, _ := args["create"].(bool)
-				d := diffview.Compute(p, oldS, newS, create)
-				addStat(p, d.Added, d.Removed, &d)
-			case "apply_patch":
-				args := decodeArgs(c.Args)
-				files, _ := args["files"].([]any)
-				for _, raw := range files {
-					if fm, ok := raw.(map[string]any); ok {
-						p, _ := fm["path"].(string)
-						addStat(p, 0, 0, nil)
+				resText := ""
+				if res, ok := results[c.ID]; ok {
+					resText = res.Text
+				}
+				diffs := buildEditDiffs(c.Name, args, resText)
+				if len(diffs) > 0 {
+					for i := range diffs {
+						d := diffs[i]
+						addStat(d.Path, d.Added, d.Removed, &d)
+					}
+				} else if c.Name == "apply_patch" {
+					files, _ := args["files"].([]any)
+					for _, raw := range files {
+						if fm, ok := raw.(map[string]any); ok {
+							p, _ := fm["path"].(string)
+							addStat(p, 0, 0, nil)
+						}
 					}
 				}
 			}

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"cobo.local/agent/internal/adapters/workspace"
 	"cobo.local/agent/internal/agent"
 	"cobo.local/agent/internal/app"
 	"github.com/xcfyl/cobo/pkg/tui/agentkit"
@@ -431,8 +432,8 @@ func projectBlocksWithBeat(
 					SpillRef:   extractSpillName(res.Text),
 				})
 				if st == "completed" {
-					if d := buildEditDiff(c.Name, args); d != nil {
-						step.InlineDiffs = append(step.InlineDiffs, *d)
+					for _, d := range buildEditDiffs(c.Name, args, res.Text) {
+						step.InlineDiffs = append(step.InlineDiffs, d)
 						step.DiffIDs = append(step.DiffIDs, c.ID)
 					}
 				}
@@ -565,33 +566,170 @@ func projectSubagent(sa app.SubagentEvent) agentkit.SubagentInfo {
 }
 
 func buildEditDiff(toolName string, args map[string]any) *diffview.Diff {
-	if toolName != "edit_file" && toolName != "write_file" {
+	diffs := buildEditDiffs(toolName, args, "")
+	if len(diffs) == 0 {
 		return nil
 	}
-	path, _ := args["path"].(string)
-	if strings.TrimSpace(path) == "" {
+	return &diffs[0]
+}
+
+// buildEditDiffs constructs one or more structured diffview.Diff payloads for
+// edit_file, write_file, and apply_patch (preferring real file line numbers from
+// non-truncated unified diff tool output, with lossless fallback to tool args).
+func buildEditDiffs(toolName string, args map[string]any, resultText string) []diffview.Diff {
+	if toolName != "edit_file" && toolName != "write_file" && toolName != "apply_patch" {
 		return nil
 	}
-	if toolName == "edit_file" {
+	// Prefer real line-numbered unified diffs from tool output when complete (not truncated).
+	if strings.Contains(resultText, "@@ ") &&
+		!strings.Contains(resultText, "more diff lines omitted") &&
+		!strings.Contains(resultText, "... (") {
+		if parsed := diffview.ParseUnified(resultText); len(parsed) > 0 {
+			var valid []diffview.Diff
+			for _, d := range parsed {
+				if d.Added > 0 || d.Removed > 0 {
+					if d.Path == "" {
+						if p, _ := args["path"].(string); strings.TrimSpace(p) != "" {
+							d.Path = strings.TrimSpace(p)
+						}
+					}
+					valid = append(valid, d)
+				}
+			}
+			if len(valid) > 0 {
+				return valid
+			}
+		}
+	}
+
+	switch toolName {
+	case "edit_file":
+		path, _ := args["path"].(string)
+		if strings.TrimSpace(path) == "" {
+			return nil
+		}
 		oldText, _ := args["old"].(string)
+		if oldText == "" {
+			oldText, _ = args["old_string"].(string)
+		}
 		newText, _ := args["new"].(string)
+		if newText == "" {
+			newText, _ = args["new_string"].(string)
+		}
 		create, _ := args["create"].(bool)
 		if oldText != "" || newText != "" {
-			d := diffview.Compute(path, oldText, newText, create)
-			return &d
+			return []diffview.Diff{diffview.Compute(path, oldText, newText, create)}
 		}
 		return nil
-	}
-	// write_file creation/overwrite preview: render crisp added lines (capped cleanly in BlockDiff).
-	content, _ := args["content"].(string)
-	if content == "" {
-		content, _ = args["new"].(string)
-	}
-	if content != "" {
-		d := diffview.Compute(path, "", content, true)
-		return &d
+
+	case "write_file":
+		path, _ := args["path"].(string)
+		if strings.TrimSpace(path) == "" {
+			return nil
+		}
+		content, _ := args["content"].(string)
+		if content == "" {
+			content, _ = args["new"].(string)
+		}
+		if content != "" {
+			return []diffview.Diff{diffview.Compute(path, "", content, true)}
+		}
+		return nil
+
+	case "apply_patch":
+		if rawPatch, _ := args["patch"].(string); strings.TrimSpace(rawPatch) != "" {
+			if parsed, err := workspace.ParseUnifiedPatch(rawPatch); err == nil && len(parsed) > 0 {
+				return filePatchesToDiffs(parsed)
+			}
+		}
+		rawFiles, _ := args["files"].([]any)
+		if len(rawFiles) == 0 {
+			return nil
+		}
+		var out []diffview.Diff
+		for _, item := range rawFiles {
+			fm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			path, _ := fm["path"].(string)
+			if renameTo, _ := fm["renameTo"].(string); strings.TrimSpace(renameTo) != "" {
+				path = renameTo
+			}
+			path = strings.TrimSpace(path)
+			if path == "" {
+				continue
+			}
+			if del, _ := fm["delete"].(bool); del {
+				continue
+			}
+			create, _ := fm["create"].(bool)
+			content, _ := fm["content"].(string)
+			if content != "" {
+				out = append(out, diffview.Compute(path, "", content, create || true))
+				continue
+			}
+			rawHunks, _ := fm["hunks"].([]any)
+			if len(rawHunks) == 0 {
+				continue
+			}
+			merged := diffview.Diff{Path: path}
+			for _, rh := range rawHunks {
+				hm, ok := rh.(map[string]any)
+				if !ok {
+					continue
+				}
+				oldS, _ := hm["old"].(string)
+				newS, _ := hm["new"].(string)
+				if oldS == "" && newS == "" {
+					continue
+				}
+				hd := diffview.Compute(path, oldS, newS, false)
+				merged.Added += hd.Added
+				merged.Removed += hd.Removed
+				merged.Hunks = append(merged.Hunks, hd.Hunks...)
+			}
+			if merged.Added > 0 || merged.Removed > 0 {
+				out = append(out, merged)
+			}
+		}
+		return out
 	}
 	return nil
+}
+
+func filePatchesToDiffs(files []workspace.FilePatch) []diffview.Diff {
+	var out []diffview.Diff
+	for _, fp := range files {
+		path := strings.TrimSpace(fp.Path)
+		if strings.TrimSpace(fp.RenameTo) != "" {
+			path = strings.TrimSpace(fp.RenameTo)
+		}
+		if path == "" || fp.Delete {
+			continue
+		}
+		if fp.Content != "" {
+			out = append(out, diffview.Compute(path, "", fp.Content, true))
+			continue
+		}
+		if len(fp.Hunks) == 0 {
+			continue
+		}
+		merged := diffview.Diff{Path: path}
+		for _, h := range fp.Hunks {
+			if h.Old == "" && h.New == "" {
+				continue
+			}
+			hd := diffview.Compute(path, h.Old, h.New, false)
+			merged.Added += hd.Added
+			merged.Removed += hd.Removed
+			merged.Hunks = append(merged.Hunks, hd.Hunks...)
+		}
+		if merged.Added > 0 || merged.Removed > 0 {
+			out = append(out, merged)
+		}
+	}
+	return out
 }
 
 func localizeApprovalReason(loc i18n.Bundle, reason string) string {

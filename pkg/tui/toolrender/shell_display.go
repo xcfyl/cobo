@@ -167,6 +167,13 @@ func trimLeadingCd(cmd string) string {
 	return cur
 }
 
+func isHarnessMetaLine(t string) bool {
+	return t == "" ||
+		strings.HasPrefix(t, "@spill/") ||
+		strings.HasPrefix(t, "[note] ") ||
+		strings.HasPrefix(t, "[system] ")
+}
+
 func extractCommandOutcome(result string, loc i18n.Bundle) string {
 	norm := normalizeLineBreaks(result)
 	lines := strings.Split(norm, "\n")
@@ -176,7 +183,7 @@ func extractCommandOutcome(result string, loc i18n.Bundle) string {
 	last := ""
 	for _, raw := range lines {
 		t := strings.TrimSpace(raw)
-		if t == "" || strings.HasPrefix(t, "@spill/") {
+		if isHarnessMetaLine(t) {
 			continue
 		}
 		nonEmpty++
@@ -214,7 +221,7 @@ func extractCommandOutcomeLines(result string, loc i18n.Bundle, maxLines int) ([
 	nonEmpty := make([]string, 0, min(len(rawLines), 16))
 	for _, raw := range rawLines {
 		t := strings.TrimSpace(raw)
-		if t == "" || strings.HasPrefix(t, "@spill/") {
+		if isHarnessMetaLine(t) {
 			continue
 		}
 		if failIdx < 0 && (strings.HasPrefix(t, "--- FAIL") || strings.HasPrefix(t, "FAIL\t") || strings.HasPrefix(t, "FAIL ")) {
@@ -253,7 +260,7 @@ func extractErrorLines(result string, maxLines int) ([]string, int) {
 	errIdx := -1
 	for _, raw := range rawLines {
 		t := strings.TrimSpace(raw)
-		if t == "" || strings.HasPrefix(t, "@spill/") {
+		if isHarnessMetaLine(t) {
 			continue
 		}
 		if errIdx < 0 && looksLikeErrorLine(t) {
@@ -300,7 +307,7 @@ func extractErrorLine(result string) string {
 
 func firstMeaningfulLine(s string) string {
 	for _, raw := range strings.Split(normalizeLineBreaks(s), "\n") {
-		if t := strings.TrimSpace(raw); t != "" && !strings.HasPrefix(t, "@spill/") {
+		if t := strings.TrimSpace(raw); !isHarnessMetaLine(t) {
 			return t
 		}
 	}

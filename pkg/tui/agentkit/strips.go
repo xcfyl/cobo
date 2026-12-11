@@ -193,8 +193,8 @@ func (ts *TodoStrip) Rows() int {
 	if len(ts.items) > 0 {
 		done, active, pending, _ := ts.summarize()
 		if ts.expanded {
-			// header + inset hairline + items + 1 Canvas breathing row
-			return 2 + min(len(ts.items), maxInlineTodos) + 1
+			// Two-tone Aperture Plate: Plane header + Recess items + 1 Canvas breathing row
+			return 1 + min(len(ts.items), maxInlineTodos) + 1
 		}
 		if active > 0 || pending > 0 || (ts.status.Running && done < len(ts.items)) {
 			return 2 // 1 recessed Todo instrument strip + 1 Canvas breathing row below
@@ -287,11 +287,24 @@ func (ts *TodoStrip) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 	} else if done == len(ts.items) && len(ts.items) > 0 {
 		railCol = th.Success.WithAlpha(185)
 	}
-	bg := th.Recess
-	if ctx.Hovered && !ts.expanded {
-		bg = th.Plane
+	hdrBG := th.Plane
+	if !ts.expanded && !ctx.Hovered {
+		hdrBG = th.Recess
 	}
-	widget.DrawRailSurface(buf, card, bg, railCol)
+	if ts.expanded && cardH > 1 {
+		widget.DrawRailSurface(buf, buffer.Rect{X: stage.X, Y: stage.Y, W: stage.W, H: 1}, th.Plane, railCol)
+		bodyBG := th.Recess
+		if bodyBG.IsNone() {
+			bodyBG = th.Plane
+		}
+		bodyRect := buffer.Rect{X: stage.X, Y: stage.Y + 1, W: stage.W, H: cardH - 1}
+		buf.FillRect(bodyRect, bodyBG)
+		for row := bodyRect.Y; row < bodyRect.Bottom(); row++ {
+			buf.SetRune(stage.X, row, '│', th.Hairline, color.None, 0)
+		}
+	} else {
+		widget.DrawRailSurface(buf, card, hdrBG, railCol)
+	}
 
 	rx := insetRight
 	total := len(ts.items)
@@ -361,13 +374,9 @@ func (ts *TodoStrip) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 		buf.DrawTextTrunc(textX, card.Y, leftMax, label, titleCol, color.None, 0)
 	}
 
-	// Render expanded Todo checklist when toggled open.
+	// Render expanded Todo checklist inside recessed body directly below Plane header.
 	if ts.expanded && cardH > 1 {
 		rowY := card.Y + 1
-		if rowY+1 < card.Bottom() {
-			buf.DrawHLine(spineX, rowY, max(0, insetRight-spineX), '─', th.Hairline, color.None)
-			rowY++
-		}
 		availItems := card.Bottom() - rowY
 		shown := min(len(ts.items), min(maxInlineTodos, availItems))
 		for i := range shown {
@@ -470,7 +479,7 @@ func (qs *QueueStrip) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 		insetRight = stage.Right() - 1
 	}
 
-	btnLbl := "[" + ctx.T(i18n.KeyWithdraw) + "]"
+	btnLbl := " " + ctx.T(i18n.KeyWithdraw) + " "
 	btnW := text.StringWidth(btnLbl, mode)
 	shown := min(len(qs.items), min(maxQueueVisible, max(1, stage.H-1)))
 	if stage.H == 1 {
@@ -484,7 +493,21 @@ func (qs *QueueStrip) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 			break
 		}
 	}
-	widget.DrawRailSurface(buf, card, th.Recess, railCol)
+	widget.DrawRailSurface(buf, buffer.Rect{X: card.X, Y: card.Y, W: card.W, H: 1}, th.Plane, railCol)
+	if shown > 1 {
+		bodyBG := th.Recess
+		if bodyBG.IsNone() {
+			bodyBG = th.Plane
+		}
+		buf.FillRect(buffer.Rect{X: card.X, Y: card.Y + 1, W: card.W, H: shown - 1}, bodyBG)
+		for row := card.Y + 1; row < card.Bottom(); row++ {
+			buf.SetRune(card.X, row, '│', th.Hairline, color.None, 0)
+		}
+	}
+	pillBG := th.Float
+	if pillBG.IsNone() {
+		pillBG = th.Hover
+	}
 	for i := range shown {
 		it := qs.items[i]
 		y := card.Y + i
@@ -493,11 +516,11 @@ func (qs *QueueStrip) Paint(ctx *ui.PaintCtx, r buffer.Rect) {
 			glyph, tag, col = "»", ctx.T(i18n.KeySteer), th.AccentSoft
 		}
 		buf.DrawText(spineX, y, 2, glyph, col, color.None, buffer.AttrBold)
-		textW := max(0, insetRight-textX-btnW-2)
+		textW := max(0, insetRight-textX-btnW-3)
 		buf.DrawTextTrunc(textX, y, textW, tag+" · "+cleanInline(it.Text), col, color.None, 0)
 		if insetRight-textX > btnW+6 {
-			bx := insetRight - btnW
-			buf.DrawText(bx, y, btnW, btnLbl, th.TextMuted, color.None, 0)
+			bx := stage.Right() - 1 - btnW
+			buf.DrawText(bx, y, btnW, btnLbl, th.TextSecondary, pillBG, 0)
 			if id := qs.WithdrawHitID(i); id != 0 {
 				buf.RegisterHit(buffer.Rect{X: bx, Y: y, W: btnW, H: 1}, id)
 			}

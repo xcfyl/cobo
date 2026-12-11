@@ -328,6 +328,10 @@ func (tr *transcriptRenderer) paintSingleToolCall(
 		if y >= r.Bottom() {
 			return
 		}
+		shownPrev := min(len(c.Preview), min(3, max(0, r.Bottom()-y-1)))
+		if cat == toolrender.CatCommand || shownPrev > 0 {
+			widget.DrawRailSurface(buf, buffer.Rect{X: stageX, Y: y, W: stageW, H: 1}, th.Plane, th.Accent)
+		}
 		dotCol := th.Accent
 		if !ctx.ReducedMotion() {
 			dotCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
@@ -338,19 +342,22 @@ func (tr *transcriptRenderer) paintSingleToolCall(
 		rightUsed := paintRightTelemetry(buf, textX+18, stageRight-1, y, segs, th)
 		availW := max(4, stageRight-1-textX)
 		if rightUsed > 0 {
-			availW = max(4, availW-rightUsed-2)
+			availW = max(4, availW-rightUsed-3)
 		}
-		paintSwissVerbTarget(buf, textX, y, availW, verb, target, th.AccentSoft, th.TextPrimary, 0, 0, ctx.Locale, g.ProseW)
+		paintSwissVerbTarget(buf, textX, y, availW, verb, target, th.AccentSoft, th.TextPrimary, buffer.AttrBold, 0, ctx.Locale, g.ProseW)
 		y++
 
-		shownPrev := min(len(c.Preview), min(3, r.Bottom()-y))
 		if shownPrev > 0 {
-			wellW := max(8, stageRight-textX)
-			buf.FillRect(buffer.Rect{X: textX, Y: y, W: wellW, H: shownPrev}, th.Recess)
+			bodyBG := th.Recess
+			if bodyBG.IsNone() {
+				bodyBG = th.Plane
+			}
+			buf.FillRect(buffer.Rect{X: stageX, Y: y, W: stageW, H: shownPrev}, bodyBG)
+			innerW := max(8, stageRight-1-textX)
 			for pi := range shownPrev {
 				line := c.Preview[pi]
-				buf.SetRune(textX, y, '│', th.Accent.WithAlpha(160), color.None, 0)
-				buf.DrawTextTrunc(textX+2, y, max(0, wellW-3), cleanInline(line), previewLineColor(line, th), color.None, 0)
+				buf.SetRune(stageX, y, '│', th.Accent.WithAlpha(155), color.None, 0)
+				buf.DrawTextTrunc(textX, y, innerW, cleanInline(line), previewLineColor(line, th), color.None, 0)
 				y++
 			}
 		}
@@ -393,7 +400,7 @@ func (tr *transcriptRenderer) paintSingleToolCall(
 		rightUsed := paintRightTelemetry(buf, textX+18, stageRight-1, r.Y, segs, th)
 		availW := max(4, stageRight-1-textX)
 		if rightUsed > 0 {
-			availW = max(4, availW-rightUsed-2)
+			availW = max(4, availW-rightUsed-3)
 		}
 		paintSwissVerbTarget(buf, textX, r.Y, availW, verb, target, th.TextSecondary, th.TextPrimary, buffer.AttrBold, buffer.AttrBold, ctx.Locale, g.ProseW)
 
@@ -463,7 +470,7 @@ func (tr *transcriptRenderer) paintSingleToolCall(
 				tw := text.StringWidth(tag, mode)
 				if tw+10 < innerW {
 					buf.DrawText(stageRight-1-tw, y, tw, tag, th.TextMuted, color.None, 0)
-					lineW = innerW - tw - 2
+					lineW = innerW - tw - 3
 				}
 			}
 			paintOutputRow(buf, textX, y, lineW, cleanInline(line), col, isFailed, th)
@@ -472,22 +479,60 @@ func (tr *transcriptRenderer) paintSingleToolCall(
 		return
 	}
 
-	// 3. Collapsed resting state: Swiss 3-column row + optional Recessed Telemetry Well (zero ⎿!).
+	// 3. Collapsed resting state:
+	//    - Multi-line cards (with settled output well or failure) share the EXACT SAME
+	//      full-width stageX Two-Tone Architectural Plate (Plane header + ┃ rail,
+	//      Recess interior + │ hairline) as Edit DiffCard — 100% unified design grammar
+	//      with zero horizontal jump when expanded.
+	//    - Single-line quiet milestones (Read / Search / List / 0-output commands) float
+	//      cleanly on Canvas so the timeline stays calm and airy.
+	outLines, omitted := tr.collapsedToolOutcomeLines(c)
+	hasWell := len(outLines) > 0 && r.Y+1 < r.Bottom()
+	looksNeg := isFailed || anyOutcomeNegative(outLines)
+	looksPos := !looksNeg && len(outLines) > 0 && outcomeLooksPositive(outLines[0], ctx.Locale)
+
 	caret, caretCol := "▪ ", th.TextMuted
 	verbCol, targetCol := th.TextMuted, th.TextPrimary
+	var verbAttr buffer.Attr
 	switch {
 	case isFailed:
 		caret, caretCol = "✕ ", th.Danger
 		verbCol, targetCol = th.Danger, th.TextPrimary
+		verbAttr = buffer.AttrBold
+	case looksNeg:
+		caret, caretCol = "▪ ", th.Danger
+		verbCol, targetCol = th.Danger, th.TextPrimary
+		verbAttr = buffer.AttrBold
+	case looksPos:
+		caret, caretCol = "▪ ", th.Success
+		verbCol, targetCol = th.Success, th.TextPrimary
+		verbAttr = buffer.AttrBold
 	case isReadOnly:
 		caret, caretCol = "◇ ", th.TextMuted
 		verbCol, targetCol = th.TextMuted, th.TextSecondary
 	case cat == toolrender.CatEdit:
 		caret, caretCol = "▪ ", th.AccentSoft
 		verbCol, targetCol = th.AccentSoft, th.TextPrimary
+		verbAttr = buffer.AttrBold
 	default:
 		caret, caretCol = "▪ ", th.TextSecondary
 		verbCol, targetCol = th.TextSecondary, th.TextPrimary
+		if hasWell {
+			verbAttr = buffer.AttrBold
+		}
+	}
+
+	if hasWell || isFailed {
+		hdrRail := th.Rail
+		switch {
+		case isFailed:
+			hdrRail = th.Danger
+		case looksNeg:
+			hdrRail = th.Danger.WithAlpha(205)
+		case looksPos:
+			hdrRail = th.Success.WithAlpha(190)
+		}
+		widget.DrawRailSurface(buf, buffer.Rect{X: stageX, Y: r.Y, W: stageW, H: 1}, th.Plane, hdrRail)
 	}
 	buf.DrawText(spineX, r.Y, 2, caret, caretCol, color.None, 0)
 
@@ -496,52 +541,74 @@ func (tr *transcriptRenderer) paintSingleToolCall(
 	rightUsed := paintRightTelemetry(buf, textX+18, stageRight-1, r.Y, segs, th)
 	availW := max(4, stageRight-1-textX)
 	if rightUsed > 0 {
-		availW = max(4, availW-rightUsed-2)
+		availW = max(4, availW-rightUsed-3)
 	}
-	paintSwissVerbTarget(buf, textX, r.Y, availW, verb, target, verbCol, targetCol, 0, 0, ctx.Locale, g.ProseW)
+	paintSwissVerbTarget(buf, textX, r.Y, availW, verb, target, verbCol, targetCol, verbAttr, 0, ctx.Locale, g.ProseW)
 
-	outLines, omitted := tr.collapsedToolOutcomeLines(c)
-	if len(outLines) == 0 || r.Y+1 >= r.Bottom() {
+	if !hasWell {
 		return
 	}
 	wellY := r.Y + 1
 	wellH := min(len(outLines), max(0, r.Bottom()-wellY))
-	wellW := max(8, stageRight-textX)
 	wellBG := th.Recess
-	if !wellBG.IsNone() {
-		buf.FillRect(buffer.Rect{X: textX, Y: wellY, W: wellW, H: wellH}, wellBG)
+	if wellBG.IsNone() {
+		wellBG = th.Plane
 	}
+	buf.FillRect(buffer.Rect{X: stageX, Y: wellY, W: stageW, H: wellH}, wellBG)
 
-	railCol := th.Rail
+	bodyRail := th.Hairline
 	if isFailed {
-		railCol = th.Danger.WithAlpha(190)
-	} else if outcomeLooksPositive(outLines[0], ctx.Locale) {
-		railCol = th.Success.WithAlpha(190)
+		bodyRail = th.Danger.WithAlpha(135)
 	}
+	innerW := max(8, stageRight-1-textX)
 
 	for li := range wellH {
 		y := wellY + li
 		line := outLines[li]
-		buf.SetRune(textX, y, '│', railCol, color.None, 0)
+		buf.SetRune(stageX, y, '│', bodyRail, color.None, 0)
 
-		echoCol := th.TextMuted
+		echoCol := previewLineColor(line, th)
 		if isFailed {
 			echoCol = th.Danger
 		} else if li == 0 && outcomeLooksPositive(line, ctx.Locale) {
 			echoCol = th.Success
 		}
-		outX := textX + 2
-		outW := max(0, stageRight-1-outX)
+		outW := innerW
 		if li == wellH-1 && omitted > 0 {
 			tag := formatMoreLinesShort(ctx.Locale, omitted)
 			tw := text.StringWidth(tag, mode)
 			if tw+10 < outW {
 				buf.DrawText(stageRight-1-tw, y, tw, tag, th.TextMuted, color.None, 0)
-				outW -= tw + 2
+				outW -= tw + 3
 			}
 		}
-		paintOutputRow(buf, outX, y, outW, cleanInline(line), echoCol, isFailed, th)
+		paintOutputRow(buf, textX, y, outW, cleanInline(line), echoCol, isFailed, th)
 	}
+}
+
+func anyOutcomeNegative(lines []string) bool {
+	for _, ln := range lines {
+		if outcomeLooksNegative(ln) {
+			return true
+		}
+	}
+	return false
+}
+
+func outcomeLooksNegative(line string) bool {
+	trim := strings.TrimSpace(line)
+	if trim == "" {
+		return false
+	}
+	low := strings.ToLower(trim)
+	return strings.HasPrefix(trim, "--- FAIL") ||
+		trim == "FAIL" ||
+		strings.HasPrefix(trim, "FAIL\t") ||
+		strings.HasPrefix(trim, "FAIL ") ||
+		strings.HasPrefix(low, "error trace:") ||
+		strings.HasPrefix(low, "panic:") ||
+		strings.HasPrefix(low, "fatal:") ||
+		strings.Contains(low, "assertion failed")
 }
 
 func paintOutputRow(buf *buffer.Buffer, x, y, maxW int, cleaned string, col color.RGBA, isFailed bool, th theme.Theme) {
@@ -693,7 +760,8 @@ func expandedToolOutputLines(c ToolCall, limit int) ([]string, int) {
 	var nonEmpty []string
 	for _, l := range strings.Split(raw, "\n") {
 		t := strings.TrimRight(l, " \t")
-		if strings.TrimSpace(t) == "" || strings.HasPrefix(strings.TrimSpace(t), "@spill/") {
+		trim := strings.TrimSpace(t)
+		if trim == "" || strings.HasPrefix(trim, "@spill/") || strings.HasPrefix(trim, "[note] ") || strings.HasPrefix(trim, "[system] ") {
 			continue
 		}
 		nonEmpty = append(nonEmpty, t)

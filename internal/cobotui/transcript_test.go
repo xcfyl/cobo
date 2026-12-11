@@ -270,3 +270,55 @@ func BenchmarkLiveDamagedPartialAndWorkbench2000Turns(b *testing.B) {
 		}
 	})
 }
+
+func TestApplyPatchProducesFullDiffCardsWithRealLineNumbers(t *testing.T) {
+	// 1. Unified diff output in tool result gives real file line numbers (e.g. line 68).
+	patchArgs := json.RawMessage(`{"files":[{"path":"internal/tui/composer_test.go","hunks":[{"old":"assert.Equal(t, 1, got)","new":"assert.Equal(t, 2, got)"}]}]}`)
+	patchRes := "Applied patch to 1 file(s):\n- updated internal/tui/composer_test.go\n--- a/internal/tui/composer_test.go\n+++ b/internal/tui/composer_test.go\n@@ -67,3 +67,3 @@\n func TestComposer(t *testing.T) {\n-assert.Equal(t, 1, got)\n+assert.Equal(t, 2, got)\n }\n"
+
+	snap := app.Snapshot{
+		Session: app.Session{ID: "s-patch", Workspace: "/tmp/ws"},
+		Messages: []agent.Entry{
+			{Seq: 1, Message: agent.Message{Role: "user", Text: "Fix test"}},
+			{Seq: 2, Message: agent.Message{Role: "assistant", Calls: []agent.Call{{ID: "p1", Name: "apply_patch", Args: patchArgs}}}},
+			{Seq: 3, Message: agent.Message{Role: "tool", CallID: "p1", Text: patchRes}},
+		},
+		Tools: []app.ToolRecord{{ID: "p1", Name: "apply_patch", State: "completed"}},
+	}
+	st := NewSessionState(snap)
+
+	blocks := projectBlocks(st, "connected", "", nil)
+	var diffBlk *agentkit.Block
+	for i := range blocks {
+		if blocks[i].Kind == agentkit.BlockDiff {
+			diffBlk = &blocks[i]
+		}
+	}
+	if diffBlk == nil || diffBlk.Diff == nil {
+		t.Fatalf("expected apply_patch to emit BlockDiff card (not bare 1-line tool), got %+v", blocks)
+	}
+	if diffBlk.Diff.Path != "internal/tui/composer_test.go" || diffBlk.Diff.Added != 1 || diffBlk.Diff.Removed != 1 {
+		t.Fatalf("unexpected apply_patch diff metadata: %+v", diffBlk.Diff)
+	}
+	if len(diffBlk.Diff.Hunks) == 0 || diffBlk.Diff.Hunks[0].Lines[0].NewLine != 67 {
+		t.Fatalf("expected real file line number 67 from unified diff output, got %+v", diffBlk.Diff.Hunks)
+	}
+
+	// ChangedFilesFromHistory also populates exact stats and Diff for apply_patch.
+	changed := st.ChangedFilesFromHistory()
+	if len(changed) != 1 || changed[0].Added != 1 || changed[0].Removed != 1 || changed[0].Diff == nil {
+		t.Fatalf("expected ChangedFilesFromHistory to populate apply_patch diff stats, got %+v", changed)
+	}
+
+	// 2. Fallback to structured files[].hunks when result text has no unified diff.
+	multiArgs := map[string]any{
+		"files": []any{
+			map[string]any{"path": "a.go", "hunks": []any{map[string]any{"old": "x := 1\n", "new": "x := 2\n"}}},
+			map[string]any{"path": "b.go", "create": true, "content": "package b\n"},
+		},
+	}
+	diffs := buildEditDiffs("apply_patch", multiArgs, "Applied patch to 2 file(s)")
+	if len(diffs) != 2 || diffs[0].Path != "a.go" || diffs[1].Path != "b.go" {
+		t.Fatalf("expected 2 structured diffs from multi-file apply_patch, got %+v", diffs)
+	}
+}

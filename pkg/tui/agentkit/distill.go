@@ -471,14 +471,13 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 			flushStepExploreCalls()
 			flushAll()
 
-			// Check if this edit/create call has a paired inline diff; if so, unify the
-			// edit milestone and diff into ONE architectural Diff Card (zero duplicate path/stats!).
-			pairedIdx := -1
+			// Check if this edit/create/patch call has one or more paired inline diffs;
+			// if so, unify the milestone and its diff(s) into cohesive Diff Cards.
+			var paired []int
 			if c.ID != "" {
 				for di := range step.InlineDiffs {
 					if !emittedDiff[di] && di < len(step.DiffIDs) && step.DiffIDs[di] == c.ID {
-						pairedIdx = di
-						break
+						paired = append(paired, di)
 					}
 				}
 			}
@@ -487,19 +486,30 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 			reason = ""
 			reasonDur = 0
 
-			if pairedIdx >= 0 {
-				emittedDiff[pairedIdx] = true
-				d := step.InlineDiffs[pairedIdx]
-				did := fmt.Sprintf("seq:%d:diff:%s", step.Seq, step.DiffIDs[pairedIdx])
-				res.Blocks = append(res.Blocks, Block{
-					ID:         did,
-					Kind:       BlockDiff,
-					Calls:      []ToolCall{c},
-					Reasoning:  rText,
-					DurationMs: c.DurationMs,
-					Diff:       &d,
-				})
-				recordSeq(step.Seq, did)
+			if len(paired) > 0 {
+				for pi, di := range paired {
+					emittedDiff[di] = true
+					d := step.InlineDiffs[di]
+					did := fmt.Sprintf("seq:%d:diff:%s", step.Seq, step.DiffIDs[di])
+					if pi > 0 {
+						did = fmt.Sprintf("%s:%d", did, pi)
+					}
+					blkReason := ""
+					var blkDur int64
+					if pi == 0 {
+						blkReason = rText
+						blkDur = c.DurationMs
+					}
+					res.Blocks = append(res.Blocks, Block{
+						ID:         did,
+						Kind:       BlockDiff,
+						Calls:      []ToolCall{c},
+						Reasoning:  blkReason,
+						DurationMs: blkDur,
+						Diff:       &d,
+					})
+					recordSeq(step.Seq, did)
+				}
 				continue
 			}
 

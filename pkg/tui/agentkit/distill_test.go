@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/xcfyl/cobo/pkg/tui/agentkit"
+	"github.com/xcfyl/cobo/pkg/tui/diffview"
 	"github.com/xcfyl/cobo/pkg/tui/i18n"
 	"github.com/xcfyl/cobo/pkg/tui/input"
 	"github.com/xcfyl/cobo/pkg/tui/scene"
@@ -474,5 +475,64 @@ func TestLiveExplorationBeatStaysSingleLineWithZeroHeightJump(t *testing.T) {
 	}
 	if settled := h.PlainText(); !strings.Contains(settled, "◇ Explored") || !strings.Contains(settled, "term.go") {
 		t.Fatalf("expected settled clue-rich exploration line:\n%s", settled)
+	}
+}
+
+func TestShellAndEditShareUnifiedStageXPlateAndCoralFailPolarity(t *testing.T) {
+	reg := toolrender.NewDefaultRegistry()
+	d := diffview.Compute("internal/tui/composer.go", "func (c *composer) String() string { return string(c.text) }\n", "func (c composer) String() string { return string(c.text) }\n", false)
+	tv := agentkit.NewTranscriptView(reg)
+	tv.SetBlocks([]agentkit.Block{
+		{ID: "d1", Kind: agentkit.BlockDiff, Diff: &d},
+		{ID: "s1", Kind: agentkit.BlockToolGroup, Calls: []agentkit.ToolCall{
+			{
+				ID: "c1", Name: "shell",
+				Args:         map[string]any{"command": "go test ./internal/tui/ -count=1 2>&1 | tail -30"},
+				OutcomeLines: []string{"FAIL\tgithub.com/dql/openagent/internal/tui\t0.463s", "FAIL"},
+				OmittedLines: 27,
+				State:        "completed",
+				DurationMs:   1100,
+			},
+		}},
+	})
+	th := theme.Builtins[0]
+	rt := ui.NewRuntime(tv.Node(), th)
+	defer rt.Close()
+	h := testkit.New(138, 16, rt, th, nil)
+	h.Render()
+
+	lines := h.Lines()
+	editRailX, shellRailX, shellBodyRailX := -1, -1, -1
+	failRowY := -1
+	for y, ln := range lines {
+		if strings.Contains(ln, "internal/tui/composer.go") {
+			if idx := strings.Index(ln, "┃"); idx >= 0 {
+				editRailX = len([]rune(ln[:idx]))
+			}
+		}
+		if strings.Contains(ln, "go test ./internal/tui/") {
+			if idx := strings.Index(ln, "┃"); idx >= 0 {
+				shellRailX = len([]rune(ln[:idx]))
+			}
+		}
+		if strings.Contains(ln, "FAIL") && strings.Contains(ln, "0.463s") {
+			failRowY = y
+			if idx := strings.Index(ln, "│"); idx >= 0 {
+				shellBodyRailX = len([]rune(ln[:idx]))
+			}
+		}
+	}
+	if editRailX < 0 || shellRailX < 0 || editRailX != shellRailX || shellBodyRailX != editRailX {
+		t.Fatalf("expected Edit (┃@%d) and Shell (┃@%d, │@%d) to lock onto identical stageX left rail:\n%s",
+			editRailX, shellRailX, shellBodyRailX, h.PlainText())
+	}
+	if failRowY < 0 {
+		t.Fatalf("missing FAIL row:\n%s", h.PlainText())
+	}
+	// Verify FAIL line receives coral Danger coloring even when shell exit code was masked by | tail.
+	failIdx := strings.Index(lines[failRowY], "FAIL")
+	failX := len([]rune(lines[failRowY][:failIdx]))
+	if got := h.Cell(failX, failRowY).FG; got != th.Danger {
+		t.Fatalf("expected piped FAIL line to render in Danger (%v), got %v", th.Danger, got)
 	}
 }

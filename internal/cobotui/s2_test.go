@@ -327,8 +327,8 @@ func TestS2InlineTodoLiveStripQueuedInputsAndWithdraw(t *testing.T) {
 	if strings.Contains(stripPlain, "补充回归测试") {
 		t.Fatalf("collapsed todo strip should not show pending row:\n%s", stripPlain)
 	}
-	if !strings.Contains(stripPlain, "Steer") || !strings.Contains(stripPlain, "Follow-up") || !strings.Contains(stripPlain, "[Withdraw]") {
-		t.Fatalf("expected steering & followup queued rows with [Withdraw]:\n%s", stripPlain)
+	if !strings.Contains(stripPlain, "Steer") || !strings.Contains(stripPlain, "Follow-up") || !strings.Contains(stripPlain, " Withdraw ") {
+		t.Fatalf("expected steering & followup queued rows with Withdraw pill:\n%s", stripPlain)
 	}
 
 	// Ctrl+X u expands inline todos; clicking TodoStrip node collapses back.
@@ -510,19 +510,22 @@ func TestS2ParallelSubagentTreeAndSpillNameSafety(t *testing.T) {
 
 	h := testkit.New(116, 26, root, theme.Default(false), BuildKeymap())
 	wide := h.PlainText()
-	for _, want := range []string{"├─ ", "└─ ", "explore · t2 · deepseek-chat", "explore · t1 · deepseek-chat", "review · t3 · deepseek-reasoner"} {
+	for _, want := range []string{"explore", "扫描路由层", "t2 · deepseek-chat", "扫描存储层", "t1 · deepseek-chat", "review", "审计权限边界", "t3 · deepseek-reasoner"} {
 		if !strings.Contains(wide, want) {
-			t.Fatalf("missing %q in wide parallel subagent tree:\n%s", want, wide)
+			t.Fatalf("missing %q in wide parallel subagent plate:\n%s", want, wide)
 		}
 	}
+	if strings.Contains(wide, "├─") || strings.Contains(wide, "└─") {
+		t.Fatalf("expected unified Swiss subagent plate without legacy ├─/└─ chrome:\n%s", wide)
+	}
 
-	// Narrow screen hides model suffix to preserve branch + role + task clarity.
+	// Narrow screen hides model suffix to preserve role + task + turn clarity.
 	h.Resize(58, 22)
 	narrow := h.PlainText()
 	if strings.Contains(narrow, "deepseek-reasoner") {
 		t.Fatalf("expected narrow screen to drop subagent model name:\n%s", narrow)
 	}
-	if !strings.Contains(narrow, "explore · t2") || !strings.Contains(narrow, "review · t3") {
+	if !strings.Contains(narrow, "explore") || !strings.Contains(narrow, "t2") || !strings.Contains(narrow, "review") || !strings.Contains(narrow, "t3") {
 		t.Fatalf("expected role and turn count preserved on narrow screen:\n%s", narrow)
 	}
 
@@ -591,7 +594,7 @@ func TestS2NarrowAndWideLayoutRegression(t *testing.T) {
 			PendingInputs: []app.RunInput{{ID: 1, RunID: "r1", Kind: "followup", Text: "顺便检查 diff"}},
 		})
 		h.App.StepFrame(h.Now, true)
-		checkBuf(t, "strips", h, w, rows, "cobo", "0/1", "顺便检查", "[Withdraw]")
+		checkBuf(t, "strips", h, w, rows, "cobo", "0/1", "顺便检查", " Withdraw ")
 
 		// 3. Tool approval diff dock.
 		root.SetSnapshot(app.Snapshot{

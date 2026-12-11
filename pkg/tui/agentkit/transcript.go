@@ -624,7 +624,7 @@ func (tr *transcriptRenderer) Paint(b Block, _ int, r buffer.Rect, _ widget.Item
 		tr.tv.diffScrollX[b.ID] = lay.ScrollX
 
 	case BlockSubagentTree:
-		paintSubagentLines(buf, r.X+g.PadX+g.SpineOff, r.Y, max(12, g.FrameW-g.SpineOff), r.H, b.Subagents, th, ctx.Now)
+		paintSubagentPlate(buf, r.X+g.PadX, r.Y, max(12, g.FrameW), max(1, r.H-1), g.SpineOff, g.TextOff, b.Subagents, th, ctx.Now, ctx.Locale)
 
 	case BlockNotice:
 		col := noticeColor(b.Tone, th)
@@ -885,8 +885,7 @@ func previewLineColor(line string, th theme.Theme) color.RGBA {
 	trim := strings.TrimSpace(line)
 	low := strings.ToLower(trim)
 	switch {
-	case strings.HasPrefix(trim, "--- FAIL"), strings.HasPrefix(trim, "FAIL"),
-		strings.Contains(low, "error:"), strings.Contains(low, "panic:"):
+	case outcomeLooksNegative(trim), strings.Contains(low, "error:"):
 		return th.Danger
 	case strings.HasPrefix(trim, "--- PASS"), strings.HasPrefix(trim, "PASS"),
 		strings.HasPrefix(trim, "ok  "), strings.HasPrefix(trim, "ok\t"):
