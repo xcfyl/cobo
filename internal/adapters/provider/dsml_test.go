@@ -73,6 +73,13 @@ func TestRecoverDSMLCallsAllVariants(t *testing.T) {
 		t.Fatalf("expected bare DSML invoke recovered, got clean=%q calls=%+v", clean3, calls3)
 	}
 
+	// 3b. DeepSeek V4 <｜DSML｜tool_calls> wrapper variant.
+	rawToolCalls := "Checking status.\n<｜DSML｜tool_calls><｜DSML｜invoke name=\"shell\"><｜DSML｜parameter name=\"command\" string=\"true\">git status</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>"
+	clean3b, calls3b := recoverDSMLCalls(rawToolCalls, allowed)
+	if clean3b != "Checking status." || len(calls3b) != 1 || calls3b[0].Name != "shell" {
+		t.Fatalf("expected DSML tool_calls wrapper cleanly stripped and recovered, got clean=%q calls=%+v", clean3b, calls3b)
+	}
+
 	// 4. Safety: DSML inside Markdown fenced code block MUST NOT be misparsed as a live tool call.
 	fenced := "Here is an example of leaked markup:\n```xml\n" + rawSpaced + "\n```\nEnd of example."
 	clean4, calls4 := recoverDSMLCalls(fenced, allowed)

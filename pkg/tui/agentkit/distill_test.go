@@ -693,6 +693,164 @@ func TestInvalidAndDeniedToolsRenderFailedPolarityAndWrapLongErrorOnExpand(t *te
 	}
 }
 
+func TestDualChannelCausalThinkingEyebrowAndActionSeparation(t *testing.T) {
+	reg := toolrender.NewDefaultRegistry()
+
+	// 1. Cross-step isolation: todo-only step reasoning must NOT bleed into an unrelated shell step.
+	isoSteps := []agentkit.RawStep{
+		{
+			ID:        "meta1",
+			Seq:       1,
+			Reasoning: "Update internal todo checklist first.",
+			Calls:     []agentkit.ToolCall{{ID: "t1", Name: "todo", State: "completed"}},
+		},
+		{
+			ID:        "sh1",
+			Seq:       2,
+			Reasoning: "Let me check Go file sizes under internal/.",
+			Calls: []agentkit.ToolCall{{
+				ID:           "c1",
+				Name:         "shell",
+				Args:         map[string]any{"command": "find internal -name '*.go' | sort | xargs wc -l"},
+				Result:       "  414 internal/agent/agent.go\n  727 internal/agent/agent_test.go\n  189 internal/cli/agent_env.go\n  218 internal/cli/bridge_test.go\n",
+				OutcomeLines: []string{"414 internal/agent/agent.go", "727 internal/agent/agent_test.go"},
+				OmittedLines: 2,
+				State:        "completed",
+				DurationMs:   18,
+			}},
+		},
+	}
+	isoRes := agentkit.DistillTurnSteps(isoSteps, "", reg, false)
+	if len(isoRes.Blocks) != 1 {
+		t.Fatalf("expected 1 shell block, got %d: %+v", len(isoRes.Blocks), isoRes.Blocks)
+	}
+	if strings.Contains(isoRes.Blocks[0].Reasoning, "Update internal todo checklist") {
+		t.Fatalf("todo step reasoning bled into unrelated shell block: %q", isoRes.Blocks[0].Reasoning)
+	}
+	if isoRes.Blocks[0].Reasoning != "Let me check Go file sizes under internal/." {
+		t.Fatalf("expected shell step's own reasoning preserved, got %q", isoRes.Blocks[0].Reasoning)
+	}
+
+	// 2. Dual-channel click separation across Shell (BlockToolGroup), Edit (BlockDiff), and Explored (BlockWorkBeat).
+	d := diffview.Compute("internal/tui/composer.go", "idx = len(hist) + 1\n", "idx = len(hist)\n", false)
+	blocks := []agentkit.Block{
+		isoRes.Blocks[0],
+		{
+			ID:         "d1",
+			Kind:       agentkit.BlockDiff,
+			Diff:       &d,
+			Reasoning:  "Fix off-by-one history cursor clamping.",
+			DurationMs: 14,
+		},
+		{
+			ID:   "b1",
+			Kind: agentkit.BlockWorkBeat,
+			Beat: &agentkit.WorkBeatSummary{
+				Kind:        "explore",
+				Reads:       2,
+				SampleFiles: []string{"composer.go", "model.go"},
+				TotalMs:     12,
+				Steps: []agentkit.BeatStep{{
+					Reasoning: "Read composer and model before patching.",
+					Calls: []agentkit.ToolCall{
+						{ID: "r1", Name: "read_file", Args: map[string]any{"path": "composer.go"}, State: "completed"},
+						{ID: "r2", Name: "read_file", Args: map[string]any{"path": "model.go"}, State: "completed"},
+					},
+				}},
+			},
+		},
+	}
+
+	tv := agentkit.NewTranscriptView(reg)
+	tv.SetBlocks(blocks)
+	th := theme.Builtins[0]
+	rt := ui.NewRuntime(tv.Node(), th)
+	rt.SetLocale(i18n.EnUS)
+	defer rt.Close()
+	h := testkit.New(124, 34, rt, th, nil)
+	h.Render()
+
+	findLine := func(substr string) (int, string) {
+		for y, ln := range h.Lines() {
+			if strings.Contains(ln, substr) {
+				return y, ln
+			}
+		}
+		return -1, ""
+	}
+	clickSubstr := func(y int, ln, sub string) {
+		t.Helper()
+		idx := strings.Index(ln, sub)
+		if idx < 0 {
+			t.Fatalf("missing %q on row %d: %q", sub, y, ln)
+		}
+		x := len([]rune(ln[:idx])) + 2
+		h.Click(x, y)
+	}
+
+	// Default: no CoT prose leaked anywhere.
+	if strings.Contains(h.PlainText(), "Let me check Go file sizes") || strings.Contains(h.PlainText(), "Fix off-by-one") {
+		t.Fatalf("default collapsed view must not leak reasoning text:\n%s", h.PlainText())
+	}
+
+	// 2a. Click Shell card body (left side) -> expands ONLY output (ZERO thinking clutter!).
+	shY, shLn := findLine("find internal -name")
+	clickSubstr(shY, shLn, "find internal")
+	if !tv.IsExpanded(blocks[0].ID) || tv.IsThinkingExpanded(blocks[0].ID) {
+		t.Fatalf("clicking Shell body must expand tool ONLY, got expanded=%v thinking=%v",
+			tv.IsExpanded(blocks[0].ID), tv.IsThinkingExpanded(blocks[0].ID))
+	}
+	if !strings.Contains(h.PlainText(), "internal/cli/bridge_test.go") || strings.Contains(h.PlainText(), "Let me check Go file sizes") {
+		t.Fatalf("expanded Shell body must show full output without thinking intrusion:\n%s", h.PlainText())
+	}
+
+	// 2b. Click "thinking" tag on Shell header -> opens Causal Thinking Eyebrow ABOVE Shell!
+	shY, shLn = findLine("find internal -name")
+	clickSubstr(shY, shLn, "thinking")
+	if !tv.IsThinkingExpanded(blocks[0].ID) || !tv.IsExpanded(blocks[0].ID) {
+		t.Fatalf("clicking thinking pill must open thinking while keeping Shell expanded, got expanded=%v thinking=%v",
+			tv.IsExpanded(blocks[0].ID), tv.IsThinkingExpanded(blocks[0].ID))
+	}
+	eyeY, _ := findLine("Let me check Go file sizes")
+	newShY, _ := findLine("find internal -name")
+	if eyeY < 0 || newShY < 0 || eyeY >= newShY {
+		t.Fatalf("Causal Thinking Eyebrow (y=%d) must appear ABOVE Shell header (y=%d):\n%s", eyeY, newShY, h.PlainText())
+	}
+
+	// 2c. Click the open Thinking eyebrow -> collapses ONLY Thinking, keeping Shell expanded.
+	h.Click(20, eyeY)
+	if tv.IsThinkingExpanded(blocks[0].ID) || !tv.IsExpanded(blocks[0].ID) {
+		t.Fatalf("clicking Thinking eyebrow must collapse only thinking, got expanded=%v thinking=%v",
+			tv.IsExpanded(blocks[0].ID), tv.IsThinkingExpanded(blocks[0].ID))
+	}
+
+	// 2d. Click "thinking" tag on BlockDiff header -> opens Causal Thinking Eyebrow ABOVE Edit header!
+	diffY, diffLn := findLine("internal/tui/composer.go")
+	clickSubstr(diffY, diffLn, "thinking")
+	if !tv.IsThinkingExpanded("d1") || tv.IsExpanded("d1") {
+		t.Fatalf("clicking Diff thinking tag must open only thinking, got expanded=%v thinking=%v",
+			tv.IsExpanded("d1"), tv.IsThinkingExpanded("d1"))
+	}
+	diffEyeY, _ := findLine("Fix off-by-one")
+	newDiffY, _ := findLine("internal/tui/composer.go")
+	if diffEyeY < 0 || newDiffY < 0 || diffEyeY >= newDiffY {
+		t.Fatalf("Diff Thinking eyebrow (y=%d) must appear ABOVE Edit header (y=%d):\n%s", diffEyeY, newDiffY, h.PlainText())
+	}
+
+	// 2e. Click "thinking" tag on BlockWorkBeat header -> opens Causal Thinking Eyebrow ABOVE Explored WITHOUT expanding steps!
+	beatY, beatLn := findLine("Explored")
+	clickSubstr(beatY, beatLn, "thinking")
+	if !tv.IsThinkingExpanded("b1") || tv.IsExpanded("b1") {
+		t.Fatalf("clicking Beat thinking tag must open only thinking, got expanded=%v thinking=%v",
+			tv.IsExpanded("b1"), tv.IsThinkingExpanded("b1"))
+	}
+	beatEyeY, _ := findLine("Read composer and model before patching.")
+	newBeatY, _ := findLine("Explored")
+	if beatEyeY < 0 || newBeatY < 0 || beatEyeY >= newBeatY {
+		t.Fatalf("Beat Thinking eyebrow (y=%d) must appear ABOVE Explored row (y=%d):\n%s", beatEyeY, newBeatY, h.PlainText())
+	}
+}
+
 func TestSyncBlocksPreservesPrefixScrollbackAnchorAndPreviewHighWater(t *testing.T) {
 	reg := toolrender.NewDefaultRegistry()
 	tv := agentkit.NewTranscriptView(reg)

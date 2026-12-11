@@ -147,10 +147,13 @@ A terminal interface must **never flicker under any condition** — not during h
        - **Every multi-line card** (`Edit`/`Create`/`apply_patch` Diff Card, `Shell` with output or live preview, `Subagent` batch, expanded `Todo` checklist, `Queue` strip, and expanded Aperture Inspection Plates) shares the **exact same full-width `stageX..stageRight` Two-Tone Architectural Plate**: `Plane` row-0 header + left `┃` semantic rail at `stageX`, and `Recess` interior + left `│` hairline at `stageX` with content aligned to `textX`. Expanding any card never shifts its left edge horizontally.
        - Semantic polarity stays disciplined across plates: `Edit` uses `Accent`, passing verification uses `Success`, explicit failure (`isFailed` or piped `FAIL` / `Error Trace:` / `panic:`) uses `Danger`, neutral shell output uses calm `Rail`. Internal engine steering notes (`[note] ...`) are stripped from human-facing telemetry wells.
    - **Explicit, Unambiguous Fold & Grouping Rules**:
-     - **Thinking**:
-       - Live thinking (no active tool, no prose yet): 1 calm in-flow pulse `● Thinking…` (+1 Canvas breathing row above Composer; zero raw CoT leaks).
+     - **Thinking (Dual-Channel Causal Aperture — Zero Zebra Fatigue, True Cause → Effect)**:
+       - Live thinking (no prose yet): 1 persistent in-flow pulse `● Thinking…` (+1 Canvas breathing row above Composer; zero raw CoT leaks).
        - Before Assistant Prose: independent 1-line `◇ Thought` (with right-aligned duration when ≥ 0.5s), clickable in-place.
-       - Before Tool / Exploration / Diff: tucked inside the step to eliminate `thought → tool` alternation fatigue, **explicitly marked with `thinking` / `思考` in the right telemetry column**; clicking that single step opens its Aperture Plate with its rationale intact, and `Ctrl+R` toggles full-session expansion.
+       - Before Tool / Exploration / Diff: collapsed by default so `1 step = 1 row` (zero `thought → tool` alternation fatigue), explicitly tagged with a clickable `thinking` / `思考` indicator in the right telemetry column, and strictly scoped per step (never bleeding unrelated `todo` thoughts across steps).
+         - **Click card body/header** → expands **ONLY** the action itself (full wrapped command + wrapped output / 80-line Diff / step list), keeping output 100% pure and never pushed down by thinking prose.
+         - **Click the `thinking` tag** (or open eyebrow) → unfolds an airy **Causal Thinking Eyebrow** (`│ ◇ Thinking` + lines on bare `Canvas` directly **ABOVE** the card, its `│` rail flowing seamlessly into the card's `┃` rail — true Cause → Effect geometry!) while illuminating the ` thinking ` pill.
+         - **`Ctrl+R`** toggles global X-Ray across every block's Causal Thinking Eyebrow without forcibly expanding tool output wells.
      - **Typed Read-Only Exploration (`read_file`, `grep`, `glob`, `list_files`, `git_diff`, `web_search`, `web_fetch`, `lsp`)**:
        - 1 consecutive call → standalone 1-line `◇ Read <path>`.
        - ≥ 2 consecutive calls → 1 calm, monotonic `◇ Explored <top 2 targets>` row with right-aligned `read X · search Y · 17ms` — never flashing `◇`↔`●` or `Explored`↔`Exploring`, never swapping targets mid-flight, and never unmounting the bottom `● Thinking…` heartbeat during fast 5–15ms reads/searches/edits (zero vertical bounce, zero strobe).

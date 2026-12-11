@@ -131,26 +131,29 @@ type DiffCardProps struct {
 	SpineOff      int      // spine icon offset from card left edge (default 2)
 	TextOff       int      // reading axis offset from card left edge (default 4)
 	VerbColWidth  int      // optional fixed Swiss verb column width (0 = natural compact)
-	Duration      string   // optional formatted duration telemetry (e.g. "19ms")
-	HasThinking   bool     // shows localized "thinking" telemetry word in header
-	ThinkingLines []string // optional expanded thinking lines rendered inside recessed body
-	ThinkingOmit  int      // omitted thinking lines count
-	ShowModePill  bool     // renders clickable split/unified switch chip on header
+	Duration       string   // optional formatted duration telemetry (e.g. "19ms")
+	HasThinking    bool     // shows clickable localized "thinking" telemetry tag in header
+	ThinkingActive bool     // highlights the "thinking" pill when its causal eyebrow is open
+	ThinkingLines  []string // optional expanded thinking lines rendered ABOVE the header (Cause -> Effect)
+	ThinkingOmit   int      // omitted thinking lines count
+	ShowModePill   bool     // renders clickable split/unified switch chip on header
 }
 
 // DiffCardLayout reports exact hit regions and resolved metrics from PaintDiffCard.
 type DiffCardLayout struct {
-	HeaderRect     buffer.Rect
-	BodyRect       buffer.Rect
-	ModeToggleRect buffer.Rect // non-empty when clickable split/unified pill is shown
-	ResetPanRect   buffer.Rect // non-empty when clickable "◂ +N" reset pill is shown
-	UseSplit       bool
-	CanSplit       bool
-	ScrollX        int
-	MaxScrollX     int
-	TotalRows      int
-	ShownRows      int
-	OmittedRows    int
+	HeaderRect         buffer.Rect
+	BodyRect           buffer.Rect
+	ModeToggleRect     buffer.Rect // non-empty when clickable split/unified pill is shown
+	ResetPanRect       buffer.Rect // non-empty when clickable "◂ +N" reset pill is shown
+	ThinkingToggleRect buffer.Rect // non-empty when clickable "thinking" tag is shown
+	ThinkingBodyRect   buffer.Rect // non-empty when causal Thinking eyebrow is open above header
+	UseSplit           bool
+	CanSplit           bool
+	ScrollX            int
+	MaxScrollX         int
+	TotalRows          int
+	ShownRows          int
+	OmittedRows        int
 }
 
 func (p DiffCardProps) normalizedOffsets() (spineOff, textOff int) {
@@ -219,13 +222,13 @@ func MeasureDiffCard(p DiffCardProps, cardW int, wm text.WidthMode) int {
 
 	reasonRows := 0
 	if len(p.ThinkingLines) > 0 {
-		reasonRows = 1 + len(p.ThinkingLines) + 1 // label + lines + hairline
+		reasonRows = 1 + len(p.ThinkingLines) // causal Thinking eyebrow bonded directly above Plane header
 	}
-	bodyRows := reasonRows + max(1, shown)
+	bodyRows := max(1, shown)
 	if omitted > 0 || (maxScroll > 0 && clampedX > 0) {
 		bodyRows++ // recessed Vernier / overflow footer
 	}
-	return 1 + bodyRows
+	return reasonRows + 1 + bodyRows
 }
 
 // PaintDiffCard renders Cobo's reusable two-tone darkroom Diff Card into buf inside r
@@ -252,7 +255,42 @@ func PaintDiffCard(buf *buffer.Buffer, r buffer.Rect, p DiffCardProps, th theme.
 	}
 	scrollX, maxScroll := ClampDiffScrollX(p.Diff, p.Cache, useSplit, innerW, p.ScrollX, wm)
 
-	lay.HeaderRect = buffer.Rect{X: r.X, Y: r.Y, W: r.W, H: 1}
+	spineOff, textOff := p.normalizedOffsets()
+	spineX := r.X + spineOff
+	textX := r.X + textOff
+
+	// Optional Causal Thinking Eyebrow directly ABOVE the Plane header (Cause -> Effect):
+	// airy Canvas lines with a delicate │ rail descending seamlessly into the card's ┃ rail.
+	headerY := r.Y
+	if len(p.ThinkingLines) > 0 && r.H > 2 {
+		eyebrowCap := min(len(p.ThinkingLines), max(0, r.H-2))
+		if eyebrowCap > 0 {
+			eyebrowH := 1 + eyebrowCap
+			lay.ThinkingBodyRect = buffer.Rect{X: r.X, Y: r.Y, W: r.W, H: eyebrowH}
+			eyeRail := th.Accent.WithAlpha(115)
+			eyeW := max(8, r.Right()-1-textX)
+			buf.SetRune(r.X, headerY, '│', eyeRail, color.None, 0)
+			buf.DrawText(spineX, headerY, 2, "◇ ", th.AccentSoft, color.None, 0)
+			buf.DrawTextTrunc(textX, headerY, eyeW, loc.T(i18n.KeyReasoningOpen), th.TextMuted, color.None, 0)
+			headerY++
+			for li := 0; li < eyebrowCap && headerY < r.Bottom()-1; li++ {
+				buf.SetRune(r.X, headerY, '│', eyeRail, color.None, 0)
+				lineW := eyeW
+				if li == eyebrowCap-1 && p.ThinkingOmit > 0 {
+					tag := formatDiffMoreLines(loc, p.ThinkingOmit)
+					tw := text.StringWidth(tag, wm)
+					if tw+10 < eyeW {
+						buf.DrawText(r.Right()-1-tw, headerY, tw, tag, th.TextMuted, color.None, 0)
+						lineW = eyeW - tw - 2
+					}
+				}
+				buf.DrawTextTrunc(textX, headerY, lineW, p.ThinkingLines[li], th.TextSecondary, color.None, 0)
+				headerY++
+			}
+		}
+	}
+
+	lay.HeaderRect = buffer.Rect{X: r.X, Y: headerY, W: r.W, H: 1}
 	lay.UseSplit = useSplit
 	lay.CanSplit = canSplit
 	lay.ScrollX = scrollX
@@ -269,12 +307,9 @@ func PaintDiffCard(buf *buffer.Buffer, r buffer.Rect, p DiffCardProps, th theme.
 		railCol = th.Accent
 	}
 
-	// Row 0: Two-tone Plane header with crisp left ┃ rail + Swiss right-aligned telemetry.
+	// Card header row: Two-tone Plane header with crisp left ┃ rail + Swiss right-aligned telemetry.
 	DrawRailSurface(buf, lay.HeaderRect, th.Plane, railCol)
-	spineOff, textOff := p.normalizedOffsets()
-	spineX := r.X + spineOff
-	textX := r.X + textOff
-	buf.DrawText(spineX, r.Y, 2, "▪ ", railCol, color.None, 0)
+	buf.DrawText(spineX, headerY, 2, "▪ ", railCol, color.None, 0)
 
 	// Right-aligned telemetry rendered from right edge (r.Right()-1) leftward.
 	rx := r.Right() - 1
@@ -286,8 +321,8 @@ func PaintDiffCard(buf *buffer.Buffer, r buffer.Rect, p DiffCardProps, th theme.
 			return buffer.Rect{}, false
 		}
 		x := rx - sw
-		buf.DrawText(x, r.Y, sw, s, fg, bg, attr)
-		rect := buffer.Rect{X: x, Y: r.Y, W: sw, H: 1}
+		buf.DrawText(x, headerY, sw, s, fg, bg, attr)
+		rect := buffer.Rect{X: x, Y: headerY, W: sw, H: 1}
 		rx = x - gapAfter
 		return rect, true
 	}
@@ -297,7 +332,7 @@ func PaintDiffCard(buf *buffer.Buffer, r buffer.Rect, p DiffCardProps, th theme.
 		if _, ok := drawRightToken(p.Duration, th.TextMuted, color.None, 0, 0); ok {
 			if rx-3 >= minRightX {
 				rx -= 3
-				buf.DrawText(rx, r.Y, 3, " · ", th.Rail, color.None, 0)
+				buf.DrawText(rx, headerY, 3, " · ", th.Rail, color.None, 0)
 			}
 		}
 	}
@@ -308,15 +343,26 @@ func PaintDiffCard(buf *buffer.Buffer, r buffer.Rect, p DiffCardProps, th theme.
 	}
 	drawRightToken(fmt.Sprintf("+%d", p.Diff.Added), th.Success, color.None, buffer.AttrBold, 0)
 
-	// 3. Explicit localized "thinking" tag when rationale is attached.
+	// 3. Clickable localized "thinking" toggle when rationale is attached.
 	if p.HasThinking {
 		tag := loc.T(i18n.KeyTagThinking)
+		tagFG := th.TextMuted
+		tagBG := color.None
+		if p.ThinkingActive {
+			tag = " " + tag + " "
+			tagFG = th.AccentSoft
+			tagBG = th.Float
+			if tagBG.IsNone() {
+				tagBG = th.Hover
+			}
+		}
 		tw := text.StringWidth(tag, wm)
 		if rx-tw-3 >= minRightX {
 			rx -= 3
-			buf.DrawText(rx, r.Y, 3, " · ", th.Rail, color.None, 0)
+			buf.DrawText(rx, headerY, 3, " · ", th.Rail, color.None, 0)
 			rx -= tw
-			buf.DrawText(rx, r.Y, tw, tag, th.TextMuted, color.None, 0)
+			buf.DrawText(rx, headerY, tw, tag, tagFG, tagBG, 0)
+			lay.ThinkingToggleRect = buffer.Rect{X: max(minRightX, rx-1), Y: headerY, W: tw + 2, H: 1}
 		}
 	}
 
@@ -339,8 +385,8 @@ func PaintDiffCard(buf *buffer.Buffer, r buffer.Rect, p DiffCardProps, th theme.
 			if chipBG.IsNone() {
 				chipBG = th.Hover
 			}
-			buf.DrawText(chipX, r.Y, cw, chip, chipFG, chipBG, 0)
-			lay.ModeToggleRect = buffer.Rect{X: chipX, Y: r.Y, W: cw, H: 1}
+			buf.DrawText(chipX, headerY, cw, chip, chipFG, chipBG, 0)
+			lay.ModeToggleRect = buffer.Rect{X: chipX, Y: headerY, W: cw, H: 1}
 			rx = chipX
 		}
 	}
@@ -356,8 +402,8 @@ func PaintDiffCard(buf *buffer.Buffer, r buffer.Rect, p DiffCardProps, th theme.
 			if panBG.IsNone() {
 				panBG = th.Hover
 			}
-			buf.DrawText(px, r.Y, pw, pan, th.AccentSoft, panBG, 0)
-			lay.ResetPanRect = buffer.Rect{X: px, Y: r.Y, W: pw, H: 1}
+			buf.DrawText(px, headerY, pw, pan, th.AccentSoft, panBG, 0)
+			lay.ResetPanRect = buffer.Rect{X: px, Y: headerY, W: pw, H: 1}
 			rx = px
 		}
 	}
@@ -368,14 +414,14 @@ func PaintDiffCard(buf *buffer.Buffer, r buffer.Rect, p DiffCardProps, th theme.
 	if pureCreate {
 		verb = loc.T(i18n.KeyVerbCreate)
 	}
-	paintDiffVerbTarget(buf, textX, r.Y, availW, verb, p.Diff.Path, railCol, th.TextPrimary, p.VerbColWidth, wm)
+	paintDiffVerbTarget(buf, textX, headerY, availW, verb, p.Diff.Path, railCol, th.TextPrimary, p.VerbColWidth, wm)
 
 	// Body plate below header.
-	bodyH := r.H - 1
+	bodyY := headerY + 1
+	bodyH := r.Bottom() - bodyY
 	if bodyH <= 0 {
 		return lay
 	}
-	bodyY := r.Y + 1
 	bodyBottom := bodyY + bodyH
 	lay.BodyRect = buffer.Rect{X: r.X, Y: bodyY, W: r.W, H: bodyH}
 
@@ -390,29 +436,6 @@ func PaintDiffCard(buf *buffer.Buffer, r buffer.Rect, p DiffCardProps, th theme.
 
 	innerX := r.X + 2
 	y := bodyY
-
-	// Optional expanded Thinking rationale separated by a whisper hairline.
-	if len(p.ThinkingLines) > 0 && y < bodyBottom {
-		buf.DrawTextTrunc(innerX, y, innerW, loc.T(i18n.KeyReasoningOpen), th.TextMuted, color.None, buffer.AttrItalic)
-		y++
-		for li := 0; li < len(p.ThinkingLines) && y < bodyBottom; li++ {
-			lineW := innerW
-			if li == len(p.ThinkingLines)-1 && p.ThinkingOmit > 0 {
-				tag := formatDiffMoreLines(loc, p.ThinkingOmit)
-				tw := text.StringWidth(tag, wm)
-				if tw+10 < innerW {
-					buf.DrawText(r.Right()-1-tw, y, tw, tag, th.TextMuted, color.None, 0)
-					lineW = innerW - tw - 2
-				}
-			}
-			buf.DrawTextTrunc(innerX, y, lineW, p.ThinkingLines[li], th.TextSecondary, color.None, 0)
-			y++
-		}
-		if y < bodyBottom {
-			buf.DrawHLine(innerX, y, innerW, '─', th.Hairline, color.None)
-			y++
-		}
-	}
 
 	// Reserve 1 bottom row for recessed footer if vertically truncated or actively panned.
 	needFooter := omitted > 0 || (maxScroll > 0 && scrollX > 0)

@@ -111,13 +111,14 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 
 		cmdRun []cmdRunEntry
 
-		pendingReasoning    string
-		pendingReasonDurMs  int64
-		pendingReasonSeq    int64
-		pendingReasonStepID string
+		pendingReasoning     string
+		pendingReasonDurMs   int64
+		pendingReasonSeq     int64
+		pendingReasonStepID  string
+		pendingReasonIsMeta  bool
 	)
 
-	appendPendingReasoning := func(s string, durMs int64, seq int64, stepID string) {
+	appendPendingReasoning := func(s string, durMs int64, seq int64, stepID string, fromMeta bool) {
 		s = strings.TrimSpace(s)
 		if s == "" {
 			return
@@ -126,21 +127,44 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 			pendingReasoning = s
 			pendingReasonSeq = seq
 			pendingReasonStepID = stepID
+			pendingReasonIsMeta = fromMeta
 		} else {
 			pendingReasoning += "\n\n" + s
+			pendingReasonIsMeta = pendingReasonIsMeta && fromMeta
 		}
 		if durMs > 0 {
 			pendingReasonDurMs += durMs
 		}
 	}
-	takeReasoning := func(stepReason string, stepDurMs int64, seq int64, stepID string) (string, int64) {
-		appendPendingReasoning(stepReason, stepDurMs, seq, stepID)
-		out, dur := pendingReasoning, pendingReasonDurMs
+	clearPendingReasoning := func() {
 		pendingReasoning = ""
 		pendingReasonDurMs = 0
 		pendingReasonSeq = 0
 		pendingReasonStepID = ""
+		pendingReasonIsMeta = false
+	}
+	takeReasoningForProse := func(stepReason string, stepDurMs int64, seq int64, stepID string) (string, int64) {
+		appendPendingReasoning(stepReason, stepDurMs, seq, stepID, false)
+		out, dur := pendingReasoning, pendingReasonDurMs
+		clearPendingReasoning()
 		return out, dur
+	}
+	// takeReasoningForAction enforces strict per-step causal ownership: a tool/edit
+	// step carries its own reasoning and never gets cross-contaminated with an earlier
+	// todo/ask_user planning step's thoughts.
+	takeReasoningForAction := func(stepReason string, stepDurMs int64) (string, int64) {
+		sr := strings.TrimSpace(stepReason)
+		if sr != "" {
+			clearPendingReasoning()
+			return sr, stepDurMs
+		}
+		if pendingReasoning != "" && !pendingReasonIsMeta {
+			out, dur := pendingReasoning, pendingReasonDurMs
+			clearPendingReasoning()
+			return out, dur
+		}
+		clearPendingReasoning()
+		return "", 0
 	}
 
 	ensureExplore := func(step RawStep) *WorkBeatSummary {
@@ -389,7 +413,7 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 		// clickable 1-line ◇ Thought anchor whenever reasoning exists) before its tool calls.
 		if prose != "" {
 			flushAll()
-			if rText, rDur := takeReasoning(reason, reasonDur, step.Seq, step.ID); rText != "" {
+			if rText, rDur := takeReasoningForProse(reason, reasonDur, step.Seq, step.ID); rText != "" {
 				tid := fmt.Sprintf("seq:%d:thought", step.Seq)
 				res.Blocks = append(res.Blocks, Block{
 					ID:         tid,
@@ -421,7 +445,7 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 			for _, ec := range stepExploreCalls {
 				tallyExploreCall(beat, ec)
 			}
-			rText, _ := takeReasoning(reason, reasonDur, step.Seq, step.ID)
+			rText, _ := takeReasoningForAction(reason, reasonDur)
 			beat.Steps = append(beat.Steps, BeatStep{
 				Reasoning:  rText,
 				Calls:      stepExploreCalls,
@@ -455,7 +479,7 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 			if cat == toolrender.CatCommand && !isUnresolvedFail {
 				flushStepExploreCalls()
 				flushExplore()
-				rText, _ := takeReasoning(reason, reasonDur, step.Seq, step.ID)
+				rText, _ := takeReasoningForAction(reason, reasonDur)
 				reason = ""
 				reasonDur = 0
 				cmdRun = append(cmdRun, cmdRunEntry{
@@ -482,7 +506,7 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 				}
 			}
 
-			rText, _ := takeReasoning(reason, reasonDur, step.Seq, step.ID)
+			rText, _ := takeReasoningForAction(reason, reasonDur)
 			reason = ""
 			reasonDur = 0
 
@@ -528,7 +552,7 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 		if len(step.Subagents) > 0 {
 			flushAll()
 			id := fmt.Sprintf("seq:%d:subagents", step.Seq)
-			rText, _ := takeReasoning(reason, reasonDur, step.Seq, step.ID)
+			rText, _ := takeReasoningForAction(reason, reasonDur)
 			reason = ""
 			reasonDur = 0
 			res.Blocks = append(res.Blocks, Block{
@@ -559,7 +583,14 @@ func DistillTurnSteps(steps []RawStep, activeTodoTitle string, reg *toolrender.R
 		}
 
 		if reason != "" {
-			appendPendingReasoning(reason, reasonDur, step.Seq, step.ID)
+			fromMeta := len(enriched) > 0
+			for _, c := range enriched {
+				if c.Name != "todo" && c.Name != "ask_user" {
+					fromMeta = false
+					break
+				}
+			}
+			appendPendingReasoning(reason, reasonDur, step.Seq, step.ID, fromMeta)
 		}
 	}
 

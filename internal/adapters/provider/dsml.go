@@ -25,7 +25,7 @@ var dsmlCallSeq atomic.Uint64
 // code blocks and validating recovered tool names against the active tool catalog.
 var (
 	reDSMLCallsBlock = regexp.MustCompile(
-		`(?s)<[｜|][\s｜|▁]*DSML[\s｜|▁]*[｜|]\s*(?:function_)?calls\s*>(.*?)</[｜|][\s｜|▁]*DSML[\s｜|▁]*[｜|]\s*(?:function_)?calls\s*>`,
+		`(?s)<[｜|][\s｜|▁]*DSML[\s｜|▁]*[｜|]\s*(?:(?:function|tool)_)?calls\s*>(.*?)</[｜|][\s｜|▁]*DSML[\s｜|▁]*[｜|]\s*(?:(?:function|tool)_)?calls\s*>`,
 	)
 	reDSMLInvoke = regexp.MustCompile(
 		`(?s)<[｜|][\s｜|▁]*DSML[\s｜|▁]*[｜|]\s*invoke\s+name="([^"]+)"\s*>(.*?)</[｜|][\s｜|▁]*DSML[\s｜|▁]*[｜|]\s*invoke\s*>`,

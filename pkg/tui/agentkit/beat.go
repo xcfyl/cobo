@@ -138,11 +138,24 @@ func beatHasReasoning(beat *WorkBeatSummary) bool {
 	return false
 }
 
+func beatCombinedReasoning(beat *WorkBeatSummary) string {
+	if beat == nil {
+		return ""
+	}
+	var parts []string
+	for _, st := range beat.Steps {
+		if rs := strings.TrimSpace(st.Reasoning); rs != "" {
+			parts = append(parts, rs)
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
 func (tr *transcriptRenderer) beatExpanded(b Block) bool {
 	if b.Beat == nil {
 		return false
 	}
-	return tr.tv.showReasoning || tr.tv.expanded[b.ID] || b.Beat.HasUnresolvedError
+	return tr.tv.expanded[b.ID] || b.Beat.HasUnresolvedError
 }
 
 func (tr *transcriptRenderer) beatCallLines(b Block, c ToolCall, g TapeGrid, loc i18n.Bundle, mode text.WidthMode) ([]string, int) {
@@ -183,20 +196,25 @@ func (tr *transcriptRenderer) measureWorkBeat(b Block, g TapeGrid, ctx *ui.Measu
 	if b.Beat == nil {
 		return 1
 	}
-	if !tr.beatExpanded(b) {
-		return 2 // 1 Swiss telemetry row (live or settled) + 1 Canvas breathing row
+	exp := tr.beatExpanded(b)
+	thinkingOpen := tr.tv.isBlockThinkingOpen(b) && beatHasReasoning(b.Beat)
+	if !exp {
+		eyebrowH := 0
+		if thinkingOpen {
+			eyebrowH = measureCausalThinkingEyebrow(beatCombinedReasoning(b.Beat), g, tr.toolReasoningLimit(), ctx.WidthMode)
+		}
+		return eyebrowH + 2 // optional Causal Thinking Eyebrow + 1 Swiss telemetry row + 1 Canvas breathing row
 	}
-	reasonLimit := maxBeatReasoningLines
-	if tr.tv.showReasoning {
-		reasonLimit = maxXRayReasoningLines
-	}
+	reasonLimit := tr.toolReasoningLimit()
 	rows := 1 // unified Plane header
 	stageW := max(10, g.FrameW)
 	innerW := max(10, stageW-1-g.TextOff)
 	for _, st := range b.Beat.Steps {
-		if rs := strings.TrimSpace(st.Reasoning); rs != "" {
-			lines := wrapSimple(rs, innerW, ctx.WidthMode)
-			rows += min(len(lines), reasonLimit)
+		if thinkingOpen {
+			if rs := strings.TrimSpace(st.Reasoning); rs != "" {
+				lines := wrapSimple(rs, innerW, ctx.WidthMode)
+				rows += min(len(lines), reasonLimit)
+			}
 		}
 		for _, c := range st.Calls {
 			callLines, _ := tr.beatCallLines(b, c, g, ctx.Locale, ctx.WidthMode)
@@ -220,6 +238,8 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 	mode := buf.WidthMode()
 	beat := b.Beat
 	exp := tr.beatExpanded(b)
+	hasReason := beatHasReasoning(beat)
+	thinkingOpen := hasReason && tr.tv.isBlockThinkingOpen(b)
 
 	stageX := r.X + g.PadX
 	stageW := max(10, g.FrameW)
@@ -227,10 +247,27 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 	spineX := stageX + g.SpineOff
 	textX := stageX + g.TextOff
 
+	delete(tr.tv.thinkingToggleRects, b.ID)
+	delete(tr.tv.thinkingBodyRects, b.ID)
+
+	// When beat is collapsed and Thinking is open, paint the Causal Thinking Eyebrow
+	// directly ABOVE the collapsed beat row (Cause -> Effect).
+	cardY := r.Y
+	if !exp && thinkingOpen && r.H > 2 {
+		eyeH, eyeRect := paintCausalThinkingEyebrow(
+			buf, stageX, cardY, stageW, spineX, textX, max(0, r.H-2),
+			beatCombinedReasoning(beat), tr.toolReasoningLimit(), th, ctx.Locale,
+		)
+		if eyeH > 0 {
+			tr.tv.thinkingBodyRects[b.ID] = eyeRect
+			cardY += eyeH
+		}
+	}
+	if cardY >= r.Bottom() {
+		return
+	}
+
 	// Build left verb + target and right-aligned Swiss telemetry segments.
-	// Exploration rows stay monotonically calm (never flashing ◇↔●, Explored↔Exploring,
-	// muted↔bright, or swapping SampleFiles out for transient 10ms ActiveCall targets)
-	// while the single steady tail heartbeat below owns live motion.
 	var verb, target string
 	var segs []telemetrySeg
 
@@ -243,8 +280,8 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 		if beat.RecoveredErrors > 0 {
 			segs = append(segs, telemetrySeg{text: ctx.T(i18n.KeyBeatRecovered, "n", beat.RecoveredErrors), fg: th.TextMuted})
 		}
-		if beatHasReasoning(beat) {
-			segs = append(segs, telemetrySeg{text: ctx.T(i18n.KeyTagThinking), fg: th.TextMuted})
+		if hasReason {
+			segs = append(segs, thinkingTelemetrySeg(thinkingOpen, ctx.Locale, th))
 		}
 		if beat.TotalMs > 0 {
 			segs = append(segs, telemetrySeg{text: toolrender.FormatDuration(beat.TotalMs), fg: th.TextMuted})
@@ -263,8 +300,8 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 		if beat.HasUnresolvedError {
 			segs = append(segs, telemetrySeg{text: ctx.T(i18n.KeyToolFailed), fg: th.Danger, attr: buffer.AttrBold})
 		}
-		if beatHasReasoning(beat) {
-			segs = append(segs, telemetrySeg{text: ctx.T(i18n.KeyTagThinking), fg: th.TextMuted})
+		if hasReason {
+			segs = append(segs, thinkingTelemetrySeg(thinkingOpen, ctx.Locale, th))
 		}
 		if m := FormatWorkMetrics(ctx.Locale, beat.Reads, beat.Searches, beat.Lists, beat.Commands, beat.Edits, beat.RecoveredErrors); m != "" {
 			segs = append(segs, telemetrySeg{text: m, fg: th.TextMuted})
@@ -279,7 +316,7 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 		if beat.HasUnresolvedError {
 			railCol = th.Danger
 		}
-		widget.DrawRailSurface(buf, buffer.Rect{X: stageX, Y: r.Y, W: stageW, H: 1}, th.Plane, railCol)
+		widget.DrawRailSurface(buf, buffer.Rect{X: stageX, Y: cardY, W: stageW, H: 1}, th.Plane, railCol)
 	}
 
 	caret := "◇ "
@@ -295,25 +332,28 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 		caret, caretCol = "✕ ", th.Danger
 		verbCol = th.Danger
 	}
-	buf.DrawText(spineX, r.Y, 2, caret, caretCol, color.None, 0)
+	buf.DrawText(spineX, cardY, 2, caret, caretCol, color.None, 0)
 
-	rightUsed := paintRightTelemetry(buf, textX+18, stageRight-1, r.Y, segs, th)
+	rightUsed, thinkRect := paintRightTelemetryWithHit(buf, textX+18, stageRight-1, cardY, segs, th)
+	if !thinkRect.Empty() {
+		tr.tv.thinkingToggleRects[b.ID] = thinkRect
+	}
 	availW := max(4, stageRight-1-textX)
 	if rightUsed > 0 {
 		availW = max(4, availW-rightUsed-3)
 	}
-	paintSwissVerbTarget(buf, textX, r.Y, availW, verb, target, verbCol, targetCol, verbAttr, targetAttr, ctx.Locale, g.ProseW)
+	paintSwissVerbTarget(buf, textX, cardY, availW, verb, target, verbCol, targetCol, verbAttr, targetAttr, ctx.Locale, g.ProseW)
 
 	if !exp {
 		return
 	}
 
 	// Unified recessed Aperture Plate body below Plane header.
-	bodyH := max(0, r.H-2)
+	bodyY := cardY + 1
+	bodyH := max(0, r.Bottom()-bodyY-1)
 	if bodyH <= 0 {
 		return
 	}
-	bodyY := r.Y + 1
 	bodyBottom := bodyY + bodyH
 	bodyBG := th.Recess
 	if bodyBG.IsNone() {
@@ -324,10 +364,7 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 		buf.SetRune(stageX, row, '│', th.Hairline, color.None, 0)
 	}
 
-	reasonLimit := maxBeatReasoningLines
-	if tr.tv.showReasoning {
-		reasonLimit = maxXRayReasoningLines
-	}
+	reasonLimit := tr.toolReasoningLimit()
 	innerW := max(10, stageRight-1-textX)
 	y := bodyY
 
@@ -335,22 +372,24 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 		if y >= bodyBottom {
 			break
 		}
-		if rs := strings.TrimSpace(st.Reasoning); rs != "" {
-			lines := wrapSimple(rs, innerW, mode)
-			shown := min(len(lines), reasonLimit)
-			rOmit := max(0, len(lines)-shown)
-			for li := 0; li < shown && y < bodyBottom; li++ {
-				lineW := innerW
-				if li == shown-1 && rOmit > 0 {
-					tag := formatMoreLinesShort(ctx.Locale, rOmit)
-					tw := text.StringWidth(tag, mode)
-					if tw+10 < innerW {
-						buf.DrawText(stageRight-1-tw, y, tw, tag, th.TextMuted, color.None, 0)
-						lineW = innerW - tw - 2
+		if thinkingOpen {
+			if rs := strings.TrimSpace(st.Reasoning); rs != "" {
+				lines := wrapSimple(rs, innerW, mode)
+				shown := min(len(lines), reasonLimit)
+				rOmit := max(0, len(lines)-shown)
+				for li := 0; li < shown && y < bodyBottom; li++ {
+					lineW := innerW
+					if li == shown-1 && rOmit > 0 {
+						tag := formatMoreLinesShort(ctx.Locale, rOmit)
+						tw := text.StringWidth(tag, mode)
+						if tw+10 < innerW {
+							buf.DrawText(stageRight-1-tw, y, tw, tag, th.TextMuted, color.None, 0)
+							lineW = innerW - tw - 2
+						}
 					}
+					buf.DrawTextTrunc(textX, y, lineW, lines[li], th.TextMuted, color.None, buffer.AttrItalic)
+					y++
 				}
-				buf.DrawTextTrunc(textX, y, lineW, lines[li], th.TextMuted, color.None, buffer.AttrItalic)
-				y++
 			}
 		}
 		for _, c := range st.Calls {

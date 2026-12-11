@@ -34,21 +34,24 @@ type diffCacheEntry struct {
 }
 
 type TranscriptView struct {
-	blocks           []Block
-	list             *widget.VirtualList[Block, string]
-	mdCache          *markdown.BlockCache
-	tools            *toolrender.Registry
-	expanded         map[string]bool
-	diffModes        map[string]widget.DiffMode
-	diffScrollX      map[string]int
-	diffCaches       map[string]diffCacheEntry
-	diffLayouts      map[string]widget.DiffCardLayout
-	previewHighWater map[string]int
-	custom           map[string]CustomBlockRenderer
-	showReasoning    bool
-	splitDiff        bool
-	maxDiffLines     int
-	lastPulseStep    int64
+	blocks              []Block
+	list                *widget.VirtualList[Block, string]
+	mdCache             *markdown.BlockCache
+	tools               *toolrender.Registry
+	expanded            map[string]bool
+	thinkingExpanded    map[string]bool
+	thinkingToggleRects map[string]buffer.Rect
+	thinkingBodyRects   map[string]buffer.Rect
+	diffModes           map[string]widget.DiffMode
+	diffScrollX         map[string]int
+	diffCaches          map[string]diffCacheEntry
+	diffLayouts         map[string]widget.DiffCardLayout
+	previewHighWater    map[string]int
+	custom              map[string]CustomBlockRenderer
+	showReasoning       bool
+	splitDiff           bool
+	maxDiffLines        int
+	lastPulseStep       int64
 
 	OnLoadToolLog     func(call ToolCall)
 	OnInspectSubagent func(sub SubagentInfo)
@@ -60,18 +63,21 @@ func NewTranscriptView(tools *toolrender.Registry) *TranscriptView {
 		tools = toolrender.NewDefaultRegistry()
 	}
 	tv := &TranscriptView{
-		mdCache:          markdown.NewBlockCache(512),
-		tools:            tools,
-		expanded:         make(map[string]bool, 32),
-		diffModes:        make(map[string]widget.DiffMode, 16),
-		diffScrollX:      make(map[string]int, 16),
-		diffCaches:       make(map[string]diffCacheEntry, 16),
-		diffLayouts:      make(map[string]widget.DiffCardLayout, 16),
-		previewHighWater: make(map[string]int, 4),
-		custom:           make(map[string]CustomBlockRenderer),
-		splitDiff:        true,
-		maxDiffLines:     16,
-		lastPulseStep:    -1,
+		mdCache:             markdown.NewBlockCache(512),
+		tools:               tools,
+		expanded:            make(map[string]bool, 32),
+		thinkingExpanded:    make(map[string]bool, 16),
+		thinkingToggleRects: make(map[string]buffer.Rect, 32),
+		thinkingBodyRects:   make(map[string]buffer.Rect, 16),
+		diffModes:           make(map[string]widget.DiffMode, 16),
+		diffScrollX:         make(map[string]int, 16),
+		diffCaches:          make(map[string]diffCacheEntry, 16),
+		diffLayouts:         make(map[string]widget.DiffCardLayout, 16),
+		previewHighWater:    make(map[string]int, 4),
+		custom:              make(map[string]CustomBlockRenderer),
+		splitDiff:           true,
+		maxDiffLines:        16,
+		lastPulseStep:       -1,
 	}
 	tv.mdCache.SetOptions(markdown.RenderOptions{ShowLineNumbers: true})
 	tv.list = widget.NewVirtualList[Block, string](&transcriptRenderer{tv: tv})
@@ -276,6 +282,50 @@ func (tv *TranscriptView) ToggleExpand(blockID string) bool {
 
 // IsExpanded reports whether blockID is explicitly expanded.
 func (tv *TranscriptView) IsExpanded(blockID string) bool { return tv.expanded[blockID] }
+
+// ToggleThinking flips the independent Causal Thinking Eyebrow for blockID in O(log N)
+// without expanding or collapsing the tool output/diff body underneath it.
+func (tv *TranscriptView) ToggleThinking(blockID string) bool {
+	if blockID == "" {
+		return false
+	}
+	if tv.thinkingExpanded == nil {
+		tv.thinkingExpanded = make(map[string]bool, 16)
+	}
+	next := !tv.thinkingExpanded[blockID]
+	tv.thinkingExpanded[blockID] = next
+	for i, b := range tv.blocks {
+		if b.ID == blockID {
+			tv.list.UpdateItem(i, b)
+			break
+		}
+	}
+	return next
+}
+
+// SetThinkingExpanded explicitly opens or closes blockID's Causal Thinking Eyebrow.
+func (tv *TranscriptView) SetThinkingExpanded(blockID string, on bool) {
+	if blockID == "" || tv.thinkingExpanded[blockID] == on {
+		return
+	}
+	if tv.thinkingExpanded == nil {
+		tv.thinkingExpanded = make(map[string]bool, 16)
+	}
+	tv.thinkingExpanded[blockID] = on
+	for i, b := range tv.blocks {
+		if b.ID == blockID {
+			tv.list.UpdateItem(i, b)
+			break
+		}
+	}
+}
+
+// IsThinkingExpanded reports whether blockID's Causal Thinking Eyebrow is explicitly open.
+func (tv *TranscriptView) IsThinkingExpanded(blockID string) bool { return tv.thinkingExpanded[blockID] }
+
+func (tv *TranscriptView) isBlockThinkingOpen(b Block) bool {
+	return tv.showReasoning || tv.thinkingExpanded[b.ID]
+}
 
 // SetBlocks replaces the full block slice (also syncs tool registry locale lazily on paint).
 func (tv *TranscriptView) SetBlocks(blocks []Block) {
@@ -966,8 +1016,10 @@ func (tr *transcriptRenderer) diffCardProps(b Block, g TapeGrid, wm text.WidthMo
 	var rLines []string
 	var rOmit int
 	hasThinking := strings.TrimSpace(b.Reasoning) != ""
-	if hasThinking && (tr.tv.showReasoning || tr.tv.expanded[b.ID]) {
-		wrapped := wrapSimple(b.Reasoning, max(10, dw-4), wm)
+	thinkingActive := hasThinking && tr.tv.isBlockThinkingOpen(b)
+	if thinkingActive {
+		eyeW := max(10, dw-1-g.TextOff)
+		wrapped := wrapSimple(b.Reasoning, eyeW, wm)
 		shown := min(len(wrapped), tr.toolReasoningLimit())
 		rLines = wrapped[:shown]
 		rOmit = max(0, len(wrapped)-shown)
@@ -981,42 +1033,63 @@ func (tr *transcriptRenderer) diffCardProps(b Block, g TapeGrid, wm text.WidthMo
 		dur = toolrender.FormatDuration(b.DurationMs)
 	}
 	return widget.DiffCardProps{
-		Diff:          *b.Diff,
-		Cache:         tr.tv.diffCacheFor(b.ID, b.Diff, wm),
-		Mode:          tr.tv.diffModeFor(b.ID),
-		ScrollX:       tr.tv.diffScrollX[b.ID],
-		MaxLines:      limit,
-		SpineOff:      g.SpineOff,
-		TextOff:       g.TextOff,
-		VerbColWidth:  swissVerbColumnWidth(loc, g.ProseW),
-		Duration:      dur,
-		HasThinking:   hasThinking,
-		ThinkingLines: rLines,
-		ThinkingOmit:  rOmit,
-		ShowModePill:  true,
+		Diff:           *b.Diff,
+		Cache:          tr.tv.diffCacheFor(b.ID, b.Diff, wm),
+		Mode:           tr.tv.diffModeFor(b.ID),
+		ScrollX:        tr.tv.diffScrollX[b.ID],
+		MaxLines:       limit,
+		SpineOff:       g.SpineOff,
+		TextOff:        g.TextOff,
+		VerbColWidth:   swissVerbColumnWidth(loc, g.ProseW),
+		Duration:       dur,
+		HasThinking:    hasThinking,
+		ThinkingActive: thinkingActive,
+		ThinkingLines:  rLines,
+		ThinkingOmit:   rOmit,
+		ShowModePill:   true,
 	}
 }
 
 func (tr *transcriptRenderer) OnClickAt(b Block, idx int, x, y int, _ uint32, ctx *ui.EventCtx) bool {
-	if b.Kind != BlockDiff || b.Diff == nil {
-		return false
-	}
-	lay, ok := tr.tv.diffLayouts[b.ID]
-	if !ok {
-		return false
-	}
-	if !lay.ModeToggleRect.Empty() && lay.ModeToggleRect.Contains(x, y) {
-		tr.tv.diffModes[b.ID] = widget.NextDiffMode(lay.UseSplit)
-		tr.tv.diffScrollX[b.ID] = 0
-		tr.tv.list.UpdateItem(idx, b)
-		ctx.MarkHandled()
-		return true
-	}
-	if !lay.ResetPanRect.Empty() && lay.ResetPanRect.Contains(x, y) {
-		tr.tv.diffScrollX[b.ID] = 0
-		tr.tv.list.UpdateItem(idx, b)
-		ctx.MarkHandled()
-		return true
+	switch b.Kind {
+	case BlockDiff:
+		if b.Diff == nil {
+			return false
+		}
+		lay, ok := tr.tv.diffLayouts[b.ID]
+		if !ok {
+			return false
+		}
+		if !lay.ModeToggleRect.Empty() && lay.ModeToggleRect.Contains(x, y) {
+			tr.tv.diffModes[b.ID] = widget.NextDiffMode(lay.UseSplit)
+			tr.tv.diffScrollX[b.ID] = 0
+			tr.tv.list.UpdateItem(idx, b)
+			ctx.MarkHandled()
+			return true
+		}
+		if !lay.ResetPanRect.Empty() && lay.ResetPanRect.Contains(x, y) {
+			tr.tv.diffScrollX[b.ID] = 0
+			tr.tv.list.UpdateItem(idx, b)
+			ctx.MarkHandled()
+			return true
+		}
+		if (!lay.ThinkingToggleRect.Empty() && lay.ThinkingToggleRect.Contains(x, y)) ||
+			(!lay.ThinkingBodyRect.Empty() && lay.ThinkingBodyRect.Contains(x, y)) {
+			tr.tv.ToggleThinking(b.ID)
+			ctx.MarkHandled()
+			return true
+		}
+	case BlockToolGroup, BlockWorkBeat:
+		if rect, ok := tr.tv.thinkingToggleRects[b.ID]; ok && !rect.Empty() && rect.Contains(x, y) {
+			tr.tv.ToggleThinking(b.ID)
+			ctx.MarkHandled()
+			return true
+		}
+		if rect, ok := tr.tv.thinkingBodyRects[b.ID]; ok && !rect.Empty() && rect.Contains(x, y) {
+			tr.tv.ToggleThinking(b.ID)
+			ctx.MarkHandled()
+			return true
+		}
 	}
 	return false
 }
@@ -1042,8 +1115,15 @@ func (tr *transcriptRenderer) OnHorizontalWheel(b Block, idx int, delta int, ctx
 
 func (tr *transcriptRenderer) OnClick(b Block, idx int, _ uint32, ctx *ui.EventCtx) {
 	switch b.Kind {
-	case BlockReasoning, BlockToolGroup, BlockWorkBeat, BlockDiff:
+	case BlockReasoning, BlockWorkBeat, BlockDiff:
 		tr.tv.ToggleExpand(b.ID)
+		ctx.MarkHandled()
+	case BlockToolGroup:
+		if len(b.Calls) == 1 && !tr.tv.expanded[b.ID] && !tr.toolHasExpandableDetail(b) && strings.TrimSpace(b.Reasoning) != "" {
+			tr.tv.ToggleThinking(b.ID)
+		} else {
+			tr.tv.ToggleExpand(b.ID)
+		}
 		ctx.MarkHandled()
 	case BlockSubagentTree:
 		if len(b.Subagents) > 0 && tr.tv.OnInspectSubagent != nil {
