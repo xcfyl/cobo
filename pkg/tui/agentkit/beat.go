@@ -125,23 +125,6 @@ func LatestThoughtLine(raw string) string {
 	return ""
 }
 
-func (tr *transcriptRenderer) beatHasRunning(beat *WorkBeatSummary) bool {
-	if beat == nil {
-		return false
-	}
-	if beat.ActiveCall != nil {
-		return true
-	}
-	for _, st := range beat.Steps {
-		for _, c := range st.Calls {
-			if c.State == "running" || c.State == "pending" {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func beatHasReasoning(beat *WorkBeatSummary) bool {
 	if beat == nil {
 		return false
@@ -200,7 +183,6 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 	mode := buf.WidthMode()
 	beat := b.Beat
 	exp := tr.beatExpanded(b)
-	running := tr.beatHasRunning(beat)
 
 	stageX := r.X + g.PadX
 	stageW := max(10, g.FrameW)
@@ -209,25 +191,13 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 	textX := stageX + g.TextOff
 
 	// Build left verb + target and right-aligned Swiss telemetry segments.
+	// Exploration rows stay monotonically calm (never flashing ◇↔●, Explored↔Exploring,
+	// muted↔bright, or swapping SampleFiles out for transient 10ms ActiveCall targets)
+	// while the single steady tail heartbeat below owns live motion.
 	var verb, target string
 	var segs []telemetrySeg
 
-	if running && !exp && beat.ActiveCall != nil {
-		verb = ctx.T(i18n.KeyWorkbenchExploring)
-		target = tr.describeCallCompact(*beat.ActiveCall, beat.ActiveCall.ToCallInfo(), ctx.Locale)
-		doneReads, doneSearches, doneLists := beat.Reads, beat.Searches, beat.Lists
-		switch tr.tv.tools.Lookup(beat.ActiveCall.Name).Category() {
-		case toolrender.CatRead:
-			doneReads = max(0, doneReads-1)
-		case toolrender.CatSearch:
-			doneSearches = max(0, doneSearches-1)
-		case toolrender.CatList:
-			doneLists = max(0, doneLists-1)
-		}
-		if m := FormatWorkMetrics(ctx.Locale, doneReads, doneSearches, doneLists, 0, 0, beat.RecoveredErrors); m != "" {
-			segs = append(segs, telemetrySeg{text: m, fg: th.TextMuted})
-		}
-	} else if beat.Kind == "commands" {
+	if beat.Kind == "commands" {
 		verb = ctx.T(i18n.KeyVerbShell)
 		target = ctx.T(i18n.KeyEarlierCmds, "n", max(1, beat.Commands))
 		if beat.HasUnresolvedError {
@@ -283,15 +253,6 @@ func (tr *transcriptRenderer) paintWorkBeat(b Block, r buffer.Rect, g TapeGrid, 
 		caret, caretCol = "◈ ", th.Accent
 		verbCol, targetCol = th.TextSecondary, th.TextPrimary
 		verbAttr, targetAttr = buffer.AttrBold, buffer.AttrBold
-	}
-	if running {
-		caret = "● "
-		if ctx.ReducedMotion() {
-			caretCol = th.Accent
-		} else {
-			caretCol = widget.PulseColor(ctx.Now, th.Accent, th.TextMuted)
-		}
-		verbCol, targetCol = th.AccentSoft, th.TextPrimary
 	}
 	if beat.HasUnresolvedError {
 		caret, caretCol = "✕ ", th.Danger

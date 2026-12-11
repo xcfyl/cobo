@@ -322,3 +322,103 @@ func TestApplyPatchProducesFullDiffCardsWithRealLineNumbers(t *testing.T) {
 		t.Fatalf("expected 2 structured diffs from multi-file apply_patch, got %+v", diffs)
 	}
 }
+
+func TestExploreNeverStrobesOrBouncesVertically(t *testing.T) {
+	r := NewRoot(nil, Options{HomeDir: t.TempDir()})
+	defer r.Close()
+
+	// Phase 1: 2 completed reads settled into ◇ Explored composer_test.go, model_test.go
+	// while the model is thinking before issuing a 3rd fast read.
+	snap1 := app.Snapshot{
+		Session: app.Session{ID: "s-exp", Workspace: "/tmp/ws"},
+		Runs:    []app.Run{{ID: "r1", State: "running"}},
+		Messages: []agent.Entry{
+			{Seq: 1, Message: agent.Message{Role: "user", Text: "Inspect tests"}},
+			{Seq: 2, Message: agent.Message{Role: "assistant", Calls: []agent.Call{
+				{ID: "r_1", Name: "read_file", Args: json.RawMessage(`{"path":"internal/tui/composer_test.go"}`)},
+			}}},
+			{Seq: 3, Message: agent.Message{Role: "tool", CallID: "r_1", Text: "ok"}},
+			{Seq: 4, Message: agent.Message{Role: "assistant", Calls: []agent.Call{
+				{ID: "r_2", Name: "read_file", Args: json.RawMessage(`{"path":"internal/tui/model_test.go"}`)},
+			}}},
+			{Seq: 5, Message: agent.Message{Role: "tool", CallID: "r_2", Text: "ok"}},
+		},
+		Tools: []app.ToolRecord{
+			{ID: "r_1", Name: "read_file", State: "completed"},
+			{ID: "r_2", Name: "read_file", State: "completed"},
+		},
+		Partial: app.Partial{RunID: "r1", Revision: 1, Phase: "thinking", Reasoning: "Checking another file"},
+	}
+	r.SetSnapshot(snap1)
+	th := theme.Default(false)
+	h := testkit.New(120, 20, r, th, nil)
+	h.Render()
+
+	findExploreRow := func(lines []string) (int, string) {
+		for y, ln := range lines {
+			if strings.Contains(ln, "Explored") && strings.Contains(ln, "composer_test.go") {
+				return y, ln
+			}
+		}
+		return -1, ""
+	}
+	y1, ln1 := findExploreRow(h.Lines())
+	if y1 < 0 {
+		t.Fatalf("expected ◇ Explored row in phase 1:\n%s", h.PlainText())
+	}
+	if !strings.Contains(h.PlainText(), "Thinking") {
+		t.Fatalf("expected ● Thinking… tail heartbeat in phase 1:\n%s", h.PlainText())
+	}
+	glyphX := len([]rune(ln1[:strings.Index(ln1, "◇")]))
+	fg1 := h.Cell(glyphX, y1).FG
+
+	// Phase 2: 3rd fast read_file enters State="running".
+	// The ◇ Explored row MUST stay at exact same Y row, same ◇ icon, same muted color,
+	// same composer_test.go, model_test.go targets, AND ● Thinking… must stay mounted (zero bounce!).
+	snap2 := snap1
+	snap2.Messages = append(append([]agent.Entry(nil), snap1.Messages...),
+		agent.Entry{Seq: 6, Message: agent.Message{Role: "assistant", Calls: []agent.Call{
+			{ID: "r_3", Name: "read_file", Args: json.RawMessage(`{"path":"internal/tui/extra_test.go"}`)},
+		}}},
+	)
+	snap2.Tools = append(append([]app.ToolRecord(nil), snap1.Tools...),
+		app.ToolRecord{ID: "r_3", Name: "read_file", State: "running"},
+	)
+	r.SetSnapshot(snap2)
+	h.Render()
+
+	y2, ln2 := findExploreRow(h.Lines())
+	if y2 != y1 {
+		t.Fatalf("vertical bounce detected when 3rd read started: Explore jumped from y=%d to y=%d:\n%s", y1, y2, h.PlainText())
+	}
+	if !strings.Contains(ln2, "◇") || strings.Contains(ln2, "●") || strings.Contains(ln2, "Exploring") {
+		t.Fatalf("Explore row strobed icon/verb while 3rd read ran: %q", ln2)
+	}
+	if fg2 := h.Cell(glyphX, y2).FG; fg2 != fg1 {
+		t.Fatalf("Explore icon color flashed from %v to %v while 3rd read ran", fg1, fg2)
+	}
+	if !strings.Contains(h.PlainText(), "Thinking") {
+		t.Fatalf("● Thinking… unmounted during fast read (causes 2-line bounce):\n%s", h.PlainText())
+	}
+
+	// Phase 3: 3rd read_file completes -> Explore STILL stays at exact same Y row!
+	snap3 := snap2
+	snap3.Messages = append(append([]agent.Entry(nil), snap2.Messages...),
+		agent.Entry{Seq: 7, Message: agent.Message{Role: "tool", CallID: "r_3", Text: "ok"}},
+	)
+	snap3.Tools = []app.ToolRecord{
+		{ID: "r_1", Name: "read_file", State: "completed"},
+		{ID: "r_2", Name: "read_file", State: "completed"},
+		{ID: "r_3", Name: "read_file", State: "completed"},
+	}
+	r.SetSnapshot(snap3)
+	h.Render()
+
+	y3, ln3 := findExploreRow(h.Lines())
+	if y3 != y1 {
+		t.Fatalf("vertical bounce detected when 3rd read completed: y=%d -> %d:\n%s", y1, y3, h.PlainText())
+	}
+	if !strings.Contains(ln3, "read 3") {
+		t.Fatalf("expected monotonic read 3 counter after completion, got %q", ln3)
+	}
+}

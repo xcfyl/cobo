@@ -113,21 +113,8 @@ func (tv *TranscriptView) HasLiveBlock() bool {
 		switch b.Kind {
 		case BlockToolGroup:
 			for _, c := range b.Calls {
-				if c.State == "running" || c.State == "pending" {
+				if isLiveStreamingTool(tv.tools.Lookup(c.Name).Category(), c) || len(c.Preview) > 0 && (c.State == "running" || c.State == "pending") {
 					return true
-				}
-			}
-		case BlockWorkBeat:
-			if b.Beat != nil {
-				if b.Beat.ActiveCall != nil {
-					return true
-				}
-				for _, st := range b.Beat.Steps {
-					for _, c := range st.Calls {
-						if c.State == "running" || c.State == "pending" {
-							return true
-						}
-					}
 				}
 			}
 		case BlockSubagentTree:

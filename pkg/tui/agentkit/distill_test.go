@@ -459,11 +459,19 @@ func TestLiveExplorationBeatStaysSingleLineWithZeroHeightJump(t *testing.T) {
 	h := testkit.New(100, 12, rt, theme.Builtins[0], nil)
 	liveH := tv.List().ItemHeight(0)
 	liveText := h.PlainText()
-	if !strings.Contains(liveText, "● Exploring") || !strings.Contains(liveText, "pkg/tui/term/term.go") || !strings.Contains(liveText, "list 1") {
-		t.Fatalf("expected calm 1-line in-place live exploration pulse:\n%s", liveText)
+	// Live exploration beat must render calmly as ◇ Explored (never strobing ● Exploring
+	// or flashing bright green/white for 10ms reads while the tail heartbeat owns motion).
+	if !strings.Contains(liveText, "◇ Explored") || !strings.Contains(liveText, "term.go") || !strings.Contains(liveText, "list 1") {
+		t.Fatalf("expected calm monotonic ◇ Explored row while active read runs:\n%s", liveText)
+	}
+	if strings.Contains(liveText, "● Exploring") {
+		t.Fatalf("exploration beat must not flash ● Exploring:\n%s", liveText)
+	}
+	if tv.HasLiveBlock() {
+		t.Fatal("exploration beat alone should not trigger 200ms pulse ticks")
 	}
 
-	// Settling c2 must morph to ◇ Explored with IDENTICAL row height (zero vertical jump!).
+	// Settling c2 must preserve IDENTICAL row height, icon, verb, and target (zero strobe!).
 	liveSteps[0].Calls[1].State = "completed"
 	liveSteps[0].Calls[1].DurationMs = 11
 	settledRes := agentkit.DistillTurnSteps(liveSteps, "", reg, false)

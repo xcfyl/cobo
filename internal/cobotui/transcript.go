@@ -121,7 +121,7 @@ func (r *Root) syncTranscript(rebuild bool, now time.Time) {
 		r.lastToolPreviewVer = metaVer
 		stream.start = len(history)
 		stream.undo = projectUndoNoticesLoc(r.locale, r.state)
-		hasActiveInHist := hasActiveBlockInSlice(history)
+		hasActiveInHist := hasActiveBlockInSlice(history, r.tools)
 		live := appendStreamingBlocks(blocks[:0], r.state, r.locale, len(history) > 0, hasActiveInHist, pulseElapsedMs, thoughtDurMs)
 		history = append(history, live...)
 		r.shell.SetTranscript(append(history, stream.undo...))
@@ -132,7 +132,7 @@ func (r *Root) syncTranscript(rebuild bool, now time.Time) {
 		if stream.start >= 0 && stream.start <= len(existing) {
 			histSlice = existing[:stream.start]
 		}
-		hasActiveInHist := hasActiveBlockInSlice(histSlice)
+		hasActiveInHist := hasActiveBlockInSlice(histSlice, r.tools)
 		live := appendStreamingBlocks(blocks[:0], r.state, r.locale, stream.start > 0, hasActiveInHist, pulseElapsedMs, thoughtDurMs)
 		if len(live) != stream.count {
 			if len(stream.undo) > 0 {
@@ -182,7 +182,14 @@ func (r *Root) syncLiveToolPreview() {
 	}
 }
 
-func hasActiveBlockInSlice(blocks []agentkit.Block) bool {
+// hasActiveBlockInSlice reports whether a long-running streaming milestone (a live
+// shell command or active subagent batch) already owns the focal pulse ● in history.
+// Fast read-only exploration beats and file edits deliberately keep the tail ● Thinking…
+// pulse mounted so consecutive 5–15ms reads/searches never cause 2-line vertical bounce.
+func hasActiveBlockInSlice(blocks []agentkit.Block, reg *toolrender.Registry) bool {
+	if reg == nil {
+		reg = toolrender.NewDefaultRegistry()
+	}
 	for i := len(blocks) - 1; i >= 0; i-- {
 		b := blocks[i]
 		if b.Streaming {
@@ -191,13 +198,13 @@ func hasActiveBlockInSlice(blocks []agentkit.Block) bool {
 		switch b.Kind {
 		case agentkit.BlockToolGroup:
 			for _, c := range b.Calls {
-				if c.State == "running" || c.State == "pending" {
+				if c.State != "running" && c.State != "pending" {
+					continue
+				}
+				cat := reg.Lookup(c.Name).Category()
+				if cat == toolrender.CatCommand || len(c.Preview) > 0 {
 					return true
 				}
-			}
-		case agentkit.BlockWorkBeat:
-			if b.Beat != nil && b.Beat.ActiveCall != nil {
-				return true
 			}
 		case agentkit.BlockSubagentTree:
 			for _, sa := range b.Subagents {

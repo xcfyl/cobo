@@ -184,6 +184,13 @@ func (tr *transcriptRenderer) toolReasoningLimit() int {
 	return maxBeatReasoningLines
 }
 
+func isLiveStreamingTool(cat toolrender.Category, c ToolCall) bool {
+	if c.State != "running" && c.State != "pending" {
+		return false
+	}
+	return cat != toolrender.CatRead && cat != toolrender.CatSearch && cat != toolrender.CatList && cat != toolrender.CatEdit
+}
+
 func (tr *transcriptRenderer) measureToolGroup(b Block, g TapeGrid, ctx *ui.MeasureCtx) int {
 	if len(b.Calls) == 0 {
 		return 1
@@ -192,8 +199,8 @@ func (tr *transcriptRenderer) measureToolGroup(b Block, g TapeGrid, ctx *ui.Meas
 	// Single-call layout: Swiss Telemetry row (resting) <-> Unified Aperture Plate (expanded).
 	if len(b.Calls) == 1 {
 		c := b.Calls[0]
-		isRunning := c.State == "running" || c.State == "pending"
-		if isRunning {
+		cat := tr.tv.tools.Lookup(c.Name).Category()
+		if isLiveStreamingTool(cat, c) {
 			extra := 0
 			if tr.tv.showReasoning && strings.TrimSpace(b.Reasoning) != "" {
 				lines := wrapSimple(b.Reasoning, max(10, g.ProseW-2), ctx.WidthMode)
@@ -305,13 +312,14 @@ func (tr *transcriptRenderer) paintSingleToolCall(
 	mode := buf.WidthMode()
 	info := c.ToCallInfo()
 	cat := tr.tv.tools.Lookup(c.Name).Category()
-	isRunning := c.State == "running" || c.State == "pending"
 	isFailed := c.State == "failed"
 	isReadOnly := cat == toolrender.CatRead || cat == toolrender.CatSearch || cat == toolrender.CatList
 	stageRight := stageX + stageW
 
 	// 1. Live running tool: breathing ● + Swiss verb/target + recessed live stdout preview well.
-	if isRunning {
+	//    Fast read-only / edit tools skip the transient bright flash and render directly
+	//    in calm resting form so 5–15ms SSD reads never strobe between bright ● and muted ◇.
+	if isLiveStreamingTool(cat, c) {
 		y := r.Y
 		if tr.tv.showReasoning && strings.TrimSpace(b.Reasoning) != "" && y < r.Bottom() {
 			lines := wrapSimple(b.Reasoning, max(10, g.ProseW-2), mode)

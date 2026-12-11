@@ -148,7 +148,7 @@ A terminal interface must **never flicker under any condition** — not during h
        - Before Tool / Exploration / Diff: tucked inside the step to eliminate `thought → tool` alternation fatigue, **explicitly marked with `thinking` / `思考` in the right telemetry column**; clicking that single step opens its Aperture Plate with its rationale intact, and `Ctrl+R` toggles full-session expansion.
      - **Typed Read-Only Exploration (`read_file`, `grep`, `glob`, `list_files`, `git_diff`, `web_search`, `web_fetch`, `lsp`)**:
        - 1 consecutive call → standalone 1-line `◇ Read <path>`.
-       - ≥ 2 consecutive calls → 1 clue-rich `◇ Explored <top 2 targets>` row with right-aligned `read X · search Y · 17ms` (also stays 1 line while running for zero height chatter).
+       - ≥ 2 consecutive calls → 1 calm, monotonic `◇ Explored <top 2 targets>` row with right-aligned `read X · search Y · 17ms` — never flashing `◇`↔`●` or `Explored`↔`Exploring`, never swapping targets mid-flight, and never unmounting the bottom `● Thinking…` heartbeat during fast 5–15ms reads/searches/edits (zero vertical bounce, zero strobe).
      - **Shell Commands (`shell` / `bash` / `run_command`)**:
        - 1–3 consecutive non-failing commands → each stands alone (preferring model `description`, otherwise stripping leading `cd <dir> &&` / `cd <dir>;`). Running commands and settled commands with output render inside the unified full-width Two-Tone Plate (`Plane` header + `┃` semantic rail, `Recess` interior + `│` hairline, right-aligned `+N lines` with 3-col breathing gap; `[note] ...` harness lines stripped).
        - ≥ 4 consecutive non-failing commands → earlier `N - 2` fold into `◇ Shell  N earlier commands`, always keeping the latest 2 (and any running command) visible.
