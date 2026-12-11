@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	"cobo.local/agent/internal/agent"
@@ -27,7 +26,7 @@ func collectReadPaths(state agent.State) []string {
 	var out []string
 	add := func(p string) {
 		p = strings.TrimSpace(p)
-		if p == "" || strings.HasPrefix(p, "@spill/") || filepath.IsAbs(p) || seen[p] {
+		if p == "" || strings.HasPrefix(p, "@spill/") || seen[p] {
 			return
 		}
 		seen[p] = true
@@ -153,6 +152,10 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 		}
 	}
 
+	liveMode := prep.build.ModeFunc
+	if liveMode == nil {
+		liveMode = func() string { return prep.build.Mode }
+	}
 	rec := &journal{
 		ctx:     ctx,
 		s:       s,
@@ -161,7 +164,7 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 		hooks:   env.Hooks,
 		turn:    state.Turns,
 		lastSeq: lastSeq,
-		undo:    s.newUndoRecorder(j.Run, j.Workspace, prep.build.Mode, eff.Snapshot),
+		undo:    s.newUndoRecorder(j.Run, j.Workspace, liveMode, eff.Snapshot),
 	}
 	defer rec.undo.finish(ctx)
 	runCtx := agent.WithSessionCacheKey(ctx, j.SessionID)
@@ -279,7 +282,7 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 		Tools:            env.Tools,
 		Recorder:         rec,
 		Observe:          rec.observe,
-		Before:           s.beforeHookWithGuard(j.SessionID, j.ID, prep.build.Mode, prep.policy, env.Hooks, skillRT.Check),
+		Before:           s.beforeHookWithGuard(j.SessionID, j.ID, liveMode, prep.policy, env.Hooks, skillRT.Check),
 		After:            afterFn,
 		OnStop:           stopFn,
 		TransformContext: transformFn,
@@ -301,16 +304,32 @@ func (s *Service) execute(ctx context.Context, j Job) (agent.Outcome, LifecycleH
 			MaxParallel:       maxParallel,
 			DoomLoopThreshold: doomThreshold,
 			DynamicContext: func() string {
-				todos, tErr := s.sessionTools.Todos(j.SessionID)
-				if tErr != nil || len(todos) == 0 {
-					return ""
+				var blocks []string
+				if cur := liveMode(); cur != "" && cur != prep.build.Mode {
+					blocks = append(blocks, formatLiveModeNotice(cur))
 				}
-				return FormatTodos(todos)
+				if todos, tErr := s.sessionTools.Todos(j.SessionID); tErr == nil && len(todos) > 0 {
+					blocks = append(blocks, FormatTodos(todos))
+				}
+				return strings.Join(blocks, "\n\n")
 			},
 		},
 	}
 	outcome, runErr := loop.Run(runCtx, state)
 	return outcome, env.Hooks, runErr
+}
+
+func formatLiveModeNotice(mode string) string {
+	desc := mode
+	switch mode {
+	case "read-only":
+		desc = "read-only (Plan Mode — filesystem writes are blocked)"
+	case "workspace-write":
+		desc = "workspace-write (writes limited to workspace, /tmp, private $TMPDIR, and caches)"
+	case "full-access":
+		desc = "full-access (OS sandbox disabled; full host filesystem and shell access active)"
+	}
+	return "## Live Execution Mode Update\n- The user switched this session's execution mode to: " + desc + ". Follow this updated mode immediately."
 }
 
 func completeHistory(entries []agent.Entry, open []agent.CallState) []agent.Entry {

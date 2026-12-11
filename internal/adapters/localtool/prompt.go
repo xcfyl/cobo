@@ -27,6 +27,7 @@ type PromptContext struct {
 type toolPromptOptions struct {
 	Protocol         string
 	Model            string
+	InitialMode      string
 	Mode             string
 	Profiles         []string
 	DeferredBuiltins []string
@@ -173,10 +174,32 @@ func renderToolInstructions(opts toolPromptOptions, specs []agent.Spec) string {
 		}
 		rules = append(rules, "Use search_tools(query=...) to activate deferred tools on demand ("+strings.Join(hidden, "; ")+").")
 	}
-	if len(rules) == 0 {
-		return ""
+	var out string
+	if len(rules) > 0 {
+		out = "## Tool use\n- " + strings.Join(rules, "\n- ")
 	}
-	return "## Tool use\n- " + strings.Join(rules, "\n- ")
+	if opts.InitialMode != "" && opts.Mode != "" && opts.Mode != opts.InitialMode {
+		notice := "## Live Execution Mode Update\n- The user switched this session's execution mode from " + opts.InitialMode + " to " + describeExecutionMode(opts.Mode) + ". Follow this updated mode immediately."
+		if out != "" {
+			out += "\n\n" + notice
+		} else {
+			out = notice
+		}
+	}
+	return out
+}
+
+func describeExecutionMode(mode string) string {
+	switch mode {
+	case "read-only":
+		return "read-only (Plan Mode with reads limited to the workspace, runtime files, caches, and configured read paths)"
+	case "workspace-write":
+		return "workspace-write (writes limited to the workspace, /tmp, private $TMPDIR, caches, and configured write paths, with .git and .cobo read-only)"
+	case "full-access":
+		return "full-access (OS sandbox disabled; full host filesystem and shell access active — exercise extra caution with destructive commands)"
+	default:
+		return mode
+	}
 }
 
 func gitSnapshot(ctx context.Context, dir string) string {
@@ -222,16 +245,7 @@ func BuildSystemInstructions(ctx context.Context, pc PromptContext) string {
 	fmt.Fprintf(&env, "- Date: %s\n", time.Now().Format("2006-01-02"))
 	fmt.Fprintf(&env, "- OS/Arch: %s/%s\n", runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintf(&env, "- Workspace: %s\n", pc.Workspace)
-	modeDesc := pc.Mode
-	switch pc.Mode {
-	case "read-only":
-		modeDesc = "read-only (Plan Mode with reads limited to the workspace, runtime files, caches, and configured read paths)"
-	case "workspace-write":
-		modeDesc = "workspace-write (writes limited to the workspace, private $TMPDIR, caches, and configured write paths, with .git and .cobo read-only)"
-	case "full-access":
-		modeDesc = "full-access (OS sandbox disabled; exercise extra caution with destructive commands)"
-	}
-	fmt.Fprintf(&env, "- Execution mode: %s\n", modeDesc)
+	fmt.Fprintf(&env, "- Execution mode: %s\n", describeExecutionMode(pc.Mode))
 	fmt.Fprintf(&env, "- Outbound shell network: %v\n", pc.AllowNetwork)
 	if pc.ModelName != "" {
 		fmt.Fprintf(&env, "- Active model: %s (%s)\n", pc.ModelName, pc.Protocol)

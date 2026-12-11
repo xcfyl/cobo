@@ -160,11 +160,21 @@ type subagentTool struct {
 	s            *Service
 	job          Job
 	mode         string
+	modeFn       func() string
 	mcpServers   []MCPServer
 	policy       ToolPolicy
 	wsCfg        WorkspaceConfig
 	customAgents map[string]CustomAgentDef
 	skillRT      *skillRuntime
+}
+
+func (t subagentTool) currentMode() string {
+	if t.modeFn != nil {
+		if m := strings.TrimSpace(t.modeFn()); m != "" {
+			return m
+		}
+	}
+	return t.mode
 }
 
 // CanParallel unlocks true same-turn fan-out for read-only roles (explore, review,
@@ -296,7 +306,7 @@ func (t subagentTool) Run(ctx context.Context, inv agent.Invocation) (agent.Resu
 	} else if profile.ReasoningEffort == "" && eff.ReasoningEffort != "" {
 		profile.ReasoningEffort = eff.ReasoningEffort
 	}
-	mode := t.mode
+	mode := t.currentMode()
 	if roleReadOnly {
 		mode = "read-only"
 	} else if isCustom && customDef.Mode == "workspace-write" && mode == "full-access" {
@@ -522,6 +532,11 @@ func (s *Service) executeSubagent(ctx context.Context, workspace string, child S
 	for _, entry := range state.History {
 		seq = max(seq, entry.Seq)
 	}
+	subModeFn := opts.ModeFunc
+	if subModeFn == nil {
+		subMode := opts.Mode
+		subModeFn = func() string { return subMode }
+	}
 	snapshotWS := ""
 	if cfg.Branch == "" && opts.Mode != "read-only" {
 		snapshotWS = workspace
@@ -533,7 +548,7 @@ func (s *Service) executeSubagent(ctx context.Context, workspace string, child S
 		tools: subToolset,
 		id:    subID,
 		seq:   seq,
-		undo:  s.newUndoRecorder(child.Parent, snapshotWS, opts.Mode, subWS.Resolved.Effective.Snapshot),
+		undo:  s.newUndoRecorder(child.Parent, snapshotWS, subModeFn, subWS.Resolved.Effective.Snapshot),
 	}
 	// Inherit parent policy, deny rules, extension guardrail hooks, and custom Before hook!
 	// Also enforce scoped allowed/denied rules (e.g. shell:go test, apply_patch:docs/**)
@@ -556,7 +571,7 @@ func (s *Service) executeSubagent(ctx context.Context, workspace string, child S
 		}
 		return subSkillRT.Check(ch)
 	}
-	parentBefore := s.beforeHookWithGuard(child.Parent.SessionID, child.Parent.ID, opts.Mode, policy, env.Hooks, subGuard)
+	parentBefore := s.beforeHookWithGuard(child.Parent.SessionID, child.Parent.ID, subModeFn, policy, env.Hooks, subGuard)
 	var afterFn agent.AfterToolCall
 	if env.Hooks != nil {
 		afterFn = func(actx context.Context, c agent.Call, res agent.Result) (agent.Result, error) {

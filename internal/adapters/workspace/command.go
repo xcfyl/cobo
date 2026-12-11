@@ -518,31 +518,48 @@ func StreamCommandWithOptions(ctx context.Context, dir, program string, args []s
 // StreamShellWithOptions runs a non-login shell command rooted at workspaceDir
 // (for sandboxing) with optional workspace-relative working directory relCwd.
 func StreamShellWithOptions(ctx context.Context, workspaceDir, relCwd, command string, opts CommandOptions, sink agent.OutputSink) (string, *agent.Execution, error) {
+	sandboxMode := opts.EffectiveSandbox()
 	if strings.TrimSpace(command) == "" {
 		err := errors.New("provide a shell command")
-		return "", &agent.Execution{Outcome: "start_failed", Sandbox: opts.Sandbox, Error: err.Error()}, err
+		return "", &agent.Execution{Outcome: "start_failed", Sandbox: sandboxMode, Error: err.Error()}, err
 	}
 	targetDir := workspaceDir
 	if strings.TrimSpace(relCwd) != "" {
-		clean, err := CleanPath(relCwd)
-		if err != nil {
-			return "", &agent.Execution{Outcome: "start_failed", Sandbox: opts.Sandbox, Error: err.Error()}, err
-		}
-		root, err := os.OpenRoot(workspaceDir)
-		if err != nil {
-			return "", &agent.Execution{Outcome: "start_failed", Sandbox: opts.Sandbox, Error: err.Error()}, err
-		}
-		info, statErr := root.Stat(clean)
-		_ = root.Close()
-		if statErr != nil {
-			return "", &agent.Execution{Outcome: "start_failed", Sandbox: opts.Sandbox, Error: statErr.Error()}, statErr
-		}
-		if !info.IsDir() {
-			err := fmt.Errorf("cwd %q is not a directory", relCwd)
-			return "", &agent.Execution{Outcome: "start_failed", Sandbox: opts.Sandbox, Error: err.Error()}, err
-		}
-		if clean != "." {
-			targetDir = filepath.Join(workspaceDir, clean)
+		if sandboxMode == ModeFullAccess && (filepath.IsAbs(relCwd) || strings.HasPrefix(relCwd, "~") || !filepath.IsLocal(relCwd)) {
+			abs, err := resolveHostPath(workspaceDir, relCwd)
+			if err != nil {
+				return "", &agent.Execution{Outcome: "start_failed", Sandbox: sandboxMode, Error: err.Error()}, err
+			}
+			info, statErr := os.Stat(abs)
+			if statErr != nil {
+				return "", &agent.Execution{Outcome: "start_failed", Sandbox: sandboxMode, Error: statErr.Error()}, statErr
+			}
+			if !info.IsDir() {
+				err := fmt.Errorf("cwd %q is not a directory", relCwd)
+				return "", &agent.Execution{Outcome: "start_failed", Sandbox: sandboxMode, Error: err.Error()}, err
+			}
+			targetDir = abs
+		} else {
+			clean, err := CleanPath(relCwd)
+			if err != nil {
+				return "", &agent.Execution{Outcome: "start_failed", Sandbox: sandboxMode, Error: err.Error()}, err
+			}
+			root, err := os.OpenRoot(workspaceDir)
+			if err != nil {
+				return "", &agent.Execution{Outcome: "start_failed", Sandbox: sandboxMode, Error: err.Error()}, err
+			}
+			info, statErr := root.Stat(clean)
+			_ = root.Close()
+			if statErr != nil {
+				return "", &agent.Execution{Outcome: "start_failed", Sandbox: sandboxMode, Error: statErr.Error()}, statErr
+			}
+			if !info.IsDir() {
+				err := fmt.Errorf("cwd %q is not a directory", relCwd)
+				return "", &agent.Execution{Outcome: "start_failed", Sandbox: sandboxMode, Error: err.Error()}, err
+			}
+			if clean != "." {
+				targetDir = filepath.Join(workspaceDir, clean)
+			}
 		}
 	}
 	shell := "/bin/sh"
@@ -558,7 +575,7 @@ func streamCommandExec(ctx context.Context, sandboxRoot, workDir, program string
 	execCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	sandboxMode := opts.Sandbox
+	sandboxMode := opts.EffectiveSandbox()
 	cmd, cleanup, err := NewCommandWithOptions(execCtx, sandboxRoot, workDir, program, args, opts)
 	if err != nil {
 		info := &agent.Execution{Outcome: "start_failed", Sandbox: sandboxMode, Error: err.Error()}

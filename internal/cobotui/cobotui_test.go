@@ -41,6 +41,27 @@ func TestCommandRegistryDispatchAndCompletionAgree(t *testing.T) {
 	if !seen["/extra"] || seen["/sidebar"] || findSlashCommand("/sidebar") != findSlashCommand("/info") || findSlashCommand("/q") != findSlashCommand("/quit") {
 		t.Fatal("built-in aliases or extension precedence changed")
 	}
+	modeCases := map[string]string{
+		"read":            "read-only",
+		"ro":              "read-only",
+		"plan":            "read-only",
+		"read-only":       "read-only",
+		"write":           "workspace-write",
+		"sandbox":         "workspace-write",
+		"workspace":       "workspace-write",
+		"workspace-write": "workspace-write",
+		"full":            "full-access",
+		"FULL":            "full-access",
+		"unrestricted":    "full-access",
+		"full-access":     "full-access",
+		"":                "",
+		"bogus":           "",
+	}
+	for in, want := range modeCases {
+		if got := normalizeModeArg(in); got != want {
+			t.Fatalf("normalizeModeArg(%q) = %q, want %q", in, got, want)
+		}
+	}
 }
 
 func loadSessionFixture(t *testing.T) fixtureBundle {

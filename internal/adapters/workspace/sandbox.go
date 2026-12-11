@@ -19,15 +19,27 @@ const (
 
 // CommandOptions controls OS-level sandboxing and output spilling for subprocess execution.
 type CommandOptions struct {
-	Sandbox            string // "", "read-only", "workspace-write", "full-access"
+	Sandbox            string            // "", "read-only", "workspace-write", "full-access"
+	ModeFunc           func() string     `json:"-"` // optional live session-mode resolver overriding static Sandbox
 	AllowNetwork       bool
 	HomeDir            string            // Cobo data dir (~/.cobo) protected from sandboxed reads
 	ExtraReadDirs      []string          // existing, read-only external directories
 	WritablePaths      []string          // optional additional writable paths in workspace-write mode
+	ScratchDir         string            // optional run-scoped persistent private $TMPDIR reused across commands
 	SpillDir           string            // optional directory to spill full untruncated command logs
 	CallID             string            // tool call ID used as spill filename
 	GlobalExtensionDir string            // read-only code for one installed extension
 	Env                map[string]string // command environment overrides applied inside the sandbox
+}
+
+// EffectiveSandbox returns the live sandbox mode, consulting ModeFunc when set.
+func (o CommandOptions) EffectiveSandbox() string {
+	if o.ModeFunc != nil {
+		if m := strings.TrimSpace(o.ModeFunc()); ValidMode(m) {
+			return m
+		}
+	}
+	return o.Sandbox
 }
 
 func ValidMode(mode string) bool {
@@ -50,8 +62,12 @@ func (c toolCommand) cleanup() {
 }
 
 func prepareToolCommand(root, dir, program string, args []string, opts CommandOptions, hasPTY bool) (toolCommand, error) {
+	opts.Sandbox = opts.EffectiveSandbox()
 	c := toolCommand{program: program, args: args, env: Environment()}
 	if opts.Sandbox == "" || opts.Sandbox == ModeFullAccess {
+		if opts.ScratchDir != "" {
+			sandboxTempEnvironment(&c, opts.ScratchDir, opts.Sandbox)
+		}
 		for key, value := range opts.Env {
 			c.env = withEnvOverride(c.env, key, value)
 		}
@@ -222,12 +238,17 @@ func commonCacheDirs() []string {
 	return dirs
 }
 
-func workspaceWriteEnvironment(c *toolCommand, scratch string) {
-	c.env = withEnvOverride(c.env, "TMPDIR", scratch)
-	if runtime.GOOS == "darwin" {
-		c.env = withEnvOverride(c.env, "TMPPREFIX", filepath.Join(scratch, "zsh"))
+func sandboxTempEnvironment(c *toolCommand, scratch, mode string) {
+	if scratch != "" {
+		c.env = withEnvOverride(c.env, "TMPDIR", scratch)
+		c.env = withEnvOverride(c.env, "TMP", scratch)
+		c.env = withEnvOverride(c.env, "TEMP", scratch)
+		if runtime.GOOS == "darwin" {
+			c.env = withEnvOverride(c.env, "TMPPREFIX", filepath.Join(scratch, "zsh"))
+		}
 	}
-	if os.Getenv("GOCACHE") == "" {
+	configureDarwinDeveloperToolchain(c)
+	if mode == ModeWorkspaceWrite && scratch != "" && os.Getenv("GOCACHE") == "" {
 		if _, err := os.Stat(goCacheDir()); errors.Is(err, os.ErrNotExist) {
 			c.env = withEnvOverride(c.env, "GOCACHE", filepath.Join(scratch, "go-build"))
 		}
@@ -254,9 +275,54 @@ func sensitiveReadDenyPaths(coboHome string) []string {
 			filepath.Join(home, ".gnupg"),
 			filepath.Join(home, ".config", "gh"),
 			filepath.Join(home, ".netrc"),
+			filepath.Join(home, ".git-credentials"),
 		)
 	}
 	return uniquePaths(raw)
+}
+
+// gitReadConfigPaths returns user Git configuration paths that must be readable
+// (or return ENOENT rather than EPERM when absent) so git does not abort with
+// exit 128 under Seatbelt. Plaintext credentials (~/.git-credentials) are
+// strictly excluded via sensitiveReadDenyPaths.
+func gitReadConfigPaths(coboHome string) (literals []string, subpaths []string) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return nil, nil
+	}
+	protected := sensitiveReadDenyPaths(coboHome)
+	allowed := func(p string) bool {
+		if pathIn(p, protected) {
+			return false
+		}
+		if resolved, err := filepath.EvalSymlinks(p); err == nil && pathIn(filepath.Clean(resolved), protected) {
+			return false
+		}
+		return true
+	}
+	for _, p := range []string{
+		filepath.Join(home, ".gitconfig"),
+		filepath.Join(home, ".gitignore_global"),
+		filepath.Join(home, ".gitattributes"),
+	} {
+		if allowed(p) {
+			literals = append(literals, p)
+		}
+	}
+	cfgDir := filepath.Join(home, ".config", "git")
+	if allowed(cfgDir) {
+		subpaths = append(subpaths, cfgDir)
+	}
+	return uniquePaths(literals), uniquePaths(subpaths)
+}
+
+func sbplRegexString(pattern string) (string, error) {
+	if pattern == "" || strings.ContainsAny(pattern, "\x00\r\n") {
+		return "", fmt.Errorf("invalid sandbox regex %q", pattern)
+	}
+	escaped := strings.ReplaceAll(pattern, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+	return `#"` + escaped + `"`, nil
 }
 
 // SeatbeltPolicy builds a macOS sandbox-exec (SBPL) policy for mode.
@@ -273,14 +339,15 @@ var seatbeltRuntimePaths = []string{
 	"/opt/homebrew/bin", "/opt/homebrew/sbin", "/opt/homebrew/lib", "/opt/homebrew/share", "/opt/homebrew/Cellar", "/opt/homebrew/opt",
 	"/opt/homebrew/etc/openssl@3/openssl.cnf", "/usr/local/etc/openssl@3/openssl.cnf",
 	"/System/Library", "/System/Cryptexes", "/System/Volumes/Preboot/Cryptexes/OS", "/Library/Apple", "/Library/Developer/CommandLineTools", "/Library/Frameworks",
+	"/Library/Preferences", "/private/var/db/timezone",
 	"/Applications/Xcode.app/Contents", "/private/var/select/sh", "/private/var/db/xcode_select_link",
-	"/etc/ssl", "/etc/hosts", "/etc/resolv.conf", "/private/etc/localtime", "/etc/zshenv", "/etc/zshrc", "/etc/passwd", "/etc/group",
+	"/etc/ssl", "/etc/hosts", "/etc/resolv.conf", "/etc/gitconfig", "/private/etc/localtime", "/etc/zshenv", "/etc/zshrc", "/etc/passwd", "/etc/group",
 }
 
 // SeatbeltPolicyWithOptions limits filesystem access while leaving unrelated
 // Seatbelt operations at their defaults.
 func SeatbeltPolicyWithOptions(workspaceDir, cmdTmpDir string, opts CommandOptions) (string, error) {
-	mode := opts.Sandbox
+	mode := opts.EffectiveSandbox()
 	if mode != ModeReadOnly && mode != ModeWorkspaceWrite {
 		return "", fmt.Errorf("unsupported seatbelt mode %q", mode)
 	}
@@ -292,17 +359,24 @@ func SeatbeltPolicyWithOptions(workspaceDir, cmdTmpDir string, opts CommandOptio
 	b.WriteString("(version 1)\n")
 	b.WriteString("(allow default)\n")
 
+	extraReads := sandboxExtraPaths(absWS, opts.HomeDir, opts.ExtraReadDirs, true)
 	readable := append([]string{absWS, cmdTmpDir}, seatbeltRuntimePaths...)
+	readable = append(readable, darwinDeveloperDirs()...)
 	readable = append(readable, toolchainReadPaths(opts.HomeDir)...)
-	readable = append(readable, sandboxExtraPaths(absWS, opts.HomeDir, opts.ExtraReadDirs, true)...)
+	readable = append(readable, extraReads...)
 	caches := sandboxExtraPaths(absWS, opts.HomeDir, commonCacheDirs(), true)
 	readable = append(readable, caches...)
+
+	var extraWrites []string
 	writable := []string{absWS, cmdTmpDir}
 	if mode == ModeWorkspaceWrite {
-		extra := sandboxExtraPaths(absWS, opts.HomeDir, opts.WritablePaths, false)
-		readable = append(readable, extra...)
+		scratchRoots := []string{"/private/tmp", "/private/var/tmp"}
+		readable = append(readable, scratchRoots...)
+		writable = append(writable, scratchRoots...)
+		extraWrites = sandboxExtraPaths(absWS, opts.HomeDir, opts.WritablePaths, false)
+		readable = append(readable, extraWrites...)
 		writable = append(writable, caches...)
-		writable = append(writable, extra...)
+		writable = append(writable, extraWrites...)
 	}
 	protected := sensitiveReadDenyPaths(opts.HomeDir)
 	var exceptions, nestedProtected []string
@@ -317,21 +391,50 @@ func SeatbeltPolicyWithOptions(workspaceDir, cmdTmpDir string, opts CommandOptio
 			break
 		}
 	}
+	gitLiterals, gitSubpaths := gitReadConfigPaths(opts.HomeDir)
+	userTmp := darwinUserTempDir()
+	var xcrunRegex string
+	if userTmp != "" {
+		if q, qErr := sbplRegexString("^" + regexp.QuoteMeta(userTmp) + "/xcrun_db.*$"); qErr == nil {
+			xcrunRegex = q
+		}
+	}
+
 	readExceptions := append([]string{opts.GlobalExtensionDir}, exceptions...)
 	readOps := "file-read* file-map-executable process-exec"
 	b.WriteString("(deny " + readOps + ")\n")
 	// The dynamic loader opens the root directory during startup.
 	b.WriteString("(allow file-read-data (literal \"/\"))\n")
+	if err := seatbeltPathRule(&b, "allow "+readOps, "subpath", append(readable, gitSubpaths...)); err != nil {
+		return "", err
+	}
+	if err := seatbeltPathRule(&b, "allow file-read*", "literal", gitLiterals); err != nil {
+		return "", err
+	}
+	if xcrunRegex != "" {
+		b.WriteString("(allow file-read* (regex " + xcrunRegex + "))\n")
+	}
 	for _, rule := range []struct {
 		action string
 		paths  []string
-	}{{"allow", readable}, {"deny", protected}, {"allow", exceptions}, {"deny", nestedProtected}, {"allow", []string{opts.GlobalExtensionDir}}} {
+	}{{"deny", protected}, {"allow", exceptions}, {"deny", nestedProtected}, {"allow", []string{opts.GlobalExtensionDir}}} {
 		if err := seatbeltPathRule(&b, rule.action+" "+readOps, "subpath", rule.paths); err != nil {
 			return "", err
 		}
 	}
-	parents := []string{"/var", "/tmp", "/etc"}
-	for _, path := range uniquePaths(append(readable, readExceptions...)) {
+	parents := []string{
+		"/var", "/tmp", "/etc",
+		"/System", "/System/Volumes", "/System/Volumes/Data",
+		"/private/var/db", "/private/var/folders",
+	}
+	metaTargets := append(append([]string(nil), readable...), readExceptions...)
+	metaTargets = append(metaTargets, gitLiterals...)
+	metaTargets = append(metaTargets, gitSubpaths...)
+	if userTmp != "" {
+		parents = append(parents, userTmp)
+		metaTargets = append(metaTargets, userTmp)
+	}
+	for _, path := range uniquePaths(metaTargets) {
 		for parent := filepath.Dir(path); ; parent = filepath.Dir(parent) {
 			parents = append(parents, parent)
 			if parent == "/" {
@@ -352,14 +455,44 @@ func SeatbeltPolicyWithOptions(workspaceDir, cmdTmpDir string, opts CommandOptio
   (literal "/dev/dtracehelper")
   (regex #"^/dev/ttys[0-9]+$")
   (regex #"^/dev/fd/"))` + "\n")
+	if xcrunRegex != "" {
+		b.WriteString("(allow file-write* (regex " + xcrunRegex + "))\n")
+	}
 
-	if mode == ModeWorkspaceWrite {
+	switch mode {
+	case ModeReadOnly:
+		// Allow writing only to the command's private ephemeral $TMPDIR (never workspace or host /tmp)
+		// so shells (zsh heredocs), pipes, and read-only tooling work cleanly.
+		if cleanTmp := strings.TrimSpace(cmdTmpDir); cleanTmp != "" && !pathIn(cleanTmp, protected) && !pathWithin(cleanTmp, absWS) {
+			if err := seatbeltPathRule(&b, "allow file-write*", "subpath", []string{cleanTmp}); err != nil {
+				return "", err
+			}
+			if err := seatbeltPathRule(&b, "deny file-write*", "subpath", protected); err != nil {
+				return "", err
+			}
+		}
+	case ModeWorkspaceWrite:
 		metadata := []string{
 			filepath.Join(absWS, ".git"),
 			filepath.Join(absWS, ".cobo"),
 			opts.GlobalExtensionDir,
 		}
+		if resolvedWS, rErr := filepath.EvalSymlinks(absWS); rErr == nil {
+			resolvedWS = filepath.Clean(resolvedWS)
+			if resolvedWS != absWS {
+				metadata = append(metadata,
+					filepath.Join(resolvedWS, ".git"),
+					filepath.Join(resolvedWS, ".cobo"),
+				)
+			}
+		}
 		metadata = append(metadata, nestedProtected...)
+		// Keep explicit ExtraReadDirs strictly read-only even if located under /private/tmp.
+		for _, roDir := range extraReads {
+			if !pathWithin(roDir, absWS) && !pathIn(roDir, extraWrites) {
+				metadata = append(metadata, roDir)
+			}
+		}
 		for _, rule := range []struct {
 			action string
 			paths  []string

@@ -71,16 +71,33 @@ type preparedPatch struct {
 // without performing any filesystem I/O, so callers can reject malformed patch
 // arguments before prompting for approval.
 func ValidateFilePatches(files []FilePatch) error {
+	return ValidateFilePatchesWithOptions(files, "", "", false)
+}
+
+// ValidateFilePatchesWithOptions checks the pure structural invariants of a
+// patch batch without performing filesystem writes. When allowExternal is true
+// (full-access mode), explicit external host paths are permitted subject to
+// .git and Cobo data directory guardrails.
+func ValidateFilePatchesWithOptions(files []FilePatch, workspaceDir, coboHome string, allowExternal bool) error {
 	if len(files) == 0 {
 		return errors.New("provide at least one file operation")
 	}
 	if len(files) > 32 {
 		return errors.New("patch exceeds maximum of 32 files")
 	}
+	cleanPatchPath := func(raw string) (string, error) {
+		if raw != "" && filepath.IsLocal(raw) {
+			return CleanPath(raw)
+		}
+		if allowExternal {
+			return validateExternalFilePath(workspaceDir, coboHome, raw)
+		}
+		return CleanPath(raw)
+	}
 	seenSrc := make(map[string]bool, len(files))
 	seenDest := make(map[string]bool, len(files))
 	for _, fp := range files {
-		clean, err := CleanPath(fp.Path)
+		clean, err := cleanPatchPath(fp.Path)
 		if err != nil {
 			return fmt.Errorf("%s: %w", fp.Path, err)
 		}
@@ -108,7 +125,7 @@ func ValidateFilePatches(files []FilePatch) error {
 			if fp.Create || fp.Delete {
 				return fmt.Errorf("%s: renameTo cannot be combined with create or delete", clean)
 			}
-			rt, err := CleanPath(fp.RenameTo)
+			rt, err := cleanPatchPath(fp.RenameTo)
 			if err != nil {
 				return fmt.Errorf("%s: renameTo %s: %w", clean, fp.RenameTo, err)
 			}
@@ -163,26 +180,27 @@ func ValidateFilePatches(files []FilePatch) error {
 }
 
 func (w *Workspace) preparePatch(files []FilePatch, requireRead bool) ([]preparedPatch, error) {
-	if err := ValidateFilePatches(files); err != nil {
+	allowExternal, home := w.isFullAccess()
+	if err := ValidateFilePatchesWithOptions(files, w.dir, home, allowExternal); err != nil {
 		return nil, err
 	}
 
 	plans := make([]preparedPatch, 0, len(files))
 
 	for _, fp := range files {
-		clean, err := CleanPath(fp.Path)
+		clean, _, err := w.resolveTargetPath(fp.Path)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", fp.Path, err)
 		}
 		var renameTo string
 		if strings.TrimSpace(fp.RenameTo) != "" {
-			rt, err := CleanPath(fp.RenameTo)
+			rt, _, err := w.resolveTargetPath(fp.RenameTo)
 			if err != nil {
 				return nil, fmt.Errorf("%s: renameTo %s: %w", clean, fp.RenameTo, err)
 			}
 			renameTo = rt
 			if renameTo != clean {
-				if _, err := w.root.Lstat(renameTo); !errors.Is(err, fs.ErrNotExist) {
+				if _, err := w.lstatTarget(renameTo); !errors.Is(err, fs.ErrNotExist) {
 					if err == nil {
 						return nil, fmt.Errorf("%s: rename destination %s already exists", clean, renameTo)
 					}
@@ -191,7 +209,7 @@ func (w *Workspace) preparePatch(files []FilePatch, requireRead bool) ([]prepare
 			}
 		}
 
-		info, statErr := w.root.Lstat(clean)
+		info, statErr := w.lstatTarget(clean)
 		switch {
 		case fp.Create:
 			if !errors.Is(statErr, fs.ErrNotExist) {
@@ -217,7 +235,7 @@ func (w *Workspace) preparePatch(files []FilePatch, requireRead bool) ([]prepare
 					return nil, fmt.Errorf("%s: overwrite requires a regular file", clean)
 				}
 				var before []byte
-				if raw, rerr := w.Read(clean, 1<<20); rerr == nil {
+				if raw, rerr := w.readTarget(clean, 1<<20); rerr == nil {
 					before = raw
 				}
 				plans = append(plans, preparedPatch{
@@ -245,7 +263,7 @@ func (w *Workspace) preparePatch(files []FilePatch, requireRead bool) ([]prepare
 				return nil, fmt.Errorf("%s: overwrite requires a regular file", clean)
 			} else {
 				var before []byte
-				if raw, rerr := w.Read(clean, 1<<20); rerr == nil {
+				if raw, rerr := w.readTarget(clean, 1<<20); rerr == nil {
 					before = raw
 				}
 				plans = append(plans, preparedPatch{
@@ -268,7 +286,7 @@ func (w *Workspace) preparePatch(files []FilePatch, requireRead bool) ([]prepare
 			if len(fp.Hunks) > 0 || fp.Content != "" {
 				return nil, fmt.Errorf("%s: delete does not accept content or hunks", clean)
 			}
-			before, err := w.Read(clean, 1<<20)
+			before, err := w.readTarget(clean, 1<<20)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", clean, err)
 			}
@@ -294,7 +312,7 @@ func (w *Workspace) preparePatch(files []FilePatch, requireRead bool) ([]prepare
 			if requireRead && len(fp.Hunks) > 0 && !w.hasStamp(clean) {
 				return nil, fmt.Errorf("read before edit: call read_file on %s before editing it", clean)
 			}
-			before, err := w.Read(clean, 1<<20)
+			before, err := w.readTarget(clean, 1<<20)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", clean, err)
 			}
@@ -398,7 +416,7 @@ func (w *Workspace) applyPatchFile(plan preparedPatch) (file, description string
 		if err := w.verifyPatchInput(plan); err != nil {
 			return "", "", err
 		}
-		if err := w.root.Remove(plan.path); err != nil {
+		if err := w.removeTarget(plan.path); err != nil {
 			return "", "", fmt.Errorf("%s: %w", plan.path, err)
 		}
 		w.clearStamp(plan.path)
@@ -438,9 +456,9 @@ func (w *Workspace) movePatchFile(plan preparedPatch) (string, string, error) {
 	if err := w.createPatchFile(plan.renameTo, plan); err != nil {
 		return "", "", fmt.Errorf("%s: %w", plan.renameTo, err)
 	}
-	if err := w.root.Remove(plan.path); err != nil {
+	if err := w.removeTarget(plan.path); err != nil {
 		failure := fmt.Errorf("%s: %w", plan.path, err)
-		if cleanupErr := w.root.Remove(plan.renameTo); cleanupErr != nil && !errors.Is(cleanupErr, fs.ErrNotExist) {
+		if cleanupErr := w.removeTarget(plan.renameTo); cleanupErr != nil && !errors.Is(cleanupErr, fs.ErrNotExist) {
 			failure = errors.Join(failure, fmt.Errorf("could not remove rename destination %s: %w", plan.renameTo, cleanupErr))
 		}
 		return "", "", failure
@@ -457,7 +475,7 @@ func (w *Workspace) movePatchFile(plan preparedPatch) (string, string, error) {
 }
 
 func (w *Workspace) verifyPatchInput(plan preparedPatch) error {
-	current, err := w.Read(plan.path, 1<<20)
+	current, err := w.readTarget(plan.path, 1<<20)
 	if err != nil {
 		return fmt.Errorf("%s: %w", plan.path, err)
 	}
@@ -468,10 +486,8 @@ func (w *Workspace) verifyPatchInput(plan preparedPatch) error {
 }
 
 func (w *Workspace) createPatchFile(name string, plan preparedPatch) error {
-	if dir := filepath.Dir(name); dir != "." {
-		if err := w.root.MkdirAll(dir, 0755); err != nil {
-			return err
-		}
+	if err := w.mkdirAllTarget(filepath.Dir(name), 0755); err != nil {
+		return err
 	}
 	return w.writeAtomic(name, plan.after, plan.perm, true, nil)
 }
@@ -481,11 +497,11 @@ func (w *Workspace) writeAtomic(clean, content string, perm fs.FileMode, create 
 		perm = 0644
 	}
 	tmp := filepath.Join(filepath.Dir(clean), ".cobo-"+agent.ID())
-	f, err := w.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	f, err := w.openFileTarget(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 	if err != nil {
 		return err
 	}
-	defer w.root.Remove(tmp)
+	defer w.removeTarget(tmp)
 	if _, err := f.WriteString(content); err != nil {
 		_ = f.Close()
 		return err
@@ -494,16 +510,16 @@ func (w *Workspace) writeAtomic(clean, content string, perm fs.FileMode, create 
 		return err
 	}
 	if create {
-		return w.root.Link(tmp, clean)
+		return w.linkTarget(tmp, clean)
 	}
-	current, err := w.Read(clean, 1<<20)
+	current, err := w.readTarget(clean, 1<<20)
 	if err != nil {
 		return err
 	}
 	if !bytes.Equal(current, expectedBefore) {
 		return errors.New("file changed while preparing edit; reread it")
 	}
-	return w.root.Rename(tmp, clean)
+	return w.renameTarget(tmp, clean)
 }
 
 func (w *Workspace) writeAtomicReplace(clean, content string, perm fs.FileMode) error {
@@ -511,11 +527,11 @@ func (w *Workspace) writeAtomicReplace(clean, content string, perm fs.FileMode) 
 		perm = 0644
 	}
 	tmp := filepath.Join(filepath.Dir(clean), ".cobo-"+agent.ID())
-	f, err := w.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	f, err := w.openFileTarget(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 	if err != nil {
 		return err
 	}
-	defer w.root.Remove(tmp)
+	defer w.removeTarget(tmp)
 	if _, err := f.WriteString(content); err != nil {
 		_ = f.Close()
 		return err
@@ -523,7 +539,7 @@ func (w *Workspace) writeAtomicReplace(clean, content string, perm fs.FileMode) 
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return w.root.Rename(tmp, clean)
+	return w.renameTarget(tmp, clean)
 }
 
 const (

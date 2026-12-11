@@ -184,11 +184,18 @@ func serverKey(dir string, cfg Server) string {
 		o.ExpiresAt = ""
 		norm.OAuth = &o
 	}
-	raw, _ := json.Marshal(struct {
+	sb := norm.sandboxOptions()
+	sb.Sandbox = sb.EffectiveSandbox()
+	sb.ModeFunc = nil
+	norm.Sandbox.ModeFunc = nil
+	raw, err := json.Marshal(struct {
 		Dir     string                   `json:"dir"`
 		Server  Server                   `json:"server"`
 		Sandbox workspace.CommandOptions `json:"sandbox"`
-	}{Dir: dir, Server: norm, Sandbox: norm.sandboxOptions()})
+	}{Dir: dir, Server: norm, Sandbox: sb})
+	if err != nil {
+		raw = []byte(fmt.Sprintf("%s|%s|%s|%v", dir, cfg.Name, sb.Sandbox, norm))
+	}
 	sum := sha256.Sum256(raw)
 	return cfg.Name + ":" + hex.EncodeToString(sum[:8])
 }

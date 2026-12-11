@@ -10,11 +10,12 @@ import (
 
 func TestSeatbeltPolicyGeneration(t *testing.T) {
 	ws := t.TempDir()
-	ro, err := SeatbeltPolicy(ws, ModeReadOnly, "", false)
+	ro, err := SeatbeltPolicy(ws, ModeReadOnly, "/private/tmp/cobo-ro", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(ro, "(deny file-write*)") || !strings.Contains(ro, ws) || !strings.Contains(ro, "(deny network*)") {
+	if !strings.Contains(ro, "(deny file-write*)") || !strings.Contains(ro, ws) || !strings.Contains(ro, "(deny network*)") ||
+		!strings.Contains(ro, `(subpath "/private/tmp/cobo-ro")`) || strings.Contains(ro, `(subpath "/private/tmp")`) {
 		t.Fatalf("unexpected read-only policy:\n%s", ro)
 	}
 
@@ -22,8 +23,9 @@ func TestSeatbeltPolicyGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(ww, "(deny file-write*)") || strings.Contains(ww, "(subpath \"/private/tmp\")") ||
-		!strings.Contains(ww, "(subpath \"/private/tmp/cobo-test\")") || !strings.Contains(ww, "(deny network*)") {
+	if !strings.Contains(ww, "(deny file-write*)") || !strings.Contains(ww, `(subpath "/private/tmp")`) ||
+		!strings.Contains(ww, `(subpath "/private/var/tmp")`) || !strings.Contains(ww, `(subpath "/private/tmp/cobo-test")`) ||
+		!strings.Contains(ww, "(deny network*)") {
 		t.Fatalf("unexpected workspace-write policy:\n%s", ww)
 	}
 
@@ -210,5 +212,183 @@ func TestSandboxDeniesCredentialsWorktreeAndProtectedDirs(t *testing.T) {
 	}, nil)
 	if err != nil || !strings.Contains(out, "ok") {
 		t.Fatalf("expected normal workspace write to succeed: out=%q info=%+v err=%v", out, info, err)
+	}
+}
+
+func TestSandboxGitHeredocTmpAndLiveModeSwitch(t *testing.T) {
+	if !SandboxAvailable() {
+		t.Skip("OS sandbox unavailable")
+	}
+	ws := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "dynamic.txt")
+	scratch := t.TempDir()
+
+	// Initialize a tiny git repo inside ws (outside sandbox).
+	if _, err := RunCommand(context.Background(), ws, "git", "init", "-q"); err != nil {
+		t.Skipf("git unavailable: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "hello.txt"), []byte("hello\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Both read-only and workspace-write run git cleanly without xcrun_db or .gitconfig errors,
+	//    and support zsh/sh heredocs via private writable $TMPDIR + TMPPREFIX.
+	for _, mode := range []string{ModeReadOnly, ModeWorkspaceWrite} {
+		out, info, err := StreamShellWithOptions(context.Background(), ws, "",
+			"git --version && git status --short && cat <<'EOF'\nheredoc-ok\nEOF",
+			CommandOptions{Sandbox: mode, ScratchDir: scratch}, nil)
+		if strings.Contains(out, "sandbox_apply") {
+			t.Skip("nested sandbox-exec disallowed by parent sandbox")
+		}
+		if err != nil {
+			t.Fatalf("mode=%s git+heredoc failed: err=%v info=%+v out=%q", mode, err, info, out)
+		}
+		if !strings.Contains(out, "hello.txt") || !strings.Contains(out, "heredoc-ok") {
+			t.Fatalf("mode=%s missing expected git/heredoc output: %q", mode, out)
+		}
+		if strings.Contains(out, "xcrun_db") || strings.Contains(out, "Operation not permitted") {
+			t.Fatalf("mode=%s leaked sandbox warnings in git output: %q", mode, out)
+		}
+	}
+
+	// 2. Run-scoped ScratchDir persists $TMPDIR files across consecutive shell calls.
+	out, _, err := StreamShellWithOptions(context.Background(), ws, "",
+		`printf persisted > "$TMPDIR/cross-turn.txt"`,
+		CommandOptions{Sandbox: ModeWorkspaceWrite, ScratchDir: scratch}, nil)
+	if err != nil {
+		t.Fatalf("write to run-scoped $TMPDIR failed: %v (%q)", err, out)
+	}
+	out, _, err = StreamShellWithOptions(context.Background(), ws, "",
+		`cat "$TMPDIR/cross-turn.txt"`,
+		CommandOptions{Sandbox: ModeWorkspaceWrite, ScratchDir: scratch}, nil)
+	if err != nil || strings.TrimSpace(out) != "persisted" {
+		t.Fatalf("read back run-scoped $TMPDIR failed: out=%q err=%v", out, err)
+	}
+
+	// 3. /tmp writes succeed in workspace-write and are denied in read-only.
+	tmpMarker := filepath.Join("/tmp", "cobo-sb-test-"+filepath.Base(ws))
+	defer os.Remove(tmpMarker)
+	out, info, err := StreamShellWithOptions(context.Background(), ws, "",
+		"echo blocked > "+tmpMarker,
+		CommandOptions{Sandbox: ModeReadOnly, ScratchDir: scratch}, nil)
+	if err == nil || info == nil || !info.SandboxDenied {
+		t.Fatalf("read-only should block /tmp write: out=%q info=%+v err=%v", out, info, err)
+	}
+	out, info, err = StreamShellWithOptions(context.Background(), ws, "",
+		"echo allowed > "+tmpMarker+" && cat "+tmpMarker,
+		CommandOptions{Sandbox: ModeWorkspaceWrite, ScratchDir: scratch}, nil)
+	if err != nil || !strings.Contains(out, "allowed") {
+		t.Fatalf("workspace-write should allow /tmp write: out=%q info=%+v err=%v", out, info, err)
+	}
+
+	// 4. Live ModeFunc switching to ModeFullAccess immediately unlocks outside writes & cwd.
+	currentMode := ModeReadOnly
+	opts := CommandOptions{
+		Sandbox:    ModeReadOnly,
+		ModeFunc:   func() string { return currentMode },
+		ScratchDir: scratch,
+	}
+	_, info, err = StreamShellWithOptions(context.Background(), ws, "", "echo nope > inside.txt", opts, nil)
+	if err == nil || info == nil || !info.SandboxDenied {
+		t.Fatalf("expected initial read-only ModeFunc to deny write: info=%+v err=%v", info, err)
+	}
+	currentMode = ModeFullAccess
+	out, info, err = StreamShellWithOptions(context.Background(), ws, outsideDir, "echo full-ok > "+outsideFile+" && pwd", opts, nil)
+	if err != nil || info == nil || info.Sandbox != ModeFullAccess {
+		t.Fatalf("expected live ModeFunc switch to full-access to succeed: out=%q info=%+v err=%v", out, info, err)
+	}
+	if data, rErr := os.ReadFile(outsideFile); rErr != nil || strings.TrimSpace(string(data)) != "full-ok" {
+		t.Fatalf("outside file content = %q (%v)", string(data), rErr)
+	}
+}
+
+func TestFullAccessExternalFileToolsAndGuardrails(t *testing.T) {
+	wsDir := t.TempDir()
+	extDir := t.TempDir()
+	coboHome := t.TempDir()
+
+	extFile := filepath.Join(extDir, "hello.go")
+	if err := os.WriteFile(extFile, []byte("package ext\n\nconst V = 1\nconst W = 2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(extDir, ".git"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	extGitCfg := filepath.Join(extDir, ".git", "config")
+	if err := os.WriteFile(extGitCfg, []byte("[core]\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	credFile := filepath.Join(coboHome, "credentials.json")
+	if err := os.WriteFile(credFile, []byte(`{"secret":"nope"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	credLink := filepath.Join(extDir, "sneaky-cred.json")
+	if err := os.Symlink(credFile, credLink); err != nil {
+		t.Fatal(err)
+	}
+
+	ws, err := Open(wsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+
+	full := false
+	ws.SetFullAccess(func() bool { return full }, coboHome)
+
+	// 1. In workspace-write (full=false), external paths are rejected everywhere.
+	if _, err := ws.ReadFile(extFile, 0, 0, 0); err == nil {
+		t.Fatal("expected ReadFile outside workspace to fail when full=false")
+	}
+	if _, err := ws.WriteFile(context.Background(), WriteOptions{Path: filepath.Join(extDir, "new.txt"), Content: "hi"}); err == nil {
+		t.Fatal("expected WriteFile outside workspace to fail when full=false")
+	}
+
+	// 2. Flip live full-access predicate to true -> external read/write/edit/patch all work!
+	full = true
+	dirListing, err := ws.ReadFile(extDir, 0, 0, 0)
+	if err != nil || !strings.Contains(dirListing.Text, "hello.go") {
+		t.Fatalf("full-access external directory read failed: %v\n%s", err, dirListing.Text)
+	}
+	// RequireRead still enforced on external existing file before reading.
+	if _, err := ws.EditWithOptions(context.Background(), EditOptions{
+		Path: extFile, Old: "const V = 1", New: "const V = 2", RequireRead: true,
+	}); err == nil || !strings.Contains(err.Error(), "read before edit") {
+		t.Fatalf("expected RequireRead on external file before reading, got %v", err)
+	}
+	readRes, err := ws.ReadFile(extFile, 0, 0, 0)
+	if err != nil || !strings.Contains(readRes.Text, "3|const V = 1") {
+		t.Fatalf("full-access external ReadFile failed: %v\n%s", err, readRes.Text)
+	}
+	if _, err := ws.EditWithOptions(context.Background(), EditOptions{
+		Path:        extFile,
+		Edits:       []EditChange{{Old: "const V = 1", New: "const V = 10"}, {Old: "const W = 2", New: "const W = 20"}},
+		RequireRead: true,
+	}); err != nil {
+		t.Fatalf("full-access external multi-edit failed: %v", err)
+	}
+	createdPath := filepath.Join(extDir, "sub", "created.txt")
+	if _, err := ws.WriteFile(context.Background(), WriteOptions{Path: createdPath, Content: "created\n", RequireRead: true}); err != nil {
+		t.Fatalf("full-access external WriteFile failed: %v", err)
+	}
+	if _, err := ws.ApplyPatchWithOptions(context.Background(), []FilePatch{{
+		Path:  createdPath,
+		Hunks: []PatchHunk{{Old: "created", New: "patched"}},
+	}}, true); err != nil {
+		t.Fatalf("full-access external ApplyPatch failed: %v", err)
+	}
+	if got, err := os.ReadFile(createdPath); err != nil || string(got) != "patched\n" {
+		t.Fatalf("patched external content = %q (%v)", string(got), err)
+	}
+
+	// 3. Guardrails still strictly block .git metadata and Cobo data/credentials (including symlinks).
+	for _, forbidden := range []string{extGitCfg, credFile, credLink} {
+		if _, err := ws.ReadFile(forbidden, 0, 0, 0); err == nil {
+			t.Fatalf("full-access ReadFile should block %s", forbidden)
+		}
+		if _, err := ws.WriteFile(context.Background(), WriteOptions{Path: forbidden, Content: "pwn"}); err == nil {
+			t.Fatalf("full-access WriteFile should block %s", forbidden)
+		}
 	}
 }

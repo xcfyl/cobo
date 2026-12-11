@@ -50,17 +50,14 @@ func (s *Service) prepareRun(j Job) (runPreparation, error) {
 
 	var mcpServers []MCPServer
 	var policy ToolPolicy
-	mode := j.Mode
+	mode := s.SessionMode(j.SessionID, j.Mode)
 	if mode == "" {
 		mode = eff.Mode
-	}
-	if mode == "" {
-		mode = "workspace-write"
 	}
 	if resumed {
 		mcpServers = EffectiveMCPServers(j.Tools.MCP, j.Tools.MCPServers)
 		policy = j.Tools.Policy
-		if j.Tools.Mode != "" {
+		if mode == "" && j.Tools.Mode != "" {
 			mode = j.Tools.Mode
 		}
 	} else if s.options != nil {
@@ -78,6 +75,9 @@ func (s *Service) prepareRun(j Job) (runPreparation, error) {
 				policy.AllowNetwork = true
 			}
 		}
+	}
+	if mode == "" {
+		mode = "workspace-write"
 	}
 	if !slices.Contains(policy.RequireApproval, "skill_manage") && !slices.Contains(policy.Allow, "skill_manage") {
 		policy.RequireApproval = append(policy.RequireApproval, "skill_manage")
@@ -116,6 +116,7 @@ func (s *Service) prepareRun(j Job) (runPreparation, error) {
 		MCPServers:          mcpServers,
 		Disabled:            policy.Disabled,
 		Mode:                mode,
+		ModeFunc:            func() string { return s.SessionMode(j.SessionID, mode) },
 		AllowNetwork:        policy.AllowNetwork,
 		Protocol:            profile.Protocol,
 		ModelName:           profile.Model,
@@ -160,6 +161,7 @@ func (s *Service) addSessionTools(j Job, prep runPreparation, env *Environment, 
 			s:            s,
 			job:          j,
 			mode:         prep.build.Mode,
+			modeFn:       prep.build.ModeFunc,
 			mcpServers:   prep.build.MCPServers,
 			policy:       prep.policy,
 			wsCfg:        prep.workspace,

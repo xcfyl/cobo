@@ -80,6 +80,10 @@ func linuxSandboxPath(root, path string) (string, error) {
 	return filepath.EvalSymlinks(absoluteSandboxPath(root, path))
 }
 
+func darwinDeveloperDirs() []string             { return nil }
+func darwinUserTempDir() string                 { return "" }
+func configureDarwinDeveloperToolchain(*toolCommand) {}
+
 func linuxSandboxMounts(root, scratch string, opts CommandOptions) ([]linuxMount, error) {
 	mounts := make(map[string]linuxMountKind)
 	aliases := make(map[string]string)
@@ -102,6 +106,10 @@ func linuxSandboxMounts(root, scratch string, opts CommandOptions) ([]linuxMount
 	for _, path := range sandboxExtraPaths(root, opts.HomeDir, opts.ExtraReadDirs, true) {
 		addGrant(path, linuxReadOnly)
 	}
+	gitLiterals, gitSubpaths := gitReadConfigPaths(opts.HomeDir)
+	for _, path := range append(gitLiterals, gitSubpaths...) {
+		addGrant(path, linuxReadOnly)
+	}
 	cacheMode := linuxReadOnly
 	if opts.Sandbox == ModeWorkspaceWrite {
 		cacheMode = linuxWritable
@@ -114,7 +122,7 @@ func linuxSandboxMounts(root, scratch string, opts CommandOptions) ([]linuxMount
 	}
 	mounts[root] = cacheMode
 	if scratch != "" {
-		mounts[scratch] = cacheMode
+		mounts[scratch] = linuxWritable
 	}
 	var hiddenDirs []string
 	var readOnlyPaths []string
@@ -221,15 +229,21 @@ func prepareSandbox(c *toolCommand, root, dir string, opts CommandOptions, hasPT
 	if err != nil {
 		return err
 	}
-	scratch := filepath.Join(c.tmpDir, "tmp")
-	if err := os.Mkdir(scratch, 0700); err != nil {
-		return err
-	}
-	if opts.Sandbox == ModeWorkspaceWrite {
-		workspaceWriteEnvironment(c, scratch)
+	scratch := strings.TrimSpace(opts.ScratchDir)
+	if scratch != "" {
+		if err := os.MkdirAll(scratch, 0700); err != nil {
+			return err
+		}
+		if resolved, err := filepath.EvalSymlinks(scratch); err == nil {
+			scratch = filepath.Clean(resolved)
+		}
 	} else {
-		c.env = withEnvOverride(c.env, "TMPDIR", scratch)
+		scratch = filepath.Join(c.tmpDir, "tmp")
+		if err := os.Mkdir(scratch, 0700); err != nil {
+			return err
+		}
 	}
+	sandboxTempEnvironment(c, scratch, opts.Sandbox)
 	mounts, err := linuxSandboxMounts(root, scratch, opts)
 	if err != nil {
 		return err
@@ -238,7 +252,13 @@ func prepareSandbox(c *toolCommand, root, dir string, opts CommandOptions, hasPT
 	if err := os.WriteFile(mask, nil, 0000); err != nil {
 		return err
 	}
-	args := append(bubblewrapBaseArgs(opts.AllowNetwork, hasPTY), "--dir", "/tmp")
+	tmpFlag := []string{"--dir", "/tmp"}
+	if opts.Sandbox == ModeWorkspaceWrite {
+		// Provide a private, isolated writable /tmp inside the mount namespace
+		// (matching Codex / Claude Code) without exposing host /tmp contents.
+		tmpFlag = []string{"--tmpfs", "/tmp"}
+	}
+	args := append(bubblewrapBaseArgs(opts.AllowNetwork, hasPTY), tmpFlag...)
 	var remount []string
 	for _, m := range mounts {
 		switch m.kind {

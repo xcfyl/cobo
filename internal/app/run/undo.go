@@ -9,6 +9,7 @@ import (
 // An unfinished checkpoint stays hidden if the daemon stops during the turn.
 type undoRecorder struct {
 	open      func(context.Context) (UndoSnapshots, error)
+	modeFn    func() string
 	snapshots UndoSnapshots
 	store     workspaceCheckpointStore
 	run       Run
@@ -17,9 +18,9 @@ type undoRecorder struct {
 	attempted bool
 }
 
-func (s *Service) newUndoRecorder(r Run, workspace, mode string, enabled *bool) undoRecorder {
-	undo := undoRecorder{store: s.checkpoints, run: r}
-	if workspace == "" || mode == "read-only" || enabled != nil && !*enabled {
+func (s *Service) newUndoRecorder(r Run, workspace string, modeFn func() string, enabled *bool) undoRecorder {
+	undo := undoRecorder{store: s.checkpoints, run: r, modeFn: modeFn}
+	if workspace == "" || enabled != nil && !*enabled {
 		return undo
 	}
 	undo.open = func(ctx context.Context) (UndoSnapshots, error) {
@@ -30,6 +31,9 @@ func (s *Service) newUndoRecorder(r Run, workspace, mode string, enabled *bool) 
 
 func (u *undoRecorder) begin(ctx context.Context, turn int, seq int64) {
 	if u.attempted {
+		return
+	}
+	if u.modeFn != nil && u.modeFn() == "read-only" {
 		return
 	}
 	u.attempted = true

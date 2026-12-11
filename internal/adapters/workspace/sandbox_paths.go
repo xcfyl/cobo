@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 )
 
 func pathWithin(path, parent string) bool {
@@ -105,4 +106,113 @@ func toolchainReadPaths(home string) []string {
 		paths = append(paths, filepath.Join(cache, "node"))
 	}
 	return sandboxExtraPaths("", home, paths, true)
+}
+
+func containsGitPathSegment(p string) bool {
+	for _, part := range strings.Split(filepath.ToSlash(filepath.Clean(p)), "/") {
+		if part == ".git" {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveHostPath(workspaceDir, raw string) (string, error) {
+	p := strings.TrimSpace(raw)
+	if p == "" || strings.ContainsRune(p, 0) {
+		return "", fmt.Errorf("invalid path %q", raw)
+	}
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return "", fmt.Errorf("resolve home directory for %q: %w", raw, err)
+		}
+		if p == "~" {
+			p = home
+		} else {
+			p = filepath.Join(home, p[2:])
+		}
+	}
+	if !filepath.IsAbs(p) {
+		if strings.TrimSpace(workspaceDir) == "" {
+			return "", fmt.Errorf("relative path %q requires a workspace directory", raw)
+		}
+		p = filepath.Join(workspaceDir, p)
+	}
+	return filepath.Clean(p), nil
+}
+
+func resolveExistingAncestor(abs string) string {
+	cur := filepath.Clean(abs)
+	var tail []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			out := filepath.Clean(resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				out = filepath.Join(out, tail[i])
+			}
+			return out
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func isProtectedCoboDataPath(abs, coboHome string) bool {
+	for _, root := range coboDataPaths(coboHome) {
+		if !pathWithin(abs, root) {
+			continue
+		}
+		worktrees := filepath.Join(root, "worktrees")
+		if abs != worktrees && pathWithin(abs, worktrees) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func validateExternalFilePath(workspaceDir, coboHome, raw string) (string, error) {
+	abs, err := resolveHostPath(workspaceDir, raw)
+	if err != nil {
+		return "", err
+	}
+	for _, candidate := range []string{abs, resolveExistingAncestor(abs)} {
+		if containsGitPathSegment(candidate) {
+			return "", fmt.Errorf("Git metadata is outside the file tool scope")
+		}
+		if isProtectedCoboDataPath(candidate, coboHome) {
+			return "", fmt.Errorf("Cobo data directory is outside the file tool scope")
+		}
+	}
+	return abs, nil
+}
+
+// PruneOldDirs removes direct child entries under dir whose name starts with
+// prefix (empty matches all entries) and whose modification time is older than
+// maxAge. Errors are ignored because cleanup is strictly best-effort.
+func PruneOldDirs(dir, prefix string, maxAge time.Duration) {
+	if strings.TrimSpace(dir) == "" || maxAge <= 0 {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-maxAge)
+	for _, entry := range entries {
+		name := entry.Name()
+		if prefix != "" && !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.ModTime().Before(cutoff) {
+			continue
+		}
+		_ = os.RemoveAll(filepath.Join(dir, name))
+	}
 }

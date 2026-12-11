@@ -123,13 +123,25 @@ func (r *Root) openPalette(ctx *scene.Context) {
 	ctx.PushOverlay(palette)
 }
 
-func (r *Root) commandMode(ctx *scene.Context, mode string) {
-	switch mode {
-	case "read-only", "workspace-write", "full-access":
-		r.applyMode(ctx, mode)
+func normalizeModeArg(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "read-only", "read", "ro", "plan":
+		return "read-only"
+	case "workspace-write", "write", "sandbox", "workspace":
+		return "workspace-write"
+	case "full-access", "full", "unrestricted":
+		return "full-access"
 	default:
-		r.openModes(ctx)
+		return ""
 	}
+}
+
+func (r *Root) commandMode(ctx *scene.Context, mode string) {
+	if canonical := normalizeModeArg(mode); canonical != "" {
+		r.applyMode(ctx, canonical)
+		return
+	}
+	r.openModes(ctx)
 }
 
 func (r *Root) commandUndo(ctx *scene.Context, runID string) {

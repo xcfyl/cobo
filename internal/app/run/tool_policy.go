@@ -9,10 +9,10 @@ import (
 )
 
 func (s *Service) beforeHook(sessionID, runID, mode string, policy ToolPolicy, hooks LifecycleHooks) agent.BeforeToolCall {
-	return s.beforeHookWithGuard(sessionID, runID, mode, policy, hooks, nil)
+	return s.beforeHookWithGuard(sessionID, runID, func() string { return mode }, policy, hooks, nil)
 }
 
-func (s *Service) beforeHookWithGuard(sessionID, runID, mode string, policy ToolPolicy, hooks LifecycleHooks, extraGuard func(agent.Check) (agent.Decision, bool)) agent.BeforeToolCall {
+func (s *Service) beforeHookWithGuard(sessionID, runID string, modeFn func() string, policy ToolPolicy, hooks LifecycleHooks, extraGuard func(agent.Check) (agent.Decision, bool)) agent.BeforeToolCall {
 	s.gate.Lock()
 	custom := s.before
 	s.gate.Unlock()
@@ -20,6 +20,10 @@ func (s *Service) beforeHookWithGuard(sessionID, runID, mode string, policy Tool
 	return func(ctx context.Context, check agent.Check) (agent.Decision, error) {
 		original := check.Call.Args
 		guard := func() (agent.Decision, error) {
+			mode := ""
+			if modeFn != nil {
+				mode = modeFn()
+			}
 			decision, err := guardToolCall(ctx, mode, policy, check)
 			if err != nil || decision.Verdict != agent.Allow {
 				return decision, err

@@ -395,6 +395,7 @@ type BuildOptions struct {
 	MCPServers          []MCPServer
 	Disabled            []string
 	Mode                string
+	ModeFunc            func() string `json:"-"` // optional live session-mode resolver for mid-run mode changes
 	AllowNetwork        bool
 	Protocol            string
 	ModelName           string
@@ -540,6 +541,7 @@ type WorkspaceConfig struct {
 }
 
 type WorkspaceConfigProvider func(workspace string) WorkspaceConfig
+type SessionModeProvider func(sessionID string) string
 
 type OptionsProvider func() ([]MCPServer, ToolPolicy, error)
 type AllowPersister func(rule string) error
@@ -562,6 +564,7 @@ type Service struct {
 	options      OptionsProvider
 	persistAllow AllowPersister
 	wsConfig     WorkspaceConfigProvider
+	modeProvider SessionModeProvider
 	wake         chan struct{}
 
 	gate           sync.Mutex
@@ -571,6 +574,7 @@ type Service struct {
 	reservations   map[string]struct{}
 	before         agent.BeforeToolCall
 	sessionAllow   map[string][]string
+	sessionModes   map[string]string
 
 	progress       sync.Mutex
 	partials       map[string]*streamProgress
@@ -596,6 +600,7 @@ func New(runs Store, records JournalStore, models ModelOpener, tools ToolFactory
 		busyWorkspaces: make(map[string]string),
 		reservations:   make(map[string]struct{}),
 		sessionAllow:   make(map[string][]string),
+		sessionModes:   make(map[string]string),
 		partials:       make(map[string]*streamProgress),
 		progressEvents: progressEvents,
 	}
@@ -611,6 +616,46 @@ func (s *Service) SetWorkspaceConfigProvider(fn WorkspaceConfigProvider) {
 	s.gate.Lock()
 	defer s.gate.Unlock()
 	s.wsConfig = fn
+}
+
+func (s *Service) SetSessionModeProvider(fn SessionModeProvider) {
+	s.gate.Lock()
+	defer s.gate.Unlock()
+	s.modeProvider = fn
+}
+
+// NotifySessionMode updates the live in-memory mode cache so active runs,
+// resumed runs, and newly spawned subagents pick up /mode switches immediately.
+func (s *Service) NotifySessionMode(sessionID, mode string) {
+	sessionID = strings.TrimSpace(sessionID)
+	mode = strings.TrimSpace(mode)
+	if sessionID == "" || mode == "" {
+		return
+	}
+	s.gate.Lock()
+	if s.sessionModes == nil {
+		s.sessionModes = make(map[string]string)
+	}
+	s.sessionModes[sessionID] = mode
+	s.gate.Unlock()
+}
+
+// SessionMode returns the latest live execution mode for sessionID, falling
+// back to fallback when unavailable.
+func (s *Service) SessionMode(sessionID, fallback string) string {
+	s.gate.Lock()
+	cached := s.sessionModes[sessionID]
+	provider := s.modeProvider
+	s.gate.Unlock()
+	if cached != "" {
+		return cached
+	}
+	if provider != nil && sessionID != "" {
+		if live := strings.TrimSpace(provider(sessionID)); live != "" {
+			return live
+		}
+	}
+	return fallback
 }
 
 func (s *Service) workspaceConfig(workspace string) WorkspaceConfig {

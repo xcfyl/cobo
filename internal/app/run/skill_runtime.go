@@ -315,6 +315,15 @@ func (r *skillRuntime) Check(ch agent.Check) (agent.Decision, bool) {
 
 // RunFork executes a context:fork skill inside a real isolated subagent inheriting
 // parent policy/mode ceilings while applying the skill's model and allowed-tools.
+func (r *skillRuntime) currentMode() string {
+	if r.s != nil {
+		if m := r.s.SessionMode(r.parent.SessionID, r.mode); m != "" {
+			return m
+		}
+	}
+	return r.mode
+}
+
 func (r *skillRuntime) RunFork(ctx context.Context, act SkillActivation) (agent.Result, error) {
 	subCheck := agent.Check{
 		Call: agent.Call{Name: "run_subagent"},
@@ -342,9 +351,10 @@ func (r *skillRuntime) RunFork(ctx context.Context, act SkillActivation) (agent.
 	inherited := r.inheritedAllowedSets()
 
 	role := "skill:" + act.Spec.Name
+	curMode := r.currentMode()
 	cfg := SubagentConfig{
 		Profile:                       profile,
-		Mode:                          r.mode,
+		Mode:                          curMode,
 		MaxTurns:                      14,
 		AllowNetwork:                  r.policy.AllowNetwork,
 		Workspace:                     r.workspace,
@@ -371,7 +381,7 @@ func (r *skillRuntime) RunFork(ctx context.Context, act SkillActivation) (agent.
 		RunID:             r.parent.ID,
 		MCPServers:        r.mcpServers,
 		Disabled:          r.policy.Disabled,
-		Mode:              r.mode,
+		Mode:              curMode,
 		AllowNetwork:      cfg.AllowNetwork,
 		Protocol:          profile.Protocol,
 		ModelName:         profile.Model,
@@ -397,7 +407,7 @@ func (r *skillRuntime) RunFork(ctx context.Context, act SkillActivation) (agent.
 	}
 	child := SubagentJob{Parent: r.parent, Status: status, Config: cfg}
 	initState := agent.State{History: []agent.Entry{task}}
-	if r.mode != "read-only" {
+	if curMode != "read-only" {
 		r.forkMu.Lock()
 		defer r.forkMu.Unlock()
 	}

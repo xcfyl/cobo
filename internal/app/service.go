@@ -94,6 +94,12 @@ func New(store Store, models ModelFactory, credentials Credentials, tools ToolFa
 			HasProjectConfig: st.HasProject,
 		}
 	})
+	s.runs.SetSessionModeProvider(func(sessionID string) string {
+		if entry, err := s.sessions.Get(sessionID); err == nil {
+			return entry.Mode
+		}
+		return ""
+	})
 	return s
 }
 
@@ -232,7 +238,11 @@ func (s *Service) SelectProfile(sessionID, profileID string) error {
 	return s.sessions.SelectProfile(sessionID, profileID)
 }
 func (s *Service) SelectMode(sessionID, mode string) error {
-	return s.sessions.SelectMode(sessionID, mode)
+	if err := s.sessions.SelectMode(sessionID, mode); err != nil {
+		return err
+	}
+	s.runs.NotifySessionMode(sessionID, mode)
+	return nil
 }
 func (s *Service) CheckSession(id string) error { return s.sessions.Check(id) }
 func (s *Service) SessionFiles(ctx context.Context, sessionID, query string, limit int) ([]string, error) {

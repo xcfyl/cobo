@@ -72,17 +72,42 @@ type WriteOptions struct {
 }
 
 // Workspace scopes file and command operations to one directory opened via os.Root.
+// When full-access is enabled via SetFullAccess, explicit external paths outside
+// the workspace are also permitted (while continuing to guard .git metadata and
+// Cobo's own data directory).
 type Workspace struct {
-	root       *os.Root
-	dir        string
-	rootsMu    sync.RWMutex
-	spillRoot  *os.Root
-	extraRoots []extraRoot
-	stampMu    sync.Mutex
-	readStamps map[string]fileStamp
-	preRead    map[string]bool
-	fileLockMu sync.Mutex
-	fileLocks  map[string]*sync.Mutex
+	root         *os.Root
+	dir          string
+	rootsMu      sync.RWMutex
+	spillRoot    *os.Root
+	extraRoots   []extraRoot
+	fullAccessFn func() bool
+	homeDir      string
+	stampMu      sync.Mutex
+	readStamps   map[string]fileStamp
+	preRead      map[string]bool
+	fileLockMu   sync.Mutex
+	fileLocks    map[string]*sync.Mutex
+}
+
+// SetFullAccess attaches a live predicate enabling host-wide explicit file paths
+// when the session is in full-access mode.
+func (w *Workspace) SetFullAccess(allowFn func() bool, homeDir string) {
+	w.rootsMu.Lock()
+	w.fullAccessFn = allowFn
+	w.homeDir = homeDir
+	w.rootsMu.Unlock()
+}
+
+func (w *Workspace) isFullAccess() (bool, string) {
+	w.rootsMu.RLock()
+	fn := w.fullAccessFn
+	home := w.homeDir
+	w.rootsMu.RUnlock()
+	if fn != nil && fn() {
+		return true, home
+	}
+	return false, home
 }
 
 func (w *Workspace) withFileLock(clean string, fn func() error) error {
@@ -193,14 +218,22 @@ func (w *Workspace) recordStampHash(clean string, sum [32]byte, size int64) {
 // durable session (e.g. before an approval pause, daemon restart, or prior run)
 // so RequireRead allows edits without forging a current-run staleness hash.
 func (w *Workspace) MarkRead(paths ...string) {
+	_, home := w.isFullAccess()
 	w.stampMu.Lock()
 	defer w.stampMu.Unlock()
 	if w.preRead == nil {
 		w.preRead = make(map[string]bool, len(paths))
 	}
 	for _, p := range paths {
-		if clean, err := CleanPath(strings.TrimSpace(p)); err == nil {
+		p = strings.TrimSpace(p)
+		if clean, err := CleanPath(p); err == nil {
 			w.preRead[clean] = true
+			continue
+		}
+		if filepath.IsAbs(p) {
+			if abs, err := validateExternalFilePath(w.dir, home, p); err == nil {
+				w.preRead[abs] = true
+			}
 		}
 	}
 }
@@ -329,6 +362,103 @@ func relUnderPrefix(prefix, abs string) (string, bool) {
 	return filepath.Clean(rel), true
 }
 
+func (w *Workspace) resolveTargetPath(raw string) (string, bool, error) {
+	if raw != "" && filepath.IsLocal(raw) {
+		clean, err := CleanPath(raw)
+		return clean, false, err
+	}
+	full, home := w.isFullAccess()
+	if !full {
+		clean, err := CleanPath(raw)
+		return clean, false, err
+	}
+	abs, err := validateExternalFilePath(w.dir, home, raw)
+	if err != nil {
+		return "", false, err
+	}
+	if wsAbs, err := filepath.Abs(w.dir); err == nil {
+		if sub, ok := relUnderPrefix(wsAbs, abs); ok {
+			clean, err := CleanPath(sub)
+			return clean, false, err
+		}
+		if resolvedWS, err := filepath.EvalSymlinks(wsAbs); err == nil {
+			if sub, ok := relUnderPrefix(filepath.Clean(resolvedWS), abs); ok {
+				clean, err := CleanPath(sub)
+				return clean, false, err
+			}
+		}
+	}
+	return abs, true, nil
+}
+
+func (w *Workspace) lstatTarget(target string) (fs.FileInfo, error) {
+	if filepath.IsAbs(target) {
+		return os.Lstat(target)
+	}
+	return w.root.Lstat(target)
+}
+
+func (w *Workspace) mkdirAllTarget(dir string, perm fs.FileMode) error {
+	if filepath.IsAbs(dir) {
+		return os.MkdirAll(dir, perm)
+	}
+	if dir == "." || dir == "" {
+		return nil
+	}
+	return w.root.MkdirAll(dir, perm)
+}
+
+func (w *Workspace) openFileTarget(target string, flag int, perm fs.FileMode) (*os.File, error) {
+	if filepath.IsAbs(target) {
+		return os.OpenFile(target, flag, perm)
+	}
+	return w.root.OpenFile(target, flag, perm)
+}
+
+func (w *Workspace) removeTarget(target string) error {
+	if filepath.IsAbs(target) {
+		return os.Remove(target)
+	}
+	return w.root.Remove(target)
+}
+
+func (w *Workspace) linkTarget(oldname, newname string) error {
+	if filepath.IsAbs(oldname) || filepath.IsAbs(newname) {
+		return os.Link(oldname, newname)
+	}
+	return w.root.Link(oldname, newname)
+}
+
+func (w *Workspace) renameTarget(oldname, newname string) error {
+	if filepath.IsAbs(oldname) || filepath.IsAbs(newname) {
+		return os.Rename(oldname, newname)
+	}
+	return w.root.Rename(oldname, newname)
+}
+
+func (w *Workspace) readTarget(target string, maxBytes int64) ([]byte, error) {
+	if !filepath.IsAbs(target) {
+		return w.Read(target, maxBytes)
+	}
+	f, err := os.OpenFile(target, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxBytes {
+		return nil, errors.New("expected a regular file within the size limit")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if int64(len(data)) > maxBytes {
+		return nil, errors.New("file exceeds size limit")
+	}
+	return data, err
+}
+
 func (w *Workspace) openForRead(name string) (f *os.File, rel string, isWorkspace bool, err error) {
 	if strings.HasPrefix(name, "@spill/") {
 		sub := strings.TrimPrefix(name, "@spill/")
@@ -350,8 +480,9 @@ func (w *Workspace) openForRead(name string) (f *os.File, rel string, isWorkspac
 	if filepath.IsAbs(name) {
 		abs := filepath.Clean(name)
 		w.rootsMu.RLock()
-		defer w.rootsMu.RUnlock()
-		for _, er := range w.extraRoots {
+		extras := w.extraRoots
+		w.rootsMu.RUnlock()
+		for _, er := range extras {
 			if sub, ok := relUnderPrefix(er.prefix, abs); ok {
 				file, err := er.root.OpenFile(sub, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 				if err != nil {
@@ -369,17 +500,23 @@ func (w *Workspace) openForRead(name string) (f *os.File, rel string, isWorkspac
 				}
 			}
 		}
-		return nil, "", false, errors.New("path must be relative to the workspace")
 	}
-	clean, err := CleanPath(name)
+	target, external, err := w.resolveTargetPath(name)
 	if err != nil {
 		return nil, "", false, err
 	}
-	file, err := w.root.OpenFile(clean, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if external {
+		file, err := os.OpenFile(target, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return nil, "", false, err
+		}
+		return file, target, true, nil
+	}
+	file, err := w.root.OpenFile(target, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, "", false, err
 	}
-	return file, clean, true, nil
+	return file, target, true, nil
 }
 
 type sniffHashReader struct {
@@ -630,11 +767,20 @@ func (w *Workspace) ReadFile(name string, start, end, tail int) (ReadFileResult,
 }
 
 func (w *Workspace) readDirectory(rel, displayName string, start, end int) (ReadFileResult, error) {
-	entries, err := fs.ReadDir(w.root.FS(), filepath.ToSlash(rel))
+	var (
+		entries []fs.DirEntry
+		err     error
+		rules   []ignoreRule
+	)
+	if filepath.IsAbs(rel) {
+		entries, err = os.ReadDir(rel)
+	} else {
+		entries, err = fs.ReadDir(w.root.FS(), filepath.ToSlash(rel))
+		rules = loadGitignore(w)
+	}
 	if err != nil {
 		return ReadFileResult{}, err
 	}
-	rules := loadGitignore(w)
 	var rows []string
 	prefix := filepath.ToSlash(rel)
 	for _, e := range entries {
@@ -642,12 +788,14 @@ func (w *Workspace) readDirectory(rel, displayName string, start, end int) (Read
 		if name == ".git" {
 			continue
 		}
-		childPath := name
-		if prefix != "." && prefix != "" {
-			childPath = prefix + "/" + name
-		}
-		if isIgnored(rules, childPath, e.IsDir()) {
-			continue
+		if len(rules) > 0 {
+			childPath := name
+			if prefix != "." && prefix != "" {
+				childPath = prefix + "/" + name
+			}
+			if isIgnored(rules, childPath, e.IsDir()) {
+				continue
+			}
 		}
 		if e.IsDir() {
 			rows = append(rows, name+"/")
@@ -1011,7 +1159,7 @@ func (w *Workspace) Edit(ctx context.Context, name, old, replacement string, cre
 // When overwriting an existing file with RequireRead=true, the caller must have
 // read the file previously and it must not have changed externally since.
 func (w *Workspace) WriteFile(ctx context.Context, opts WriteOptions) (string, error) {
-	name, err := CleanPath(opts.Path)
+	name, _, err := w.resolveTargetPath(opts.Path)
 	if err != nil {
 		return "", err
 	}
@@ -1020,15 +1168,13 @@ func (w *Workspace) WriteFile(ctx context.Context, opts WriteOptions) (string, e
 	}
 	var out string
 	err = w.withFileLock(name, func() error {
-		info, statErr := w.root.Lstat(name)
+		info, statErr := w.lstatTarget(name)
 		var before []byte
 		perm := fs.FileMode(0644)
 		isNewFile := false
 		if errors.Is(statErr, fs.ErrNotExist) {
-			if dir := filepath.Dir(name); dir != "." {
-				if err := w.root.MkdirAll(dir, 0755); err != nil {
-					return err
-				}
+			if err := w.mkdirAllTarget(filepath.Dir(name), 0755); err != nil {
+				return err
 			}
 			isNewFile = true
 		} else if statErr != nil {
@@ -1040,7 +1186,7 @@ func (w *Workspace) WriteFile(ctx context.Context, opts WriteOptions) (string, e
 				return fmt.Errorf("read before overwrite: call read_file on %s before overwriting it", name)
 			}
 			perm = info.Mode().Perm()
-			raw, rerr := w.Read(name, 1<<20)
+			raw, rerr := w.readTarget(name, 1<<20)
 			if rerr != nil {
 				return rerr
 			}
@@ -1087,7 +1233,7 @@ func (w *Workspace) WriteFile(ctx context.Context, opts WriteOptions) (string, e
 }
 
 func (w *Workspace) EditWithOptions(ctx context.Context, opts EditOptions) (string, error) {
-	name, err := CleanPath(opts.Path)
+	name, _, err := w.resolveTargetPath(opts.Path)
 	if err != nil {
 		return "", err
 	}
@@ -1103,7 +1249,7 @@ func (w *Workspace) EditWithOptions(ctx context.Context, opts EditOptions) (stri
 
 	var out string
 	err = w.withFileLock(name, func() error {
-		info, statErr := w.root.Lstat(name)
+		info, statErr := w.lstatTarget(name)
 		var before []byte
 		perm := fs.FileMode(0644)
 		after := opts.New
@@ -1122,19 +1268,15 @@ func (w *Workspace) EditWithOptions(ctx context.Context, opts EditOptions) (stri
 				}
 				return statErr
 			}
-			if dir := filepath.Dir(name); dir != "." {
-				if err := w.root.MkdirAll(dir, 0755); err != nil {
-					return err
-				}
+			if err := w.mkdirAllTarget(filepath.Dir(name), 0755); err != nil {
+				return err
 			}
 			isNewFile = true
 
 		case opts.Overwrite:
 			if errors.Is(statErr, fs.ErrNotExist) {
-				if dir := filepath.Dir(name); dir != "." {
-					if err := w.root.MkdirAll(dir, 0755); err != nil {
-						return err
-					}
+				if err := w.mkdirAllTarget(filepath.Dir(name), 0755); err != nil {
+					return err
 				}
 				isNewFile = true
 			} else if statErr != nil {
@@ -1143,7 +1285,7 @@ func (w *Workspace) EditWithOptions(ctx context.Context, opts EditOptions) (stri
 				return errors.New("overwrite requires a regular file")
 			} else {
 				perm = info.Mode().Perm()
-				if raw, rerr := w.Read(name, 1<<20); rerr == nil {
+				if raw, rerr := w.readTarget(name, 1<<20); rerr == nil {
 					before = raw
 				}
 			}
@@ -1163,7 +1305,7 @@ func (w *Workspace) EditWithOptions(ctx context.Context, opts EditOptions) (stri
 			}
 			perm = info.Mode().Perm()
 			var rerr error
-			before, rerr = w.Read(name, 1<<20)
+			before, rerr = w.readTarget(name, 1<<20)
 			if rerr != nil {
 				return rerr
 			}
@@ -1218,11 +1360,11 @@ func (w *Workspace) EditWithOptions(ctx context.Context, opts EditOptions) (stri
 			perm = 0644
 		}
 		tmp := filepath.Join(filepath.Dir(name), ".cobo-"+agent.ID())
-		f, err := w.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		f, err := w.openFileTarget(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 		if err != nil {
 			return err
 		}
-		defer w.root.Remove(tmp)
+		defer w.removeTarget(tmp)
 		if _, err := f.WriteString(after); err != nil {
 			_ = f.Close()
 			return err
@@ -1235,22 +1377,22 @@ func (w *Workspace) EditWithOptions(ctx context.Context, opts EditOptions) (stri
 		}
 		switch {
 		case isNewFile:
-			if err := w.root.Link(tmp, name); err != nil {
+			if err := w.linkTarget(tmp, name); err != nil {
 				return err
 			}
 		case casReplace:
-			current, err := w.Read(name, 1<<20)
+			current, err := w.readTarget(name, 1<<20)
 			if err != nil {
 				return err
 			}
 			if !bytes.Equal(current, before) {
 				return errors.New("file changed while preparing edit; reread it")
 			}
-			if err := w.root.Rename(tmp, name); err != nil {
+			if err := w.renameTarget(tmp, name); err != nil {
 				return err
 			}
 		default:
-			if err := w.root.Rename(tmp, name); err != nil {
+			if err := w.renameTarget(tmp, name); err != nil {
 				return err
 			}
 		}

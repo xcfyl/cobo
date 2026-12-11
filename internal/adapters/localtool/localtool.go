@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cobo.local/agent/internal/adapters/extension"
@@ -274,7 +277,16 @@ func appendPostEditDiagnostics(ctx context.Context, mgr *lsp.Manager, text strin
 	if mgr == nil || len(paths) == 0 {
 		return text
 	}
-	diag := mgr.PostEditDiagnostics(ctx, paths)
+	var localPaths []string
+	for _, p := range paths {
+		if p != "" && filepath.IsLocal(p) {
+			localPaths = append(localPaths, p)
+		}
+	}
+	if len(localPaths) == 0 {
+		return text
+	}
+	diag := mgr.PostEditDiagnostics(ctx, localPaths)
 	if diag == "" {
 		return text
 	}
@@ -446,7 +458,10 @@ func coreWithTracker(w *workspace.Workspace, cmdOpts workspace.CommandOptions, t
 				out = appendSubdirGuidance(out, tracker, a.Path)
 				return appendPostEditDiagnostics(ctx, diagMgr, out, a.Path), nil
 			}),
-		defineChecked("apply_patch", agent.Writes, "Apply coordinated edits, creations, overwrites, deletions, or renames across up to 32 workspace files in one call. Provide either structured `files` array OR Codex-style unified `patch` text (*** Begin Patch ... *** End Patch).", `{"patch":{"type":"string","description":"Optional Codex-style unified patch text (*** Begin Patch ... *** End Patch)"},"files":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"path":{"type":"string"},"renameTo":{"type":"string"},"create":{"type":"boolean"},"overwrite":{"type":"boolean"},"delete":{"type":"boolean"},"content":{"type":"string"},"hunks":{"type":"array","items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"],"additionalProperties":false}}},"required":["path"],"additionalProperties":false}}}`, `[]`, patchArgsHint, applyPatchNormSpec, patchArgs.validate, patchArgs.resourceKeys,
+		defineChecked("apply_patch", agent.Writes, "Apply coordinated edits, creations, overwrites, deletions, or renames across up to 32 workspace files in one call. Provide either structured `files` array OR Codex-style unified `patch` text (*** Begin Patch ... *** End Patch).", `{"patch":{"type":"string","description":"Optional Codex-style unified patch text (*** Begin Patch ... *** End Patch)"},"files":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"path":{"type":"string"},"renameTo":{"type":"string"},"create":{"type":"boolean"},"overwrite":{"type":"boolean"},"delete":{"type":"boolean"},"content":{"type":"string"},"hunks":{"type":"array","items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"],"additionalProperties":false}}},"required":["path"],"additionalProperties":false}}}`, `[]`, patchArgsHint, applyPatchNormSpec,
+			func(a patchArgs) error {
+				return a.validateWithOptions(w.Dir(), cmdOpts.HomeDir, cmdOpts.EffectiveSandbox() == workspace.ModeFullAccess)
+			}, patchArgs.resourceKeys,
 			func(ctx context.Context, a patchArgs) (string, error) {
 				files := a.Files
 				if strings.TrimSpace(a.Patch) != "" {
@@ -622,7 +637,7 @@ type patchArgs struct {
 	Files []workspace.FilePatch `json:"files"`
 }
 
-func (a patchArgs) validate() error {
+func (a patchArgs) validateWithOptions(workspaceDir, homeDir string, allowExternal bool) error {
 	hasText := strings.TrimSpace(a.Patch) != ""
 	if hasText == (len(a.Files) > 0) {
 		return errors.New("provide exactly one of patch or files")
@@ -635,7 +650,7 @@ func (a patchArgs) validate() error {
 		}
 		files = parsed
 	}
-	return workspace.ValidateFilePatches(files)
+	return workspace.ValidateFilePatchesWithOptions(files, workspaceDir, homeDir, allowExternal)
 }
 
 func (a patchArgs) resourceKeys() []string {
@@ -973,7 +988,47 @@ func (f Factory) ResetCaches() {
 	}
 }
 
+var lastTempSweepUnix atomic.Int64
+
+func maybePruneStaleTemp(homeDir string) {
+	now := time.Now().Unix()
+	prev := lastTempSweepUnix.Load()
+	if prev != 0 && now-prev < int64((6*time.Hour)/time.Second) {
+		return
+	}
+	if !lastTempSweepUnix.CompareAndSwap(prev, now) {
+		return
+	}
+	go func() {
+		if homeDir != "" {
+			workspace.PruneOldDirs(filepath.Join(homeDir, "tmp", "outputs"), "", 7*24*time.Hour)
+		}
+		tmpRoot := os.TempDir()
+		if runtime.GOOS == "darwin" {
+			tmpRoot = "/private/tmp"
+		}
+		workspace.PruneOldDirs(tmpRoot, "cobo-run-", 24*time.Hour)
+		workspace.PruneOldDirs(tmpRoot, "cobo-cmd-", 24*time.Hour)
+	}()
+}
+
+func createRunScratchDir() string {
+	tmpRoot := ""
+	if runtime.GOOS == "darwin" {
+		tmpRoot = "/private/tmp"
+	}
+	dir, err := os.MkdirTemp(tmpRoot, "cobo-run-*")
+	if err != nil && tmpRoot != "" {
+		dir, err = os.MkdirTemp("", "cobo-run-*")
+	}
+	if err != nil {
+		return ""
+	}
+	return dir
+}
+
 func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (app.Environment, error) {
+	maybePruneStaleTemp(f.HomeDir)
 	ws, err := workspace.Open(dir)
 	if err != nil {
 		return app.Environment{}, err
@@ -996,19 +1051,34 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 	if len(opts.ExtraReadDirs) > 0 {
 		ws.SetExtraReadDirs(opts.ExtraReadDirs, f.HomeDir)
 	}
-	if len(opts.PreReadPaths) > 0 {
-		ws.MarkRead(opts.PreReadPaths...)
-	}
 	mode := opts.Mode
 	if mode == "" {
 		mode = workspace.ModeWorkspaceWrite
 	}
+	resolveMode := func() string {
+		if opts.ModeFunc != nil {
+			if m := strings.TrimSpace(opts.ModeFunc()); workspace.ValidMode(m) {
+				return m
+			}
+		}
+		return mode
+	}
+	ws.SetFullAccess(func() bool { return resolveMode() == workspace.ModeFullAccess }, f.HomeDir)
+	scratchDir := createRunScratchDir()
+	if scratchDir != "" {
+		closeResources = append(closeResources, func() { _ = os.RemoveAll(scratchDir) })
+	}
+	if len(opts.PreReadPaths) > 0 {
+		ws.MarkRead(opts.PreReadPaths...)
+	}
 	cmdOpts := workspace.CommandOptions{
 		Sandbox:       mode,
+		ModeFunc:      resolveMode,
 		AllowNetwork:  opts.AllowNetwork,
 		HomeDir:       f.HomeDir,
 		ExtraReadDirs: opts.ExtraReadDirs,
 		WritablePaths: opts.WritablePaths,
+		ScratchDir:    scratchDir,
 		SpillDir:      opts.SpillDir,
 	}
 	terms := workspace.NewTerminalManager(dir, cmdOpts)
@@ -1164,9 +1234,12 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 	setRef = set
 	set.Defer(deferredBuiltins...)
 	set.Defer(deferredMCP...)
-	if mode == workspace.ModeReadOnly {
-		set.FilterModelTools(func(spec agent.Spec) bool { return spec.Effect != agent.Writes })
-	}
+	set.FilterModelTools(func(spec agent.Spec) bool {
+		if resolveMode() == workspace.ModeReadOnly {
+			return spec.Effect != agent.Writes
+		}
+		return true
+	})
 	toolStyle := strings.ToLower(strings.TrimSpace(opts.ToolStyle))
 	if toolStyle == "" && (opts.ModelName != "" || opts.Protocol != "") {
 		toolStyle = model.ResolveToolStyle(opts.Protocol, opts.ModelName, nil)
@@ -1235,7 +1308,8 @@ func (f Factory) Build(ctx context.Context, dir string, opts app.BuildOptions) (
 			return renderToolInstructions(toolPromptOptions{
 				Protocol:         opts.Protocol,
 				Model:            opts.ModelName,
-				Mode:             mode,
+				InitialMode:      mode,
+				Mode:             resolveMode(),
 				Profiles:         opts.Profiles,
 				DeferredBuiltins: pendingBuiltins,
 				DeferredMCPCount: pendingMCP,
